@@ -500,7 +500,7 @@ export function createApiConsoleSession(api: PlaygroundApi, hooks: ConsoleHooks,
       const progress=(message:string)=>{recovery={phase:'running',message};emit();};
       try{
         progress('正在打开独立故障示例');
-        const projectId=await hooks.openExample('engine.get_debugger_errors');
+        const projectId=await hooks.openRecoveryExample();
         if(!disposed&&environment().anchor.editorProjectId===projectId)show();
         controller.signal.throwIfAborted();
         await runRuntimeRecoveryReplay(api,{

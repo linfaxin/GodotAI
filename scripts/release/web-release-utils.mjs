@@ -111,6 +111,12 @@ export function assertRuntimeCallBuildProof(report, assets = {
 }
 
 export const SCRIPT_DIAGNOSTICS_EXPORT = '_godotjs_script_diagnostics_abi';
+export function scriptDiagnosticsBuildTarget(report) {
+  const options = report.resolvedBuildOptions;
+  return isEngineProfile(report.runtimeProfile) && options?.target === 'template_debug' &&
+    options.threads === false && options.dlink_enabled === false && report.execution?.executionModel === 'window';
+}
+
 export function assertScriptDiagnosticsAssets(runtimeAbi, proof, {wasmSha256, javascriptSha256}) {
   if (runtimeAbi?.scriptDiagnostics === undefined && proof === undefined) return;
   const hash = /^[a-f0-9]{64}$/;
@@ -130,9 +136,7 @@ export function assertScriptDiagnosticsBuildProof(report, assets = {
   const sources = ['SCsub', 'bridge/jsb_environment.cpp', 'bridge/jsb_environment.h',
     'impl/web/jsb_web_interop.h', 'impl/web/js/library_godotjs_jsbi.js'];
   if (report.status !== 'built' || report.runtimeAbi.lifecycle !== 1 ||
-      !report.sourceCertified || report.runtimeProfile !== 'engine-2d-v1' ||
-      report.resolvedBuildOptions?.target !== 'template_debug' || report.resolvedBuildOptions.threads !== false ||
-      report.resolvedBuildOptions.dlink_enabled !== false || report.execution?.executionModel !== 'window' ||
+      !report.sourceCertified || !scriptDiagnosticsBuildTarget(report) ||
       sources.some(path => !hash.test(report.source?.inputs?.[path]))) {
     throw Error('E_SCRIPT_DIAGNOSTICS_BUILD_PROOF');
   }

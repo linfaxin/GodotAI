@@ -400,12 +400,14 @@ function createApiConsoleCard(container: HTMLElement, session: ConsoleSession, o
     const methodExample = operation.id === 'engine.runtime_call' || operation.id === 'describe_runtime_methods';
     const inputExample = operation.id === 'engine.game_input';
     const recoveryExample = ['engine.get_debugger_errors', 'engine.read_file', 'engine.write_file'].includes(operation.id);
-    const liveExample = operation.id === 'engine.get_debugger_errors' && state.environment.scriptDiagnosticsExampleAvailable === true;
-    open.disabled = state.owner !== null || methodExample && state.environment.methodExampleAvailable !== true ||
-      (inputExample || recoveryExample && !liveExample) && state.environment.inputExampleAvailable !== true;
     const recoveryEntry = operation.id === 'engine.get_debugger_errors';
-    recover.hidden = !recoveryEntry || liveExample;
-    recover.disabled = state.owner !== null || state.environment.inputExampleAvailable !== true;
+    const recoveryAvailable = state.environment.inputExampleAvailable === true;
+    const liveExample = recoveryEntry && state.environment.scriptDiagnosticsExampleAvailable === true;
+    setText(open, liveExample ? '打开实时诊断示例' : recoveryExample ? '打开启动故障示例' : '打开独立示例');
+    open.disabled = state.owner !== null || methodExample && state.environment.methodExampleAvailable !== true ||
+      (inputExample || recoveryExample && !liveExample) && !recoveryAvailable;
+    recover.hidden = !recoveryEntry || liveExample && !recoveryAvailable;
+    recover.disabled = state.owner !== null || !recoveryAvailable;
     cancelRecovery.hidden = state.owner !== 'recovery';
     recoveryStatus.hidden = !state.recovery || !recoveryEntry && state.owner !== 'recovery';
     recoveryStatus.dataset.phase = state.recovery?.phase ?? '';
@@ -417,9 +419,8 @@ function createApiConsoleCard(container: HTMLElement, session: ConsoleSession, o
       ? '打开物理帧输入示例，按教程从调用历史选择运行。'
       : '物理帧输入示例需要支持输入脚本和帧探测的 Chromium Direct 预览。');
     if (liveExample) setText(exampleNote, '打开示例后点运行。在方块移动时执行查询。将脚本中的 breakCallback 改为 false 后重跑，验证同文控制台输出不会产生诊断。');
-    else if (recoveryExample) setText(exampleNote, state.environment.inputExampleAvailable === true
-      ? recoveryEntry ? '演示会切到独立示例并结束当前预览，随后自动修复、试玩和停止。'
-        : '打开故障示例并结束当前预览。需手动 Play。'
+    else if (recoveryExample) setText(exampleNote, recoveryAvailable
+      ? '打开启动故障示例会结束当前预览。请手动运行示例。'
       : '故障恢复示例需要支持输入脚本和帧探测的 Chromium Full/debug Direct 预览。');
     const pendingHere = state.history.some(call => call.callId === state.pendingCallId && call.draft.operationId === operation.id);
     cancel.hidden = !pendingHere || !state.cancellable;

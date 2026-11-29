@@ -20,7 +20,7 @@ await runReportedBrowserTest({scope: 'live-script-diagnostics', reportFile, run:
   assert.equal(site.schemaVersion, 3);
   assert.equal(site.runtime?.executionBackend, 'worker');
   assert.equal(site.engineTarget, 'template_debug');
-  assert.equal(release.runtimeProfile, 'engine-2d-v1');
+  assert(['engine-2d-v1', 'full-engine-v1'].includes(release.runtimeProfile));
   assert.equal(release.runtimeAbi?.observation, 1);
   assert.equal(release.runtimeAbi?.scriptDiagnostics, legacy ? undefined : 1);
   const prefix = site.publicAssets ? '/releases/' + candidateId + '/' : '/';
@@ -101,7 +101,9 @@ await runReportedBrowserTest({scope: 'live-script-diagnostics', reportFile, run:
     run = await waitRun(await attempt.jsonValue());
   } else {
     await openConsoleOperation(page, 'engine.get_debugger_errors');
-    await consoleElement(page, 'open-example').click();
+    const open = consoleElement(page, 'open-example');
+    assert.equal(await open.textContent(), '打开实时诊断示例');
+    await open.click();
     await page.waitForFunction(previous => window.godotPlayground.get_project_context().result.projectId !== previous, current.projectId);
     await ready();
     run = await play();

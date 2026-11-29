@@ -152,7 +152,8 @@ export function validateRelease(release: VerifiedRelease, base = globalThis.loca
   if (release.runtimeAbi && release.runtimeAbi.lifecycle !== execution.lifecycleAbi) throw Error('E_RELEASE_LIFECYCLE_ABI');
   if (release.runtimeAbi?.scriptDiagnostics !== undefined && (release.runtimeAbi.scriptDiagnostics !== 1 ||
       release.runtimeAbi.lifecycle !== 1 || execution.wasmThreads ||
-      execution.executionModel !== 'window' || release.profile !== 'engine-2d-v1' || release.engineTarget !== 'template_debug'))
+      execution.executionModel !== 'window' || release.engineTarget !== 'template_debug' ||
+      !['engine-2d-v1', 'full-engine-v1'].includes(release.profile)))
     throw new Error('E_RELEASE_SCRIPT_DIAGNOSTICS_ABI');
   if (release.runtimeAbi?.observation !== undefined && (release.runtimeAbi.observation !== 1 || release.runtimeAbi.lifecycle !== 1))
     throw Error('E_RELEASE_OBSERVATION_ABI');

@@ -102,6 +102,22 @@ test('historical native Worker ABI stays historical rather than acquiring an unb
  assert.equal(facts.engineId,undefined);assert.equal(facts.extensionId,undefined);assert.equal(facts.artifactReceiptVersion,undefined);
 });
 
+test('Full debug can pair script diagnostics with frame probing and input',async()=>{
+ const f=await fixture();
+ f.manifest.profile=f.manifest.runtimeProfile=f.site.runtimeProfile='full-engine-v1';
+ f.site.engineTarget='template_debug';
+ const capabilities={observation:1,scriptDiagnostics:1,gameProbe:1,inputScript:1};
+ Object.assign(f.manifest.runtimeAbi,capabilities);
+ Object.assign(f.site.runtime.abi,capabilities);
+ const {release}=await prepareWorkerRelease(await f.inputs());
+ for(const [name,version] of Object.entries(capabilities)) assert.equal(release.runtimeAbi[name],version);
+ const releaseTarget=await fixture();
+ releaseTarget.manifest.profile=releaseTarget.manifest.runtimeProfile=releaseTarget.site.runtimeProfile='full-engine-v1';
+ releaseTarget.manifest.runtimeAbi.scriptDiagnostics=releaseTarget.site.runtime.abi.scriptDiagnostics=1;
+ releaseTarget.site.engineTarget='template_release';
+ await assert.rejects(prepareWorkerRelease(await releaseTarget.inputs()),/E_RELEASE_SCRIPT_DIAGNOSTICS_ABI/);
+});
+
 test('immutable caching requires public site declaration and versioned mirror URLs',async()=>{
  const f=await fixture();
  await assert.rejects(prepareWorkerRelease(await f.inputs({cachePolicy:'public-immutable'})),/E_WORKER_RELEASE_CACHE_POLICY/);

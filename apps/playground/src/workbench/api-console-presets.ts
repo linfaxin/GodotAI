@@ -56,7 +56,7 @@ export const CONSOLE_LESSONS: readonly ConsoleLesson[] = [
   {
     id: 'runtime-recovery',
     title: 'Summer：定位启动错误并恢复试玩',
-    description: '从 engine.get_debugger_errors 打开独立示例。核对失败运行、修复启动脚本，再试玩并重启同一项目。',
+    description: '从 engine.read_file 打开启动故障示例。核对失败运行、修复启动脚本，再试玩并重启同一项目。',
     steps: [
       {id: 'play-failure', label: '启动故障版', operationId: 'engine.play', input: {}},
       {id: 'read-error', label: '读取本次运行错误', operationId: 'engine.get_debugger_errors',

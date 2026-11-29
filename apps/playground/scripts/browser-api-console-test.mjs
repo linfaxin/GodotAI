@@ -329,6 +329,7 @@ await runReportedBrowserTest({scope, reportFile: process.env.PLAYGROUND_API_CONS
     await element(page, 'open-example').click();
     assert.deepEqual(await page.evaluate(() => ({calls: window.consoleFixture.calls().length, ...window.consoleFixture.counts()})),
       {...before, openCount: before.openCount + 1});
+    assert.equal(await element(page, 'open-example').textContent(), '打开启动故障示例');
     const lessons = element(page, 'lessons');
     if (!await lessons.evaluate(node => node.open)) await lessons.locator('summary').click();
     await lessons.locator('[data-lesson-id="runtime-recovery"][data-step-id="read-error"]').click();
