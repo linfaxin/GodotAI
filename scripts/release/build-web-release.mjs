@@ -6,7 +6,7 @@ import { dirname, resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { gzipSync } from 'node:zlib';
-import { canonical, digest, fail, options, required, json, writeJson, filesIn, relativePath, safePath, within, identity, assertCommit, assertHash, inspectRelease, assertSourcePatchChains, assertRuntimeWriteBuildProof, assertRuntimePropertiesBuildProof, assertGameProbeBuildProof,assertInputScriptBuildProof,assertInputScriptRuntimeExports,assertRuntimeCallBuildProof } from './web-release-utils.mjs';
+import { canonical, digest, fail, options, required, json, writeJson, filesIn, relativePath, safePath, within, identity, assertCommit, assertHash, inspectRelease, assertSourcePatchChains, assertRuntimeWriteBuildProof, assertRuntimePropertiesBuildProof, assertGameProbeBuildProof,assertInputScriptBuildProof,assertInputScriptRuntimeExports,assertRuntimeCallBuildProof,assertScriptDiagnosticsBuildProof } from './web-release-utils.mjs';
 import { patchOptionalPwa, OPTIONAL_PWA_PATCH } from './patch-web-optional-pwa.mjs';
 import { patchAudioLifecycle, AUDIO_LIFECYCLE_PATCH } from './patch-web-audio-lifecycle.mjs';
 import {loadProductionApiProfiles,buildEngineVendor,assembleFullEngineRelease} from '../../apps/playground/scripts/full-engine-release.mjs';
@@ -42,6 +42,7 @@ export async function buildRelease(configuration) {
   assertRuntimeWriteBuildProof(report);
   assertRuntimePropertiesBuildProof(report);
   assertRuntimeCallBuildProof(report);
+  assertScriptDiagnosticsBuildProof(report);
   assertGameProbeBuildProof(report);
   assertInputScriptBuildProof(report);
   const sourceExecution = report.execution || report.status === 'built' ? executionFromReport(report) : legacyExecution();
@@ -78,6 +79,7 @@ export async function buildRelease(configuration) {
         if (report.runtimeAbi?.inputScript === 1) inputScriptWasm = bytes;
       }
       if (name === 'godot.js') {
+        assertScriptDiagnosticsBuildProof(report, {wasmSha256, javascriptSha256: digest(bytes)});
         assertRuntimeCallBuildProof(report, {wasmSha256, javascriptSha256: digest(bytes)});
         assertGameProbeBuildProof(report, {wasmSha256, javascriptSha256: digest(bytes)});
         assertInputScriptBuildProof(report, {wasmSha256, javascriptSha256: digest(bytes)});
@@ -191,12 +193,12 @@ export async function buildRelease(configuration) {
       recipeSha256: report.recipeSha256 ?? digest(canonical(report.recipe)), builder: report.builder,
       toolchains: report.toolchains, versionEvidence: report.versionEvidence,
       engineReportSha256: digest(await readFile(reportPath)), templateSha256: report.template.sha256,
-      ...Object.fromEntries(['engineTarget','runtimeAbi','workerPatch','lifecycleAbi','lifecyclePatch','artifactSetAbi','artifactSetPatch','observerAbi','nativeObserverPatch','hostResourceAbi','hostResourcePatch','shutdownQueueAbi','shutdownQueuePatch','runtimeObservation','runtimeWrite','runtimeProperties','runtimeCall','gameProbe','inputScript'].filter(field=>report[field]!==undefined).map(field=>[field,report[field]])),
+      ...Object.fromEntries(['engineTarget','runtimeAbi','workerPatch','lifecycleAbi','lifecyclePatch','artifactSetAbi','artifactSetPatch','observerAbi','nativeObserverPatch','hostResourceAbi','hostResourcePatch','shutdownQueueAbi','shutdownQueuePatch','runtimeObservation','runtimeWrite','runtimeProperties','runtimeCall','gameProbe','inputScript','scriptDiagnostics'].filter(field=>report[field]!==undefined).map(field=>[field,report[field]])),
       sourceCertified, requestedArgs:report.requestedArgs??report.recipe?.args, resolvedFeatures:report.resolvedFeatures, resolvedBuildOptions:report.resolvedBuildOptions??report.resolvedOptions, execution:sourceExecution, featuresEvidence:report.featuresEvidence, modulesEvidence:report.modulesEvidence, modules:report.modules, runtimeProfile, jsGluePatches, notes: sourceCertified ? [] : ['Development template; source-to-template provenance was not established.'],
     };
     if (!sourceCertified && attestation.runtimeAbi) {
       attestation.runtimeAbi = {...attestation.runtimeAbi};
-      for (const capability of ['runtimeWrite','runtimeProperties','runtimeCall','gameProbe','inputScript']) {
+      for (const capability of ['runtimeWrite','runtimeProperties','runtimeCall','gameProbe','inputScript','scriptDiagnostics']) {
         delete attestation.runtimeAbi[capability];
         delete attestation[capability];
       }

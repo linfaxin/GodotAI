@@ -44,6 +44,11 @@
 
 #if JSB_WITH_WEB
 #include "../impl/web/jsb_web_interop.h"
+
+extern "C" int godotjs_script_diagnostics_abi()
+{
+    return 1;
+}
 #endif
 
 #if !JSB_WITH_STATIC_BINDINGS
@@ -2040,7 +2045,7 @@ namespace jsb
         return false;
     }
 
-    Variant Environment::_call(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const v8::Local<v8::Function>& p_func, const v8::Local<v8::Value>& p_self, const Variant** p_args, int p_argcount, Callable::CallError& r_error)
+    Variant Environment::_call(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const v8::Local<v8::Function>& p_func, const v8::Local<v8::Value>& p_self, const Variant** p_args, int p_argcount, Callable::CallError& r_error, [[maybe_unused]] bool p_script_method)
     {
         if (Environment::wrap(isolate)->native_cleanup_phase() != 0) { r_error.error = Callable::CallError::CALL_OK; return {}; }
         using LocalValue = v8::Local<v8::Value>;
@@ -2066,7 +2071,28 @@ namespace jsb
         }
         if (try_catch_run.has_caught())
         {
-            JSB_LOG(Error, "exception thrown in function:\n%s", BridgeHelper::get_exception(try_catch_run));
+            String exception;
+#if JSB_WITH_WEB
+            if (p_script_method)
+            {
+                String message;
+                String stack;
+                internal::SourcePosition position;
+                try_catch_run.get_message(&message, &stack);
+                stack = Environment::wrap(isolate)->get_source_map_cache().process_source_position(stack, &position);
+                exception = message.is_empty() ? stack : (stack.is_empty() ? message : message + "\n" + stack);
+                const CharString encoded_message = (message.is_empty() ? String("Script callback threw") : message.substr(0, 1024)).utf8();
+                const CharString encoded_stack = stack.substr(0, 4096).utf8();
+                const CharString encoded_path = position.filename.begins_with("res://") && position.filename.length() < 256
+                        ? position.filename.utf8() : CharString();
+                jsbi_report_script_error(encoded_message.get_data(), encoded_stack.get_data(), encoded_path.get_data(), position.line, position.column);
+            }
+            else
+#endif
+            {
+                exception = BridgeHelper::get_exception(try_catch_run);
+            }
+            JSB_LOG(Error, "exception thrown in function:\n%s", exception);
             r_error.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
             return {};
         }
@@ -2469,7 +2495,7 @@ namespace jsb
             r_error.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
             return {};
         }
-        return _call(isolate, context, method_func, self, p_argv, p_argc, r_error);
+        return _call(isolate, context, method_func, self, p_argv, p_argc, r_error, true);
     }
 
     Variant Environment::call_function(void* p_pointer, ObjectCacheID p_func_id, const Variant** p_args, int p_argcount, Callable::CallError& r_error)

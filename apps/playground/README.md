@@ -74,6 +74,10 @@ The runtime property workbench adds `describe_runtime_properties`, `read_runtime
 
 ### Runtime errors and recovery
 
+On a 2D/debug Dedicated Worker Direct release with the script diagnostics capability, open **API 调用 → `engine.get_debugger_errors` → 打开独立示例** and start the game. The moving square's script throws once and continues moving. Run the query with `include_stack: true` to see the callback error and its project source location. Set `breakCallback` to `false` in `/src/LiveDiagnostics.ts` and start the edited version. The console still logs the same message, and the new run's diagnostic list stays empty.
+
+The Summer query follows the selected editor version. For a known run, call `get_runtime_script_diagnostics({runId, maxErrors: 50, includeStack: true})`. It returns the latest retained errors. `omitted` counts errors dropped in transit or evicted from retention, and `truncated` counts retained entries excluded by the query limit. The result tracks the run, release and capture state. An interrupted capture can still return its retained entries. Use a matching candidate and an acceptance context created with `seal-site-acceptance --begin` to run `pnpm --filter @godot-js/playground test:browser:live-script-diagnostics`. With a historical 2D template reassembled using the current SDK and site, set `PLAYGROUND_LIVE_DIAGNOSTICS_CASE=legacy` to verify terminal-only behavior. [Design and gates](../../docs/design/summer-live-script-diagnostics.zh-CN.md)
+
 ```js
 await window.godotPlayground.summer_call({
   op: 'engine.get_debugger_errors',
@@ -81,7 +85,7 @@ await window.godotPlayground.summer_call({
 });
 ```
 
-The query follows the latest attempt for the captured editor revision. An `observed` reply includes the first fatal report captured by the runtime binding, the build attempt ID and source hash, and the run ID. `pending` means the attempt or run is awaiting settlement. `no_session` describes the attempt within the retained history. `unavailable` covers expired records and exits without confirmed capture. `no_reported_error` requires a settled capture and a clean host exit. Use `get_run({runId})` for the full exit receipt and for historical runs. The exit can carry `runtimeFailureCapture: 'observed'` alongside its diagnostic or `'settled_empty'` after a clean run. Stack text is opt-in and may refer to generated JavaScript.
+The query follows the latest attempt for the captured editor revision. An `observed` reply includes the build attempt ID, source hash, run ID and any retained script errors or fatal report. `pending` means the attempt or run has yet to report an error or settle. `no_session` describes the attempt within the retained history. `unavailable` covers expired records and exits without confirmed capture. `no_reported_error` requires a settled capture and a clean host exit. Use `get_run({runId})` for the full exit receipt. The exit can carry `runtimeFailureCapture: 'observed'` alongside its diagnostic or `'settled_empty'` after a clean run. Stack text is opt-in and may refer to generated JavaScript.
 
 On a matching Full/debug Dedicated Worker Direct preview in Chromium, open `engine.get_debugger_errors` in the API console and select **一键演示故障恢复**. The demo opens the independent sample, ends the previous preview, then runs the failing sample, repairs it through the guarded file API, checks and rebuilds it, verifies four physics steps, and checks the reset after restarting. Browse the calls and three same-frame PNGs in the shared history. The demo confirms both playable runs exited cleanly. **取消演示** stops the owned attempt and preserves committed edits in the sample.
 

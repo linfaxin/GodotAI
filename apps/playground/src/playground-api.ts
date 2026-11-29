@@ -9,7 +9,7 @@ import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimeProperties
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
   type RuntimeSetInput, type RuntimeSetResult, type WaitForInput, type WorkerPreviewRunner,
   gameProbeError, prepareGameProbe, type GameProbeInput, type GameProbeResult, runtimeMethodError, type DescribeMethodsInput, type CallMethodInput,
-  inputScriptFailure, type InputScriptInput} from '@godot-js/engine/browser/dedicated/worker-runner';
+  inputScriptFailure, type InputScriptInput, type RuntimeScriptDiagnostics} from '@godot-js/engine/browser/dedicated/worker-runner';
 
 type Recorder = ReturnType<typeof createDebugRecorder>;
 type ErrorCode = 'invalid_input' | 'not_found' | 'invalid_cursor' | 'revision_conflict' |
@@ -28,13 +28,17 @@ export interface SummerDiagnosticsData {
     {availability: 'retained'; identity: WorkerRunIdentity; attemptId: string; releaseId: string; artifactId: string;
       state: DebugRun['state']; exit: null | {evidence: DebugExit['evidence']; reason: DebugExit['report']['reason']; diagnostic: ExitDiagnostic | null}};
 }
+type DebuggerErrorEntry = {source: 'runtime-binding' | 'godotjs-script'; diagnostic: NonNullable<DebugExit['report']['diagnostic']>};
+type ScriptDiagnosticQuery = {runId: string; maxErrors?: number; includeStack?: boolean};
+
 export type SummerDebuggerErrorsData = {
   projectId: string;
   editorRevision: number;
   build?: Pick<DebugBuild, 'attemptId' | 'sourceHash'>;
   runId?: string;
+  capture?: Pick<RuntimeScriptDiagnostics, 'capture' | 'accepted' | 'omitted' | 'truncated'>;
 } & (
-  | {status: 'observed'; entries: [{source: 'runtime-binding'; diagnostic: NonNullable<DebugExit['report']['diagnostic']>}]}
+  | {status: 'observed'; entries: DebuggerErrorEntry[]}
   | {status: 'pending' | 'no_reported_error'; entries: []}
   | {status: 'no_session'; entries: []; reason: 'no_retained_attempt' | 'attempt_ended_without_session'}
   | {status: 'unavailable'; entries: []; reason: 'run_evicted' | 'capture_unconfirmed'}
@@ -78,6 +82,7 @@ interface Actions {
   stopRun(runId: string): Promise<unknown> | undefined;
   interaction?(): Pick<WorkerPreviewRunner, 'interactionState' | 'screenshot' | 'gameInput' | 'waitForInput'> | undefined;
   observation?(): Observation | undefined;
+  scriptDiagnostics?(): Pick<WorkerPreviewRunner, 'readScriptDiagnostics'> | undefined;
   runtimeWrite?(): Pick<WorkerPreviewRunner, 'runtimeWriteState' | 'setRuntimeProperty'> | undefined;
   runtimeProperties?(): Pick<WorkerPreviewRunner, 'runtimePropertiesState' | 'describeRuntimeProperties' | 'readRuntimeProperties' | 'writeRuntimeProperty'> | undefined;
   gameProbe?(): Pick<WorkerPreviewRunner, 'gameProbe' | 'gameProbeState'> | undefined;
@@ -331,7 +336,7 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     });
   }
 
-  function getSummerDebuggerErrors(includeStack: boolean, pendingAttemptId: string | null) {
+  function getSummerDebuggerErrors(includeStack: boolean, pendingAttemptId: string | null, maxErrors = 50) {
     const {projectId, editorRevision} = debug.getContext().result;
     if (projectId === null || editorRevision === null) return fail('not_ready', '当前编辑项目或版本尚未就绪');
     const scope = {projectId, editorRevision};
@@ -349,17 +354,42 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     const {runId, recorded} = linked.result;
     const running = {...compiled, runId};
     if (!recorded) return ok<SummerDebuggerErrorsData>({...running, status: 'unavailable', reason: 'run_evicted', entries: []});
-    if (!recorded.exit) return ok<SummerDebuggerErrorsData>({...running, status: 'pending', entries: []});
-    const {report, evidence} = recorded.exit;
-    const capture = evidence === 'host-report' ? report.runtimeFailureCapture : undefined;
-    if (capture === 'observed' && report.diagnostic) {
-      const {stack, ...diagnostic} = report.diagnostic;
-      return ok<SummerDebuggerErrorsData>({...running, status: 'observed', entries: [{source: 'runtime-binding',
-        diagnostic: includeStack && stack !== undefined ? {...diagnostic, stack} : diagnostic}]});
+    const live = actions.scriptDiagnostics?.()?.readScriptDiagnostics(runId, {includeStack, maxErrors});
+    const report = recorded.exit?.evidence === 'host-report' ? recorded.exit.report : undefined;
+    const fatal = report?.runtimeFailureCapture === 'observed' ? report.diagnostic : undefined;
+    const entries: DebuggerErrorEntry[] = [];
+    if (fatal) {
+      const {stack, ...diagnostic} = fatal;
+      entries.push({source: 'runtime-binding', diagnostic: includeStack && stack !== undefined ? {...diagnostic, stack} : diagnostic});
     }
-    return ok<SummerDebuggerErrorsData>(capture === 'settled_empty' && report.reason === 'clean-exit' ?
+    if (live) {
+      const scripts = live.entries.slice(0, maxErrors - entries.length);
+      for (const {sequence: _sequence, ...diagnostic} of scripts)
+        entries.push({source: 'godotjs-script', diagnostic: {source: 'godotjs', ...diagnostic}});
+      const coverage = {...running, capture: {capture: live.capture, accepted: live.accepted, omitted: live.omitted,
+        truncated: live.truncated + live.entries.length - scripts.length}};
+      if (entries.length) return ok<SummerDebuggerErrorsData>({...coverage, status: 'observed', entries});
+      if (!recorded.exit) return ok<SummerDebuggerErrorsData>({...coverage, status: 'pending', entries: []});
+      if (live.capture === 'sealed' && live.omitted === 0 && report?.runtimeFailureCapture === 'settled_empty' &&
+          report.reason === 'clean-exit')
+        return ok<SummerDebuggerErrorsData>({...coverage, status: 'no_reported_error', entries: []});
+      return ok<SummerDebuggerErrorsData>({...coverage, status: 'unavailable', reason: 'capture_unconfirmed', entries: []});
+    }
+    if (entries.length) return ok<SummerDebuggerErrorsData>({...running, status: 'observed', entries});
+    if (!recorded.exit) return ok<SummerDebuggerErrorsData>({...running, status: 'pending', entries: []});
+    return ok<SummerDebuggerErrorsData>(report?.runtimeFailureCapture === 'settled_empty' && report.reason === 'clean-exit' ?
       {...running, status: 'no_reported_error', entries: []} :
       {...running, status: 'unavailable', reason: 'capture_unconfirmed', entries: []});
+  }
+
+  function getRuntimeScriptDiagnostics(input: ScriptDiagnosticQuery) {
+    const {runId, maxErrors = 50, includeStack = false} = input ?? {};
+    if (!isId(runId) || !Number.isSafeInteger(maxErrors) || maxErrors < 1 || maxErrors > 200 || typeof includeStack !== 'boolean')
+      return fail('invalid_input', '需要运行 ID、1 至 200 条诊断及有效的堆栈选项');
+    const run = debug.getRun(runId);
+    if (!run.ok) return run;
+    const diagnostics = actions.scriptDiagnostics?.()?.readScriptDiagnostics(runId, {maxErrors, includeStack});
+    return diagnostics ? ok(diagnostics) : fail('unsupported', '该运行没有可读取的实时脚本诊断');
   }
 
   async function getScriptErrors(path: string) {
@@ -550,6 +580,7 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       return observed.ok && observed.result.exit ? ok({status: 'exited' as const, runId: input.runId, exit: observed.result.exit}) :
         ok({status: 'stopping' as const, runId: input.runId});
     }),
+    get_runtime_script_diagnostics: tool('get_runtime_script_diagnostics', getRuntimeScriptDiagnostics),
     get_build: tool('get_build', (input: {attemptId: string}) => debug.getBuild(input?.attemptId)),
     get_run: tool('get_run', (input: {runId: string}) => {
       const run = debug.getRun(input?.runId);

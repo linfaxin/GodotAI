@@ -110,6 +110,34 @@ export function assertRuntimeCallBuildProof(report, assets = {
   assertRuntimeObservationBuildProof(report, assets.wasmSha256);
 }
 
+export const SCRIPT_DIAGNOSTICS_EXPORT = '_godotjs_script_diagnostics_abi';
+export function assertScriptDiagnosticsAssets(runtimeAbi, proof, {wasmSha256, javascriptSha256}) {
+  if (runtimeAbi?.scriptDiagnostics === undefined && proof === undefined) return;
+  const hash = /^[a-f0-9]{64}$/;
+  if (runtimeAbi?.scriptDiagnostics !== 1 || proof?.abi !== 1 ||
+      !hash.test(proof.wasmSha256) || proof.wasmSha256 !== wasmSha256 ||
+      !hash.test(proof.javascriptSha256) || proof.javascriptSha256 !== javascriptSha256) {
+    throw Error('E_SCRIPT_DIAGNOSTICS_BUILD_PROOF');
+  }
+}
+export function assertScriptDiagnosticsBuildProof(report, assets = {
+  wasmSha256: report.template?.assets?.find(asset => asset.path === 'godot.wasm')?.sha256,
+  javascriptSha256: report.template?.assets?.find(asset => asset.path === 'godot.js')?.sha256,
+}) {
+  assertScriptDiagnosticsAssets(report.runtimeAbi, report.scriptDiagnostics, assets);
+  if (report.runtimeAbi?.scriptDiagnostics === undefined) return;
+  const hash = /^[a-f0-9]{64}$/;
+  const sources = ['SCsub', 'bridge/jsb_environment.cpp', 'bridge/jsb_environment.h',
+    'impl/web/jsb_web_interop.h', 'impl/web/js/library_godotjs_jsbi.js'];
+  if (report.status !== 'built' || report.runtimeAbi.lifecycle !== 1 ||
+      !report.sourceCertified || report.runtimeProfile !== 'engine-2d-v1' ||
+      report.resolvedBuildOptions?.target !== 'template_debug' || report.resolvedBuildOptions.threads !== false ||
+      report.resolvedBuildOptions.dlink_enabled !== false || report.execution?.executionModel !== 'window' ||
+      sources.some(path => !hash.test(report.source?.inputs?.[path]))) {
+    throw Error('E_SCRIPT_DIAGNOSTICS_BUILD_PROOF');
+  }
+}
+
 export const GAME_PROBE_EXPORTS = Object.freeze([
   '_godotjs_game_probe_abi', '_godotjs_game_probe_stage', '_godotjs_game_probe_take', '_godotjs_game_probe_clear',
 ]);
@@ -568,6 +596,7 @@ export async function inspectRelease(directory, { requireCertified = false } = {
     wasmSha256,
     javascriptSha256: javascript?.sha256,
   });
+  assertScriptDiagnosticsBuildProof(attestation, {wasmSha256, javascriptSha256: javascript?.sha256});
   assertGameProbeBuildProof(attestation, {
     wasmSha256,
     javascriptSha256: javascript?.sha256,

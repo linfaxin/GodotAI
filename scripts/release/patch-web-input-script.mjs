@@ -74,7 +74,7 @@ const edits = {
 \tfloat godotjs_get_axis(const StringName &, const StringName &) const;
 \tvoid godotjs_action_release(const StringName &);`),
   ['class Input : public Object {', include + '\n\nclass Input : public Object {'],
-  hook('\tvoid flush_buffered_events();', '\tvoid godotjs_script_event(const Ref<InputEvent> &, bool);'),
+  hook('\tvoid flush_buffered_events();', '#define GODOTJS_INPUT_SCRIPT_PATCHED 1\n\tvoid godotjs_script_event(const Ref<InputEvent> &, bool);'),
   [`void ${parseInput});`, `void ${oldParseInput} = true, bool p_scripted = false);`]],
   'core/input/input.cpp': [
     ['void Input::_bind_methods() {', guard(methods) + '\n\nvoid Input::_bind_methods() {'],
@@ -168,7 +168,8 @@ export function patchInputScript(path, source) {
 export function unpatchInputScript(path, source) {
   for (const [before, after] of [...(edits[path] ?? [])].reverse()) source = source.replace(after, before);
   if (path === 'core/input/input.h')
-    source = source.replace(`void ${oldParseInput} = true);`, `void ${parseInput});`);
+    source = source.replace(hook('\tvoid flush_buffered_events();', '\tvoid godotjs_script_event(const Ref<InputEvent> &, bool);')[1], '\tvoid flush_buffered_events();')
+      .replace(`void ${oldParseInput} = true);`, `void ${parseInput});`);
   if (path === 'core/input/input.cpp')
     source = source.replace(earlyKeyTakeover, eventParameter)
       .replace(scriptEvent('event, false, dispatch') + `\n\nvoid Input::${oldParseInput}) {`, `void Input::${parseInput}) {`);

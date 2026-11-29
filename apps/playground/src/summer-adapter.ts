@@ -56,7 +56,7 @@ export interface SummerBackend {
   captureContext(): SummerContext;
   getProjectContext(includeCapabilities: boolean): BackendReply<SummerProjectContextData>;
   getDiagnostics?(): BackendReply<SummerDiagnosticsData>;
-  getDebuggerErrors?(includeStack: boolean): BackendReply<SummerDebuggerErrorsData>;
+  getDebuggerErrors?(includeStack: boolean, maxErrors: number): BackendReply<SummerDebuggerErrorsData>;
   getScriptErrors?(path: string): Promise<BackendReply<SummerScriptErrorsData>>;
   readFile?(path: string): Promise<BackendReply<ProjectFileRead>>;
   writeFile?(input: ProjectFileWrite): Promise<BackendReply<ProjectFileReceipt>>;
@@ -209,7 +209,7 @@ function validate(raw: unknown): Validated | FacadeFailure {
       for (const name of ['raw', 'include_warnings']) {
         if (input[name] === true) return localError('unsupported', name);
       }
-      return {op, input: {includeStack: input.include_stack === true}};
+      return {op, input: {includeStack: input.include_stack === true, maxErrors: input.max_errors ?? 50}};
     }
     if (Object.hasOwn(input, 'instance') && input.instance !== 'main') return localError(typeof input.instance === 'string' ? 'unsupported' : 'invalid_input', 'instance');
     if (op === 'engine.game_input') return validateInputScript(input);
@@ -433,7 +433,7 @@ export function createSummerDispatcher(backend: SummerBackend) {
         response.ok ? done(response.result) : backendFailure(response);
     }
     if (op === 'engine.get_debugger_errors') {
-      const response = backend.getDebuggerErrors?.(input.includeStack === true);
+      const response = backend.getDebuggerErrors?.(input.includeStack === true, input.maxErrors as number);
       return response === undefined ? localError('unsupported', 'get_debugger_errors') :
         response.ok ? done(response.result) : backendFailure(response);
     }

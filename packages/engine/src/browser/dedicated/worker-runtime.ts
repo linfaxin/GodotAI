@@ -10,6 +10,7 @@ import { createWorkerAudioBridge } from './worker-audio.js';
 import { createWorkerXRBridge } from './worker-xr.js';
 import { WorkerBenchmark } from './worker-benchmark.js';
 import { WorkerLogBudget } from './worker-log.js';
+import {createScriptDiagnosticSender, SCRIPT_DIAGNOSTICS_VERSION} from './worker-script-diagnostics.js';
 import {installNativeLifecycleGate, type NativeLifecycleGate, type NativeLifecycleModule} from '../lifecycle-gate.js';
 import {assertArtifactSet,type ArtifactSet} from '../../artifact-set.js';
 import {assertArtifactSetTarget,preloadArtifactSet} from '../artifact-input.js';
@@ -73,6 +74,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
   let binding:RuntimeBinding|undefined,uninstallHost:(()=>void)|undefined;
   let lifecycleGate:NativeLifecycleGate|undefined;
   const managedClose=boot.release.runtimeAbi?.lifecycle===1||boot.release.execution?.lifecycleAbi===1;
+  let scriptDiagnosticsReady = false;
   let stopping=false,nativeStarted=false,quitScheduled=false;
   let pendingFatalSource:'browser'|'godotjs'|undefined;
   let pendingFatalLocation:{message?:string;filename?:string;line?:number;column?:number}|undefined;
@@ -80,6 +82,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
   let nativeExited = false, resumeEpoch = 0, beatSequence = 0, closed = false, failed = false;
   let memoryPeak = 0, heapPeak = 0;
   const post = (fields: object, transfer: Transferable[] = []) => control.postMessage({ ...identity, protocolVersion: WORKER_PROTOCOL, ...fields }, transfer);
+  const scriptDiagnostics = createScriptDiagnosticSender((entry, omitted) => post({type: 'script-diagnostic', entry, omitted}));
   const dataPost = (fields: object, transfer: Transferable[] = []) => data.postMessage({ ...identity, protocolVersion: WORKER_PROTOCOL, ...fields }, transfer);
   // Leave the native frame or teardown callback before reporting a fatal transport failure.
   const sendInteractionResult = createInteractionResultSender(post, error => queueMicrotask(() => fatal(error)));
@@ -302,7 +305,8 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
   const assertStarting = () => { lease.assertActive(); if(stopping||closed||nativeExited)throw new DOMException('Worker startup cancelled','AbortError'); };
   const phase = (value: RunPhase) => {
     assertStarting();
-    post({type: 'phase', phase: value, ...(value === 'running' && supportsInteraction ? {interactionVersion: INTERACTION_VERSION} : {}),
+    post({type: 'phase', phase: value,
+      ...(value === 'running' && scriptDiagnosticsReady ? {scriptDiagnosticsVersion: SCRIPT_DIAGNOSTICS_VERSION} : {}), ...(value === 'running' && supportsInteraction ? {interactionVersion: INTERACTION_VERSION} : {}),
       ...(value === 'running' && inputScriptSupported && nativeInputScript ? {inputScriptVersion: INPUT_SCRIPT_VERSION,
         ...(nativeInputScript.devices ? {inputScriptDevices: true} : {}),
         ...(nativeInputScript.holdMilliseconds ? {inputScriptHoldMilliseconds: true} : {})} : {}),
@@ -667,6 +671,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         runtimeAccess.stop();
         const runtimeSummary = binding?.snapshotSummary();
         post({type: 'native-exit', code, memory: metrics(), runtimeSummary,
+          ...(scriptDiagnosticsReady ? {scriptDiagnostics: scriptDiagnostics.finish()} : {}),
           ...(!failed && canSettleEmptyRuntimeFailureCapture(runtimeSummary, code) ? {runtimeFailureCapture: 'settled_empty'} : {})});
         release(); scope.close?.();
       },
@@ -696,6 +701,13 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         value.godotGameProbeFreeze = (iteration: number, serial: number) => !!probeRequest && !!presentation &&
           capture.freezeProbe(probeRequest.requestId, iteration, serial, presentation.geometry);
       }
+      if (boot.configuration.presentationBackend === 'direct' && boot.release.runtimeAbi?.scriptDiagnostics === SCRIPT_DIAGNOSTICS_VERSION) {
+        value.godotjsReportScriptError = (message: string, stack: string, filename: string, line: number, column: number) => {
+          if (!scriptDiagnosticsReady || stopping || closed || nativeExited || !lease.active) return;
+          scriptDiagnostics.offer({message, stack, ...(filename && line > 0 ?
+            {filename, line, ...(column > 0 ? {column} : {})} : {})});
+        };
+      }
       module = value; installPresentationHooks(value, presentation!, supportsInteraction ? capture.frame : undefined);
       if (declaresObservation) {
         removeObservationHooks?.();
@@ -714,6 +726,10 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     assertStarting();
     phase('initializing'); await engine.init(); assertStarting();
     module = (engine as any).rtenv ?? module;
+    const scriptDiagnosticsDeclared = boot.configuration.presentationBackend === 'direct' &&
+      boot.release.runtimeAbi?.scriptDiagnostics === SCRIPT_DIAGNOSTICS_VERSION;
+    if (scriptDiagnosticsDeclared && module?._godotjs_script_diagnostics_abi?.() !== SCRIPT_DIAGNOSTICS_VERSION)
+      throw Error('E_SCRIPT_DIAGNOSTICS_ABI');
     if(managedClose&&typeof module?._godotjs_release_exit!=='function')throw Error('E_NATIVE_LIFECYCLE_ABI: native pre-exit export is missing');
     if (declaresObservation) {
       if (!module || !removeObservationHooks) throw Error('E_RUNTIME_OBSERVATION_ABI');
@@ -729,7 +745,9 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     if(managedClose&&!lifecycleGate)throw Error('E_NATIVE_LIFECYCLE_ABI: matching native hook was not installed');
     if(stopping)return;
     // Engine.start resolves only after native resume/setup2/start, not callMain.
-    phase('waiting-ready'); await Promise.resolve(); assertStarting(); interactionReady = supportsInteraction; phase('running');
+    phase('waiting-ready'); await Promise.resolve(); assertStarting(); interactionReady = supportsInteraction;
+    scriptDiagnosticsReady = scriptDiagnosticsDeclared;
+    phase('running');
     post({ type: 'worker-metrics', memory: metrics() });
   } catch (error) {
     if(closed||nativeExited)return;

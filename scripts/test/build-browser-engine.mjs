@@ -10,6 +10,7 @@ import { canonical, digest, fail, options, required, writeJson,
   OBSERVATION_READER_SOURCE, OBSERVATION_SOURCE_PATHS, OBSERVATION_EXPORTS, assertRuntimeObservationBuildProof,
   RUNTIME_WRITE_EXPORTS, assertRuntimeWriteBuildProof, runtimeWriteBuildTarget,
   RUNTIME_PROPERTIES_EXPORTS, RUNTIME_PROPERTIES_SOURCE_PATHS, assertRuntimePropertiesBuildProof,
+  SCRIPT_DIAGNOSTICS_EXPORT, assertScriptDiagnosticsBuildProof,
   assertRuntimeCallBuildProof, GAME_PROBE_EXPORTS, assertGameProbeBuildProof, assertInputScriptBuildProof,
 } from '../release/web-release-utils.mjs';
 import { applyWebEnginePatches } from '../release/patch-web-engine.mjs';
@@ -97,6 +98,8 @@ export function inspectBrowserTemplate(template, {python='python3'}={}) {
 }
 function bindRuntimeObservation(report, template, assets, python) {
   const observation = report.runtimeAbi && Object.hasOwn(report.source.inputs, OBSERVATION_READER_SOURCE);
+  const includeScriptDiagnostics = report.runtimeAbi?.lifecycle === 1 && report.sourceCertified && report.runtimeProfile === 'engine-2d-v1' &&
+    report.resolvedBuildOptions.target === 'template_debug' && report.execution.executionModel === 'window';
   const includeWrite = observation && report.sourceCertified && runtimeWriteBuildTarget(report);
   const includeProperties = includeWrite && Object.hasOwn(report.source.inputs, 'bridge/jsb_runtime_properties.cpp');
   if (includeProperties && !RUNTIME_PROPERTIES_SOURCE_PATHS.every(path => Object.hasOwn(report.source.inputs, path)))
@@ -105,7 +108,7 @@ function bindRuntimeObservation(report, template, assets, python) {
   const probePatched = report.recipe.patches.some(patch => patch.patchId === GAME_PROBE_PATCH);
 
   const inputPatched = report.recipe.patches.some(patch => patch.patchId === INPUT_SCRIPT_PATCH);
-  const requiredSymbols = [...(observation ? OBSERVATION_EXPORTS : []), ...(inputPatched ? INPUT_SCRIPT_EXPORTS : []), ...(includeWrite ? RUNTIME_WRITE_EXPORTS : []),
+  const requiredSymbols = [...(includeScriptDiagnostics ? [SCRIPT_DIAGNOSTICS_EXPORT] : []), ...(observation ? OBSERVATION_EXPORTS : []), ...(inputPatched ? INPUT_SCRIPT_EXPORTS : []), ...(includeWrite ? RUNTIME_WRITE_EXPORTS : []),
     ...(includeProperties ? RUNTIME_PROPERTIES_EXPORTS : []),
     ...(includeCall ? ['_godotjs_runtime_call_abi', '_godotjs_runtime_call_execute', 'IsRuntimeCallValue'] : []), ...(probePatched ? GAME_PROBE_EXPORTS : [])];
   const inspect = spawnSync(python, ['-c', [
@@ -120,6 +123,12 @@ function bindRuntimeObservation(report, template, assets, python) {
   ].join('\n'), template, requiredSymbols.join(' '), [...(probePatched ? [] : GAME_PROBE_EXPORTS), ...(inputPatched ? [] : INPUT_SCRIPT_EXPORTS)].join(' ')], {encoding: 'utf8'});
   if (inspect.error || inspect.status !== 0)
     fail('E_RUNTIME_OBSERVATION_EXPORT', inspect.error?.message ?? (inspect.stderr || inspect.stdout).trim());
+  if (includeScriptDiagnostics) {
+    report.runtimeAbi.scriptDiagnostics = 1;
+    report.scriptDiagnostics = {abi: 1, wasmSha256: assets.find(asset => asset.path === 'godot.wasm').sha256,
+      javascriptSha256: assets.find(asset => asset.path === 'godot.js').sha256};
+    assertScriptDiagnosticsBuildProof(report);
+  }
   if (!observation) return;
   report.runtimeAbi = {...report.runtimeAbi, observation: 1};
   report.runtimeObservation = {

@@ -170,10 +170,12 @@ test('relay bounds cancellation packets and rejects a reply for a retired logica
 });
 
 async function runnerFixture(t, {advertised = true, confirmed = advertised, write = false, writesConfirmed = write,
-  presentationBackend = 'direct'} = {}) {
+  presentationBackend = 'direct', scriptDiagnostics = false, diagnosticWatermark} = {}) {
   const asset = name => ({url: 'https://preview.example/' + name, sha256: '1'.repeat(64)});
   const runtimeAbi = {protocolVersion: 2, host: 1, audio: 1, presentation: 1,
-    ...(advertised ? {observation: 1, lifecycle: 1} : {}), ...(write ? {runtimeWrite: 1} : {})};
+    ...(advertised || scriptDiagnostics ? {lifecycle: 1} : {}),
+    ...(advertised ? {observation: 1} : {}), ...(write ? {runtimeWrite: 1} : {}),
+    ...(scriptDiagnostics ? {scriptDiagnostics: 1} : {})};
   let port, identity;
   const document = {
     location: {origin: 'https://editor.example'},
@@ -188,11 +190,13 @@ async function runnerFixture(t, {advertised = true, confirmed = advertised, writ
             if (message.type === 'run') {
               for (const phase of RUN_PHASES.slice(1)) host.postMessage({...header, type: 'phase', phase,
                 ...(phase === 'running' && confirmed ? {observationVersion: 1} : {}),
+                ...(phase === 'running' && scriptDiagnostics ? {scriptDiagnosticsVersion: 1} : {}),
                 ...(phase === 'running' && writesConfirmed && presentationBackend === 'direct' ? {runtimeWriteVersion: 1} : {})});
             }
             if (message.type === 'stop') host.postMessage({...header, type: 'exit-report',
               engineOutcome: {kind: 'native-exit', code: 0}, hostCleanup: {status: 'complete'},
               sessionFacts: createSessionFacts({nativeExit: {code: 0}, hostCleanup: 'complete'}),
+              ...(diagnosticWatermark ? {scriptDiagnostics: diagnosticWatermark} : {}),
             });
           });
           host.postMessage({...header, type: 'connected'});
@@ -202,8 +206,8 @@ async function runnerFixture(t, {advertised = true, confirmed = advertised, writ
   };
   const container = {ownerDocument: document, append(frame) {queueMicrotask(() => frame.onload());}};
   const runner = new WorkerPreviewRunner({container, previewUrl: 'https://preview.example/',
-    configuration: {presentationBackend}, release: {releaseId: 'test-release', profile: 'full-engine-v1', engineTarget: 'template_debug', runtimeAbi,
-      execution: {...legacyExecution(), ...(advertised ? {lifecycleAbi: 1} : {})}, engineJs: asset('engine.js'),
+    configuration: {presentationBackend}, release: {releaseId: 'test-release', profile: scriptDiagnostics ? 'engine-2d-v1' : 'full-engine-v1', engineTarget: 'template_debug', runtimeAbi,
+      execution: {...legacyExecution(), ...(advertised || scriptDiagnostics ? {lifecycleAbi: 1} : {})}, engineJs: asset('engine.js'),
       engineWasm: asset('engine.wasm'), runtimeWorker: asset('runtime.worker.js'), runtimeAudioWorklet: asset('worklet.js')},
   });
   t.after(async () => { await runner.dispose(); port?.close(); });
@@ -211,6 +215,23 @@ async function runnerFixture(t, {advertised = true, confirmed = advertised, writ
   const run = await runner.run(artifact);
   return {runner, run, port, reply: (fields, header = identity) => port.postMessage({...header, type: 'runtime-observation-result', ...fields})};
 }
+
+test('script diagnostics run without node observation and seal with the verified exit receipt', async t => {
+  const {runner, run, reply} = await runnerFixture(t, {advertised: false, scriptDiagnostics: true,
+    diagnosticWatermark: {accepted: 1, omitted: 2}});
+  const entry = {sequence: 1, message: 'callback failed', stack: 'example stack'};
+  const data = {type: 'script-diagnostic', entry, omitted: 0};
+  reply({...data, entry: {...entry, message: 'foreign'}}, {...run, protocolVersion: 2, workerId: 'other'});
+  reply(data);
+  reply({...data, entry: {...entry, message: 'duplicate'}});
+  await runner.stopRun(run.runId);
+  const snapshot = runner.readScriptDiagnostics(run.runId);
+  assert.equal(snapshot.capture, 'sealed');
+  assert.equal(snapshot.releaseId, 'test-release');
+  assert.equal(snapshot.omitted, 2);
+  assert.deepEqual(snapshot.entries, [{sequence: 1, message: 'callback failed'}]);
+  assert.equal(runner.readScriptDiagnostics(run.runId, {includeStack: true}).entries[0].stack, 'example stack');
+});
 
 test('Runner enforces support, request and complete session identities on the public path', async t => {
   const {runner, run, port, reply} = await runnerFixture(t);
