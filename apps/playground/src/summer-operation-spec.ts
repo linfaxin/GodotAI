@@ -62,7 +62,7 @@ export const SUMMER_OPERATION_SPECS = Object.freeze({
       {name: 'include_warnings', description: '省略或 false。'},
       {name: 'raw', description: '省略或 false。'},
     ],
-    limitations: ['实时脚本异常需要匹配的 2D/debug Worker Direct。旧候选在退出后报告首个绑定致命错误。',
+    limitations: ['实时脚本异常需要带诊断能力的 2D 或 Full Worker Direct 调试预览。旧候选在退出后报告首个绑定致命错误。',
       '可用的堆栈来自该次运行，可能指向生成的 JavaScript 文件。'],
   }),
   'engine.get_script_errors': spec({

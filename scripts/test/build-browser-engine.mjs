@@ -10,7 +10,7 @@ import { canonical, digest, fail, options, required, writeJson,
   OBSERVATION_READER_SOURCE, OBSERVATION_SOURCE_PATHS, OBSERVATION_EXPORTS, assertRuntimeObservationBuildProof,
   RUNTIME_WRITE_EXPORTS, assertRuntimeWriteBuildProof, runtimeWriteBuildTarget,
   RUNTIME_PROPERTIES_EXPORTS, RUNTIME_PROPERTIES_SOURCE_PATHS, assertRuntimePropertiesBuildProof,
-  SCRIPT_DIAGNOSTICS_EXPORT, assertScriptDiagnosticsBuildProof,
+  SCRIPT_DIAGNOSTICS_EXPORT, assertScriptDiagnosticsBuildProof, scriptDiagnosticsBuildTarget,
   assertRuntimeCallBuildProof, GAME_PROBE_EXPORTS, assertGameProbeBuildProof, assertInputScriptBuildProof,
 } from '../release/web-release-utils.mjs';
 import { applyWebEnginePatches } from '../release/patch-web-engine.mjs';
@@ -98,8 +98,7 @@ export function inspectBrowserTemplate(template, {python='python3'}={}) {
 }
 function bindRuntimeObservation(report, template, assets, python) {
   const observation = report.runtimeAbi && Object.hasOwn(report.source.inputs, OBSERVATION_READER_SOURCE);
-  const includeScriptDiagnostics = report.runtimeAbi?.lifecycle === 1 && report.sourceCertified && report.runtimeProfile === 'engine-2d-v1' &&
-    report.resolvedBuildOptions.target === 'template_debug' && report.execution.executionModel === 'window';
+  const includeScriptDiagnostics = report.runtimeAbi?.lifecycle === 1 && report.sourceCertified && scriptDiagnosticsBuildTarget(report);
   const includeWrite = observation && report.sourceCertified && runtimeWriteBuildTarget(report);
   const includeProperties = includeWrite && Object.hasOwn(report.source.inputs, 'bridge/jsb_runtime_properties.cpp');
   if (includeProperties && !RUNTIME_PROPERTIES_SOURCE_PATHS.every(path => Object.hasOwn(report.source.inputs, path)))

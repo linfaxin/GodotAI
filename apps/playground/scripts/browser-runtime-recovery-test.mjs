@@ -138,7 +138,7 @@ await runReportedBrowserTest({scope, reportFile, run: async test => {
   await test.step('runtime-recovery-lesson', async () => {
     await editorReady();
     const original = consoleResult(await publicCall('get_project_context'));
-    await openConsoleOperation(page, 'engine.get_debugger_errors');
+    await openConsoleOperation(page, 'engine.read_file');
     await element(page, 'open-example').click();
     await page.waitForFunction(previous => window.godotPlayground.get_project_context().result.projectId !== previous, original.projectId);
     await editorReady();
@@ -236,6 +236,10 @@ await runReportedBrowserTest({scope, reportFile, run: async test => {
   });
   if (test.steps.every(step => step.status === 'passed')) await test.step('one-click-recovery', async () => {
     await openConsoleOperation(page, 'engine.get_debugger_errors');
+    if (release.runtimeAbi?.scriptDiagnostics === 1) {
+      assert.equal(await element(page, 'open-example').textContent(), '打开实时诊断示例');
+      assert(await element(page, 'open-example').isEnabled());
+    }
     const history = element(page, 'history');
     const previous = await history.locator('[data-call-id]').evaluateAll(rows => rows.map(row => row.dataset.callId));
     const draft = await element(page, 'input').inputValue();

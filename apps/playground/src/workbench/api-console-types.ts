@@ -80,6 +80,7 @@ export interface ConsoleHooks {
   subscribeContext(listener: () => void): () => void;
   callSelectedMethod(input: unknown, signal: AbortSignal | undefined, selected: SelectedRuntimeMethod): Promise<FacadeReply>;
   openExample(operationId: string): Promise<string>;
+  openRecoveryExample(): Promise<string>;
   cancelLaunch?(attemptId: string): void;
 }
 export interface ConsoleFillSelection {

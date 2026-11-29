@@ -116,8 +116,6 @@ export async function prepareWorkerRelease(input: PrepareWorkerReleaseOptions): 
     fail('E_WORKER_RELEASE_ABI', 'Site/runtime/native ABI declarations differ');
   if ((descriptor.runtimeAbi.runtimeWrite || descriptor.runtimeAbi.runtimeProperties || descriptor.runtimeAbi.runtimeCall || descriptor.runtimeAbi.gameProbe || descriptor.runtimeAbi.inputScript) && (descriptor.runtimeProfile !== 'full-engine-v1' || site.engineTarget !== 'template_debug'))
     fail('E_WORKER_RELEASE_ABI', 'Runtime write requires a Full Engine debug target');
-  if (descriptor.runtimeAbi.scriptDiagnostics && (descriptor.runtimeProfile !== 'engine-2d-v1' || site.engineTarget !== 'template_debug'))
-    fail('E_WORKER_RELEASE_ABI', 'Script diagnostics require the 2D Engine debug target');
   if (!Array.isArray(runtime.presentationBackends) || !runtime.presentationBackends.length ||
       runtime.presentationBackends.some(value => !['direct', 'bitmap'].includes(String(value))) ||
       new Set(runtime.presentationBackends).size !== runtime.presentationBackends.length || !runtime.presentationBackends.includes(presentation) ||

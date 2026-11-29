@@ -13,7 +13,7 @@ import { collectBrowserEvidence } from '../collect-browser-evidence.mjs';
 import { buildBrowserEngine, snapshotBrowserSources } from '../../test/build-browser-engine.mjs';
 import { inspectBrowserEngineArtifact, packageBrowserEngineArtifact, publishBrowserEngineArtifact } from '../../test/package-browser-engine-artifact.mjs';
 import { resolvePlaygroundEngine } from '../browser-engine-artifacts.mjs';
-import { canonical, digest, inspectRelease, json, writeJson, identity, hashSiteRuntimeFiles, assertSourcePatchChains, assertInputScriptBuildProof, assertInputScriptRuntimeExports,
+import { canonical, digest, inspectRelease, json, writeJson, identity, hashSiteRuntimeFiles, assertSourcePatchChains, assertInputScriptBuildProof, assertInputScriptRuntimeExports, assertScriptDiagnosticsBuildProof,
   GAME_PROBE_EXPORTS, OBSERVATION_EXPORTS, OBSERVATION_SOURCE_PATHS, RUNTIME_WRITE_EXPORTS } from '../web-release-utils.mjs';
 import { patchAudioLifecycle } from '../patch-web-audio-lifecycle.mjs';
 import { webLifecycleBuildProof } from '../patch-web-lifecycle.mjs';
@@ -32,6 +32,28 @@ test('composed native source patches require a continuous chain ending at the co
  assert.equal(assertSourcePatchChains(report).get('audio.js').patchId,'worker');
  const broken=structuredClone(report);broken.recipe.patches[1].beforeSha256=first;assert.throws(()=>assertSourcePatchChains(broken),/Broken source patch chain/);
  const stale=structuredClone(report);stale.godotSource.inputs['audio.js']=middle;assert.throws(()=>assertSourcePatchChains(stale),/not in the attested snapshot/);
+});
+
+test('script diagnostics proof accepts both official debug profiles and binds the shipped assets', () => {
+  const assets = {wasmSha256: digest('compiled wasm'), javascriptSha256: digest('compiled glue')};
+  const sourcePaths = ['SCsub', 'bridge/jsb_environment.cpp', 'bridge/jsb_environment.h',
+    'impl/web/jsb_web_interop.h', 'impl/web/js/library_godotjs_jsbi.js'];
+  const report = {
+    status: 'built', sourceCertified: true, runtimeProfile: 'full-engine-v1',
+    runtimeAbi: {lifecycle: 1, scriptDiagnostics: 1}, scriptDiagnostics: {abi: 1, ...assets},
+    execution: {executionModel: 'window'},
+    resolvedBuildOptions: {target: 'template_debug', threads: false, dlink_enabled: false},
+    source: {inputs: Object.fromEntries(sourcePaths.map(path => [path, digest(path)]))},
+  };
+  assert.doesNotThrow(() => assertScriptDiagnosticsBuildProof(report, assets));
+  assert.doesNotThrow(() => assertScriptDiagnosticsBuildProof({...report, runtimeProfile: 'engine-2d-v1'}, assets));
+  for (const changed of [
+    {...report, runtimeProfile: 'custom'},
+    {...report, resolvedBuildOptions: {...report.resolvedBuildOptions, target: 'template_release'}},
+    {...report, execution: {executionModel: 'proxy-pthread'}},
+    {...report, scriptDiagnostics: {...report.scriptDiagnostics, wasmSha256: digest('old wasm')}},
+    {...report, scriptDiagnostics: {...report.scriptDiagnostics, javascriptSha256: digest('old glue')}},
+  ]) assert.throws(() => assertScriptDiagnosticsBuildProof(changed, assets), /E_SCRIPT_DIAGNOSTICS_BUILD_PROOF/);
 });
 
 async function fixture(t, certifiedSource = false) {

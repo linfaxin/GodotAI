@@ -38,7 +38,8 @@ export function createConsoleFixture() {
   const gate=createConsoleGate();
   const hooks={readContext:()=>structuredClone(environment),subscribeContext:(listener:()=>void)=>{listeners.add(listener);return()=>{listeners.delete(listener);};},
     callSelectedMethod:(input:unknown,signal?:AbortSignal)=>Promise.resolve(invoke('summer_call',{op:'engine.runtime_call',input},signal)),
-    openExample:async()=>environment.anchor.editorProjectId!};
+    openExample:async()=>environment.anchor.editorProjectId!,
+    openRecoveryExample:async()=>environment.anchor.editorProjectId!};
   const session=createApiConsoleSession(api,hooks,gate);
   return {api,hooks,gate,session,calls,setReply(name:string,reply:unknown | ((input:any,signal?:AbortSignal)=>unknown)){replies.set(name,reply);},
     setContext(next:ConsoleEnvironment){environment=structuredClone(next);for(const listener of listeners)listener();}};
