@@ -22,6 +22,7 @@ import {createPlaygroundApi,type PlaygroundApi} from './playground-api';
 import {createAgentPanel} from './workbench/agent-panel';
 import {createInteractionDemo, INTERACTION_DEMO_ID, matchesInteractionDemo} from './interaction-demo';
 import {createInputScriptDemo, INPUT_SCRIPT_DEMO_ID, matchesInputScriptDemo} from './input-script-demo';
+import {createLiveScriptDiagnosticsDemo, matchesLiveScriptDiagnosticsDemo} from './live-script-diagnostics-demo';
 import {createRuntimeRecoveryDemo, matchesRuntimeRecoveryDemo, RUNTIME_RECOVERY_DEMO_ID} from './runtime-recovery-demo';
 import {createRuntimeMethodDemo,createRuntimePropertiesDemo, matchesRuntimePropertiesDemo, RUNTIME_PROPERTIES_DEMO_ID} from './runtime-properties-demo';
 import {createSummerDispatcher} from './summer-adapter';
@@ -74,6 +75,7 @@ const playground=createPlaygroundApi(debugRecorder,{
  stopRun:runId=>nativePreview?.stopRun(runId),
  interaction:()=>nativePreview?.interaction,
  observation:()=>nativePreview?.observation,
+ scriptDiagnostics:()=>nativePreview?.scriptDiagnostics,
  runtimeWrite:()=>nativePreview?.runtimeWrite,
  runtimeProperties:()=>nativePreview?.runtimeProperties,
  runtimeCall:()=>nativePreview?.runtimeCall,
@@ -91,7 +93,7 @@ const summerDispatcher=createSummerDispatcher({
  };},
  getProjectContext:includeCapabilities=>playground.getSummerProjectContext(includeCapabilities,playIntent?.attemptId??null),
  getDiagnostics:playground.getSummerDiagnostics,
- getDebuggerErrors:includeStack=>playground.getSummerDebuggerErrors(includeStack,playIntent?.attemptId??null),
+ getDebuggerErrors:(includeStack,maxErrors)=>playground.getSummerDebuggerErrors(includeStack,playIntent?.attemptId??null,maxErrors),
  getScriptErrors:playground.getScriptErrors,
  readFile:projectFileAccess.read,
  writeFile:projectFileAccess.write,
@@ -156,7 +158,7 @@ function readConsoleContext():ConsoleEnvironment{
   editorProjectId:context.projectId,editorRevision:context.editorRevision,
   activeRunId:context.activeRunId,activeRunProjectId:run?.projectId??null,
   activeRunRevision:run?.revision??null,pendingAttemptId:playIntent?.attemptId??null,
- },activeRunState:run?.state??null,capabilities,methodExampleAvailable,inputExampleAvailable:ready&&nativePreview?.supportsInputExample===true};
+ },activeRunState:run?.state??null,capabilities,methodExampleAvailable,scriptDiagnosticsExampleAvailable:ready&&nativePreview?.supportsScriptDiagnostics===true,inputExampleAvailable:ready&&nativePreview?.supportsInputExample===true};
 }
 const consoleSession=createApiConsoleSession(playground.api,{
  readContext:readConsoleContext,
@@ -165,6 +167,8 @@ const consoleSession=createApiConsoleSession(playground.api,{
  callSelectedMethod:(input,signal,selected)=>playground.summerCall({op:'engine.runtime_call',input},signal,selected),
  openExample:operationId=>{
   if(operationId==='get_run')throw Error('查询指定运行无需打开示例');
+  if(operationId==='engine.get_debugger_errors'&&ready&&nativePreview?.supportsScriptDiagnostics)
+   return openAgentDemo(createLiveScriptDiagnosticsDemo(siteEngineProfile),matchesLiveScriptDiagnosticsDemo);
   if(operationId==='engine.get_debugger_errors'||operationId==='engine.read_file'||operationId==='engine.write_file'){
    if(!ready||!nativePreview?.supportsInputExample)throw Error('当前预览不支持运行错误恢复示例');
    return openAgentDemo(createRuntimeRecoveryDemo(siteEngineProfile),matchesRuntimeRecoveryDemo);

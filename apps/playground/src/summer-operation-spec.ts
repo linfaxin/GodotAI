@@ -53,16 +53,16 @@ export const SUMMER_OPERATION_SPECS = Object.freeze({
       '运行诊断来自退出回执。运行中的 Worker 日志见 read_run_events。'],
   }),
   'engine.get_debugger_errors': spec({
-    title: '读取运行错误', description: '按当前编辑版本和构建读取已结算的运行绑定致命错误。',
+    title: '读取运行错误', description: '按当前编辑版本和构建读取正在运行的脚本异常和已结算的致命错误。',
     allowed: ['max_errors', 'include_stack', 'include_warnings', 'raw'], unsupported: ['maxCharacters'],
     defaultInput: {},
     parameters: [
-      {name: 'max_errors', description: '默认 50，支持 1–200 的整数。结果至多一条。'},
+      {name: 'max_errors', description: '默认 50，支持 1–200 的整数。返回有界的最近诊断。'},
       {name: 'include_stack', description: '默认 false。为 true 时附原始堆栈。'},
       {name: 'include_warnings', description: '省略或 false。'},
       {name: 'raw', description: '省略或 false。'},
     ],
-    limitations: ['等关联运行退出后读取。结果仅覆盖已观测的首个绑定致命报告。',
+    limitations: ['实时脚本异常需要匹配的 2D/debug Worker Direct。旧候选在退出后报告首个绑定致命错误。',
       '可用的堆栈来自该次运行，可能指向生成的 JavaScript 文件。'],
   }),
   'engine.get_script_errors': spec({

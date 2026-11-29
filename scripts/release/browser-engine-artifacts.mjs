@@ -1,7 +1,7 @@
 import {readFile,access} from 'node:fs/promises';
 import {spawnSync} from 'node:child_process';
 import path from 'node:path';
-import {assertInputScriptBuildProof,assertInputScriptRuntimeExports,canonical,digest} from './web-release-utils.mjs';
+import {assertInputScriptBuildProof,assertScriptDiagnosticsBuildProof,assertInputScriptRuntimeExports,canonical,digest} from './web-release-utils.mjs';
 import {engineBuildArgs,getEngineProfile,validateEngineProfile} from './engine-profiles.mjs';
 import {isSourceCertified} from './engine-build-proof.mjs';
 
@@ -49,7 +49,7 @@ with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:
  return readContent ? result.stdout : result.stdout.toString('utf8').trim();
 }
 
-export function inspectTemplateRuntimeAssets(templateBytes, {runtimeCall, gameProbe, inputScript}, python = process.env.PYTHON ?? 'python3') {
+export function inspectTemplateRuntimeAssets(templateBytes, {runtimeCall, gameProbe, inputScript, scriptDiagnostics}, python = process.env.PYTHON ?? 'python3') {
  if (inputScript === 1) {
   const javascript = templateRuntimeAsset(templateBytes, 'godot.js', true, python);
   const wasm = templateRuntimeAsset(templateBytes, 'godot.wasm', true, python);
@@ -57,7 +57,7 @@ export function inspectTemplateRuntimeAssets(templateBytes, {runtimeCall, gamePr
   return {wasmSha256: digest(wasm), javascriptSha256: digest(javascript)};
  }
  const wasmSha256 = templateRuntimeAsset(templateBytes, 'godot.wasm', false, python);
- const javascriptSha256 = runtimeCall === 1 || gameProbe === 1 ? templateRuntimeAsset(templateBytes, 'godot.js', false, python) : undefined;
+ const javascriptSha256 = runtimeCall === 1 || gameProbe === 1 || scriptDiagnostics === 1 ? templateRuntimeAsset(templateBytes, 'godot.js', false, python) : undefined;
  return {wasmSha256, javascriptSha256};
 }
 
@@ -91,6 +91,7 @@ export async function resolvePlaygroundEngine(configuration){
  const template=configuration.templatePath?path.resolve(configuration.templatePath):report?.template?.path?path.resolve(path.dirname(reportPath),report.template.path):defaults.templatePath;
  const templateBytes=await readFile(template),templateHash=digest(templateBytes);
  if(report&&(!report.template||report.template.sha256!==templateHash||(report.template.bytes!==undefined&&report.template.bytes!==templateBytes.length)))throw Error('E_PLAYGROUND_ENGINE_REPORT: template bytes differ from the report');
+ if(report?.runtimeAbi?.scriptDiagnostics===1)assertScriptDiagnosticsBuildProof(report,inspectTemplateRuntimeAssets(templateBytes,report.runtimeAbi));
  if(report?.runtimeAbi?.inputScript===1)assertInputScriptBuildProof(report,inspectTemplateRuntimeAssets(templateBytes,report.runtimeAbi));
  return {configuration:selected,defaults,reportPath,report,reportSha256:reportBytes?digest(reportBytes):undefined,template,templateHash,sourceCertified:Boolean(!development&&report?.sourceCertified&&isSourceCertified(report))};
 }

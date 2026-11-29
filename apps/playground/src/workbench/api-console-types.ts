@@ -19,6 +19,7 @@ export interface ConsoleEnvironment {
   activeRunState: RunnerState | null;
   methodExampleAvailable?: boolean;
   inputExampleAvailable?: boolean;
+  scriptDiagnosticsExampleAvailable?: boolean;
   capabilities?: {
     observation?: ConsoleCapability;
     runtimeWrite?: ConsoleCapability;

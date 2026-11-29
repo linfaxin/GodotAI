@@ -38,6 +38,17 @@ const GodotJSBrowserInterface = {
     "jsbi_FlushPendingWorkerMessages": function () { _jsbb_.FlushPendingWorkerMessages(); },
     "jsbi_log": function (str_ptr) { _jsbb_.log(str_ptr); },
     "jsbi_error": function (str_ptr) { _jsbb_.error(str_ptr); },
+    "jsbi_report_script_error": function (message, stack, path, line, column) {
+        var report = Module['godotjsReportScriptError'];
+        if (typeof report !== 'function') return;
+        try {
+            // The native caller already bounds these strings. Decode complete
+            // characters so the Worker can apply its UTF-8 payload limits.
+            report(UTF8ToString(message), UTF8ToString(stack), UTF8ToString(path), line, column);
+        } catch (_) {
+            // Diagnostics must not unwind through a native script callback.
+        }
+    },
     "jsbi_free": function (ptr) { _jsbb_.free(ptr); },
     "jsbi_debugbreak": function () { _jsbb_.debugbreak(); },
     "jsbi_GetStatistics": function (engine_id, data_ptr) { _jsbb_.GetEngine(engine_id).GetStatistics(data_ptr); },

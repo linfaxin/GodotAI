@@ -65,8 +65,9 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  const supportsObservation=supportsWorkerObservation(release);
  const supportsRuntimeWrite=configuration!==undefined&&supportsWorkerRuntimeWrite(release,configuration.presentationBackend);
  const supportsRuntimeProperties=configuration?.presentationBackend==='direct'&&release.runtimeAbi?.runtimeProperties===1;
+ const supportsScriptDiagnostics=release.runtimeAbi?.scriptDiagnostics===1&&configuration?.presentationBackend==='direct';
  const supportsInputExample=release.runtimeAbi?.gameProbe===1&&supportsInputScript(release,configuration?.presentationBackend,globalThis.navigator?.userAgent??'');
- return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal){
+ return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsScriptDiagnostics,async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
   if(signal?.aborted)throw new DOMException('Superseded','AbortError');
   const compiled=structuredClone(details) as {buildKey?:unknown;generation?:unknown;packSha256?:unknown;artifactId?:string;artifactReceipt?:{buildKey?:unknown;packSha256?:unknown}};
@@ -112,6 +113,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  },stopRun:(runId:string)=>runner instanceof WorkerPreviewRunner?runner.stopRun(runId):undefined,
  interaction:runner instanceof WorkerPreviewRunner ? runner : undefined,
  observation:runner instanceof WorkerPreviewRunner ? runner : undefined,
+ scriptDiagnostics:runner instanceof WorkerPreviewRunner ? runner : undefined,
  runtimeWrite:runner instanceof WorkerPreviewRunner ? runner : undefined,
  runtimeProperties:runner instanceof WorkerPreviewRunner ? runner : undefined,
  runtimeCall:runner instanceof WorkerPreviewRunner ? runner : undefined,

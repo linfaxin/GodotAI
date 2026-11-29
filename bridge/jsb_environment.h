@@ -747,7 +747,7 @@ namespace jsb
         void _execute_deferred();
 
         Variant _call(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const v8::Local<v8::Function>& p_func,
-            const v8::Local<v8::Value>& p_self, const Variant** p_args, int p_argcount, Callable::CallError& r_error);
+            const v8::Local<v8::Value>& p_self, const Variant** p_args, int p_argcount, Callable::CallError& r_error, bool p_script_method = false);
 
         /**
          * Setup `onready` fields (this method must be called before `_ready`).

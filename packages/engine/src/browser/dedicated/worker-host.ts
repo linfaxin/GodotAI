@@ -1,4 +1,5 @@
 import { factsFromRuntimeSummary, isRuntimeSummary, sessionExitReason, type RuntimeSummary } from '../../session-facts.js';
+import {isScriptDiagnosticWatermark, readScriptDiagnostic, SCRIPT_DIAGNOSTICS_VERSION, type ScriptDiagnosticWatermark} from './worker-script-diagnostics.js';
 import { isPreviewDiagnostic, isProjectData, previewDiagnostic, type PreviewDiagnostic,type BrowserArtifact } from '../protocol.js';
 import { WORKER_PROTOCOL, isWorkerEnvelope, prepareWorkerRunConfiguration, sameWorkerRun, type WorkerRunIdentity, type WorkerRunConfiguration } from './worker-protocol.js';
 import { WorkerSessionLease, WorkerExitLedger, WorkerHeartbeat, boundedWorkerCleanup, canSettleEmptyRuntimeFailureCapture,
@@ -44,6 +45,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
   let managedClose = false;
   let interactionReady = false;
   let observationReady = false;
+  let scriptDiagnosticsReady = false;
   let runtimeWriteReady = false;
   let runtimePropertiesReady = false;
   let runtimeCallReady = false;
@@ -79,6 +81,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
   let cleanupFault: unknown;
   let runtimeSummary: RuntimeSummary | undefined;
   let runtimeFailure: PreviewDiagnostic | null | undefined;
+  let scriptDiagnostics: ScriptDiagnosticWatermark | undefined;
   const disposeSafely = (action: () => void) => { try { action(); } catch (error) { cleanupFault ??= error; } };
   const closeInput=()=>{
     if(inputCleanup||!input)return;
@@ -263,6 +266,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
     terminalReport = report; publish();
     editorPort.postMessage({ ...identity, protocolVersion: WORKER_PROTOCOL, type: 'exit-report', ...report,
       ...(reported ? {diagnostic: reported} : {}),
+      ...(scriptDiagnostics ? {scriptDiagnostics} : {}),
       ...(runtimeFailure !== undefined ? {runtimeFailureCapture: runtimeFailure ? 'observed' : 'settled_empty'} : {}) });
     editorPort.onmessage = null; editorPort.close();
   }
@@ -506,8 +510,16 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
           runtimeSummary=m.runtimeSummary;return;
         }
         if(m.type==='worker-closing'){post({type:'worker-closing'});stop('stopped');return;}
+        if (m.type === 'script-diagnostic' && scriptDiagnosticsReady) {
+          const entry = readScriptDiagnostic(m.entry);
+          if (entry && Number.isSafeInteger(m.omitted) && m.omitted >= 0)
+            post({type: 'script-diagnostic', entry, omitted: m.omitted});
+          return;
+        }
         if (m.type === 'native-exit' && Number.isSafeInteger(m.code)) {
           if(m.runtimeSummary!==undefined&&!isRuntimeSummary(m.runtimeSummary)){fail(Error('E_RUNTIME_SUMMARY'));return;}
+          if (scriptDiagnosticsReady && isScriptDiagnosticWatermark(m.scriptDiagnostics))
+            scriptDiagnostics = m.scriptDiagnostics;
           if (m.runtimeFailureCapture === 'settled_empty' && runtimeFailure === undefined &&
               !diagnostic && canSettleEmptyRuntimeFailureCapture(m.runtimeSummary, m.code)) runtimeFailure = null;
           runtimeSummary=m.runtimeSummary??runtimeSummary;
@@ -547,6 +559,9 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
               return;
             }
             observationReady = observationVersion !== undefined;
+            const scriptVersion = configuration!.presentationBackend === 'direct' ? release.runtimeAbi?.scriptDiagnostics : undefined;
+            if (m.scriptDiagnosticsVersion !== scriptVersion) { fail(Error('E_SCRIPT_DIAGNOSTICS_ABI')); return; }
+            scriptDiagnosticsReady = scriptVersion === SCRIPT_DIAGNOSTICS_VERSION;
             const writeVersion = supportsWorkerRuntimeWrite(release, configuration!.presentationBackend) ? RUNTIME_WRITE_VERSION : undefined;
             if (m.runtimeWriteVersion !== writeVersion) {
               fail(Error('E_RUNTIME_WRITE_ABI'));
@@ -576,6 +591,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
             inputScriptReady = inputVersion !== undefined;
           }
           post({type: 'phase', phase: m.phase, ...(interactionReady ? {interactionVersion: INTERACTION_VERSION} : {}),
+            ...(scriptDiagnosticsReady ? {scriptDiagnosticsVersion: SCRIPT_DIAGNOSTICS_VERSION} : {}),
             ...(observationReady ? {observationVersion: RUNTIME_OBSERVATION_VERSION} : {}),
             ...(runtimeWriteReady ? {runtimeWriteVersion: RUNTIME_WRITE_VERSION} : {}),
             ...(runtimePropertiesReady ? {runtimePropertiesVersion: RUNTIME_PROPERTIES_VERSION} : {}),

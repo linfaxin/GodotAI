@@ -3,7 +3,7 @@ import {readFile,writeFile,copyFile,mkdir,mkdtemp,rename,rm,lstat,realpath} from
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
-import {assertRuntimeWriteBuildProof,assertRuntimePropertiesBuildProof,assertGameProbeBuildProof,assertInputScriptBuildProof,assertRuntimeCallBuildProof,canonical,digest,options,required,safePath} from '../release/web-release-utils.mjs';
+import {assertRuntimeWriteBuildProof,assertRuntimePropertiesBuildProof,assertGameProbeBuildProof,assertInputScriptBuildProof,assertRuntimeCallBuildProof,assertScriptDiagnosticsBuildProof,canonical,digest,options,required,safePath} from '../release/web-release-utils.mjs';
 import {isSourceCertified} from '../release/engine-build-proof.mjs';
 import {browserEnginePaths,inspectTemplateRuntimeAssets} from '../release/browser-engine-artifacts.mjs';
 
@@ -67,14 +67,16 @@ export async function inspectBrowserEngineArtifact(directory){
  assertRuntimeWriteBuildProof(report);
  assertRuntimePropertiesBuildProof(report);
  assertRuntimeCallBuildProof(report);
+ assertScriptDiagnosticsBuildProof(report);
  assertGameProbeBuildProof(report);
  assertInputScriptBuildProof(report);
- if(report.runtimeAbi?.runtimeWrite===1||report.runtimeAbi?.runtimeProperties===1||report.runtimeAbi?.runtimeCall===1||report.runtimeAbi?.gameProbe===1||report.runtimeAbi?.inputScript===1){
+ if(report.runtimeAbi?.scriptDiagnostics===1||report.runtimeAbi?.runtimeWrite===1||report.runtimeAbi?.runtimeProperties===1||report.runtimeAbi?.runtimeCall===1||report.runtimeAbi?.gameProbe===1||report.runtimeAbi?.inputScript===1){
   const assets=inspectTemplateRuntimeAssets(templateBytes,report.runtimeAbi);
   const {wasmSha256}=assets;
   assertRuntimeWriteBuildProof(report,wasmSha256);
   assertRuntimePropertiesBuildProof(report,wasmSha256);
   assertRuntimeCallBuildProof(report,assets);
+  assertScriptDiagnosticsBuildProof(report,assets);
   assertGameProbeBuildProof(report,assets);
   assertInputScriptBuildProof(report,assets);
  }

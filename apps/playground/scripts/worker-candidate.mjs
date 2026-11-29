@@ -4,7 +4,7 @@ import {WORKER_RUNTIME_ABI,assertWorkerRuntimeAbi} from '../../../scripts/releas
 import {WORKER_RUNTIME_PATHS,WORKER_RUNTIME_PATCH} from '../../../scripts/release/patch-web-worker-runtime.mjs';
 import {digest,canonical} from './site-evidence.mjs';
 import {executionFromReport} from '../../../scripts/release/execution-contract.mjs';
-import {assertRuntimeObservationBuildProof,assertRuntimeWriteBuildProof,assertRuntimePropertiesBuildProof,assertGameProbeBuildProof,assertInputScriptBuildProof,assertRuntimeCallBuildProof} from '../../../scripts/release/web-release-utils.mjs';
+import {assertRuntimeObservationBuildProof,assertRuntimeWriteBuildProof,assertRuntimePropertiesBuildProof,assertGameProbeBuildProof,assertInputScriptBuildProof,assertRuntimeCallBuildProof,assertScriptDiagnosticsBuildProof} from '../../../scripts/release/web-release-utils.mjs';
 
 export const WORKER_CANDIDATE_ASSETS=Object.freeze({host:'preview.js',worker:'runtime.worker.js',audio:'runtime.audio.worklet.js'});
 export const WORKER_NATIVE_PATCH_FILES=WORKER_RUNTIME_PATHS;
@@ -29,6 +29,7 @@ export function assertWorkerBuildProof(report,engine){
  assertRuntimeObservationBuildProof(report,wasmSha256);
  assertRuntimeWriteBuildProof(report,wasmSha256);
  assertRuntimePropertiesBuildProof(report,wasmSha256);
+ assertScriptDiagnosticsBuildProof(report,engine&&{wasmSha256,javascriptSha256:engine.javascript?.sha256});
  assertRuntimeCallBuildProof(report,engine&&{wasmSha256,javascriptSha256:engine.javascript?.sha256});
  assertGameProbeBuildProof(report,engine&&{wasmSha256,javascriptSha256:engine.javascript?.sha256});
  assertInputScriptBuildProof(report,engine&&{wasmSha256,javascriptSha256:engine.javascript?.sha256});

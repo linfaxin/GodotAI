@@ -1,9 +1,12 @@
 #include "jsb_runtime_input_script.h"
 
 #ifdef GODOTJS_INPUT_SCRIPT_ABI
+#include "core/input/input.h"
+#endif
+
+#if defined(GODOTJS_INPUT_SCRIPT_ABI) && defined(GODOTJS_INPUT_SCRIPT_PATCHED)
 #include "jsb_runtime_access_common.h"
 #include "core/config/engine.h"
-#include "core/input/input.h"
 #include "core/input/input_map.h"
 #include "main/main.h"
 #include <cmath>

@@ -1,4 +1,7 @@
 import { createSessionFacts, isSessionFacts, sessionExitReason, type SessionFacts, type SessionExitReason } from '../../session-facts.js';
+import {isScriptDiagnosticWatermark, readScriptDiagnostic, ScriptDiagnosticBuffer, SCRIPT_DIAGNOSTICS_VERSION,
+  type RuntimeScriptDiagnostics} from './worker-script-diagnostics.js';
+export type {RuntimeScriptDiagnostic, RuntimeScriptDiagnostics} from './worker-script-diagnostics.js';
 import { DEFAULT_DEADLINES, RUN_PHASES, isIdentity, isPreviewDiagnostic, isProjectData, normalizedOrigin, previewDiagnostic,
   type BrowserArtifact, type ExitReport, type PhaseDeadlines, type RunnerEvent, type RunnerState } from '../protocol.js';
 import { resolveVerifiedRelease, type VerifiedRelease } from '../verified-loader.js';
@@ -159,6 +162,7 @@ export class WorkerPreviewRunner {
   readonly previewOrigin: string;
   private readonly deadlines: PhaseDeadlines;
   private readonly listeners = new Set<(event: WorkerRunnerEvent) => void>();
+  private readonly scriptDiagnostics = new Map<string, {run: WorkerRunIdentity; buffer: ScriptDiagnosticBuffer}>();
   private readonly inputRecords = new Map<string, InputRecord>();
   private readonly interactionVersions = new Map<string, boolean | null>();
   private readonly observationVersions = new Map<string, boolean | null>();
@@ -212,6 +216,7 @@ export class WorkerPreviewRunner {
   }
   private finish(s: Session, report: WorkerRunnerExit): WorkerRunnerExit {
     if (s.report) return s.report;
+    this.scriptDiagnostics.get(s.identity.runId)?.buffer.interrupt();
     s.report = report; s.settled = true; ++s.epoch;
     s.capture?.finish(interactionError('run_ended'));
     if (s.probe) s.probe.finish(gameProbeError('run_ended', undefined, s.probe.receipt));
@@ -278,6 +283,10 @@ export class WorkerPreviewRunner {
     this.active = s;
     this.interactionVersions.set(identity.runId, null);
     if (this.interactionVersions.size > MAX_RECEIPTS) this.interactionVersions.delete(this.interactionVersions.keys().next().value!);
+    if (this.release.runtimeAbi?.scriptDiagnostics === SCRIPT_DIAGNOSTICS_VERSION && frozen.configuration.presentationBackend === 'direct') {
+      this.scriptDiagnostics.set(identity.runId, {run: identity, buffer: new ScriptDiagnosticBuffer()});
+      if (this.scriptDiagnostics.size > MAX_RECEIPTS) this.scriptDiagnostics.delete(this.scriptDiagnostics.keys().next().value!);
+    }
     this.observationVersions.set(identity.runId, null);
     if (this.observationVersions.size > MAX_RECEIPTS) this.observationVersions.delete(this.observationVersions.keys().next().value!);
     this.runtimeWriteVersions.set(identity.runId, null);
@@ -372,6 +381,12 @@ export class WorkerPreviewRunner {
         return;
       }
       if(m.type==='project-command-receipt'&&Number.isSafeInteger(m.commandSequence)){s.commands.release(m.commandSequence);return;}
+      if (m.type === 'script-diagnostic') {
+        const entry = readScriptDiagnostic(m.entry);
+        if (entry && Number.isSafeInteger(m.omitted) && m.omitted >= 0)
+          this.scriptDiagnostics.get(identity.runId)?.buffer.accept(entry, m.omitted);
+        return;
+      }
       if (m.type === 'worker-heartbeat') {
         if (!Number.isSafeInteger(m.sequence) || m.sequence < 0 || m.resumeEpoch !== s.resumeEpoch || m.sequence <= s.beatSequence) return;
         s.resumeEpoch = m.resumeEpoch; s.beatSequence = m.sequence; s.lastWorkerBeat = now(); return;
@@ -395,6 +410,12 @@ export class WorkerPreviewRunner {
             return;
           }
           this.observationVersions.set(identity.runId, observationVersion !== undefined);
+          const capture = this.scriptDiagnostics.get(identity.runId);
+          if (m.scriptDiagnosticsVersion !== (capture ? SCRIPT_DIAGNOSTICS_VERSION : undefined)) {
+            this.beginStop(s, 'runtime-failed', 'Script diagnostics ABI does not match the release');
+            return;
+          }
+          capture?.buffer.open();
           const writeVersion = supportsWorkerRuntimeWrite(this.release, frozen.configuration.presentationBackend)
             ? RUNTIME_WRITE_VERSION : undefined;
           if (m.runtimeWriteVersion !== writeVersion) {
@@ -476,6 +497,8 @@ export class WorkerPreviewRunner {
         const capture = m.runtimeFailureCapture;
         const runtimeFailureCapture = (capture === 'observed' && diagnostic?.source === 'godotjs') ||
           (capture === 'settled_empty' && reason === 'clean-exit' && !reported) ? capture : undefined;
+        if (outcome.kind === 'native-exit' && isScriptDiagnosticWatermark(m.scriptDiagnostics))
+          this.scriptDiagnostics.get(identity.runId)?.buffer.seal(m.scriptDiagnostics);
         this.finish(s,{...s.identity,reason,...(retained.nativeExit?{code:retained.nativeExit.code}:{}),...(m.detail?{detail:m.detail}:{}),
           engineOutcome:Object.freeze({...outcome}),hostCleanup:Object.freeze({...cleanup}),sessionFacts:retained,...(reported?{diagnostic:reported}:{}),
           ...(runtimeFailureCapture ? {runtimeFailureCapture} : {})});
@@ -526,6 +549,12 @@ export class WorkerPreviewRunner {
   interactionState(runId: string): {supported: boolean | null; ready: boolean} {
     return {supported: this.interactionVersions.get(runId) ?? null, ready: this.interactionSupport(runId) === 'available'};
   }
+  readScriptDiagnostics(runId: string, {maxErrors = 50, includeStack = false} = {}): RuntimeScriptDiagnostics | undefined {
+    if (!Number.isSafeInteger(maxErrors) || maxErrors < 1 || maxErrors > 200 || typeof includeStack !== 'boolean') return;
+    const record = this.scriptDiagnostics.get(runId);
+    return record?.buffer.read(record.run, this.release.releaseId, maxErrors, includeStack);
+  }
+
   private observationSupport(runId: string): 'available' | 'not_ready' | 'unsupported' | 'run_ended' | 'not_found' {
     const session = this.active;
     if (session?.identity.runId !== runId) return this.observationVersions.has(runId) ? 'run_ended' : 'not_found';

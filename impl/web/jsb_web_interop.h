@@ -76,6 +76,7 @@ JSBROWSER_API bool jsbi_CanDestroyCheckpoint(jsb::impl::JSRuntime engine_id);
 JSBROWSER_API bool jsbi_ScheduleCheckpoint(jsb::impl::JSRuntime engine_id, jsb::impl::StackPosition callback_sp);
 JSBROWSER_API void jsbi_log(const char* ptr);
 JSBROWSER_API void jsbi_error(const char* ptr);
+JSBROWSER_API void jsbi_report_script_error(const char* message, const char* stack, const char* path, int32_t line, int32_t column);
 JSBROWSER_API void jsbi_free(void* ptr);
 JSBROWSER_API void jsbi_debugbreak();
 JSBROWSER_API void jsbi_GetStatistics(jsb::impl::JSRuntime engine_id, void* ptr);
