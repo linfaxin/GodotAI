@@ -1,7 +1,7 @@
 import {PreviewRunner} from '@godot-js/engine/browser/runner';
-import {WorkerPreviewRunner,supportsWorkerInteraction,supportsWorkerObservation,supportsWorkerRuntimeWrite,supportsInputScript,type WorkerRunResult,type WorkerRunnerEvent,type WorkerRunnerExit} from '@godot-js/engine/browser/dedicated/worker-runner';
+import {WorkerPreviewRunner,supportsWorkerInteraction,supportsWorkerObservation,supportsWorkerRuntimeWrite,supportsInputScript,type WorkerRunnerEvent} from '@godot-js/engine/browser/dedicated/worker-runner';
 import type {RunnerEvent} from '@godot-js/engine/browser/protocol';
-import {fetchVerifiedAsset,type VerifiedRelease} from '@godot-js/engine/browser/verified-loader';
+import type {VerifiedRelease} from '@godot-js/engine/browser/verified-loader';
 import {prepareWorkerRelease} from '@godot-js/engine/browser/release-adapter';
 import type {ReleaseFacts} from '@godot-js/engine/release-assets';
 import {prepareArchivedPlaytest,prepareBrowserArtifact} from '@godot-js/project-tools/browser';
@@ -82,31 +82,6 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  const supportsRuntimeProperties=configuration?.presentationBackend==='direct'&&release.runtimeAbi?.runtimeProperties===1;
  const supportsScriptDiagnostics=release.runtimeAbi?.scriptDiagnostics===1&&configuration?.presentationBackend==='direct';
  const supportsInputExample=release.runtimeAbi?.gameProbe===1&&supportsInputScript(release,configuration?.presentationBackend,globalThis.navigator?.userAgent??'');
- async function prepareArchive(header:PlaytestHeader,inputs:PlaytestReleaseInputs,
-  loadPack:(sha256:string)=>Promise<Uint8Array>,signal:AbortSignal){
-  if(disposed)throw Error('E_RUNNER_DISPOSED');
-  signal.throwIfAborted();
-  if(!supportsInputExample)throw Error('试玩归档需要 Chromium Full/debug Direct');
-  const {siteManifestBytes}=await loadReleaseInputs();
-  const decode=new TextDecoder();
-  const archivedRelease=JSON.parse(decode.decode(inputs.descriptorBytes)) as PlaytestReleaseDocument;
-  const archivedSite=JSON.parse(decode.decode(inputs.siteManifestBytes)) as PlaytestSiteDocument;
-  const currentSite=siteManifestBytes&&JSON.parse(decode.decode(siteManifestBytes)) as PlaytestSiteDocument|undefined;
-  if(!currentSite||!samePlaytestRuntime(archivedRelease,archivedSite,manifest,currentSite))
-   throw Error('归档需要匹配的预览运行时');
-  const prepared=await prepareWorkerRelease({...inputs,previewBaseUrl:previewRoot.href,
-   presentationBackend:'direct',allowedOrigins:[preview.origin],cachePolicy:'revalidate',signal});
-  const facts=prepared.facts;
-  const releaseContext:ReleaseContext={engineProfile:facts.engineProfile,engineReleaseId:facts.releaseId,
-   descriptorHash:facts.descriptorSha256,candidateId:facts.candidateId,releaseRoot:previewRoot.href,
-   demoDescriptorHash:archivedSite.payloads['demo-release.json'].sha256,...(archivedSite.publicAssets===true?{publicAssets:true}:{})};
-  const artifact=await prepareArchivedPlaytest(header,facts,loadPack);
-  const verifiedManifest=artifact.manifest as Record<string,unknown>;
-  const compiled={...verifiedManifest,releaseContext:{...(verifiedManifest.releaseContext as ReleaseContext),releaseRoot:previewRoot.href}};
-  assertCompiledRelease(releaseContext,compiled);
-  return {release:{...prepared.release,releaseContext,playtestReleaseInputs:inputs},
-   artifact:{...artifact,manifest:compiled},archivedSite,currentSite};
- }
  return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsScriptDiagnostics,
  get state(){return archivedRunner?.state??runner.state;},
  async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal){
@@ -163,11 +138,27 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   signal.throwIfAborted();
   if(!supportsInputExample)throw Error('试玩归档需要 Chromium Full/debug Direct');
   const operation=++operationSequence;
-  const prepared=await prepareArchive(header,inputs,loadPack,signal);
+  const {siteManifestBytes}=await loadReleaseInputs();
+  const decode=new TextDecoder();
+  const archivedRelease=JSON.parse(decode.decode(inputs.descriptorBytes)) as PlaytestReleaseDocument;
+  const archivedSite=JSON.parse(decode.decode(inputs.siteManifestBytes)) as PlaytestSiteDocument;
+  if(!siteManifestBytes||!samePlaytestRuntime(archivedRelease,archivedSite,manifest,JSON.parse(decode.decode(siteManifestBytes))))
+   throw Error('归档需要匹配的预览运行时');
+  const prepared=await prepareWorkerRelease({...inputs,previewBaseUrl:previewRoot.href,
+   presentationBackend:'direct',allowedOrigins:[preview.origin],cachePolicy:'revalidate',signal});
+  const facts=prepared.facts;
+  const releaseContext:ReleaseContext={engineProfile:facts.engineProfile,engineReleaseId:facts.releaseId,
+   descriptorHash:facts.descriptorSha256,candidateId:facts.candidateId,releaseRoot:previewRoot.href,
+   demoDescriptorHash:archivedSite.payloads['demo-release.json'].sha256,...(archivedSite.publicAssets===true?{publicAssets:true}:{})};
+  const artifact=await prepareArchivedPlaytest(header,facts,loadPack);
+  const verifiedManifest=artifact.manifest as Record<string,unknown>;
+  const compiled={...verifiedManifest,releaseContext:{...(verifiedManifest.releaseContext as ReleaseContext),releaseRoot:previewRoot.href}};
+  assertCompiledRelease(releaseContext,compiled);
   assertLaunch(operation,signal);
   await Promise.all([runner.stop(),stopArchive()]);
   assertLaunch(operation,signal);
-  const playback=createWorkerRunner(prepared.release,new URL('preview-playtest.html',previewRoot).href);
+  const playback=createWorkerRunner({...prepared.release,releaseContext,playtestReleaseInputs:inputs},
+   new URL('preview-playtest.html',previewRoot).href);
   archivedRunner=playback;
   playback.subscribe(event=>{
    listener(event);
@@ -177,46 +168,11 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   const abort=()=>{void stop();};
   signal.addEventListener('abort',abort,{once:true});
   try{
-   const run=await playback.run(prepared.artifact,{signal});
+   const run=await playback.run({...artifact,manifest:compiled},{signal});
    assertLaunch(operation,signal);
    return {run,transport:playback,stop};
   }catch(error){await stop();throw error;}
   finally{signal.removeEventListener('abort',abort);}
- },
- async captureArchive<T>(captureContainer:HTMLElement,header:PlaytestHeader,inputs:PlaytestReleaseInputs,
-  loadPack:(sha256:string)=>Promise<Uint8Array>,signal:AbortSignal,
-  capture:(playback:WorkerPreviewRunner,run:WorkerRunResult)=>Promise<T>){
-  const prepared=await prepareArchive(header,inputs,loadPack,signal);
-  const previewUrl=new URL('preview-playtest.html',previewRoot);
-  for(const [file,maxBytes] of [['preview-playtest.html',64*1024],['preview-playtest.js',2*1024*1024]] as const){
-   const recorded=prepared.archivedSite.payloads[file],installed=prepared.currentSite.payloads[file];
-   if(!recorded||!installed||recorded.sha256!==installed.sha256||recorded.bytes!==installed.bytes)
-    throw Error('归档缺少匹配的截图预览宿主');
-   await fetchVerifiedAsset({...installed,url:new URL(file,previewRoot).href},{signal,maxBytes,cachePolicy:'revalidate'});
-  }
-  signal.throwIfAborted();
-  const playback=new WorkerPreviewRunner({
-   container:captureContainer,previewUrl:previewUrl.href,release:prepared.release,captureOnly:true,
-   configuration:{presentationBackend:'direct'},
-  });
-  let exit:WorkerRunnerExit|undefined;
-  const unsub=playback.subscribe(event=>{if(event.type==='exit')exit=event.report;});
-  const abort=()=>{void playback.stop();};
-  signal.addEventListener('abort',abort,{once:true});
-  let result:T;
-  try{
-   const run=await playback.run(prepared.artifact,{signal});
-   signal.throwIfAborted();
-   result=await capture(playback,run);
-  }finally{
-   signal.removeEventListener('abort',abort);
-   exit=await playback.stop()??exit;
-   unsub();
-   await playback.dispose();
-  }
-  signal.throwIfAborted();
-  if(!exit?.hostCleanup||exit.hostCleanup.status!=='complete')throw Error('截图运行的清理未确认');
-  return result;
  },
  stopRun:(runId:string)=>runner instanceof WorkerPreviewRunner?runner.stopRun(runId):undefined,
  interaction:runner instanceof WorkerPreviewRunner ? runner : undefined,

@@ -30,13 +30,13 @@ export interface PlaytestExcerptSelection {
 
 export interface PlaytestExcerpt {
   version: 1;
-  build: Pick<PlaytestHeader, 'buildKey' | 'artifactId' | 'releaseId' | 'sourceRevision'>;
-  originalRecording: PlaytestRunIdentity;
-  timeline: { path: string; ancestors: PlaytestPath[]; committedThrough: number; state: string };
+  build: Pick<PlaytestHeader, 'buildKey' | 'artifactId' | 'releaseId'>;
+  originalRunId: string;
+  timeline: { path: string; committedThrough: number; state: string };
   range: { first: number; last: number; anchor: number; tickRate: number };
   feedback: PlaytestFeedback;
   baseline?: PlaytestState;
-  frames: (Omit<PlaytestFrame, 'effects'> & { ownerPath: string })[];
+  frames: (Omit<PlaytestFrame, 'effects' | 'nativeSource'> & { ownerPath: string })[];
 }
 
 export function playtestExcerptJSON(value: unknown): string {
@@ -399,16 +399,16 @@ export class PlaytestArchive {
     return { ownerPath: row.path, id: row.id, step: row.step, text: data.text };
   }
 
-  feedbackAt(path: string, step: number, after: number) {
+  feedbackAt(path: string, step: number, beforeId: number | null) {
     const chain = this.chain(path);
     if (!Number.isSafeInteger(step) || step < 0 || step > chain.at(-1)!.through
-      || !Number.isSafeInteger(after) || after < 0) throw Error('反馈查询超出已提交范围');
+      || beforeId !== null && (!Number.isSafeInteger(beforeId) || beforeId < 1)) throw Error('反馈查询超出已提交范围');
     const paths = chain.filter((_, index) => step <= this.prefixEnd(chain, index)).map(item => item.id);
     const placeholders = paths.map(() => '?').join(',');
     const rows = this.db.all(
-      `SELECT id,path,step,json FROM observations WHERE kind='feedback' AND step=? AND id>?
-        AND length(CAST(json AS BLOB))<=? AND path IN (${placeholders}) ORDER BY id LIMIT 65`,
-      step, after, maxObservationBytes, ...paths);
+      `SELECT id,path,step,json FROM observations WHERE kind='feedback' AND step=? AND (? IS NULL OR id<?)
+        AND length(CAST(json AS BLOB))<=? AND path IN (${placeholders}) ORDER BY id DESC LIMIT 65`,
+      step, beforeId, beforeId, maxObservationBytes, ...paths);
     const items = rows.slice(0, 64).map(row => this.readFeedback(row));
     return { items, next: rows.length > items.length ? items.at(-1)!.id : null };
   }
@@ -431,12 +431,12 @@ export class PlaytestArchive {
     const first = note.step - Math.min(before, note.step);
     const last = note.step + Math.min(after, selected.through - note.step);
     if (last - first + 1 > MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('回放最多包含 600 个位置，请缩短区间');
-    const { buildKey, artifactId, releaseId, sourceRevision, recordingRun, contract, initial } = this.header;
+    const { buildKey, artifactId, releaseId, recordingRun, contract, initial } = this.header;
     const excerpt: PlaytestExcerpt = {
       version: 1,
-      build: { buildKey, artifactId, releaseId, sourceRevision },
-      originalRecording: recordingRun,
-      timeline: { path, ancestors: chain, committedThrough: selected.through, state: selected.state },
+      build: { buildKey, artifactId, releaseId },
+      originalRunId: recordingRun.runId,
+      timeline: { path, committedThrough: selected.through, state: selected.state },
       range: { first, last, anchor: note.step, tickRate: contract.tickRate },
       feedback: note,
       ...(first === 0 ? { baseline: initial } : {}),
@@ -446,8 +446,8 @@ export class PlaytestArchive {
     for (let step = Math.max(1, first); step <= last; step += 32) {
       const page = this.ownedFrames(chain, step, Math.min(last, step + 31));
       for (const { frame, ownerPath } of page) {
-        const { step, input, held, store, native, nativeSource, assertions, clock } = frame;
-        const item = { step, input, held, store, native, nativeSource, assertions, clock, ownerPath };
+        const { step, input, held, store, native, assertions, clock } = frame;
+        const item = { step, input, held, store, native, assertions, clock, ownerPath };
         bytes += playtestBytes(playtestExcerptJSON(item)) + (excerpt.frames.length ? 1 : 0);
         if (bytes > MAX_PLAYTEST_EXCERPT_BYTES) throw Error('回放超过 8 MiB，请缩短区间');
         excerpt.frames.push(item);

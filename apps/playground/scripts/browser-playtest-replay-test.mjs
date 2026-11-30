@@ -43,7 +43,7 @@ export async function verifyReplayHtml(browser, filename, {file = false, image =
       });
       assert(captured.width > 1 && captured.height > 1);
       assert.equal(clip.image.step, anchor);
-      assert.notEqual(clip.image.runId, clip.originalRecording.runId);
+      assert.notEqual(clip.image.runId, clip.originalRunId);
       assert(Number.isSafeInteger(clip.image.renderSerial) && clip.image.renderSerial > 0);
     } else assert.equal(await page.locator('#screen').isVisible(), false);
     await context.setOffline(true);
@@ -89,13 +89,13 @@ async function writeFixture(filename) {
   const feedback = '第二次跳跃没触发 </script><b>原样显示</b>';
   const hash = '1'.repeat(64);
   const html = await createPlaytestReplayHtml({
-    version: 1, build: {buildKey: hash, artifactId: hash, releaseId: hash, sourceRevision: 0},
-    originalRecording: {runId: 'original', workerId: 'worker', runConfigurationHash: hash},
-    timeline: {state: 'complete', path: 'branch', committedThrough: 3, ancestors: []},
+    version: 1, build: {buildKey: hash, artifactId: hash, releaseId: hash},
+    originalRunId: 'original',
+    timeline: {state: 'complete', path: 'branch', committedThrough: 3},
     range: {first: 0, last: 3, anchor: 2, tickRate: 60},
     feedback: {ownerPath: 'original', id: 1, step: 2, text: feedback}, baseline: state(0),
     frames: [1, 2, 3].map(step => ({step, ownerPath: step === 3 ? 'branch' : 'original', input: [], held: [],
-      clock: {physicsFrame: step, iteration: step, rendersBeforeStep: step}, effects: [], ...state(step)})),
+      clock: {physicsFrame: step, iteration: step, rendersBeforeStep: step}, ...state(step)})),
   });
   await writeFile(filename, new Uint8Array(await html.arrayBuffer()));
   return {feedback, anchor: 2, path: 'branch'};

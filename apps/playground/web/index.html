@@ -187,31 +187,30 @@
   <div class="playtest-controls">
     <label>帧反馈 <input id="playtest-feedback" type="text" maxlength="2048"></label>
     <button id="playtest-note" data-playtest-operation type="button">保存反馈</button>
+    <button id="playtest-replay-open" data-playtest-operation type="button">导出这条反馈</button>
     <label>候选断言 <input id="playtest-assertion" type="text" value="reachedTarget" maxlength="80"></label>
     <label>保持不变到第 <input id="playtest-preserve-through" type="number" min="0" value="0"> 步</label>
     <button id="playtest-compare" data-playtest-operation type="button">验证当前候选</button>
   </div>
-  <details id="playtest-replay">
-    <summary>导出回放页面</summary>
+  <section id="playtest-replay" aria-label="回放导出" hidden>
     <div class="playtest-controls">
-      <button id="playtest-replay-feedback-load" data-playtest-operation type="button">读取此步反馈</button>
-      <select id="playtest-replay-feedback" aria-label="要导出的反馈"></select>
-      <button id="playtest-replay-feedback-more" data-playtest-operation type="button">下一页反馈</button>
-    </div>
-    <div class="playtest-controls">
+      <label id="playtest-replay-feedback-picker" hidden>反馈 <select id="playtest-replay-feedback"></select></label>
+      <button id="playtest-replay-feedback-more" data-playtest-operation type="button" hidden>加载较早反馈</button>
       <label>前 <input id="playtest-replay-before" type="number" value="3" min="0" max="9.98" step="any"> 秒</label>
       <label>后 <input id="playtest-replay-after" type="number" value="2" min="0" max="9.98" step="any"> 秒</label>
-      <label><input id="playtest-replay-image" type="checkbox"> 附带反馈点画面</label>
-      <button id="playtest-replay-prepare" data-playtest-operation type="button">准备回放页面</button>
+      <button id="playtest-replay-prepare" data-playtest-operation type="button">更新选段</button>
+    </div>
+    <div class="playtest-controls">
       <a id="playtest-replay-download" download="playtest-replay.html" hidden>下载回放 HTML</a>
+      <button id="playtest-replay-attach" data-playtest-operation type="button">附上当前预览截图</button>
+      <span id="playtest-replay-image-hint" hidden>快进到反馈步后可附图</span>
     </div>
     <p id="playtest-replay-summary"></p>
     <details id="playtest-replay-preview" hidden>
       <summary>预览回放</summary>
       <iframe id="playtest-replay-preview-frame" title="回放文件预览" sandbox="allow-scripts"></iframe>
     </details>
-    <div id="playtest-replay-capture" aria-hidden="true" inert hidden></div>
-  </details>
+  </section>
   <p id="playtest-status" role="status">可录制受控模板，也可打开本地 .godotrecord 文件。</p>
   <pre id="playtest-evidence" aria-label="试玩证据"></pre>
 </dialog>

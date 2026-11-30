@@ -46,7 +46,7 @@ const player = String.raw`
     el('build').textContent = clip.build.buildKey;
     el('artifact').textContent = clip.build.artifactId;
     el('release').textContent = clip.build.releaseId;
-    el('recording').textContent = clip.originalRecording.runId;
+    el('recording').textContent = clip.originalRunId;
     el('record-status').textContent = clip.timeline.state === 'complete'
       ? '录制已结束 · 已保存至第 ' + clip.timeline.committedThrough + ' 步'
       : '录制未完整结束 · 已保存至第 ' + clip.timeline.committedThrough + ' 步 · ' + clip.timeline.state;

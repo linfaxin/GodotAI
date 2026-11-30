@@ -434,7 +434,7 @@ function compile(focusPreview=false, playtest?: { signal:AbortSignal;resolve(run
     playtest.resolve({runId:result.runId,transport:preview.interaction,stop:async()=>preview.interaction!.stopRun(result.runId),
      releaseRoot:preview.context.releaseRoot,context:{releaseId:preview.context.engineReleaseId,descriptorHash:preview.context.descriptorHash,candidateId:preview.context.candidateId},
      identity:{runId:result.runId,workerId:result.workerId,runConfigurationHash:result.runConfigurationHash},
-     probe:(props,signal)=>preview.interaction!.gameProbe({runId:result.runId,props,screenshot:false},signal),
+     probe:(input,signal)=>preview.interaction!.gameProbe({...input,runId:result.runId},signal),
      sourceRevision:rev,compiled:response.manifest,project:playtestSource!,manifest:response.artifactSet?.manifest,packs});
    }
    if(key===runSerial&&!intent.signal.aborted){
@@ -596,13 +596,9 @@ createPlaytestPanel({
   const {run,transport,stop}=await preview.runArchive(header,inputs,loadPack,signal);
   const identity={runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash};
   return {runId:run.runId,identity,transport,stop,
-   probe:(props,signal)=>transport.gameProbe({runId:run.runId,props,screenshot:false},signal)};
+   probe:(input,signal)=>transport.gameProbe({...input,runId:run.runId},signal)};
  },
- async captureArchive(container,header,inputs,loadPack,signal,capture){
-  const preview=nativePreview;
-  if(!preview)throw Error('截图需要 Chromium Full/debug Direct');
-  return preview.captureArchive(container,header,inputs,loadPack,signal,capture);
- },
+
 });
 $<HTMLInputElement>('import').onchange=async event=>{
  const input=event.target as HTMLInputElement,file=input.files?.[0];if(!file)return;

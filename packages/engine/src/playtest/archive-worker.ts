@@ -237,7 +237,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
-    if (request.expectedArchiveId !== undefined && request.expectedArchiveId !== current.name)
+    if ((op === 'feedback-at' || op === 'excerpt') && request.expectedArchiveId !== current.name)
       throw Error('归档已切换，请重新选择反馈');
     const { archive, db } = current;
     switch (op) {
@@ -250,14 +250,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
       case 'frames': return archive.frames(request.path, request.first, request.last);
       case 'observations': return archive.observations(request.path, 0, request.step);
-      case 'feedback-at': {
-        if (request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择反馈');
-        return archive.feedbackAt(request.path, request.step, request.after);
-      }
-      case 'excerpt': {
-        if (request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择反馈');
-        return archive.excerpt(request.selection, async () => { await yieldTask(); check(id); });
-      }
+      case 'feedback-at': return archive.feedbackAt(request.path, request.step, request.beforeId);
+      case 'excerpt': return archive.excerpt(request.selection, async () => { await yieldTask(); check(id); });
       case 'asset': {
         const asset = await archive.asset(request.path);
         check(id);

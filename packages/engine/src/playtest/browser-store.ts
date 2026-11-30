@@ -98,12 +98,12 @@ export class BrowserPlaytestStore {
     return this.request<string>('timeline-digest', { path, through });
   }
 
-  frames(path: string, first: number, last: number, options?: { expectedArchiveId: string; signal?: AbortSignal }) {
-    return this.request<PlaytestFrame[]>('frames', { path, first, last, expectedArchiveId: options?.expectedArchiveId }, options?.signal);
+  frames(path: string, first: number, last: number) {
+    return this.request<PlaytestFrame[]>('frames', { path, first, last });
   }
 
-  feedbackAt(expectedArchiveId: string, path: string, step: number, after: number, signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['feedbackAt']>>('feedback-at', { expectedArchiveId, path, step, after }, signal);
+  feedbackAt(expectedArchiveId: string, path: string, step: number, beforeId: number | null, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['feedbackAt']>>('feedback-at', { expectedArchiveId, path, step, beforeId }, signal);
   }
 
   excerpt(expectedArchiveId: string, selection: PlaytestExcerptSelection, signal?: AbortSignal) {
@@ -116,9 +116,7 @@ export class BrowserPlaytestStore {
 
   putAsset(asset: PlaytestAsset) { return this.request<void>('put-asset', { asset }); }
 
-  asset(path: string, signal?: AbortSignal, expectedArchiveId?: string) {
-    return this.request<PlaytestAsset>('asset', { path, expectedArchiveId }, signal);
-  }
+  asset(path: string, signal?: AbortSignal) { return this.request<PlaytestAsset>('asset', { path }, signal); }
 
   note(path: string, step: number, kind: string, data: unknown) {
     return this.request<void>('observe', { path, step, kind, data });

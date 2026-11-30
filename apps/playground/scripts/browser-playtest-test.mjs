@@ -94,10 +94,24 @@ try {
         return post.call(this, message, ...transfer);
       };
       const postCommand = MessagePort.prototype.postMessage;
+      let heldProbe;
       MessagePort.prototype.postMessage = function (message, ...transfer) {
         if (globalThis.rejectPlaytestRecord && message?.type === 'project-command'
           && message.data?.channel === 'godotai.playtest/1' && message.data.command === 'record') {
           message = { ...message, data: { ...message.data, command: 'test-rejected-record' } };
+        }
+        if (message?.type === 'game-probe-request' && message.query?.screenshot) {
+          if (globalThis.rejectReplayImage) throw Error('Injected screenshot failure');
+          if (globalThis.holdReplayImage) {
+            globalThis.holdReplayImage = false;
+            globalThis.replayImageHeld = true;
+            heldProbe = () => postCommand.call(this, message, ...transfer);
+            return;
+          }
+        }
+        if (message?.type === 'game-probe-cancel' && heldProbe) {
+          heldProbe();
+          heldProbe = undefined;
         }
         return postCommand.call(this, message, ...transfer);
       };
@@ -144,14 +158,10 @@ try {
     await page.locator('#playtest-note').click();
     await status(page, /已保存该帧反馈/);
   }
-  async function prepareReplay(page, step, screenshot) {
+  async function prepareReplay(page, step) {
     await page.locator('#playtest-step').fill(String(step));
-    await page.locator('#playtest-replay').evaluate(element => { element.open = true; });
-    await page.locator('#playtest-replay-feedback-load').click();
-    await status(page, /请选择此步要导出的反馈/);
-    if (screenshot) await page.locator('#playtest-replay-image').check();
-    else if (await page.locator('#playtest-replay-image').isEnabled()) await page.locator('#playtest-replay-image').uncheck();
-    await page.locator('#playtest-replay-prepare').click();
+    await page.locator('#playtest-replay-open').click();
+    await status(page, /回放页面已准备好/);
   }
   async function downloadReplay(page, name) {
     const done = page.waitForEvent('download');
@@ -198,10 +208,12 @@ try {
   const actualFeedback = '第二次跳跃没触发 </script><b>保留原文</b>';
   await note(page, secondJumpStep, actualFeedback);
   assert.equal(await download(page, 'original.godotrecord'), firstArchive);
-  const currentRun = () => page.evaluate(() => globalThis.godotPlayground.get_project_context().result.activeRunId);
-  const recordingRun = await currentRun();
-  assert(recordingRun, 'the original preview remains active after recording');
-  await prepareReplay(page, secondJumpStep, false);
+  await prepareReplay(page, secondJumpStep);
+  assert.equal(await page.locator('#playtest-replay-feedback-picker').isVisible(), false);
+  assert.equal(await page.locator('#playtest-replay-feedback-more').isVisible(), false);
+  const attach = page.locator('#playtest-replay-attach');
+  const replayLink = page.locator('#playtest-replay-download');
+  assert.equal(await attach.isEnabled(), false);
   await page.locator('#playtest-replay-preview summary').click();
   const previewedFeedback = page.frameLocator('#playtest-replay-preview-frame').locator('#feedback');
   await previewedFeedback.waitFor();
@@ -210,35 +222,36 @@ try {
   const staticReplay = await downloadReplay(page, 'standalone-replay.html');
   const expectedReplay = {feedback: actualFeedback, anchor: secondJumpStep, path: 'original'};
   record('standalone-html-offline-interaction', await verifyReplayHtml(browser, staticReplay, {expected: expectedReplay}));
-  await prepareReplay(page, secondJumpStep, true);
-  const captureFrame = page.locator('#playtest-replay-capture iframe');
-  await captureFrame.waitFor();
+  const staticHref = await replayLink.getAttribute('href');
+  await page.locator('#playtest-seek').click();
+  await status(page, new RegExp('已核验并停在第 ' + secondJumpStep + ' 步'), 85_000);
+  const parkedPreview = await page.locator('#preview iframe').elementHandle();
+  assert.equal(await replayLink.getAttribute('href'), staticHref);
+  await page.evaluate(() => { globalThis.rejectReplayImage = true; });
+  await attach.click();
+  await status(page, /无法附带画面/);
+  await page.evaluate(() => { globalThis.rejectReplayImage = false; globalThis.holdReplayImage = true; });
+  assert.equal(await replayLink.getAttribute('href'), staticHref);
+  await attach.click();
+  await page.waitForFunction(() => globalThis.replayImageHeld);
+  assert.equal(await replayLink.getAttribute('href'), staticHref);
   await page.locator('#playtest-cancel').click();
-  await captureFrame.waitFor({state: 'detached'});
   await status(page, /操作已取消/);
-  assert.equal(await page.locator('#playtest-replay-download').isVisible(), false);
-  assert.equal(await currentRun(), recordingRun);
-  await prepareReplay(page, secondJumpStep, true);
-  await status(page, /已附核验重跑画面/, 90_000);
-  assert.equal(await captureFrame.count(), 0);
+  assert.equal(await replayLink.getAttribute('href'), staticHref);
+  assert(await replayLink.isVisible());
+  await attach.click();
+  await status(page, /已附带当前核验步的画面/);
+  assert(await parkedPreview.evaluate(frame => frame === document.querySelector('#preview iframe')));
+  assert.equal(await page.locator('#preview iframe').count(), 1);
   const imageReplay = await downloadReplay(page, 'standalone-replay-image.html');
-  record('isolated-replay-html-capture-cancel-and-retry',
+  record('parked-replay-html-capture-preserves-static-download-on-failure-and-cancel',
     await verifyReplayHtml(browser, imageReplay, {expected: expectedReplay, image: true}));
-  assert.equal(await currentRun(), recordingRun);
-  const brokenCaptureHost = '**/preview-playtest.js';
-  await context.route(brokenCaptureHost, route => route.fulfill({status: 200, body: 'tampered capture host'}));
-  try {
-    await prepareReplay(page, secondJumpStep, true);
-    await status(page, /无法附带画面/);
-    assert.equal(await captureFrame.count(), 0);
-    const fallbackReplay = await downloadReplay(page, 'replay-without-image.html');
-    record('capture-host-mismatch-preserves-static-replay',
-      await verifyReplayHtml(browser, fallbackReplay, {expected: expectedReplay}));
-  } finally { await context.unroute(brokenCaptureHost); }
   const afterReplayArchive = await readPlaytestArchive(await download(page, 'after-html.godotrecord'));
   const beforeReplayArchive = await readPlaytestArchive(firstArchive);
   try {
-    assert.deepEqual(afterReplayArchive.archive.observations('original'), beforeReplayArchive.archive.observations('original'));
+    const observations = afterReplayArchive.archive.observations('original');
+    assert.deepEqual(observations.filter(note => note.kind === 'feedback'), beforeReplayArchive.archive.observations('original'));
+    assert.deepEqual(observations.filter(note => note.kind !== 'feedback').map(note => note.kind), ['replay-result', 'native-probe']);
     assert.deepEqual(afterReplayArchive.archive.paths(), beforeReplayArchive.archive.paths());
   } finally { afterReplayArchive.close(); beforeReplayArchive.close(); }
   await context.close();
@@ -349,8 +362,8 @@ try {
   const firstBranchStep = target.step + 1;
   const branchFeedback = '接管后按左键';
   await note(page, firstBranchStep, branchFeedback);
-  await prepareReplay(page, firstBranchStep, false);
-  assert.equal(await page.locator('#playtest-replay-image').isEnabled(), false);
+  await prepareReplay(page, firstBranchStep);
+  assert.equal(await page.locator('#playtest-replay-attach').isEnabled(), false);
   const branchReplay = await downloadReplay(page, 'branch-replay.html');
   const forkPath = await download(page, 'forked.godotrecord');
   const forked = await readPlaytestArchive(forkPath);
