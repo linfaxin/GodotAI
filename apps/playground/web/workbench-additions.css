@@ -121,3 +121,27 @@
 #agent-observations figure { margin: 0; }
 #agent-observations img { display: block; width: 100%; height: auto; }
 #agent-write-results { overflow-wrap: anywhere; }
+
+#playtest-dialog {
+  width: min(720px, calc(100% - 2rem));
+  max-height: calc(100% - 2rem);
+  padding: 1rem;
+  color: inherit;
+  background: #20262f;
+  border: 1px solid #475361;
+  border-radius: 8px;
+}
+#playtest-dialog::backdrop { background: #0d121bb0; }
+.playtest-heading, .playtest-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .55rem;
+  margin-bottom: .7rem;
+}
+.playtest-heading { justify-content: space-between; }
+.playtest-heading h2 { margin: 0; font-size: 1.05rem; }
+.playtest-controls input[type=number] { width: 7ch; }
+.playtest-controls input[type=file] { max-width: 17rem; }
+#playtest-evidence { margin: 0; padding: .7rem; max-height: 32vh; overflow: auto; background: #171b23; }
+#playtest-evidence:empty { display: none; }

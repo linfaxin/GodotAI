@@ -1,3 +1,4 @@
+import { PLAYTEST_CHANNEL } from '../../playtest/game.js';
 import { createRuntimeBinding, installRuntimeHost, type RuntimeBinding } from '../../runtime-host.js';
 import { isProjectData, previewDiagnostic, type RunPhase } from '../protocol.js';
 import { WORKER_PROTOCOL, isWorkerEnvelope, prepareWorkerRunConfiguration, sameWorkerRun, type WorkerRunIdentity, type WorkerRunConfiguration } from './worker-protocol.js';
@@ -342,6 +343,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       acknowledgeData(sequence, true);
     }
   }
+  let playtestIteration = 0, playtestRenderSerial = 0;
   let projectSequence = 0, pendingProjectBytes = 0, droppedProjectMessages = 0;
   const pendingProjects = new Map<number, number>();
   const cancelNativeStart = () => { try { module?.godotWorkerCancelStart?.(); } catch { /* The host owns hard termination. */ } };
@@ -622,10 +624,16 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       onLog:(level,message)=>{log(level,[message]);return true;},
       onProject:(value,serialized)=>{
         if(!lease.active)return false;
-        const bytes=new TextEncoder().encode(serialized).byteLength;
+        const frame = value.channel === PLAYTEST_CHANNEL && value.frame && typeof value.frame === 'object' && !Array.isArray(value.frame)
+          ? value.frame : undefined;
+        const clock = frame && 'clock' in frame && frame.clock && typeof frame.clock === 'object' && !Array.isArray(frame.clock)
+          ? frame.clock : undefined;
+        const data = clock ? { ...value, frame: { ...frame, clock: { ...clock, iteration: playtestIteration,
+          rendersBeforeStep: playtestRenderSerial, source: 'worker' } } } : value;
+        const bytes=new TextEncoder().encode(clock ? JSON.stringify(data) : serialized).byteLength;
         if(pendingProjects.size>=boot.configuration.budgets.maxProjectEvents||pendingProjectBytes+bytes>boot.configuration.budgets.maxProjectBytes){droppedProjectMessages++;return false;}
         const sequence=++projectSequence;pendingProjects.set(sequence,bytes);pendingProjectBytes+=bytes;
-        post({type:'project',data:value,projectSequence:sequence});return true;
+        post({type:'project',data,projectSequence:sequence});return true;
       },
       onSummary:summary=>post({type:'runtime-summary',runtimeSummary:summary}),
     });
@@ -708,6 +716,13 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
             {filename, line, ...(column > 0 ? {column} : {})} : {})});
         };
       }
+      const beginIteration = value.godotWorkerBeginIteration;
+      const commitFrame = value.godotWorkerCommit;
+      value.godotWorkerBeginIteration = (iteration: number) => { playtestIteration = iteration; beginIteration?.(iteration); };
+      value.godotWorkerCommit = (serial: number, iteration: number) => {
+        playtestRenderSerial = serial;
+        commitFrame?.(serial, iteration);
+      };
       module = value; installPresentationHooks(value, presentation!, supportsInteraction ? capture.frame : undefined);
       if (declaresObservation) {
         removeObservationHooks?.();

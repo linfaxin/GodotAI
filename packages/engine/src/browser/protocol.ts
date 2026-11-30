@@ -3,6 +3,7 @@ import type {SessionCleanupReceipt} from './engine-session.js';
 import {isSessionFacts,type SessionFacts} from '../session-facts.js';
 import type {ArtifactSet} from '../artifact-set.js';
 export const PREVIEW_PROTOCOL = 1 as const;
+export const MAX_PROJECT_DOCUMENT_BYTES = 128 * 1024 * 1024;
 export type Revision = string | number;
 export interface RunIdentity {
   runId: string;

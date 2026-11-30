@@ -23,6 +23,7 @@ import {AUDIO_WORKLET_FINISH_PATH,patchAudioWorkletFinish,unpatchAudioWorkletFin
 
 import {GAME_PROBE_PATHS,GAME_PROBE_PATCH,GAME_PROBE_REMOVAL_PATCH,patchGameProbe,unpatchGameProbe} from './patch-web-game-probe.mjs';
 import {INPUT_SCRIPT_PATHS,INPUT_SCRIPT_PATCH,INPUT_SCRIPT_REMOVAL_PATCH,patchInputScript,unpatchInputScript} from './patch-web-input-script.mjs';
+import {PLAYTEST_PATCH,patchPlaytest,unpatchPlaytest} from './patch-web-playtest.mjs';
 
 const repo=fileURLToPath(new URL('../../',import.meta.url));
 const execute=promisify(execFile),hash=value=>createHash('sha256').update(value).digest('hex');
@@ -32,6 +33,7 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
  const enableInputScript=enableGameProbe&&inputScript;
  const gameProbeImplementation='scripts/release/patch-web-game-probe.mjs';
  const inputScriptImplementation='scripts/release/patch-web-input-script.mjs';
+ const playtestImplementation='scripts/release/patch-web-playtest.mjs';
  const plannedSource=path=>planned.findLast(item=>item.record.path===path)?.code??readFile(resolve(root,path),'utf8');
  const add=async(path,code,patchId,implementation,baseline)=>{
   const before=baseline??await readFile(resolve(root,path),'utf8');
@@ -41,9 +43,13 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
  // Compute every patch before writing: unsupported source layouts leave the
  // input tree intact. Python's JSON mode calls the same checked pure patchers.
  // Disabled profiles may start from a checkout already patched for Full Debug.
+ {
+  const path='main/main.cpp',before=await plannedSource(path),code=unpatchPlaytest(before);
+  if(code!==before)await add(path,code,PLAYTEST_PATCH+'-removal',playtestImplementation,before);
+ }
  const hadInputScript=(await readFile(resolve(root,'core/input/input.cpp'),'utf8')).includes('Input::godotjs_is_action_pressed');
  if(!enableGameProbe||enableInputScript||hadInputScript)for(const path of GAME_PROBE_PATHS){
-  const before=await readFile(resolve(root,path),'utf8'),code=unpatchGameProbe(path,before);
+  const before=await plannedSource(path),code=unpatchGameProbe(path,before);
   if(code!==before)await add(path,code,GAME_PROBE_REMOVAL_PATCH,gameProbeImplementation,before);
  }
  if(hadInputScript)for(const path of INPUT_SCRIPT_PATHS){
@@ -130,6 +136,10 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
  if(enableGameProbe)for(const path of GAME_PROBE_PATHS){
   const before=planned.findLast(item=>item.record.path===path)?.code??await readFile(resolve(root,path),'utf8');
   await add(path,patchGameProbe(path,before),GAME_PROBE_PATCH,gameProbeImplementation,before);
+ }
+ if(enableInputScript){
+  const path='main/main.cpp',before=await plannedSource(path);
+  await add(path,patchPlaytest(before),PLAYTEST_PATCH,playtestImplementation,before);
  }
  const final=new Map(planned.map(item=>[item.record.path,item]));
  for(const [path,{code,record}]of final){

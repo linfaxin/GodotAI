@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {prepareBrowserArtifact} from '../dist/browser/index.js';
+import {prepareArchivedPlaytest, prepareBrowserArtifact} from '../dist/browser/index.js';
 import {createCompilerEnvironment, compileBuildPlan, compileResultMetadata} from '../dist/compiler.js';
 import {createBuildPlan, createSourceSnapshot} from '../dist/build-plan.js';
 import {assertArtifactSet} from '@godot-js/engine/artifact-set';
@@ -129,4 +129,37 @@ test('pack-set rejects unsupported ABI, wrong outer identity and mismatched inne
   const packs = new Map([...output.artifactSet.packs].map(([name, bytes]) => [name, bytes.slice()]));
   packs.values().next().value[0] ^= 1;
   await assert.rejects(prepareBrowserArtifact(options({...output, artifactSet: {...output.artifactSet, packs}})), /E_ARTIFACT_SET/);
+});
+
+test('archive preparation validates pack lists and delegates content checks for both artifact variants', async () => {
+  const release = target();
+  for (const set of [false, true]) {
+    const {output} = await compiled({set});
+    const packs = set ? output.artifactSet.packs : new Map([[output.manifest.packSha256, output.pack]]);
+    const header = {
+      releaseId, descriptorHash: release.descriptorSha256, candidateId: release.descriptorSha256,
+      buildKey: output.manifest.buildKey, artifactId: output.manifest.artifactId, compiled: output.manifest,
+      recordingRun: {runId: 'recorded', workerId: 'worker', runConfigurationHash: release.descriptorSha256},
+      sourceRevision: 3, packs: [...packs.keys()], ...(set ? {artifactSet: output.artifactSet.manifest} : {}),
+      contract: {version: 1, stateVersion: 'test', tickRate: 60, actions: ['jump'], assertions: {won: 'target'},
+        seed: 1, randomAlgorithm: 'xorshift32-v1'},
+      initial: {store: {}, native: {}, assertions: {won: false}},
+    };
+    const load = async hash => packs.get(hash);
+    const artifact = await prepareArchivedPlaytest(header, release, load);
+    assert.equal(artifact.artifactId, output.manifest.artifactId);
+
+    const loadCorrupt = async hash => {
+      const bytes = (await load(hash)).slice();
+      bytes[0] ^= 1;
+      return bytes;
+    };
+    await assert.rejects(prepareArchivedPlaytest(header, release, loadCorrupt), set ? /Pack bytes differ/ : /E_ARTIFACT_PACK_HASH/);
+
+    const [first] = header.packs;
+    await assert.rejects(prepareArchivedPlaytest({...header, packs: [...header.packs, 'f'.repeat(64)]}, release,
+      async hash => (await load(hash)) ?? packs.get(first)), set ? /Duplicate or missing packs/ : /Playtest pack list differs/);
+    if (!set) await assert.rejects(prepareArchivedPlaytest({...header, packs: ['f'.repeat(64)]}, release,
+      async () => packs.get(first)), /Playtest pack list differs/);
+  }
 });

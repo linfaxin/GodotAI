@@ -256,6 +256,10 @@ Use `get_run({runId})` to read `inputScript.supported` and `inputScript.ready`. 
 
 On a matching Full/debug site, set `PLAYGROUND_INPUT_SCRIPT_CASE=supported` and `PLAYGROUND_INPUT_SCRIPT_DEVICES=1` for `test:browser:input-script` to verify key duration, click geometry and held-key cleanup on Stop. The independent SDK consumer verifies two versions of the same game, PNG and position samples, frame input, a stale base revision, and both clean exits via `node apps/playground/scripts/browser-engine-contracts-consumer-test.mjs`.
 
+### Playtest archives
+
+Open **试玩归档** in the preview status bar on the Chromium Full/debug Direct path. The included controlled 2D template exercises live recording, local SQLite export and import, exact seeking, input takeover, and comparison with an edited candidate. See the [usage and independent consumer guide](../../docs/playtest.zh-CN.md).
+
 ### Game probe
 
 On a Chromium Full Engine debug Dedicated Worker Direct preview with `gameProbe: 1`, open **打开独立示例** from `engine.game_probe`. The lesson discovers `/root/Main/Player`, captures its local position and PNG together, moves the player, and repeats the capture. After stopping and restarting the same source, it captures the starting position again. Filling a draft from run history requires a separate execution action.

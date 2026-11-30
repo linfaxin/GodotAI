@@ -1,0 +1,505 @@
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { PlaytestArchive } from '../../../packages/engine/dist/playtest/archive.js';
+import { playtestDifferences } from '../../../packages/engine/dist/playtest/game.js';
+import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { launchBrowser } from './browser-harness.mjs';
+import { createStaticServer } from './serve.mjs';
+import { verifyIndependentPlaytest } from './browser-playtest-independent.mjs';
+import { canonical } from './site-evidence.mjs';
+
+const option = (name, fallback) => process.argv[process.argv.indexOf(name) + 1] && process.argv.includes(name)
+  ? process.argv[process.argv.indexOf(name) + 1] : fallback;
+const site = path.resolve(option('--site', 'apps/playground/dist'));
+const out = path.resolve(option('--out', '.artifacts/playtest'));
+await mkdir(out, { recursive: true });
+const manifest = await readFile(path.join(site, 'manifest.json'));
+const descriptor = await readFile(path.join(site, 'engine-release.json'));
+const changedRelease = JSON.parse(descriptor);
+const releaseId = changedRelease.id;
+delete changedRelease.id;
+delete changedRelease.verifiedRelease.releaseId;
+changedRelease.build = { ...changedRelease.build, fixtureEditorRevision: 1 };
+changedRelease.id = createHash('sha256').update(canonical(changedRelease)).digest('hex');
+changedRelease.verifiedRelease.releaseId = changedRelease.id;
+assert.notEqual(changedRelease.id, releaseId);
+const changedDescriptor = Buffer.from(JSON.stringify(changedRelease));
+const stylesheet = 'workbench-additions.css';
+const changedCss = Buffer.concat([await readFile(path.join(site, stylesheet)), Buffer.from('\n/* Editor-only revision. */\n')]);
+const servers = Array.from({length: 4}, () => createStaticServer(site));
+const root = server => 'http://127.0.0.1:' + server.address().port;
+await Promise.all(servers.map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
+const config = 'preview-config.json';
+const configFor = server => Buffer.from(JSON.stringify({ previewOrigin: root(server) }));
+const firstConfig = configFor(servers[1]);
+const changedConfig = configFor(servers[3]);
+const changedSite = JSON.parse(manifest);
+changedSite.engineReleaseId = changedRelease.id;
+changedSite.payloads['engine-release.json'] = { ...changedSite.payloads['engine-release.json'],
+  bytes: changedDescriptor.length, sha256: createHash('sha256').update(changedDescriptor).digest('hex') };
+changedSite.payloads[stylesheet] = { ...changedSite.payloads[stylesheet], bytes: changedCss.length,
+  sha256: createHash('sha256').update(changedCss).digest('hex') };
+changedSite.payloads[config] = { ...changedSite.payloads[config], bytes: changedConfig.length,
+  sha256: createHash('sha256').update(changedConfig).digest('hex') };
+const changedManifest = Buffer.from(JSON.stringify(changedSite));
+// Set the editor's deployment address after packaging, as an operator can.
+const serveEditor = servers[0].listeners('request')[0];
+servers[0].removeListener('request', serveEditor);
+servers[0].on('request', (request, response) => {
+  if (request.url === '/' + config) response.writeHead(200, { 'Content-Type': 'application/json' }).end(firstConfig);
+  else serveEditor(request, response);
+});
+for (const server of servers.slice(2)) {
+  const serve = server.listeners('request')[0];
+  server.removeAllListeners('request');
+  server.on('request', (request, response) => {
+    if (request.url === '/manifest.json') response.writeHead(200, { 'Content-Type': 'application/json' }).end(changedManifest);
+    else if (request.url === '/engine-release.json') response.writeHead(200, { 'Content-Type': 'application/json' }).end(changedDescriptor);
+    else if (request.url === '/' + stylesheet) response.writeHead(200, { 'Content-Type': 'text/css' }).end(changedCss);
+    else if (request.url === '/' + config) response.writeHead(200, { 'Content-Type': 'application/json' }).end(changedConfig);
+    else serve.call(server, request, response);
+  });
+}
+const browser = await launchBrowser({ headless: true, executablePath: '/usr/bin/chromium',
+  args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-dev-shm-usage'] });
+const url = editor => root(servers[editor]) + '/?project=native'
+  + (editor === 2 ? '&benchmarkTimings=1' : '');
+const report = { browser: browser.version(), releaseId,
+  descriptorSha256: createHash('sha256').update(descriptor).digest('hex'),
+  candidateId: createHash('sha256').update(manifest).digest('hex'), checks: [], errors: [] };
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const record = (name, data = {}) => { const item = { name, ...data }; report.checks.push(item); console.log(item); };
+const firstArchive = path.join(out, 'original.godotrecord');
+let context;
+
+try {
+  async function open(editor = 0) {
+    context = await browser.newContext({ viewport: { width: 1420, height: 940 } });
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+      const post = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function (message, ...transfer) {
+        if (globalThis.rejectPlaytestEvidence && message?.op === 'observe') throw Error('Injected evidence write failure');
+        if (globalThis.rejectPlaytestAssets && message?.op === 'put-asset') throw Error('Injected asset write failure');
+        if (globalThis.pausePlaytestOperation && message?.op === globalThis.pausePlaytestOperation
+          && (message.op !== 'asset' || message.path.startsWith('packs/'))) {
+          globalThis.pausePlaytestOperation = undefined;
+          globalThis.releasePlaytestOperation = () => post.call(this, message, ...transfer);
+          return;
+        }
+        return post.call(this, message, ...transfer);
+      };
+      const postCommand = MessagePort.prototype.postMessage;
+      MessagePort.prototype.postMessage = function (message, ...transfer) {
+        if (globalThis.rejectPlaytestRecord && message?.type === 'project-command'
+          && message.data?.channel === 'godotai.playtest/1' && message.data.command === 'record') {
+          message = { ...message, data: { ...message.data, command: 'test-rejected-record' } };
+        }
+        return postCommand.call(this, message, ...transfer);
+      };
+    });
+    page.setDefaultTimeout(40_000);
+    page.on('pageerror', error => report.errors.push(error.message));
+    await page.goto(url(editor));
+    await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+    return page;
+  }
+  async function showPanel(page) {
+    if (!await page.locator('#playtest-dialog').evaluate(dialog => dialog.open)) await page.locator('#playtest-toggle').click();
+  }
+  async function status(page, pattern, timeout = 35_000) {
+    await page.waitForFunction(({ source, flags }) => new RegExp(source, flags).test(document.querySelector('#playtest-status').textContent),
+      { source: pattern.source, flags: pattern.flags }, { timeout }).catch(async error => {
+      const text = await page.locator('#playtest-status').textContent();
+      const logs = await page.locator('#logs').textContent();
+      throw Error('Expected ' + pattern + ', status: ' + text + ', logs: ' + logs?.slice(-4500), { cause: error });
+    });
+  }
+  const canvas = page => page.locator('#preview iframe').contentFrame().locator('canvas');
+  const pauseArchiveOperation = (page, op) => page.evaluate(op => { globalThis.pausePlaytestOperation = op; }, op);
+  const waitForArchiveOperation = page => page.waitForFunction(() => Boolean(globalThis.releasePlaytestOperation));
+  const releaseArchiveOperation = page => page.evaluate(() => {
+    const release = globalThis.releasePlaytestOperation;
+    globalThis.releasePlaytestOperation = undefined;
+    release();
+  });
+  async function download(page, name) {
+    const download = page.waitForEvent('download');
+    await page.locator('#playtest-export').click();
+    await status(page, /已导出试玩归档/);
+    const filename = path.join(out, name);
+    await (await download).saveAs(filename);
+    return filename;
+  }
+
+  let page = await open();
+  await showPanel(page);
+  await page.locator('#playtest-template').click();
+  await status(page, /模板已打开/);
+  await page.locator('#playtest-record').click();
+  await status(page, /正在录制。/, 100_000);
+  await canvas(page).focus();
+  const through = async (minimum, jumps) => page.waitForFunction(({minimum,jumps}) =>
+    globalThis.__playgroundWorkbench.inspect().events.some(event => event.channel === 'godotai.playtest/1' && event.kind === 'frame'
+      && event.frame.step >= minimum && (jumps === null || event.frame.store.jumps === jumps)),
+    {minimum, jumps}, {polling: 20});
+  await page.keyboard.down('ArrowRight');
+  try {
+    await through(4, 0);
+    await page.keyboard.press('Space', { delay: 32 });
+    const firstJump = await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events
+      .find(event => event.channel === 'godotai.playtest/1' && event.kind === 'frame' && event.frame.store.jumps === 1)?.frame.step,
+    undefined, {polling: 20});
+    await through(Number(await firstJump.jsonValue()) + 8, 1);
+    await page.keyboard.press('Space', { delay: 30 });
+    await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.filter(event =>
+      event.channel === 'godotai.playtest/1' && event.kind === 'frame'
+        && event.frame.input.some(edge => edge.action === 'jump' && edge.pressed)).length >= 2, undefined, {polling: 20});
+  } finally { await page.keyboard.up('ArrowRight'); }
+  await through(65, 1);
+  await showPanel(page);
+  await page.locator('#playtest-finish').click();
+  await status(page, /录制结束 · 已提交/);
+  await page.locator('#playtest-step').fill('8');
+  await page.locator('#playtest-feedback').fill('Second Space does not reach the marked height');
+  await page.locator('#playtest-note').click();
+  await status(page, /已保存该帧反馈/);
+  assert.equal(await download(page, 'original.godotrecord'), firstArchive);
+  await context.close();
+
+  const original = await readPlaytestArchive(firstArchive);
+  const originalPath = original.archive.paths().find(path => path.id === 'original');
+  assert.equal(originalPath.state, 'complete');
+  assert(original.archive.header.recordingRun.runConfigurationHash);
+  assert.equal(original.archive.header.contract.assertions.checkpoint, 'checkpoint');
+  const originalFrames = original.archive.frames('original', 1, Math.min(128, originalPath.through));
+  const secondJump = originalFrames.filter(frame => frame.input.some(input => input.action === 'jump' && input.pressed))[1];
+  assert(secondJump);
+  const target = originalFrames.find(frame => frame.step > 3 && frame.step < secondJump.step && frame.held.includes('right') && frame.store.jumps === 1);
+  assert(target);
+  assert.equal(originalFrames.at(-1).assertions.reachedTarget, false);
+  assert.equal(original.archive.observations('original')[0].kind, 'feedback');
+  assert.equal((await original.archive.asset('engine-release.json')).sha256, original.archive.header.descriptorHash);
+  assert(!original.archive.assetEntries().some(asset => asset.path === config));
+  const project = JSON.parse(original.archive.project());
+  original.close();
+  record('record-export-and-node-query-on-configured-preview', { frames: originalPath.through, goal: target.step, secondJump: secondJump.step });
+
+  page = await open(2);
+  await showPanel(page);
+  await page.locator('#playtest-file').setInputFiles(firstArchive);
+  await page.locator('#playtest-open').click();
+  await status(page, /归档已打开/);
+  await page.locator('#playtest-step').fill('8');
+  await page.locator('#playtest-read').click();
+  await page.waitForFunction(() => {
+    const text = document.querySelector('#playtest-evidence').textContent;
+    return text.includes('Second Space does not reach the marked height') && JSON.parse(text).step === 8;
+  });
+  record('reads-feedback-after-import');
+  const localArchives = page.locator('#playtest-local');
+  await page.locator('#playtest-recover-list').click();
+  await status(page, /请选择本地归档/);
+  const [originalCopy] = await localArchives.locator('option').evaluateAll(options => options.map(option => option.value));
+  assert(originalCopy);
+  const evidence = page.locator('#playtest-evidence');
+  await page.locator('#playtest-open').click();
+  await status(page, /归档已打开/);
+  assert.equal(await evidence.textContent(), '');
+  await page.locator('#playtest-recover-list').click();
+  await status(page, /请选择本地归档/);
+  const copies = await localArchives.locator('option').evaluateAll(options => options.map(option => option.value));
+  assert.equal(copies.length, 2);
+  const secondCopy = copies.find(name => name !== originalCopy);
+  await page.locator('#playtest-read').click();
+  await evidence.waitFor({ state: 'visible' });
+  await localArchives.selectOption(originalCopy);
+  await page.locator('#playtest-recover').click();
+  await status(page, /已打开最后一次提交的数据/);
+  assert.equal(await evidence.textContent(), '');
+  await localArchives.selectOption(secondCopy);
+  await page.locator('#playtest-recover').click();
+  await page.locator('#playtest-read').click();
+  await evidence.waitFor({ state: 'visible' });
+  const beforeRemoval = await page.evaluate(async () => (await navigator.storage.estimate()).usage);
+  page.once('dialog', dialog => dialog.accept());
+  await page.locator('#playtest-remove').click();
+  await status(page, /已删除本地归档副本/);
+  assert.deepEqual(await localArchives.locator('option').evaluateAll(options => options.map(option => option.value)), [originalCopy]);
+  assert.equal(await page.locator('#playtest-path option').count(), 0);
+  assert.equal(await evidence.textContent(), '');
+  record('archive-changes-clear-displayed-evidence');
+  const reclaimed = await page.waitForFunction(async before => {
+    const bytes = before - (await navigator.storage.estimate()).usage;
+    return bytes >= 32 * 1024 * 1024 ? bytes : undefined;
+  }, beforeRemoval);
+  await page.locator('#playtest-recover').click();
+  await status(page, /已打开最后一次提交的数据/);
+  record('remove-selected-local-archive-copy', { reclaimedBytes: await reclaimed.jsonValue() });
+  await page.locator('#playtest-step').fill(String(target.step));
+  await page.locator('#playtest-seek').click();
+  await status(page, new RegExp('已核验并停在第 ' + target.step + ' 步'), 85_000);
+  const paused = JSON.parse(await page.locator('#playtest-evidence').textContent());
+  assert.deepEqual(playtestDifferences(target, paused), []);
+  assert.equal(paused.clock.source, 'worker');
+  await pauseArchiveOperation(page, 'frames');
+  await page.locator('#playtest-resume').click();
+  await waitForArchiveOperation(page);
+  await showPanel(page);
+  const snapshot = await readPlaytestArchive(await download(page, 'exported-during-resume.godotrecord'));
+  try {
+    assert.equal(await page.locator('#preview iframe').count(), 1);
+    assert.equal(snapshot.archive.paths().find(path => path.id === 'original').through, originalPath.through);
+    assert(!snapshot.archive.observations('original').some(note => note.kind === 'replay-result' && note.data.phase === 'resume'));
+  } finally { snapshot.close(); }
+  await releaseArchiveOperation(page);
+  await status(page, /原记录已核验到末尾/, 60_000);
+  assert.equal(await page.locator('#playtest-step').inputValue(), String(originalPath.through));
+  record('export-preserves-active-resume', { matchedThrough: originalPath.through });
+  record('reopen-with-telemetry-and-editor-only-release-update', { matchedThrough: originalPath.through, installedReleaseId: changedRelease.id });
+
+  await showPanel(page);
+  await page.locator('#playtest-step').fill(String(target.step));
+  await page.locator('#playtest-seek').click();
+  await status(page, new RegExp('已核验并停在第 ' + target.step + ' 步'), 85_000);
+  await page.locator('#playtest-takeover').click();
+  await status(page, /分支已就绪/);
+  await canvas(page).focus();
+  await page.keyboard.press('ArrowLeft', { delay: 70 });
+  await wait(210);
+  await showPanel(page);
+  await page.locator('#playtest-finish').click();
+  await status(page, /录制结束 · 已提交/);
+  const forkPath = await download(page, 'forked.godotrecord');
+  const forked = await readPlaytestArchive(forkPath);
+  const fork = forked.archive.paths().find(path => path.id.startsWith('branch-'));
+  const next = forked.archive.frames(fork.id, target.step + 1, target.step + 1)[0];
+  const cleared = next.input.slice(0, target.held.length);
+  assert(cleared.every(edge => !edge.pressed));
+  assert.deepEqual(cleared.map(edge => edge.action).sort(), target.held.slice().sort());
+  assert(cleared.every(edge => edge.cause === 'takeover'));
+  assert.deepEqual(next.input[target.held.length], { action: 'left', pressed: true });
+  assert.deepEqual(forked.archive.frames('original', 1, originalFrames.length), originalFrames);
+  const replayEvidence = forked.archive.observations('original');
+  const runs = replayEvidence.filter(note => note.kind === 'replay-result' && note.data.outcome === 'verified');
+  assert.deepEqual(runs.map(note => note.data.phase), ['seek', 'resume', 'seek']);
+  assert.equal(runs[0].data.verifiedThrough, target.step);
+  assert.equal(runs[0].data.run.runId, runs[1].data.run.runId);
+  assert.equal(runs[1].data.verifiedThrough, originalPath.through);
+  assert.equal(runs[1].data.input.first, target.step + 1);
+  assert.notEqual(runs[0].data.run.runConfigurationHash, forked.archive.header.recordingRun.runConfigurationHash);
+  assert(replayEvidence.some(note => note.kind === 'native-probe' && note.data.sample.status === 'observed'
+    && note.data.sample.receipt.releaseId === report.releaseId
+    && note.data.sample.properties.some(property => property.status === 'value')));
+  forked.close();
+  record('takeover-persists-branch', { fork: fork.id, firstBranchStep: next.step });
+  await page.locator('#playtest-path').selectOption('original');
+  await page.locator('#playtest-step').fill(String(target.step));
+  await page.locator('#playtest-seek').click();
+  await status(page, new RegExp('已核验并停在第 ' + target.step + ' 步'), 85_000);
+  await page.locator('#playtest-path').selectOption(fork.id);
+  await page.locator('#playtest-resume').click();
+  await status(page, /请先快进到所选时间线和步数/);
+  await page.locator('#playtest-takeover').click();
+  await status(page, /请先快进到所选时间线和步数/);
+  await page.locator('#playtest-path').selectOption('original');
+  await page.locator('#playtest-step').fill(String(target.step + 1));
+  await page.locator('#playtest-resume').click();
+  await status(page, /请先快进到所选时间线和步数/);
+  await page.locator('#playtest-takeover').click();
+  await status(page, /请先快进到所选时间线和步数/);
+  assert.equal(await page.locator('#playtest-path option').count(), 2);
+  await page.locator('#playtest-step').fill(String(target.step));
+  record('resume-and-takeover-require-the-selected-paused-position');
+  await page.locator('#playtest-close').click();
+  await page.locator('#stop').click();
+  await status(page, /预览已停止/);
+  await showPanel(page);
+  await page.locator('#playtest-takeover').click();
+  await status(page, /请先重跑到指定帧/);
+  assert.equal(await page.locator('#playtest-path option').count(), 2);
+  record('stopped-run-cannot-create-a-branch');
+
+  const previewNavigations = [];
+  const onPreviewNavigation = request => {
+    if (request.isNavigationRequest() && /^\/preview(?:-playtest)?\.html$/.test(new URL(request.url()).pathname)) previewNavigations.push(request.url());
+  };
+  page.on('request', onPreviewNavigation);
+  await pauseArchiveOperation(page, 'asset');
+  await page.locator('#playtest-seek').click();
+  await waitForArchiveOperation(page);
+  await page.locator('#playtest-cancel').click();
+  await releaseArchiveOperation(page);
+  await status(page, /重跑停止 · cancelled/);
+  page.off('request', onPreviewNavigation);
+  assert.deepEqual(previewNavigations, []);
+  record('cancelled-archive-seek-does-not-start-preview');
+
+  await page.locator('#playtest-project').click();
+  await status(page, /已打开归档中的项目副本/);
+  const pathsBeforeRecording = await page.locator('#playtest-path option').allTextContents();
+  await pauseArchiveOperation(page, 'put-asset');
+  await page.locator('#playtest-record').click();
+  await waitForArchiveOperation(page);
+  await page.locator('#playtest-close').click();
+  assert(await page.locator('#playtest-dialog').isVisible());
+  await page.keyboard.press('ArrowRight');
+  await releaseArchiveOperation(page);
+  await page.locator('#playtest-dialog').waitFor({ state: 'hidden' });
+  await showPanel(page);
+  await status(page, /操作已取消/);
+  assert.deepEqual(await page.locator('#playtest-path option').allTextContents(), pathsBeforeRecording);
+  record('closing-record-preparation-preserves-open-archive');
+
+  await page.evaluate(() => { globalThis.rejectPlaytestRecord = true; });
+  await page.locator('#playtest-record').click();
+  await status(page, /unsupported-command/, 90_000);
+  await page.evaluate(() => { globalThis.rejectPlaytestRecord = false; });
+  assert.deepEqual(await page.locator('#playtest-path option').allTextContents(), pathsBeforeRecording);
+  record('rejected-record-command-preserves-open-archive');
+
+  await page.evaluate(() => { globalThis.rejectPlaytestAssets = true; });
+  await page.locator('#playtest-record').click();
+  await status(page, /Injected asset write failure/, 90_000);
+  await page.evaluate(() => { globalThis.rejectPlaytestAssets = false; });
+  const preservedStep = target.step + 1;
+  await page.locator('#playtest-step').fill(String(preservedStep));
+  await page.locator('#playtest-read').click();
+  await page.waitForFunction(step => JSON.parse(document.querySelector('#playtest-evidence').textContent)?.step === step, preservedStep);
+  record('failed-recording-stage-preserves-open-archive');
+
+  async function compare(project) {
+    await page.locator('#playtest-close').click();
+    const oldProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
+    await page.locator('#import').setInputFiles({ name: 'candidate.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(project)) });
+    await page.waitForFunction(id => globalThis.godotPlayground.get_project_context().result.projectId !== id, oldProject);
+    await page.waitForFunction(() => globalThis.godotPlayground.get_project_context().result.capabilities.play === 'available');
+    await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().engine?.state === 'running'
+      && !document.querySelector('#run').disabled);
+    await showPanel(page);
+    await page.locator('#playtest-path').selectOption('original');
+    await page.locator('#playtest-preserve-through').fill(String(secondJump.step - 1));
+    await page.locator('#playtest-compare').click();
+  }
+  assert.equal(typeof project.files['/src/Player.ts'], 'string');
+  project.files['/src/Player.ts'] = project.files['/src/Player.ts'].replace('allowDoubleJump = false', 'allowDoubleJump = true');
+  await compare(project);
+  await status(page, /候选验证通过/, 90_000);
+  const result = JSON.parse(await page.locator('#playtest-evidence').textContent());
+  assert.equal(result.firstDifference, secondJump.step);
+  assert.equal(result.candidateAssertions.reachedTarget, true);
+  const compared = await readPlaytestArchive(await download(page, 'candidate.godotrecord'));
+  const candidateNotes = compared.archive.observations('original').filter(note => note.kind.startsWith('candidate-'));
+  assert.equal(candidateNotes.length, 1);
+  assert.equal(candidateNotes[0].kind, 'candidate-result');
+  assert.equal(candidateNotes[0].data.passed, true);
+  assert(candidateNotes[0].data.firstDifferenceFields.includes('store'));
+  assert.notEqual(candidateNotes[0].data.run.runConfigurationHash, compared.archive.header.recordingRun.runConfigurationHash);
+  compared.close();
+  record('candidate-verified-and-saved', { firstDifference: result.firstDifference, passed: result.passed });
+  // A checkpoint can regress after the comparison prefix and recover before the terminal frame.
+  const checkpointStep = originalFrames.find(frame => frame.assertions.checkpoint)?.step;
+  assert(checkpointStep);
+  const regressionStep = Math.max(checkpointStep, secondJump.step);
+  project.files['/src/Player.ts'] = project.files['/src/Player.ts'].replace(
+    'checkpoint: this.store.value.entered > 0',
+    'checkpoint: this.store.value.entered > 0 && this.store.step !== ' + regressionStep);
+  await compare(project);
+  await status(page, /候选验证未通过/, 90_000);
+  const regression = JSON.parse(await page.locator('#playtest-evidence').textContent());
+  assert.equal(regression.candidateAssertions.checkpoint, true);
+  assert.deepEqual(regression.firstAssertionMismatch, {
+    step: regressionStep, names: ['checkpoint'], values: { checkpoint: { expected: true, actual: false } },
+  });
+  record('candidate-rejects-intermediate-checkpoint-regression', { regressionStep });
+
+  const missingEngine = path.join(out, 'missing-engine.godotrecord');
+  await cp(firstArchive, missingEngine);
+  const damaged = new DatabaseSync(missingEngine);
+  damaged.prepare('DELETE FROM assets WHERE path=?').run('engine/game.wasm');
+  damaged.close();
+  await assert.rejects(readPlaytestArchive(missingEngine), { code: 'missing_asset' });
+  await page.locator('#playtest-file').setInputFiles(missingEngine);
+  await page.locator('#playtest-open').click();
+  await status(page, /Missing required playtest asset engine\/game\.wasm/);
+  record('rejects-missing-engine-asset');
+
+  const longArchive = path.join(out, 'large-source.godotrecord');
+  await cp(firstArchive, longArchive);
+  const database = new DatabaseSync(longArchive);
+  const extended = PlaytestArchive.open({
+    exec(sql, ...parameters) { if (parameters.length) database.prepare(sql).run(...parameters); else database.exec(sql); },
+    one(sql, ...parameters) { return database.prepare(sql).get(...parameters); },
+    all(sql, ...parameters) { return database.prepare(sql).all(...parameters); },
+  });
+  database.exec("UPDATE paths SET state='recording' WHERE id='original'");
+  const last = originalFrames.at(-1);
+  const padding = 'x'.repeat(30_000);
+  for (let first = last.step + 1; first <= 1000; first += 32) {
+    extended.append('original', Array.from({length: Math.min(32, 1001 - first)}, (_, index) => ({
+      ...last, step: first + index, store: { ...last.store, padding },
+    })));
+  }
+  extended.finish('original', 'complete');
+  database.close();
+  await page.locator('#playtest-file').setInputFiles(longArchive);
+  await page.locator('#playtest-open').click();
+  await status(page, /归档已打开/);
+  await page.locator('#playtest-step').fill('1');
+  await page.locator('#playtest-seek').click();
+  await status(page, /已核验并停在第 1 步/, 85_000);
+  record('seeks-prefix-of-large-archive', { through: 1000 });
+  await page.evaluate(() => { globalThis.rejectPlaytestEvidence = true; });
+  await page.locator('#playtest-seek').click();
+  await status(page, /已核验并停在第 1 步 · 证据未保存/);
+  await page.locator('#playtest-takeover').click();
+  await status(page, /分支已就绪/);
+  record('seek-remains-playable-when-evidence-write-fails');
+  record('standalone-archive-only-execution', await verifyIndependentPlaytest(browser, firstArchive));
+
+  const secondTab = await context.newPage();
+  await secondTab.goto(url(2));
+  await showPanel(secondTab);
+  await secondTab.locator('#playtest-recover-list').click();
+  await status(secondTab, /Access Handle/);
+  await page.close();
+  await secondTab.locator('#playtest-recover-list').click();
+  await status(secondTab, /请选择本地归档/);
+  assert((await secondTab.locator('#playtest-local option').evaluateAll(options => options.map(option => option.value))).includes(originalCopy));
+  record('local-archive-retry-after-competing-tab-closes');
+  await context.close();
+
+  page = await open();
+  const movingProject = await readFile(path.join(site, 'playtest/template.json'), 'utf8').then(JSON.parse);
+  assert(movingProject.files['/main.tscn'].includes('freeze = true'));
+  movingProject.files['/main.tscn'] = movingProject.files['/main.tscn'].replace('freeze = true', 'freeze = false');
+  const previousProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
+  await page.locator('#import').setInputFiles({ name: 'moving-body.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(movingProject)) });
+  await page.waitForFunction(id => globalThis.godotPlayground.get_project_context().result.projectId !== id && !document.querySelector('#run').disabled, previousProject);
+  await showPanel(page);
+  await page.locator('#playtest-record').click();
+  await status(page, /正在录制。/, 90_000);
+  await wait(1200);
+  await canvas(page).focus();
+  await page.keyboard.press('ArrowRight', { delay: 120 });
+  await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.some(event => event.kind === 'frame' && event.frame?.step >= 5));
+  await showPanel(page);
+  await page.locator('#playtest-finish').click();
+  await status(page, /录制结束 · 已提交/);
+  await page.locator('#playtest-step').fill('5');
+  await page.locator('#playtest-seek').click();
+  await status(page, /已核验并停在第 5 步/, 85_000);
+  record('moving-body-keeps-the-baseline-until-first-input', { verifiedThrough: 5 });
+  assert.deepEqual(report.errors, []);
+} catch (error) {
+  report.failure = String(error.stack ?? error);
+  throw error;
+} finally {
+  await writeFile(path.join(out, 'report.json'), JSON.stringify(report, null, 2));
+  await context?.close();
+  await browser.close();
+  await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
+}

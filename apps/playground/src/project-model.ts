@@ -19,7 +19,7 @@ export function canRenameProjectFile(project:EditorProject,path:string):boolean 
  return (project.engineDocument?/\.(?:[cm]?[jt]s|tsx|jsx|tscn)$/i:/\.(?:[jt]sx?|tscn)$/i).test(path)&&!(/\.d\.[cm]?ts$/i.test(path));
 }
 // Legacy exports pretty-print byte arrays; their JSON can be much larger than decoded files.
-export const MAX_PROJECT_DOCUMENT_BYTES=128*1024*1024;
+export {MAX_PROJECT_DOCUMENT_BYTES} from '@godot-js/engine/browser/protocol';
 export function filePath(value:string):string {
  const path='/'+value.replace(/^\/+/, '');
  if(path.length>180||path.split('/').slice(1).some(p=>!p||p==='.'||p==='..')||/[\x00-\x1f\\]/.test(path))throw Error('请输入有效的项目文件路径');
