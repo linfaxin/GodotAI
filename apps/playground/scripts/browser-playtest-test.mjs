@@ -9,6 +9,7 @@ import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { launchBrowser } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 import { verifyIndependentPlaytest } from './browser-playtest-independent.mjs';
+import { verifyReplayHtml } from './browser-playtest-replay-test.mjs';
 import { canonical } from './site-evidence.mjs';
 
 const option = (name, fallback) => process.argv[process.argv.indexOf(name) + 1] && process.argv.includes(name)
@@ -137,6 +138,30 @@ try {
 
   let page = await open();
   await showPanel(page);
+  async function note(page, step, text) {
+    await page.locator('#playtest-step').fill(String(step));
+    await page.locator('#playtest-feedback').fill(text);
+    await page.locator('#playtest-note').click();
+    await status(page, /已保存该帧反馈/);
+  }
+  async function prepareReplay(page, step, screenshot) {
+    await page.locator('#playtest-step').fill(String(step));
+    await page.locator('#playtest-replay').evaluate(element => { element.open = true; });
+    await page.locator('#playtest-replay-feedback-load').click();
+    await status(page, /请选择此步要导出的反馈/);
+    if (screenshot) await page.locator('#playtest-replay-image').check();
+    else if (await page.locator('#playtest-replay-image').isEnabled()) await page.locator('#playtest-replay-image').uncheck();
+    await page.locator('#playtest-replay-prepare').click();
+  }
+  async function downloadReplay(page, name) {
+    const done = page.waitForEvent('download');
+    await page.locator('#playtest-replay-download').click();
+    const file = await done;
+    assert.equal(file.suggestedFilename(), 'playtest-replay.html');
+    const target = path.join(out, name);
+    await file.saveAs(target);
+    return target;
+  }
   await page.locator('#playtest-template').click();
   await status(page, /模板已打开/);
   await page.locator('#playtest-record').click();
@@ -167,7 +192,55 @@ try {
   await page.locator('#playtest-feedback').fill('Second Space does not reach the marked height');
   await page.locator('#playtest-note').click();
   await status(page, /已保存该帧反馈/);
+  const secondJumpStep = await page.evaluate(() => globalThis.__playgroundWorkbench.inspect().events.filter(event =>
+    event.channel === 'godotai.playtest/1' && event.kind === 'frame'
+    && event.frame.input.some(edge => edge.action === 'jump' && edge.pressed)).at(1).frame.step);
+  const actualFeedback = '第二次跳跃没触发 </script><b>保留原文</b>';
+  await note(page, secondJumpStep, actualFeedback);
   assert.equal(await download(page, 'original.godotrecord'), firstArchive);
+  const currentRun = () => page.evaluate(() => globalThis.godotPlayground.get_project_context().result.activeRunId);
+  const recordingRun = await currentRun();
+  assert(recordingRun, 'the original preview remains active after recording');
+  await prepareReplay(page, secondJumpStep, false);
+  await page.locator('#playtest-replay-preview summary').click();
+  const previewedFeedback = page.frameLocator('#playtest-replay-preview-frame').locator('#feedback');
+  await previewedFeedback.waitFor();
+  assert.equal(await previewedFeedback.textContent(), actualFeedback);
+  await page.locator('#playtest-replay-preview summary').click();
+  const staticReplay = await downloadReplay(page, 'standalone-replay.html');
+  const expectedReplay = {feedback: actualFeedback, anchor: secondJumpStep, path: 'original'};
+  record('standalone-html-offline-interaction', await verifyReplayHtml(browser, staticReplay, {expected: expectedReplay}));
+  await prepareReplay(page, secondJumpStep, true);
+  const captureFrame = page.locator('#playtest-replay-capture iframe');
+  await captureFrame.waitFor();
+  await page.locator('#playtest-cancel').click();
+  await captureFrame.waitFor({state: 'detached'});
+  await status(page, /操作已取消/);
+  assert.equal(await page.locator('#playtest-replay-download').isVisible(), false);
+  assert.equal(await currentRun(), recordingRun);
+  await prepareReplay(page, secondJumpStep, true);
+  await status(page, /已附核验重跑画面/, 90_000);
+  assert.equal(await captureFrame.count(), 0);
+  const imageReplay = await downloadReplay(page, 'standalone-replay-image.html');
+  record('isolated-replay-html-capture-cancel-and-retry',
+    await verifyReplayHtml(browser, imageReplay, {expected: expectedReplay, image: true}));
+  assert.equal(await currentRun(), recordingRun);
+  const brokenCaptureHost = '**/preview-playtest.js';
+  await context.route(brokenCaptureHost, route => route.fulfill({status: 200, body: 'tampered capture host'}));
+  try {
+    await prepareReplay(page, secondJumpStep, true);
+    await status(page, /无法附带画面/);
+    assert.equal(await captureFrame.count(), 0);
+    const fallbackReplay = await downloadReplay(page, 'replay-without-image.html');
+    record('capture-host-mismatch-preserves-static-replay',
+      await verifyReplayHtml(browser, fallbackReplay, {expected: expectedReplay}));
+  } finally { await context.unroute(brokenCaptureHost); }
+  const afterReplayArchive = await readPlaytestArchive(await download(page, 'after-html.godotrecord'));
+  const beforeReplayArchive = await readPlaytestArchive(firstArchive);
+  try {
+    assert.deepEqual(afterReplayArchive.archive.observations('original'), beforeReplayArchive.archive.observations('original'));
+    assert.deepEqual(afterReplayArchive.archive.paths(), beforeReplayArchive.archive.paths());
+  } finally { afterReplayArchive.close(); beforeReplayArchive.close(); }
   await context.close();
 
   const original = await readPlaytestArchive(firstArchive);
@@ -273,10 +346,18 @@ try {
   await showPanel(page);
   await page.locator('#playtest-finish').click();
   await status(page, /录制结束 · 已提交/);
+  const firstBranchStep = target.step + 1;
+  const branchFeedback = '接管后按左键';
+  await note(page, firstBranchStep, branchFeedback);
+  await prepareReplay(page, firstBranchStep, false);
+  assert.equal(await page.locator('#playtest-replay-image').isEnabled(), false);
+  const branchReplay = await downloadReplay(page, 'branch-replay.html');
   const forkPath = await download(page, 'forked.godotrecord');
   const forked = await readPlaytestArchive(forkPath);
   const fork = forked.archive.paths().find(path => path.id.startsWith('branch-'));
   const next = forked.archive.frames(fork.id, target.step + 1, target.step + 1)[0];
+  record('standalone-html-crosses-takeover-cut', await verifyReplayHtml(browser, branchReplay,
+    {expected: {feedback: branchFeedback, anchor: firstBranchStep, path: fork.id, frame: next}}));
   const cleared = next.input.slice(0, target.held.length);
   assert(cleared.every(edge => !edge.pressed));
   assert.deepEqual(cleared.map(edge => edge.action).sort(), target.held.slice().sort());

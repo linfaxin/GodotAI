@@ -104,6 +104,7 @@ export interface WorkerPreviewRunnerOptions {
   configuration?: Partial<WorkerRunConfiguration>;
   editorOrigin?: string;
   deadlines?: Partial<PhaseDeadlines>;
+  captureOnly?: boolean;
 }
 export interface WorkerRunResult extends WorkerRunIdentity { state: 'running'; releaseId: string }
 export type WorkerObservedExit = Omit<ExitReport, 'reason' | 'cleanup' | 'sessionFacts'> & WorkerRunIdentity & {
@@ -259,18 +260,26 @@ export class WorkerPreviewRunner {
       documentId: crypto.randomUUID(), workerId: crypto.randomUUID(), runConfigurationHash: frozen.hash };
     const frame = this.options.container.ownerDocument.createElement('iframe');
     frame.title = 'Godot Worker preview';
-    // The host bridges still enforce user activation and resource budgets.
-    // Delegate their browser permissions across the separate preview origin.
-    frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-pointer-lock allow-downloads allow-popups');
-    const features = ['autoplay', 'fullscreen', 'microphone', 'midi', 'xr-spatial-tracking', 'clipboard-read', 'clipboard-write'];
-    const policy = (frame as HTMLIFrameElement & { featurePolicy?: { features?(): string[] } }).featurePolicy;
-    const recognized = policy?.features?.();
-    const userAgent = frame.ownerDocument?.defaultView?.navigator.userAgent ?? '';
-    // Gecko has no policy introspection and ignores these other declarations
-    // with console warnings. Omitting ignored tokens preserves its API behavior.
-    const delegated = recognized ? features.filter(feature => recognized.includes(feature))
-      : /\bFirefox\/\d/.test(userAgent) ? ['fullscreen', 'microphone'] : features;
-    frame.setAttribute('allow', delegated.join('; ')); frame.setAttribute('referrerpolicy', 'no-referrer');
+    if (this.options.captureOnly) {
+      frame.title = 'Godot playtest capture';
+      frame.tabIndex = -1;
+      frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+      frame.setAttribute('allow', "autoplay 'none'; fullscreen 'none'; microphone 'none'; midi 'none'; xr-spatial-tracking 'none'; clipboard-read 'none'; clipboard-write 'none'");
+    } else {
+      // The host bridges still enforce user activation and resource budgets.
+      // Delegate their browser permissions across the separate preview origin.
+      frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-pointer-lock allow-downloads allow-popups');
+      const features = ['autoplay', 'fullscreen', 'microphone', 'midi', 'xr-spatial-tracking', 'clipboard-read', 'clipboard-write'];
+      const policy = (frame as HTMLIFrameElement & { featurePolicy?: { features?(): string[] } }).featurePolicy;
+      const recognized = policy?.features?.();
+      const userAgent = frame.ownerDocument?.defaultView?.navigator.userAgent ?? '';
+      // Gecko has no policy introspection and ignores these other declarations
+      // with console warnings. Omitting ignored tokens preserves its API behavior.
+      const delegated = recognized ? features.filter(feature => recognized.includes(feature))
+        : /\bFirefox\/\d/.test(userAgent) ? ['fullscreen', 'microphone'] : features;
+      frame.setAttribute('allow', delegated.join('; '));
+    }
+    frame.setAttribute('referrerpolicy', 'no-referrer');
     const url = new URL(this.previewUrl); url.searchParams.set('editorOrigin', this.editorOrigin); frame.src = url.href;
     const channel = new MessageChannel();
     let resolveRun!: Session['resolveRun'], rejectRun!: Session['rejectRun'], resolveExit!: Session['resolveExit'];

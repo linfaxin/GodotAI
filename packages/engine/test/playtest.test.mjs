@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { PlaytestArchive, samePlaytestRuntime } from '../dist/playtest/archive.js';
+import { PlaytestArchive, playtestExcerptJSON, samePlaytestRuntime } from '../dist/playtest/archive.js';
 import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController } from '../dist/playtest/game.js';
 import { PlaytestRecording } from '../dist/playtest/recording.js';
 import { PlaytestSession } from '../dist/playtest/session.js';
@@ -44,6 +44,65 @@ test('SQLite preserves committed contiguous frames, nested branch references and
     assert.deepEqual(reopened.observations('original', 0, 1), []);
     assert.equal(reopened.paths().find(path => path.id === 'branch').state, 'recording');
     assert.throws(() => reopened.frames('branch', 2, 4), /committed prefix/);
+  } finally { sqlite.close(); }
+});
+
+test('replay excerpt keeps the committed branch prefix, exact feedback and raw step numbers', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  const db = {
+    exec(sql, ...args) { if (args.length) sqlite.prepare(sql).run(...args); else sqlite.exec(sql); },
+    one(sql, ...args) { return sqlite.prepare(sql).get(...args); },
+    all(sql, ...args) { return sqlite.prepare(sql).all(...args); },
+  };
+  try {
+    const archive = PlaytestArchive.create(db, header);
+    archive.append('original', [frame(1), frame(2), frame(3), frame(4)]);
+    archive.addObservation('original', 3, 'feedback', { text: 'After the child cut' });
+    archive.fork('parent', 'original', 3);
+    archive.addObservation('parent', 2, 'feedback', { text: 'Parent note on an inherited frame' });
+    archive.fork('child', 'parent', 2);
+    archive.append('child', [frame(3, [{ action: 'left', pressed: true }], ['left'])]);
+    for (let index = 1; index <= 64; index++) archive.addObservation('child', 2, 'feedback', { text: 'Child ' + index });
+    archive.addObservation('child', 2, 'feedback', { text: '中文 </script><b>literal</b>' });
+    const firstPage = archive.feedbackAt('child', 2, 0);
+    const lastPage = archive.feedbackAt('child', 2, firstPage.next);
+    assert.equal(firstPage.items.length, 64);
+    assert.equal(firstPage.items[0].ownerPath, 'parent');
+    assert.equal(lastPage.next, null);
+    const feedback = lastPage.items.at(-1);
+    const selection = { path: 'child', feedback, before: 5, after: 2 };
+    const result = await archive.excerpt(selection);
+    assert.equal(result.feedback.text, feedback.text);
+    assert.equal(result.timeline.state, 'recording');
+    assert.deepEqual(result.range, { first: 0, last: 3, anchor: 2, tickRate: 60 });
+    assert.deepEqual(result.baseline, state(0));
+    assert.deepEqual(result.frames.map(entry => [entry.step, entry.ownerPath]), [[1, 'original'], [2, 'original'], [3, 'child']]);
+    assert.deepEqual(result.frames.at(-1).held, ['left']);
+    assert.equal(result.originalRecording.runId, header.recordingRun.runId);
+    assert(!playtestExcerptJSON(result).includes('</script>'));
+    assert.deepEqual(JSON.parse(playtestExcerptJSON(result)), JSON.parse(JSON.stringify(result)));
+    assert.equal(archive.feedbackAt('child', 3, 0).items.length, 0);
+    await assert.rejects(archive.excerpt({ ...selection, feedback: { ownerPath: 'original', id: 1 } }), /分叉点之后/);
+    await assert.rejects(archive.excerpt(selection, async () => { throw Error('cancelled'); }), /cancelled/);
+    assert.equal(archive.observations('child', 0, 2).length, 64);
+  } finally { sqlite.close(); }
+});
+
+test('replay excerpt rejects escaped data that exceeds its byte budget', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  const db = {
+    exec(sql, ...args) { if (args.length) sqlite.prepare(sql).run(...args); else sqlite.exec(sql); },
+    one(sql, ...args) { return sqlite.prepare(sql).get(...args); },
+    all(sql, ...args) { return sqlite.prepare(sql).all(...args); },
+  };
+  try {
+    const archive = PlaytestArchive.create(db, header);
+    archive.append('original', Array.from({ length: 60 }, (_, index) => ({
+      ...frame(index + 1), store: { text: '<'.repeat(28_000) },
+    })));
+    archive.addObservation('original', 1, 'feedback', { text: 'Feedback' });
+    await assert.rejects(archive.excerpt({ path: 'original', feedback: { ownerPath: 'original', id: 1 },
+      before: 0, after: 59 }), /8 MiB/);
   } finally { sqlite.close(); }
 });
 

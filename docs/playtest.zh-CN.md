@@ -8,6 +8,14 @@
 4. 候选验证先核验原路径至末尾。保留原归档，打开其中的项目副本并修改代码，再选「验证当前候选」。模板可开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。
 5. 浏览器中断后可从「列出本地录制」恢复。显示的末尾步取自 SQLite 已提交的数据。未正常结束的档仍可查询或重跑到最后确认步。可以删除列表中所选的浏览器本地副本。
 
+## 导出独立回放页面
+
+结束录制或打开已提交的归档后，选择时间线和物理步，展开「导出回放页面」，点击「读取此步反馈」。选择一条已保存的反馈，设置时间范围，点击「准备回放页面」，核对范围与反馈，再下载 HTML。初始范围为反馈前 3 秒、后 2 秒。每次可导出至多 600 个位置和 8 MiB 的成品。超限时可缩短选段。
+
+在支持打开本地 HTML 文件的浏览器中，双击下载文件即可断网查看。页面打开时定位到反馈，可以单步、拖动或播放时间线，查看输入、状态、断言和构建信息。同一个 HTML 可放在静态站点上，通过 `#step=数字` 定位绝对步号。静态站点应把文件作为 `text/html` 提供，并设置 `X-Content-Type-Options: nosniff`。需要重新执行或接管时，在 Playground 打开完整 `.godotrecord`，选择页上显示的构建对应的时间线和步。
+
+当前页面自行录制的档案可选择「附带反馈点画面」。工作台在独立预览里核验重跑至该步，暂停后采集同次绘制的原生属性和 PNG。截图只出现在采集对应的步位。取图失败时仍可选择下载无图回放。导出的 HTML 只携带选段的审阅数据；源码、PCK 和配套引擎资产通过完整归档交付。
+
 ## 项目接入
 
 外部项目在自己的源码中接入与模板相同的 `ControlledPlaytestStore`。项目声明状态版本、动作、断言目录和随机种子，在每个固定 60 Hz 逻辑步中原子提交一次玩法状态。计时使用 `schedule`，随机使用版本化的 `random`，原生信号与外部结果通过 `enqueue` 进入实际消费步。重跑重新观测原生信号，外部结果使用原归档值。只读原生快照在 Godot 求解后写入 Store。影响玩法的渲染回调应迁入固定步。
@@ -36,6 +44,8 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 ```sh
 pnpm --filter @godot-js/engine test
 node apps/playground/scripts/browser-playtest-test.mjs --site /path/to/full-debug-site --out /path/to/evidence
+node apps/playground/scripts/browser-playtest-replay-test.mjs
+node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/evidence/standalone-replay.html
 ```
 
 浏览器验收覆盖真实按键、跨站点打开、核验续跑、分支接管和离线独立执行，并检查候选的中间断言回归、缺失运行资产和大归档的早期跳转。更多范围与边界见 [试玩归档设计](design/playtest-record.zh-CN.md)。

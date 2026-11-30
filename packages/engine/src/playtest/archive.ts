@@ -11,6 +11,38 @@ export const PLAYTEST_APPLICATION_ID = 0x47415231;
 export const PLAYTEST_SCHEMA_VERSION = 1;
 export const MAX_PLAYTEST_FILE_BYTES = 320 * 1024 * 1024;
 export const PLAYTEST_ASSET_BYTES = 110 * 1024 * 1024;
+export const MAX_PLAYTEST_EXCERPT_POSITIONS = 600;
+export const MAX_PLAYTEST_EXCERPT_BYTES = 8 * 1024 * 1024;
+
+export interface PlaytestFeedback {
+  ownerPath: string;
+  id: number;
+  step: number;
+  text: string;
+}
+
+export interface PlaytestExcerptSelection {
+  path: string;
+  feedback: Pick<PlaytestFeedback, 'ownerPath' | 'id'>;
+  before: number;
+  after: number;
+}
+
+export interface PlaytestExcerpt {
+  version: 1;
+  build: Pick<PlaytestHeader, 'buildKey' | 'artifactId' | 'releaseId' | 'sourceRevision'>;
+  originalRecording: PlaytestRunIdentity;
+  timeline: { path: string; ancestors: PlaytestPath[]; committedThrough: number; state: string };
+  range: { first: number; last: number; anchor: number; tickRate: number };
+  feedback: PlaytestFeedback;
+  baseline?: PlaytestState;
+  frames: (Omit<PlaytestFrame, 'effects'> & { ownerPath: string })[];
+}
+
+export function playtestExcerptJSON(value: unknown): string {
+  // The only HTML syntax significant inside an inert script element starts with "<".
+  return JSON.stringify(value).replaceAll('<', '\\u003c');
+}
 
 export type PlaytestSQLValue = string | number | null | Uint8Array;
 export interface PlaytestDatabase {
@@ -333,21 +365,96 @@ export class PlaytestArchive {
       throw Error('Invalid playtest frame range');
     const chain = this.chain(path);
     if (last > chain.at(-1)!.through) throw Error('Playtest range exceeds the committed prefix');
-    const result: PlaytestFrame[] = [];
+    return this.ownedFrames(chain, first, last).map(({ frame }) => frame);
+  }
+
+  private prefixEnd(chain: PlaytestPath[], index: number) {
+    return Math.min(chain[index].through, ...chain.slice(index + 1).map(path => path.cut));
+  }
+
+  private ownedFrames(chain: PlaytestPath[], first: number, last: number) {
+    const result: { frame: PlaytestFrame; ownerPath: string }[] = [];
     for (const [index, current] of chain.entries()) {
       const from = Math.max(first, current.cut + 1);
-      const to = Math.min(last, chain[index + 1]?.cut ?? current.through, ...chain.slice(index + 1).map(path => path.cut));
+      const to = Math.min(last, this.prefixEnd(chain, index));
       if (from > to) continue;
       for (const row of this.db.all('SELECT step,json FROM frames WHERE path=? AND step BETWEEN ? AND ? AND length(CAST(json AS BLOB))<=? ORDER BY step',
         current.id, from, to, MAX_FRAME_BYTES)) {
         const frame: unknown = JSON.parse(String(row.json));
         if (!validPlaytestFrame(frame, this.header.contract, first + result.length) || frame.step !== row.step)
           throw Error('Invalid playtest frame');
-        result.push(frame);
+        result.push({ frame, ownerPath: current.id });
       }
     }
     if (result.length !== last - first + 1) throw Error('Playtest range has a gap');
     return result;
+  }
+
+  private readFeedback(row: Record<string, unknown>): PlaytestFeedback {
+    if (typeof row.path !== 'string' || typeof row.id !== 'number' || !Number.isSafeInteger(row.id)
+      || row.id < 1 || typeof row.step !== 'number' || !Number.isSafeInteger(row.step)
+      || row.step < 0 || typeof row.json !== 'string') throw Error('归档中的反馈身份无效');
+    const data = JSON.parse(row.json);
+    if (typeof data?.text !== 'string' || !data.text.trim()) throw Error('归档中的反馈文本无效');
+    return { ownerPath: row.path, id: row.id, step: row.step, text: data.text };
+  }
+
+  feedbackAt(path: string, step: number, after: number) {
+    const chain = this.chain(path);
+    if (!Number.isSafeInteger(step) || step < 0 || step > chain.at(-1)!.through
+      || !Number.isSafeInteger(after) || after < 0) throw Error('反馈查询超出已提交范围');
+    const paths = chain.filter((_, index) => step <= this.prefixEnd(chain, index)).map(item => item.id);
+    const placeholders = paths.map(() => '?').join(',');
+    const rows = this.db.all(
+      `SELECT id,path,step,json FROM observations WHERE kind='feedback' AND step=? AND id>?
+        AND length(CAST(json AS BLOB))<=? AND path IN (${placeholders}) ORDER BY id LIMIT 65`,
+      step, after, maxObservationBytes, ...paths);
+    const items = rows.slice(0, 64).map(row => this.readFeedback(row));
+    return { items, next: rows.length > items.length ? items.at(-1)!.id : null };
+  }
+
+  async excerpt(selection: PlaytestExcerptSelection, yieldPage: () => Promise<void> = async () => {}) {
+    const { path, feedback, before, after } = selection;
+    if (!feedback || !Number.isSafeInteger(feedback.id) || feedback.id < 1
+      || ![before, after].every(size => Number.isSafeInteger(size) && size >= 0 && size < MAX_PLAYTEST_EXCERPT_POSITIONS))
+      throw Error('回放的反馈或区间无效');
+    const chain = this.chain(path);
+    const selected = chain.at(-1)!;
+    const owner = chain.findIndex(item => item.id === feedback.ownerPath);
+    if (owner < 0 || selected.through < 1) throw Error('此时间线没有可导出的反馈或试玩步');
+    const rows = this.db.all(
+      "SELECT id,path,step,json FROM observations WHERE kind='feedback' AND path=? AND id=? AND length(CAST(json AS BLOB))<=? LIMIT 2",
+      feedback.ownerPath, feedback.id, maxObservationBytes);
+    if (rows.length !== 1) throw Error('所选反馈已失效或身份不唯一');
+    const note = this.readFeedback(rows[0]);
+    if (note.step > this.prefixEnd(chain, owner)) throw Error('所选反馈位于分叉点之后');
+    const first = note.step - Math.min(before, note.step);
+    const last = note.step + Math.min(after, selected.through - note.step);
+    if (last - first + 1 > MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('回放最多包含 600 个位置，请缩短区间');
+    const { buildKey, artifactId, releaseId, sourceRevision, recordingRun, contract, initial } = this.header;
+    const excerpt: PlaytestExcerpt = {
+      version: 1,
+      build: { buildKey, artifactId, releaseId, sourceRevision },
+      originalRecording: recordingRun,
+      timeline: { path, ancestors: chain, committedThrough: selected.through, state: selected.state },
+      range: { first, last, anchor: note.step, tickRate: contract.tickRate },
+      feedback: note,
+      ...(first === 0 ? { baseline: initial } : {}),
+      frames: [],
+    };
+    let bytes = playtestBytes(playtestExcerptJSON(excerpt));
+    for (let step = Math.max(1, first); step <= last; step += 32) {
+      const page = this.ownedFrames(chain, step, Math.min(last, step + 31));
+      for (const { frame, ownerPath } of page) {
+        const { step, input, held, store, native, nativeSource, assertions, clock } = frame;
+        const item = { step, input, held, store, native, nativeSource, assertions, clock, ownerPath };
+        bytes += playtestBytes(playtestExcerptJSON(item)) + (excerpt.frames.length ? 1 : 0);
+        if (bytes > MAX_PLAYTEST_EXCERPT_BYTES) throw Error('回放超过 8 MiB，请缩短区间');
+        excerpt.frames.push(item);
+      }
+      await yieldPage();
+    }
+    return excerpt;
   }
 
   append(path: string, frames: readonly PlaytestFrame[]) {

@@ -598,6 +598,11 @@ createPlaytestPanel({
   return {runId:run.runId,identity,transport,stop,
    probe:(props,signal)=>transport.gameProbe({runId:run.runId,props,screenshot:false},signal)};
  },
+ async captureArchive(container,header,inputs,loadPack,signal,capture){
+  const preview=nativePreview;
+  if(!preview)throw Error('截图需要 Chromium Full/debug Direct');
+  return preview.captureArchive(container,header,inputs,loadPack,signal,capture);
+ },
 });
 $<HTMLInputElement>('import').onchange=async event=>{
  const input=event.target as HTMLInputElement,file=input.files?.[0];if(!file)return;

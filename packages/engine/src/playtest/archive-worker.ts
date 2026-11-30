@@ -59,7 +59,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   void state.catch(error => scope.postMessage({ startupError: error instanceof Error ? error.message : String(error) }));
   const cancelled = new Set<number>();
   let queue = Promise.resolve();
-  let pending = 0;
+  const pending = new Set<number>();
   type OpenArchive = { name: string; db: OpfsSAHPoolDatabase; archive: PlaytestArchive };
   let current: OpenArchive | undefined;
   let staged: OpenArchive | undefined;
@@ -237,6 +237,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
+    if (request.expectedArchiveId !== undefined && request.expectedArchiveId !== current.name)
+      throw Error('归档已切换，请重新选择反馈');
     const { archive, db } = current;
     switch (op) {
       case 'complete-build':
@@ -248,6 +250,14 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
       case 'frames': return archive.frames(request.path, request.first, request.last);
       case 'observations': return archive.observations(request.path, 0, request.step);
+      case 'feedback-at': {
+        if (request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择反馈');
+        return archive.feedbackAt(request.path, request.step, request.after);
+      }
+      case 'excerpt': {
+        if (request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择反馈');
+        return archive.excerpt(request.selection, async () => { await yieldTask(); check(id); });
+      }
       case 'asset': {
         const asset = await archive.asset(request.path);
         check(id);
@@ -260,10 +270,10 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   }
 
   scope.onmessage = ({ data }: MessageEvent<Request>) => {
-    if (data?.op === 'cancel' && Number.isSafeInteger(data.target)) { cancelled.add(data.target); return; }
-    if (!Number.isSafeInteger(data?.id)) return;
-    if (pending >= 32) { scope.postMessage({ id: data.id, error: 'Playtest archive queue is full' }); return; }
-    pending++;
+    if (data?.op === 'cancel') { if (pending.has(data.target)) cancelled.add(data.target); return; }
+    if (!Number.isSafeInteger(data?.id) || pending.has(data.id)) return;
+    if (pending.size >= 32) { scope.postMessage({ id: data.id, error: 'Playtest archive queue is full' }); return; }
+    pending.add(data.id);
     queue = queue.then(async () => {
       try {
         const result = await dispatch(data);
@@ -273,7 +283,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       } catch (error) {
         scope.postMessage({ id: data.id, error: error instanceof Error ? error.message : String(error),
           ...(error instanceof PlaytestArchiveError ? { code: error.code } : {}) });
-      } finally { pending--; cancelled.delete(data.id); }
+      } finally { pending.delete(data.id); cancelled.delete(data.id); }
     });
   };
 }

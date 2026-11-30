@@ -1,4 +1,4 @@
-import { PlaytestArchiveError, type PlaytestArchive, type PlaytestAsset, type PlaytestHeader, type PlaytestPath } from './archive.js';
+import { PlaytestArchiveError, type PlaytestArchive, type PlaytestAsset, type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection } from './archive.js';
 import type { PlaytestFrame } from './game.js';
 
 export interface PlaytestArchiveSummary {
@@ -98,8 +98,16 @@ export class BrowserPlaytestStore {
     return this.request<string>('timeline-digest', { path, through });
   }
 
-  frames(path: string, first: number, last: number) {
-    return this.request<PlaytestFrame[]>('frames', { path, first, last });
+  frames(path: string, first: number, last: number, options?: { expectedArchiveId: string; signal?: AbortSignal }) {
+    return this.request<PlaytestFrame[]>('frames', { path, first, last, expectedArchiveId: options?.expectedArchiveId }, options?.signal);
+  }
+
+  feedbackAt(expectedArchiveId: string, path: string, step: number, after: number, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['feedbackAt']>>('feedback-at', { expectedArchiveId, path, step, after }, signal);
+  }
+
+  excerpt(expectedArchiveId: string, selection: PlaytestExcerptSelection, signal?: AbortSignal) {
+    return this.request<PlaytestExcerpt>('excerpt', { expectedArchiveId, selection }, signal);
   }
 
   observations(path: string, step: number) {
@@ -108,7 +116,9 @@ export class BrowserPlaytestStore {
 
   putAsset(asset: PlaytestAsset) { return this.request<void>('put-asset', { asset }); }
 
-  asset(path: string, signal?: AbortSignal) { return this.request<PlaytestAsset>('asset', { path }, signal); }
+  asset(path: string, signal?: AbortSignal, expectedArchiveId?: string) {
+    return this.request<PlaytestAsset>('asset', { path, expectedArchiveId }, signal);
+  }
 
   note(path: string, step: number, kind: string, data: unknown) {
     return this.request<void>('observe', { path, step, kind, data });
