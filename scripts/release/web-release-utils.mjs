@@ -154,6 +154,13 @@ export function assertGameProbeAssets(runtimeAbi, proof, {wasmSha256, javascript
     throw Error('E_GAME_PROBE_BUILD_PROOF');
 }
 
+function isPlaytestPatch(edge, inputs) {
+  const implementation = 'scripts/release/patch-web-playtest.mjs';
+  return edge?.patchId === 'godotjs-web-playtest-v1' && edge.path === 'main/main.cpp'
+    && edge.implementation?.path === implementation && /^[a-f0-9]{64}$/.test(inputs?.[implementation] ?? '')
+    && edge.implementation.sha256 === inputs[implementation];
+}
+
 export function assertGameProbeBuildProof(report, assets = {
   wasmSha256: report.template?.assets?.find(asset => asset.path === 'godot.wasm')?.sha256,
   javascriptSha256: report.template?.assets?.find(asset => asset.path === 'godot.js')?.sha256,
@@ -169,7 +176,9 @@ export function assertGameProbeBuildProof(report, assets = {
       !inputs?.['bridge/jsb_runtime_game_probe.h'] || !inputs?.[implementation] ||
       edges.length !== GAME_PROBE_PATHS.length || !GAME_PROBE_PATHS.every(path => edges.some(edge => edge.path === path &&
         edge.implementation?.path === implementation && edge.implementation.sha256 === inputs[implementation] &&
-        latest.get(path)?.patchId === GAME_PROBE_PATCH))) throw Error('E_GAME_PROBE_BUILD_PROOF');
+        (latest.get(path)?.patchId === GAME_PROBE_PATCH ||
+          isPlaytestPatch(latest.get(path), inputs) && latest.get(path).beforeSha256 === edge.afterSha256))))
+    throw Error('E_GAME_PROBE_BUILD_PROOF');
   assertRuntimeObservationBuildProof(report, assets.wasmSha256);
 }
 
@@ -424,6 +433,7 @@ export function assertInputScriptBuildProof(report, assets = {
           edge.implementation?.path === implementation && edge.implementation.sha256 === inputs[implementation]);
         if (index < 0) return false;
         const successors = patches.slice(index + 1).filter(edge => edge.path === path);
+        if (isPlaytestPatch(successors.at(-1), inputs)) successors.pop();
         return GAME_PROBE_PATHS.includes(path) ? successors.length === 1 && successors[0].patchId === GAME_PROBE_PATCH :
           successors.length === 0;
       })) throw Error('E_INPUT_SCRIPT_BUILD_PROOF');

@@ -4,12 +4,14 @@ import type {RunnerEvent} from '@godot-js/engine/browser/protocol';
 import type {VerifiedRelease} from '@godot-js/engine/browser/verified-loader';
 import {prepareWorkerRelease} from '@godot-js/engine/browser/release-adapter';
 import type {ReleaseFacts} from '@godot-js/engine/release-assets';
-import {prepareBrowserArtifact} from '@godot-js/project-tools/browser';
+import {prepareArchivedPlaytest,prepareBrowserArtifact} from '@godot-js/project-tools/browser';
+import {samePlaytestRuntime,type PlaytestHeader,type PlaytestReleaseDocument,type PlaytestSiteDocument} from '@godot-js/engine/playtest/archive';
 import {loadEngineRelease,loadReleaseContext,loadReleaseInputs,loadRuntimeCandidate,type ReleaseContext} from './engine-assets';
 import {assertCompiledRelease,assertArtifactTarget} from './release-context';
 import {assertArtifactReceipt} from '@godot-js/engine/identities';
 import {assertArtifactSet,type ArtifactSet} from '@godot-js/engine/artifact-set';
 import type {DebugPreviewConfiguration} from './debug-api';
+import type {PlaytestReleaseInputs} from './playtest-preview-context';
 
 /** A fresh cross-origin preview consumes the editor's pinned release tuple. */
 export async function createEnginePreview(container:HTMLElement, listener:(event:RunnerEvent)=>void,options:{allowLegacyArtifacts?:boolean;onWorkerEvent?:(event:WorkerRunnerEvent)=>void}={}) {
@@ -37,6 +39,12 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  let target:ReleaseFacts|undefined;
  let configuration:DebugPreviewConfiguration|undefined;
  let runner:PreviewRunner|WorkerPreviewRunner;
+ let archivedRunner:WorkerPreviewRunner|undefined;
+ const benchmark=requested.get('benchmarkTimings')==='1';
+ const createWorkerRunner=(release:VerifiedRelease&{releaseContext:ReleaseContext;playtestReleaseInputs?:PlaytestReleaseInputs},previewUrl=preview.href)=>new WorkerPreviewRunner({
+  container,previewUrl,release,deadlines:{initializing:120_000,starting:60_000,downloading:120_000},
+  configuration:{presentationBackend:presentationBackend as 'direct'|'bitmap',...(benchmark?{budgets:{benchmarkTimingSamples:512}}:{})},
+ });
  if(runtime?.executionBackend==='worker'){
   const inputs=await loadReleaseInputs();
   if(!inputs.siteManifestBytes)throw Error('E_WORKER_CANDIDATE_ABI');
@@ -44,9 +52,8 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
    presentationBackend:presentationBackend as 'direct'|'bitmap',allowedOrigins:[preview.origin],cachePolicy:context.publicAssets?'public-immutable':'revalidate'});
   if(prepared.facts.descriptorSha256!==context.descriptorHash||prepared.facts.candidateId!==context.candidateId)throw Error('E_PREVIEW_RELEASE_CONTEXT');
   target=prepared.facts;release={...prepared.release,releaseContext:context};
-  const benchmark=requested.get('benchmarkTimings')==='1';
   configuration={executionBackend:'worker',presentationBackend:presentationBackend as 'direct'|'bitmap'};
-  runner=new WorkerPreviewRunner({container,previewUrl:preview.href,release,deadlines:{initializing:120_000,starting:60_000,downloading:120_000},configuration:{presentationBackend:configuration.presentationBackend,...(benchmark?{budgets:{benchmarkTimingSamples:512}}:{})}});
+  runner=createWorkerRunner(release);
   if(options.onWorkerEvent)runner.subscribe(options.onWorkerEvent);
  }else{
   if(manifest.runtimeAbi)throw Error('E_WORKER_CANDIDATE_ABI');
@@ -61,13 +68,23 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  }
  runner.subscribe(listener);
  let operationSequence=0,disposed=false;
+ async function stopArchive(playback=archivedRunner){
+  if(!playback)return;
+  await playback.dispose();
+  if(archivedRunner===playback)archivedRunner=undefined;
+ }
+ function assertLaunch(operation:number,signal?:AbortSignal){
+  if(signal?.aborted||disposed||operation!==operationSequence)throw new DOMException('Superseded','AbortError');
+ }
  const supportsPlaytest=supportsWorkerInteraction(release,configuration?.presentationBackend,globalThis.navigator?.userAgent??'');
  const supportsObservation=supportsWorkerObservation(release);
  const supportsRuntimeWrite=configuration!==undefined&&supportsWorkerRuntimeWrite(release,configuration.presentationBackend);
  const supportsRuntimeProperties=configuration?.presentationBackend==='direct'&&release.runtimeAbi?.runtimeProperties===1;
  const supportsScriptDiagnostics=release.runtimeAbi?.scriptDiagnostics===1&&configuration?.presentationBackend==='direct';
  const supportsInputExample=release.runtimeAbi?.gameProbe===1&&supportsInputScript(release,configuration?.presentationBackend,globalThis.navigator?.userAgent??'');
- return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsScriptDiagnostics,async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal){
+ return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsScriptDiagnostics,
+ get state(){return archivedRunner?.state??runner.state;},
+ async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
   if(signal?.aborted)throw new DOMException('Superseded','AbortError');
   const compiled=structuredClone(details) as {buildKey?:unknown;generation?:unknown;packSha256?:unknown;artifactId?:string;artifactReceipt?:{buildKey?:unknown;packSha256?:unknown}};
@@ -81,7 +98,11 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
    try{
     const output=artifactSet?{variant:'pack-set' as const,artifactSet,manifest:compiled}:{variant:'single-pack' as const,pack:pack!,manifest:compiled};
     const artifact=await prepareBrowserArtifact({output,target,revision,generation});
-    if(signal?.aborted||disposed||operation!==operationSequence)throw new DOMException('Superseded','AbortError');
+    assertLaunch(operation,signal);
+    if(archivedRunner){
+     await stopArchive();
+     assertLaunch(operation,signal);
+    }
     // The runner validates asynchronously before creating its first session event.
     return await runner.run(artifact,{signal});
    }finally{releaseAssociation?.();}
@@ -110,7 +131,50 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   const receipt=await assertArtifactReceipt(compiled.artifactReceipt,{pack:snapshot,buildKey,artifactId:compiled.artifactId,allowLegacy:allowLegacyArtifacts||(!manifest.artifactReceiptVersion&&!!runtime)});
   if(signal?.aborted||disposed||operation!==operationSequence)throw new DOMException('Superseded','AbortError');
   return runner.run({revision,buildKey,generation,packSha256,artifactId:receipt?.artifactId,pack:snapshot,manifest:{...compiled,generation}});
- },stopRun:(runId:string)=>runner instanceof WorkerPreviewRunner?runner.stopRun(runId):undefined,
+ },
+ async runArchive(header:PlaytestHeader,inputs:PlaytestReleaseInputs,
+  loadPack:(sha256:string)=>Promise<Uint8Array>,signal:AbortSignal){
+  if(disposed)throw Error('E_RUNNER_DISPOSED');
+  signal.throwIfAborted();
+  if(!supportsInputExample)throw Error('试玩归档需要 Chromium Full/debug Direct');
+  const operation=++operationSequence;
+  const {siteManifestBytes}=await loadReleaseInputs();
+  const decode=new TextDecoder();
+  const archivedRelease=JSON.parse(decode.decode(inputs.descriptorBytes)) as PlaytestReleaseDocument;
+  const archivedSite=JSON.parse(decode.decode(inputs.siteManifestBytes)) as PlaytestSiteDocument;
+  if(!siteManifestBytes||!samePlaytestRuntime(archivedRelease,archivedSite,manifest,JSON.parse(decode.decode(siteManifestBytes))))
+   throw Error('归档需要匹配的预览运行时');
+  const prepared=await prepareWorkerRelease({...inputs,previewBaseUrl:previewRoot.href,
+   presentationBackend:'direct',allowedOrigins:[preview.origin],cachePolicy:'revalidate',signal});
+  const facts=prepared.facts;
+  const releaseContext:ReleaseContext={engineProfile:facts.engineProfile,engineReleaseId:facts.releaseId,
+   descriptorHash:facts.descriptorSha256,candidateId:facts.candidateId,releaseRoot:previewRoot.href,
+   demoDescriptorHash:archivedSite.payloads['demo-release.json'].sha256,...(archivedSite.publicAssets===true?{publicAssets:true}:{})};
+  const artifact=await prepareArchivedPlaytest(header,facts,loadPack);
+  const verifiedManifest=artifact.manifest as Record<string,unknown>;
+  const compiled={...verifiedManifest,releaseContext:{...(verifiedManifest.releaseContext as ReleaseContext),releaseRoot:previewRoot.href}};
+  assertCompiledRelease(releaseContext,compiled);
+  assertLaunch(operation,signal);
+  await Promise.all([runner.stop(),stopArchive()]);
+  assertLaunch(operation,signal);
+  const playback=createWorkerRunner({...prepared.release,releaseContext,playtestReleaseInputs:inputs},
+   new URL('preview-playtest.html',previewRoot).href);
+  archivedRunner=playback;
+  playback.subscribe(event=>{
+   listener(event);
+   if(event.type==='exit'&&archivedRunner===playback)archivedRunner=undefined;
+  });
+  const stop=()=>stopArchive(playback);
+  const abort=()=>{void stop();};
+  signal.addEventListener('abort',abort,{once:true});
+  try{
+   const run=await playback.run({...artifact,manifest:compiled},{signal});
+   assertLaunch(operation,signal);
+   return {run,transport:playback,stop};
+  }catch(error){await stop();throw error;}
+  finally{signal.removeEventListener('abort',abort);}
+ },
+ stopRun:(runId:string)=>runner instanceof WorkerPreviewRunner?runner.stopRun(runId):undefined,
  interaction:runner instanceof WorkerPreviewRunner ? runner : undefined,
  observation:runner instanceof WorkerPreviewRunner ? runner : undefined,
  scriptDiagnostics:runner instanceof WorkerPreviewRunner ? runner : undefined,
@@ -118,5 +182,6 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  runtimeProperties:runner instanceof WorkerPreviewRunner ? runner : undefined,
  runtimeCall:runner instanceof WorkerPreviewRunner ? runner : undefined,
  inputScript:runner instanceof WorkerPreviewRunner ? runner : undefined,
- stop:()=>{++operationSequence;return runner.stop();},dispose:()=>{disposed=true;++operationSequence;return runner.dispose();}};
+ async stop(){++operationSequence;const [exit]=await Promise.all([runner.stop(),stopArchive()]);return exit;},
+ async dispose(){disposed=true;++operationSequence;await Promise.all([runner.dispose(),stopArchive()]);}};
 }

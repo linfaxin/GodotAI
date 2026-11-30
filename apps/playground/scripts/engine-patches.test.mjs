@@ -10,6 +10,7 @@ import {applyWebEnginePatches} from '../../../scripts/release/patch-web-engine.m
 import {digest,canonical,assertSourcePatchChains} from '../../../scripts/release/web-release-utils.mjs';
 import {GAME_PROBE_PATCH,GAME_PROBE_PATHS,GAME_PROBE_REMOVAL_PATCH} from '../../../scripts/release/patch-web-game-probe.mjs';
 import {INPUT_SCRIPT_PATCH,INPUT_SCRIPT_PATHS,INPUT_SCRIPT_REMOVAL_PATCH,unpatchInputScript} from '../../../scripts/release/patch-web-input-script.mjs';
+import {PLAYTEST_PATCH} from '../../../scripts/release/patch-web-playtest.mjs';
 import {THREADLESS_GROUP_WAIT_ORIGINAL} from '../../../scripts/release/patch-web-threadless-groups.mjs';
 import {PROXY_ENTRY_ORIGINAL,patchProxyEntry} from '../../../scripts/release/patch-web-proxy-entry.mjs';
 import {patchShaderUtf8} from '../../../scripts/release/patch-web-shader-utf8.mjs';
@@ -89,7 +90,10 @@ test('local patch CLI and the actual CI snapshot builder produce identical engin
  const out=join(root,'report.json');
  await buildBrowserEngine({'godot-source':source,'build-dir':built,out,'snapshot-only':true,scons:process.execPath,emcc:process.execPath});
  const report=JSON.parse(await readFile(out,'utf8'));
- assert.equal(report.status,'snapshotted');assert.equal(report.recipe.patches.length,48);
+ assert.equal(report.status,'snapshotted');assert.equal(report.recipe.patches.length,49);
+ const playtest=report.recipe.patches.filter(record=>record.patchId===PLAYTEST_PATCH);
+ assert.deepEqual(playtest.map(record=>record.path),['main/main.cpp']);
+ assert.equal(report.godotSource.inputs['main/main.cpp'],playtest[0].afterSha256);
  assert.equal(report.recipe.patches.filter(record=>record.patchId==='godotjs-web-game-probe-v1').length,6);
  assert.deepEqual(report.recipe.patches.filter(record=>record.patchId===INPUT_SCRIPT_PATCH).map(patch=>patch.path),INPUT_SCRIPT_PATHS);
  assertSourcePatchChains(report);

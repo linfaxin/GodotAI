@@ -70,7 +70,7 @@ function buildFixture(state='running'){
   status(text,kind){Object.assign(node('status'),{textContent:text,kind});},
   applyCompiledImportReceipts:()=>false,debugRelease:()=>({}),workbench:{setBuilding(){node('stop').disabled=false;},setReady(){},setPreviewCanStop(value){node('stop').disabled=!value;}},
   $:node,
-  nativePreview:{configuration,runner:{state},stop:async()=>{},stopRun(runId){stoppedRuns.push(runId);return Promise.resolve();},run(...args){
+  nativePreview:{configuration,state,runner:{state},stop:async()=>{},stopRun(runId){stoppedRuns.push(runId);return Promise.resolve();},run(...args){
    const preparation=deferred();
    const signal=args[5];
    preparations.push(signal);

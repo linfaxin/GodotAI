@@ -30,6 +30,8 @@ import {createProjectFileAccess} from './project-file-access';
 import {createConsoleGate,createApiConsoleSession} from './workbench/api-console-session';
 import {createApiConsole} from './workbench/api-console';
 import type {ConsoleEnvironment} from './workbench/api-console-types';
+import {createPlaytestPanel,type PlaytestBuildRun} from './workbench/playtest-panel';
+import {playtestBytes} from '@godot-js/engine/playtest/game';
 
 declare global {
  interface Window {
@@ -382,9 +384,11 @@ function restorePreviewStatus(state:RunnerState){
  showPreviewState(state);
  workbench.setPreviewCanStop(state!=='idle'&&state!=='exited');
 }
-function compile(focusPreview=false){
+function compile(focusPreview=false, playtest?: { signal:AbortSignal;resolve(run: PlaytestBuildRun): void; reject(error: unknown): void }){
  if(!ready||!current||!nativePreview)return;if(current.engineProfile!==siteEngineProfile){toast('项目与当前引擎配置不匹配，原文已保留');return;}
  if(pendingBuilds>=MAX_PENDING_OPERATIONS||cancelledLaunches.size>=MAX_PENDING_OPERATIONS)return;
+ const playtestSource=playtest?JSON.stringify(exportProject(current)):undefined;
+ if(playtestSource&&playtestBytes(playtestSource)>MAX_PROJECT_DOCUMENT_BYTES)throw Error('项目文档不能超过 128 MB');
  invalidatePlay();
  const intent=new AbortController();
  const play:PlayIntent={controller:intent};
@@ -392,6 +396,11 @@ function compile(focusPreview=false){
  clearTimeout(checkTimer);const key=++runSerial,rev=revision,preview=nativePreview;checking++;$('run').setAttribute('disabled','');workbench.setBuilding();status(buildStatus);
  const attemptId=debugRecorder.startBuild(selected.id,rev);
  play.attemptId=attemptId;
+ const cancelPlaytest=()=>{
+  cancelLaunch(attemptId);
+  playtest?.reject(playtest.signal.reason);
+ };
+ playtest?.signal.addEventListener('abort',cancelPlaytest,{once:true});
  notifyConsoleContext();
  const releaseAttempt=debugRecorder.retainBuild(attemptId);
  pendingBuilds++;
@@ -399,7 +408,7 @@ function compile(focusPreview=false){
  return attemptId;
 
  async function settle(){
-  let compileReceived=false,preparing=false;
+  let compileReceived=false,preparing=false,completedPlaytest=false;
   try{
    const response=await rpc('compile');
    debugRecorder.recordCompileResponse(attemptId,response);compileReceived=true;
@@ -415,13 +424,25 @@ function compile(focusPreview=false){
    if(!sessionReleaseContext)throw Error('E_RELEASE_CONTEXT_REQUIRED');
    assertCompiledRelease(sessionReleaseContext,response.manifest);
    if(applyCompiledImportReceipts(current,response.manifest)){storage.stage(selected.id,current);void save();}
-   await preview.run(response.pack,rev,response.manifest,response.artifactSet,configuration?generation=>
+   const result=await preview.run(response.pack,rev,response.manifest,response.artifactSet,configuration?generation=>
     debugRecorder.registerPreview(attemptId,{generation,release:debugRelease(preview.context,preview.manifest),configuration}):undefined,intent.signal);
+   if(playtest&&key===runSerial&&!intent.signal.aborted){
+    if(!preview.interaction||!preview.context.candidateId||!('runId' in result)||!result.runId||!('workerId' in result)||typeof result.workerId!=='string'
+     ||!('runConfigurationHash' in result)||typeof result.runConfigurationHash!=='string')throw Error('试玩录制需要 Full/debug Worker');
+    const packs=response.artifactSet?.packs??new Map([[String(response.manifest.packSha256),response.pack]]);
+    completedPlaytest=true;
+    playtest.resolve({runId:result.runId,transport:preview.interaction,stop:async()=>preview.interaction!.stopRun(result.runId),
+     releaseRoot:preview.context.releaseRoot,context:{releaseId:preview.context.engineReleaseId,descriptorHash:preview.context.descriptorHash,candidateId:preview.context.candidateId},
+     identity:{runId:result.runId,workerId:result.workerId,runConfigurationHash:result.runConfigurationHash},
+     probe:(props,signal)=>preview.interaction!.gameProbe({runId:result.runId,props,screenshot:false},signal),
+     sourceRevision:rev,compiled:response.manifest,project:playtestSource!,manifest:response.artifactSet?.manifest,packs});
+   }
    if(key===runSerial&&!intent.signal.aborted){
     if(focusPreview)$('preview').querySelector('iframe')?.focus();
     workbench.runStarted();
    }
   }catch(error){
+   playtest?.reject(error);
    const aborted=error instanceof DOMException&&error.name==='AbortError';
    if(!compileReceived)debugRecorder.failBuild(attemptId,debugFailure('compile-request',error));
    if(preparing&&preview.configuration){
@@ -437,12 +458,14 @@ function compile(focusPreview=false){
    }
   }
   finally{
+   playtest?.signal.removeEventListener('abort',cancelPlaytest);
+   if(playtest&&!completedPlaytest)playtest.reject(Error('试玩构建未完成'));
    pendingBuilds--;
    releaseAttempt?.();
    if(playIntent===play){playIntent=undefined;notifyConsoleContext();}
    if(key===runSerial){
     $('run').toggleAttribute('disabled',!ready);workbench.setReady();
-    if(intent.signal.aborted)restorePreviewStatus(preview.runner.state);
+    if(intent.signal.aborted)restorePreviewStatus(preview.state);
    }
   }
  }
@@ -525,6 +548,15 @@ function showRetainedImport(raw:unknown,project?:EditorProject){
  }
  dialog.showModal();
 }
+function registerImportedProject(project:EditorProject):Demo{
+ const sourceDemo=demos.find(demo=>demo.id===project.demoId);
+ const imported=sourceDemo?migrateDemo(project,sourceDemo):project;
+ const id='project-'+crypto.randomUUID();
+ projects.set(id,imported);
+ const demo=registerProjectDemo(id,imported);
+ storage.stage(id,imported);
+ return demo;
+}
 async function importDocument(document:unknown,{shared=false,convert=false}:{shared?:boolean;convert?:boolean}={}):Promise<string|undefined>{
  const project=parseProject(document);
  if(project.engineProfile!==siteEngineProfile&&!convert){
@@ -532,11 +564,41 @@ async function importDocument(document:unknown,{shared=false,convert=false}:{sha
   retainedImport=structuredClone(document);registerRetainedImport();showRetainedImport(document,project);toast('项目原文已保留在当前页面，需要匹配的引擎配置');return;
  }
  const base=convert?parseProject({...project,engineProfile:siteEngineProfile,migration:project.migration??{fromSchemaVersion:3,originalDocument:structuredClone(document)}}):project;
- const sourceDemo=demos.find(demo=>demo.id===base.demoId),imported=sourceDemo?migrateDemo(base,sourceDemo):base;
- const id='project-'+crypto.randomUUID();projects.set(id,imported);const demo=registerProjectDemo(id,imported);storage.stage(id,imported);
+ const demo=registerImportedProject(base);
  if(!shared){select(demo,!convert);toast(convert?'已创建独立副本，请检查 API 与资源兼容性':'项目已导入，可编辑、运行和导出');}
- return id;
+ return demo.id;
 }
+createPlaytestPanel({
+ async newProject(document){
+  const project=parseProject(document);
+  if(project.engineProfile!==siteEngineProfile)throw Error(`项目需要 ${project.engineProfile}，本站使用 ${siteEngineProfile}`);
+  await select(registerImportedProject(project),false);
+ },
+ async startCurrent(signal){
+  signal.throwIfAborted();
+  const preview=nativePreview;
+  if(!preview?.supportsInputExample)throw Error('当前预览未准备好，试玩归档需要 Chromium Full/debug Direct');
+  const previousRevision=revision;
+  invalidatePlay();
+  await preview.stop();
+  signal.throwIfAborted();
+  if(preview!==nativePreview||revision!==previousRevision)throw Error('项目已变化，请重新开始试玩操作');
+  return new Promise((resolve,reject)=>{
+   if(!compile(false,{signal,resolve,reject}))
+    reject(Error('当前预览未准备好，试玩归档需要 Chromium Full/debug Direct'));
+  });
+ },
+ async startArchive(header,inputs,loadPack,signal){
+  signal.throwIfAborted();
+  const preview=nativePreview;
+  if(!preview)throw Error('试玩归档需要 Chromium Full/debug Direct');
+  invalidatePlay();
+  const {run,transport,stop}=await preview.runArchive(header,inputs,loadPack,signal);
+  const identity={runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash};
+  return {runId:run.runId,identity,transport,stop,
+   probe:(props,signal)=>transport.gameProbe({runId:run.runId,props,screenshot:false},signal)};
+ },
+});
 $<HTMLInputElement>('import').onchange=async event=>{
  const input=event.target as HTMLInputElement,file=input.files?.[0];if(!file)return;
  try{if(file.size>MAX_PROJECT_DOCUMENT_BYTES)throw Error('项目文件不能超过 128 MB');await importDocument(JSON.parse(await file.text()));}
@@ -549,7 +611,7 @@ function importCity(){const input=document.createElement('input');input.type='fi
 $('run').onclick=()=>void compile(true);$('check').onclick=()=>void check();$('stop').onclick=()=>{
  if(consoleSession.cancelRecovery()||agentPanel.abortReplay())return;
  invalidatePlay();runSerial++;$('run').toggleAttribute('disabled',!ready);workbench.setReady();
- if(nativePreview){void nativePreview.stop();restorePreviewStatus(nativePreview.runner.state);}
+ if(nativePreview){void nativePreview.stop();restorePreviewStatus(nativePreview.state);}
 };
 $<HTMLSelectElement>('mode').onchange=()=>{current.mode=$<HTMLSelectElement>('mode').value==='development'?'development':'production';changed();if(ready)void compile();};
 $('clear-log').onclick=()=>{logCount=0;$('logs').replaceChildren();$('log-count').textContent='0';workbench.clearLogs();};
@@ -637,5 +699,5 @@ start().catch(error=>{
  status('加载失败','error');log(String(error),'error',release.status==='failed');
 });
 // Read-only diagnostics for integration tests and local debugging.
-(globalThis as any).__playgroundWorkbench={inspect:()=>({project:structuredClone(current),projectId:selected?.id,engineProfile:siteEngineProfile,storageDatabaseName:projectBlobDatabaseName(siteEngineProfile),diagnostics:structuredClone(diagnostics),ready,revision,events:structuredClone(projectEvents),engine:nativePreview?{releaseId:nativePreview.manifest.id,profile:nativePreview.manifest.runtimeProfile,state:nativePreview.runner.state}:undefined,releaseContext:structuredClone(sessionReleaseContext)})};
+(globalThis as any).__playgroundWorkbench={inspect:()=>({project:structuredClone(current),projectId:selected?.id,engineProfile:siteEngineProfile,storageDatabaseName:projectBlobDatabaseName(siteEngineProfile),diagnostics:structuredClone(diagnostics),ready,revision,events:structuredClone(projectEvents),engine:nativePreview?{releaseId:nativePreview.manifest.id,profile:nativePreview.manifest.runtimeProfile,state:nativePreview.state}:undefined,releaseContext:structuredClone(sessionReleaseContext)})};
 if(new URL(location.href).searchParams.get('benchmarkTimings')==='1')(globalThis as any).__playgroundWorkbench.enableNativeInputBenchmark=()=>send({type:'benchmark-input',enabled:true});

@@ -1,0 +1,438 @@
+import { createArtifactSetIdentity, type ArtifactSetManifest } from '../artifact-set.js';
+import { MAX_PROJECT_DOCUMENT_BYTES } from '../browser/protocol.js';
+import { canonicalIdentityJson } from '../identities.js';
+import {
+  MAX_FRAME_BYTES, MAX_PLAYTEST_STEPS, playtestBytes, playtestJSON, validPlaytestContract, validPlaytestFrame, validPlaytestState,
+  type PlaytestContract, type PlaytestFrame, type PlaytestState,
+} from './game.js';
+
+export const PLAYTEST_EXTENSION = '.godotrecord';
+export const PLAYTEST_APPLICATION_ID = 0x47415231;
+export const PLAYTEST_SCHEMA_VERSION = 1;
+export const MAX_PLAYTEST_FILE_BYTES = 320 * 1024 * 1024;
+export const PLAYTEST_ASSET_BYTES = 110 * 1024 * 1024;
+
+export type PlaytestSQLValue = string | number | null | Uint8Array;
+export interface PlaytestDatabase {
+  exec(sql: string, ...bindings: PlaytestSQLValue[]): void;
+  one(sql: string, ...bindings: PlaytestSQLValue[]): Record<string, unknown> | undefined;
+  all(sql: string, ...bindings: PlaytestSQLValue[]): Record<string, unknown>[];
+}
+
+export interface PlaytestRunIdentity {
+  runId: string;
+  workerId: string;
+  runConfigurationHash: string;
+}
+
+export interface PlaytestHeader {
+  buildKey: string;
+  artifactId: string;
+  releaseId: string;
+  descriptorHash: string;
+  candidateId: string;
+  sourceRevision: number;
+  recordingRun: PlaytestRunIdentity;
+  compiled: Record<string, unknown>;
+  artifactSet?: Record<string, unknown>;
+  packs: string[];
+  contract: PlaytestContract;
+  initial: PlaytestState;
+}
+export interface PlaytestPath {
+  id: string;
+  parent: string | null;
+  cut: number;
+  state: string;
+  through: number;
+}
+export interface PlaytestAsset {
+  path: string;
+  sha256: string;
+  bytes: Uint8Array;
+}
+
+const digestPattern = /^[0-9a-f]{64}$/;
+const pathPattern = /^[A-Za-z0-9_-]{1,80}$/;
+const metadataBytes = 16 * 1024 * 1024;
+const maxObservationBytes = 64 * 1024;
+
+export class PlaytestArchiveError extends Error {
+  constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset', message: string) {
+    super(message);
+  }
+}
+
+type AssetReceipt = { path: string; sha256: string; bytes: number };
+export interface PlaytestReleaseDocument {
+  id: string;
+  engine: { javascript: AssetReceipt; wasm: AssetReceipt; host?: AssetReceipt; worklets?: AssetReceipt[]; workerAssets?: AssetReceipt[] };
+}
+export interface PlaytestSiteDocument {
+  engineReleaseId: string;
+  publicAssets?: boolean;
+  runtime?: { entry?: string; audioWorklet?: string; assets?: Record<string, Omit<AssetReceipt, 'path'>> };
+  payloads: Record<string, Omit<AssetReceipt, 'path'>>;
+}
+
+export function samePlaytestRuntime(archivedRelease: PlaytestReleaseDocument, archivedSite: PlaytestSiteDocument,
+  installedRelease: PlaytestReleaseDocument, installedSite: PlaytestSiteDocument): boolean {
+  const archived = archivedSite.runtime, installed = installedSite.runtime;
+  if (!archived?.entry || !archived.audioWorklet || archived.entry !== installed?.entry
+    || archived.audioWorklet !== installed.audioWorklet) return false;
+  const receipts = (release: PlaytestReleaseDocument, site: PlaytestSiteDocument) =>
+    Object.fromEntries(playtestRuntimeAssets(release, site).map(({ path, sha256, bytes }) => [path, { sha256, bytes }]));
+  return canonicalIdentityJson(receipts(archivedRelease, archivedSite)) === canonicalIdentityJson(receipts(installedRelease, installedSite));
+}
+
+export function playtestRuntimeAssets(release: PlaytestReleaseDocument, site: PlaytestSiteDocument) {
+  if (!release.engine || !site.payloads) throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest release documents');
+  const { javascript, wasm, host, worklets = [], workerAssets = [] } = release.engine;
+  const receipts = [javascript, wasm, ...(host ? [host] : []), ...worklets, ...workerAssets];
+  const paths = new Set(['preview.html', 'demo-release.json', ...Object.keys(site.runtime?.assets ?? {})]);
+  for (const receipt of receipts) {
+    if (!receipt || !playtestAssetName(receipt.path) || !digestPattern.test(receipt.sha256))
+      throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest release asset receipt');
+    paths.add(receipt.path);
+  }
+  return [...paths].map(path => {
+    const entry = site.payloads[path];
+    const native = receipts.find(receipt => receipt.path === path);
+    const runtime = site.runtime?.assets?.[path];
+    if (!playtestAssetName(path) || !entry || !digestPattern.test(entry.sha256) || !Number.isSafeInteger(entry.bytes)
+      || entry.bytes < 1 || native && (native.sha256 !== entry.sha256 || native.bytes !== entry.bytes)
+      || runtime && (runtime.sha256 !== entry.sha256 || runtime.bytes !== entry.bytes))
+      throw new PlaytestArchiveError('invalid_identity', 'Invalid playtest manifest receipt ' + path);
+    return { path, ...entry };
+  });
+}
+
+export function playtestAssetName(path: unknown): path is string {
+  return typeof path === 'string' && path.length <= 512
+    && path.split('/').every(part => /^[A-Za-z0-9_.-]+$/.test(part) && part !== '.' && part !== '..');
+}
+
+export async function playtestDigest(bytes: Uint8Array): Promise<string> {
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>)),
+    value => value.toString(16).padStart(2, '0')).join('');
+}
+
+export function verifyPlaytestHeader(data: unknown): asserts data is PlaytestHeader {
+  const value = data as PlaytestHeader;
+  if (!value || typeof value !== 'object' || !['buildKey', 'artifactId', 'releaseId', 'descriptorHash', 'candidateId'].every(
+    key => typeof (value as unknown as Record<string, unknown>)[key] === 'string'
+      && digestPattern.test((value as unknown as Record<string, string>)[key]))
+    || !Number.isSafeInteger(value.sourceRevision) || value.sourceRevision < 0
+    || !value.compiled || typeof value.compiled !== 'object' || Array.isArray(value.compiled)
+    || !Array.isArray(value.packs) || !value.packs.length || value.packs.length > 512
+    || value.packs.some(hash => typeof hash !== 'string' || !digestPattern.test(hash))
+    || new Set(value.packs).size !== value.packs.length || !validPlaytestContract(value.contract)
+    || !value.recordingRun || typeof value.recordingRun.runId !== 'string' || !pathPattern.test(value.recordingRun.runId)
+    || typeof value.recordingRun.workerId !== 'string' || !pathPattern.test(value.recordingRun.workerId)
+    || !digestPattern.test(value.recordingRun.runConfigurationHash)
+    || !validPlaytestState(value.initial) || playtestBytes(playtestJSON(value.initial)) > MAX_FRAME_BYTES)
+    throw Error('Invalid playtest header');
+}
+
+function transaction<T>(db: PlaytestDatabase, operation: () => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = operation();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* SQLite may already have rolled back an I/O failure. */ }
+    throw error;
+  }
+}
+
+export class PlaytestArchive {
+  private constructor(private readonly db: PlaytestDatabase, readonly header: PlaytestHeader) {}
+
+  static create(db: PlaytestDatabase, header: PlaytestHeader) {
+    verifyPlaytestHeader(header);
+    const json = JSON.stringify(header);
+    if (playtestBytes(json) > metadataBytes) throw Error('Playtest metadata exceeds budget');
+    transaction(db, () => {
+      db.exec(`
+        PRAGMA application_id=${PLAYTEST_APPLICATION_ID};
+        PRAGMA user_version=${PLAYTEST_SCHEMA_VERSION};
+        CREATE TABLE header (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
+        CREATE TABLE initial_project (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
+        CREATE TABLE assets (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes BLOB NOT NULL);
+        CREATE TABLE paths (id TEXT PRIMARY KEY, parent TEXT REFERENCES paths(id), cut INTEGER NOT NULL,
+          state TEXT NOT NULL, through INTEGER NOT NULL, CHECK(cut>=0 AND through>=cut));
+        CREATE TABLE frames (path TEXT NOT NULL REFERENCES paths(id), step INTEGER NOT NULL, json TEXT NOT NULL,
+          PRIMARY KEY(path, step));
+        CREATE TABLE observations (id INTEGER PRIMARY KEY, path TEXT NOT NULL REFERENCES paths(id), step INTEGER NOT NULL,
+          kind TEXT NOT NULL, json TEXT NOT NULL);
+      `);
+      db.exec('INSERT INTO header VALUES (1,?)', json);
+      db.exec("INSERT INTO paths VALUES ('original',NULL,0,'recording',0)");
+    });
+    return new PlaytestArchive(db, header);
+  }
+
+  static open(db: PlaytestDatabase) {
+    if (db.one('PRAGMA application_id')?.application_id !== PLAYTEST_APPLICATION_ID
+      || db.one('PRAGMA user_version')?.user_version !== PLAYTEST_SCHEMA_VERSION
+      || db.one('PRAGMA quick_check')?.quick_check !== 'ok') throw new PlaytestArchiveError('invalid_archive', 'Invalid or unsupported playtest archive');
+    for (const [name, columns] of Object.entries({
+      header: 'id json', initial_project: 'id json', assets: 'path sha256 bytes',
+      paths: 'id parent cut state through', frames: 'path step json', observations: 'id path step kind json',
+    })) {
+      const actual = db.all(`PRAGMA table_info(${name})`).map(column => column.name).join(' ');
+      if (actual !== columns) throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest archive table ' + name);
+    }
+    const source = db.one('SELECT json FROM header WHERE id=1 AND length(CAST(json AS BLOB))<=?', metadataBytes)?.json;
+    if (typeof source !== 'string') throw Error('Missing playtest header');
+    let header: PlaytestHeader;
+    try {
+      const value: unknown = JSON.parse(source);
+      verifyPlaytestHeader(value);
+      header = value;
+    } catch { throw new PlaytestArchiveError('invalid_identity', 'Invalid playtest archive header'); }
+    const archive = new PlaytestArchive(db, header);
+    if (db.one('SELECT 1 FROM pragma_foreign_key_check LIMIT 1') ||
+        db.one("SELECT 1 FROM frames f LEFT JOIN paths p ON f.path=p.id WHERE p.id IS NULL OR typeof(f.step)<>'integer' OR typeof(f.json)<>'text' OR length(CAST(f.json AS BLOB))>? OR NOT json_valid(f.json) LIMIT 1", MAX_FRAME_BYTES) ||
+        db.one("SELECT 1 FROM observations o LEFT JOIN paths p ON o.path=p.id WHERE p.id IS NULL OR typeof(o.step)<>'integer' OR o.step<0 OR o.step>p.through OR length(o.kind)>80 OR typeof(o.json)<>'text' OR length(CAST(o.json AS BLOB))>? OR NOT json_valid(o.json) LIMIT 1", maxObservationBytes))
+      throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest event ownership, encoding or budget');
+    const paths = archive.paths();
+    if (!paths.some(path => path.id === 'original')) throw Error('Missing original timeline');
+    for (const entry of paths) {
+      archive.chain(entry.id);
+      const aggregate = db.one('SELECT count(*) AS n, count(DISTINCT step) AS distinctSteps, min(step) AS lo, max(step) AS hi FROM frames WHERE path=?', entry.id);
+      if (aggregate?.n !== entry.through - entry.cut || aggregate.n !== aggregate.distinctSteps
+        || (aggregate.n && (aggregate.lo !== entry.cut + 1 || aggregate.hi !== entry.through)))
+        throw Error('Frame gap in ' + entry.id);
+    }
+    return archive;
+  }
+
+  /** Verify the complete runtime included for a portable read or a browser import. */
+  async validatePortable({ check = () => {}, assetsAlreadyVerified = false, onAsset }: {
+    check?: () => void;
+    assetsAlreadyVerified?: boolean;
+    onAsset?: (asset: PlaytestAsset) => Promise<void>;
+  } = {}) {
+    const { compiled, artifactSet, artifactId, buildKey, releaseId, descriptorHash, candidateId, packs } = this.header;
+    if (compiled.buildKey !== buildKey || compiled.artifactId !== artifactId || compiled.engineReleaseId !== releaseId
+      || (artifactSet ? artifactSet.artifactSetId !== artifactId : compiled.packSha256 !== packs[0] || packs.length !== 1))
+      throw new PlaytestArchiveError('invalid_identity', 'Playtest build identity differs');
+    const project = this.project();
+    if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
+    try { const parsed: unknown = JSON.parse(project); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error(); }
+    catch { throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest project snapshot'); }
+
+    const assets = this.assetEntries();
+    if (assets.length > 2048 || assets.some(asset => !playtestAssetName(asset.path) || !digestPattern.test(asset.sha256)
+      || !Number.isSafeInteger(asset.byteLength) || asset.byteLength < 1 || asset.byteLength > PLAYTEST_ASSET_BYTES))
+      throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest asset table');
+    const entries = new Map(assets.map(entry => [entry.path, entry]));
+    const requireAsset = (path: string, digest: string, bytes?: number) => {
+      const entry = entries.get(path);
+      if (!entry) throw new PlaytestArchiveError('missing_asset', 'Missing required playtest asset ' + path);
+      if (entry.sha256 !== digest || bytes !== undefined && entry.byteLength !== bytes)
+        throw new PlaytestArchiveError('corrupt_asset', 'Playtest asset receipt differs for ' + path);
+    };
+    const readAsset = (path: string) => assetsAlreadyVerified ? this.readAsset(path) : this.asset(path);
+    check();
+    requireAsset('engine-release.json', descriptorHash);
+    requireAsset('manifest.json', candidateId);
+    const releaseAsset = await readAsset('engine-release.json');
+    check();
+    const manifestAsset = await readAsset('manifest.json');
+    let release: PlaytestReleaseDocument, site: PlaytestSiteDocument;
+    try {
+      release = JSON.parse(new TextDecoder().decode(releaseAsset.bytes));
+      site = JSON.parse(new TextDecoder().decode(manifestAsset.bytes));
+    } catch { throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest release documents'); }
+    if (release?.id !== releaseId || site?.engineReleaseId !== releaseId)
+      throw new PlaytestArchiveError('invalid_identity', 'Playtest release identity differs');
+    for (const entry of playtestRuntimeAssets(release, site)) requireAsset(entry.path, entry.sha256, entry.bytes);
+    if (artifactSet) {
+      const { artifactSetId, ...identity } = artifactSet as unknown as ArtifactSetManifest;
+      if (!identity.bootstrap || !Array.isArray(identity.resources) || await createArtifactSetIdentity(identity) !== artifactSetId)
+        throw new PlaytestArchiveError('invalid_identity', 'Playtest artifact set identity differs');
+      const packReceipts = [identity.bootstrap, ...identity.resources];
+      if (packReceipts.length !== packs.length || new Set(packReceipts.map(pack => pack?.sha256)).size !== packs.length
+        || packReceipts.some(pack => !pack || !packs.includes(pack.sha256) || !Number.isSafeInteger(pack.bytes) || pack.bytes < 1))
+        throw new PlaytestArchiveError('invalid_identity', 'Playtest artifact set pack closure differs');
+      for (const pack of packReceipts) requireAsset('packs/' + pack.sha256 + '.pck', pack.sha256, pack.bytes);
+    } else requireAsset('packs/' + packs[0] + '.pck', packs[0]);
+
+    if (!assetsAlreadyVerified || onAsset) {
+      await onAsset?.(releaseAsset);
+      await onAsset?.(manifestAsset);
+      for (const { path } of assets) {
+        if (path === releaseAsset.path || path === manifestAsset.path) continue;
+        check();
+        const asset = await readAsset(path);
+        await onAsset?.(asset);
+      }
+    }
+    check();
+  }
+
+  setProject(document: string) {
+    if (playtestBytes(document) > MAX_PROJECT_DOCUMENT_BYTES) throw Error('Playtest project snapshot exceeds budget');
+    this.db.exec('INSERT INTO initial_project VALUES (1,?)', document);
+  }
+
+  project(): string | null {
+    const value = this.db.one('SELECT json FROM initial_project WHERE id=1 AND length(CAST(json AS BLOB))<=?', MAX_PROJECT_DOCUMENT_BYTES)?.json;
+    return typeof value === 'string' ? value : null;
+  }
+
+  paths(): PlaytestPath[] {
+    const found = this.db.all('SELECT id,parent,cut,state,through FROM paths ORDER BY id LIMIT 129');
+    if (found.length > 128) throw Error('Too many playtest paths');
+    return found.map(row => {
+      const value = row as unknown as PlaytestPath;
+      if (typeof value.id !== 'string' || !pathPattern.test(value.id) || value.parent !== null && !pathPattern.test(value.parent)
+        || !Number.isSafeInteger(value.cut) || !Number.isSafeInteger(value.through) || value.cut < 0
+        || value.through < value.cut || value.through > MAX_PLAYTEST_STEPS
+        || !/^[a-z-]{1,40}$/.test(value.state)) throw Error('Invalid playtest path');
+      return value;
+    });
+  }
+
+  private chain(id: string) {
+    const paths = new Map(this.paths().map(path => [path.id, path]));
+    const chain: PlaytestPath[] = [];
+    const seen = new Set<string>();
+    let current = paths.get(id);
+    if (!current) throw Error('Unknown playtest path');
+    while (current) {
+      if (seen.has(current.id)) throw Error('Cyclic playtest path');
+      seen.add(current.id);
+      chain.push(current);
+      if (current.parent === null) {
+        if (current.id !== 'original' || current.cut !== 0) throw Error('Invalid original timeline');
+        break;
+      }
+      const parent = paths.get(current.parent);
+      if (!parent || current.cut < 1 || current.cut > parent.through) throw Error('Missing playtest parent prefix');
+      current = parent;
+    }
+    return chain.reverse();
+  }
+
+  fork(id: string, parent: string, cut: number) {
+    if (!pathPattern.test(id) || id === 'original' || !Number.isSafeInteger(cut) || cut < 1)
+      throw Error('Invalid playtest branch');
+    transaction(this.db, () => {
+      const ancestor = this.chain(parent).at(-1)!;
+      if (cut > ancestor.through || this.paths().length >= 128) throw Error('Branch is outside its parent or exceeds capacity');
+      this.db.exec("INSERT INTO paths VALUES (?,?,?,'recording',?)", id, parent, cut, cut);
+    });
+  }
+
+  frames(path: string, first: number, last: number): PlaytestFrame[] {
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last - first >= 128)
+      throw Error('Invalid playtest frame range');
+    const chain = this.chain(path);
+    if (last > chain.at(-1)!.through) throw Error('Playtest range exceeds the committed prefix');
+    const result: PlaytestFrame[] = [];
+    for (const [index, current] of chain.entries()) {
+      const from = Math.max(first, current.cut + 1);
+      const to = Math.min(last, chain[index + 1]?.cut ?? current.through, ...chain.slice(index + 1).map(path => path.cut));
+      if (from > to) continue;
+      for (const row of this.db.all('SELECT step,json FROM frames WHERE path=? AND step BETWEEN ? AND ? AND length(CAST(json AS BLOB))<=? ORDER BY step',
+        current.id, from, to, MAX_FRAME_BYTES)) {
+        const frame: unknown = JSON.parse(String(row.json));
+        if (!validPlaytestFrame(frame, this.header.contract, first + result.length) || frame.step !== row.step)
+          throw Error('Invalid playtest frame');
+        result.push(frame);
+      }
+    }
+    if (result.length !== last - first + 1) throw Error('Playtest range has a gap');
+    return result;
+  }
+
+  append(path: string, frames: readonly PlaytestFrame[]) {
+    if (!frames.length || frames.length > 64) throw Error('Invalid playtest batch');
+    return transaction(this.db, () => {
+      const timeline = this.chain(path).at(-1)!;
+      if (timeline.state !== 'recording') throw Error('Playtest path is closed');
+      let through = timeline.through;
+      const first = frames[0].step;
+      for (const [index, frame] of frames.entries()) {
+        if (!validPlaytestFrame(frame, this.header.contract, first + index) || frame.step <= timeline.cut)
+          throw Error('Invalid playtest batch frame');
+        const json = playtestJSON(frame);
+        if (playtestBytes(json) > MAX_FRAME_BYTES) throw Error('Playtest frame exceeds budget');
+        if (frame.step <= through) {
+          if (this.db.one('SELECT json FROM frames WHERE path=? AND step=?', path, frame.step)?.json !== json)
+            throw Error('Playtest frame conflicts with committed data');
+        } else {
+          if (frame.step !== through + 1) throw Error('Playtest frame gap');
+          this.db.exec('INSERT INTO frames VALUES (?,?,?)', path, frame.step, json);
+          through = frame.step;
+        }
+      }
+      this.db.exec('UPDATE paths SET through=? WHERE id=?', through, path);
+      return { through };
+    });
+  }
+
+  finish(path: string, state: string) {
+    if (!/^[a-z-]{1,40}$/.test(state) || state === 'recording') throw Error('Invalid playtest terminal state');
+    this.db.exec("UPDATE paths SET state=? WHERE id=? AND state='recording'", state, path);
+  }
+
+  async addAsset(asset: PlaytestAsset) {
+    if (!playtestAssetName(asset.path) || !digestPattern.test(asset.sha256) || asset.bytes.byteLength > PLAYTEST_ASSET_BYTES
+      || await playtestDigest(asset.bytes) !== asset.sha256) throw Error('Invalid playtest asset ' + asset.path);
+    this.db.exec('INSERT INTO assets VALUES (?,?,?)', asset.path, asset.sha256, asset.bytes);
+  }
+
+  assetEntries() {
+    return this.db.all('SELECT path,sha256,length(bytes) AS byteLength FROM assets ORDER BY path LIMIT 2049')
+      .map(row => ({ path: String(row.path), sha256: String(row.sha256), byteLength: Number(row.byteLength) }));
+  }
+
+  private readAsset(path: string): PlaytestAsset {
+    if (!playtestAssetName(path)) throw Error('Invalid playtest asset path');
+    const row = this.db.one('SELECT sha256,bytes FROM assets WHERE path=? AND length(bytes)<=?', path, PLAYTEST_ASSET_BYTES);
+    if (!row) throw new PlaytestArchiveError('missing_asset', 'Missing or oversized playtest asset ' + path);
+    if (!(row.bytes instanceof Uint8Array) || typeof row.sha256 !== 'string' || !digestPattern.test(row.sha256))
+      throw new PlaytestArchiveError('corrupt_asset', 'Invalid playtest asset ' + path);
+    return { path, sha256: row.sha256, bytes: row.bytes };
+  }
+
+  async asset(path: string): Promise<PlaytestAsset> {
+    const asset = this.readAsset(path);
+    if (await playtestDigest(asset.bytes) !== asset.sha256)
+      throw new PlaytestArchiveError('corrupt_asset', 'Invalid playtest asset ' + path);
+    return asset;
+  }
+
+  async timelineDigest(path: string, through: number, check: () => void = () => {}) {
+    const timeline = this.chain(path).at(-1)!;
+    if (!Number.isSafeInteger(through) || through < 0 || through > timeline.through) throw Error('Invalid playtest digest range');
+    const digest = (value: unknown) => playtestDigest(new TextEncoder().encode(playtestJSON(value)));
+    const chunks: string[] = [];
+    for (let first = 1; first <= through; first += 32) {
+      check();
+      chunks.push(await digest(this.frames(path, first, Math.min(through, first + 31))));
+    }
+    check();
+    return digest({ header: this.header, path, through, chunks });
+  }
+
+  addObservation(path: string, step: number, kind: string, data: unknown) {
+    const timeline = this.chain(path).at(-1)!;
+    if (!Number.isSafeInteger(step) || step < 0 || step > timeline.through || !pathPattern.test(kind))
+      throw Error('Observation is outside the playtest');
+    const json = playtestJSON(data);
+    if (playtestBytes(json) > maxObservationBytes) throw Error('Playtest observation exceeds budget');
+    this.db.exec('INSERT INTO observations(path,step,kind,json) VALUES (?,?,?,?)', path, step, kind, json);
+  }
+
+  observations(path: string, after = 0, step: number | null = null) {
+    return this.db.all('SELECT id,step,kind,json FROM observations WHERE path=? AND id>? AND (? IS NULL OR step=?) ORDER BY id LIMIT 64',
+      path, after, step, step)
+      .map(row => ({ id: Number(row.id), step: Number(row.step), kind: String(row.kind), data: JSON.parse(String(row.json)) as unknown }));
+  }
+}
