@@ -306,6 +306,7 @@ export class PlaytestController {
   private compareModel = false;
   private streamFailed = false;
   private transfer = false;
+  private waitingForFirstInput = false;
 
   constructor(private readonly game: PlaytestGame) {
     if (!validPlaytestContract(game.contract) || !(game.store instanceof ControlledPlaytestStore)
@@ -323,6 +324,7 @@ export class PlaytestController {
     if (this.initial) return;
     this.initial = JSON.parse(playtestJSON(this.observe())) as PlaytestState;
     // Hold the native world at step zero while the host prepares recording or replay.
+    this.waitingForFirstInput = pause;
     if (pause) this.game.pause(true);
     this.emit('ready', { contract: this.game.contract, initial: this.initial });
   }
@@ -423,13 +425,17 @@ export class PlaytestController {
         if (this.step || this.mode !== 'idle') { reject('recording-needs-new-run'); break; }
         if (!this.configured) { reject('unqualified-clock'); break; }
         this.mode = 'record';
+        this.waitingForFirstInput = true;
         this.game.pause(true);
         acknowledge();
         break;
       case 'end-recording':
         if (this.mode === 'record' || this.mode === 'branch') {
           this.mode = 'live';
-          if (!this.step) this.game.pause(false);
+          if (this.step === 0 && this.waitingForFirstInput) {
+            this.waitingForFirstInput = false;
+            this.game.pause(false);
+          }
         }
         if (this.mode === 'takeover') {
           this.inputs = [];
@@ -570,7 +576,9 @@ export class PlaytestController {
       this.mode = 'branch';
       this.game.pause(false);
       this.emit('started-branch', { step: this.step });
-    } else if (this.step === 0 && ['idle', 'record', 'live'].includes(this.mode) && this.inputs.some(input => input.pressed)) {
+    } else if (this.waitingForFirstInput && this.step === 0
+      && ['idle', 'record', 'live'].includes(this.mode) && this.inputs.some(input => input.pressed)) {
+      this.waitingForFirstInput = false;
       this.game.pause(false);
     }
     if (!this.stepped || this.step === this.settled) return;

@@ -1,11 +1,11 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary } from '@godot-js/engine/playtest/browser-store';
 import { PLAYTEST_EXTENSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback } from '@godot-js/engine/playtest/archive';
-import { PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, validPlaytestCheckpoint, validPlaytestContract, validPlaytestState, type PlaytestFrame } from '@godot-js/engine/playtest/game';
+import { PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
-import type { PlaytestReleaseInputs } from '../playtest-preview-context';
+import { readPlaytestBaseline, type PlaytestReleaseInputs } from '../playtest-preview-context';
 import { createPlaytestReplayHtml, type PlaytestReplayImage } from './playtest-replay';
 
 export interface PlaytestRun {
@@ -34,24 +34,6 @@ interface PlaytestBindings {
 }
 
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-
-async function describe(session: PlaytestSession, signal: AbortSignal) {
-  for (let attempt = 0; attempt < 24; attempt++) {
-    signal.throwIfAborted();
-    try {
-      const status = await session.send('describe', {}, 300);
-      signal.throwIfAborted();
-      if (validPlaytestContract(status.contract) && validPlaytestState(status.initial)) {
-        if (status.step !== 0) throw Error('录制和重跑需要新启动的运行');
-        return { contract: status.contract, initial: status.initial, controlled: status.controlled === true };
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message !== 'baseline-unavailable' && error.message !== 'Playtest command unconfirmed') throw error;
-    }
-    await delay(50);
-  }
-  throw Error('此运行未声明受控试玩协议。请使用试玩模板和匹配的 Full/debug 预览。');
-}
 
 async function fetchBytes(url: URL, signal?: AbortSignal) {
   const response = await fetch(url, { cache: 'no-cache', redirect: 'error', signal });
@@ -430,7 +412,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     try {
       const run = await bindings.startCurrent(signal);
       const next = listen(run);
-      const declaration = await describe(next, signal);
+      const declaration = await readPlaytestBaseline(next, signal);
       if (!declaration.controlled)
         throw Error('开始录制需要受控 Store、断言契约与单一的 60 Hz 控制器');
       signal.throwIfAborted();
@@ -643,7 +625,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       height: probe.image.height, png: probe.image.bytes });
   });
   async function checkArchiveRun(source: PlaytestArchiveSummary, owner: PlaytestSession, signal: AbortSignal) {
-    const declaration = await describe(owner, signal);
+    const declaration = await readPlaytestBaseline(owner, signal);
     if (!declaration.controlled || playtestJSON(declaration.contract) !== playtestJSON(source.header.contract)
       || playtestJSON(declaration.initial) !== playtestJSON(source.header.initial))
       throw Error('构建的试玩协议或起点不匹配');
@@ -807,7 +789,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let parked: number | undefined;
     let reason: string | undefined;
     try {
-      const declaration = await describe(owner, operationSignal);
+      const declaration = await readPlaytestBaseline(owner, operationSignal);
       if (!declaration.controlled || !compatiblePlaytestCandidate(source.header.contract, declaration.contract))
         throw Error('候选输入或断言契约不兼容');
       const terminal = waitParked(owner, operationSignal);

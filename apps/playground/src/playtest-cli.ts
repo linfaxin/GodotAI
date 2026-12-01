@@ -1,10 +1,11 @@
 import { prepareWorkerRelease } from '@godot-js/engine/browser/release-adapter';
 import { WorkerPreviewRunner } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { PlaytestHeader, PlaytestSiteDocument } from '@godot-js/engine/playtest/archive';
-import { compatiblePlaytestCandidate, validPlaytestContract, validPlaytestState, type PlaytestFrame } from '@godot-js/engine/playtest/game';
+import type { PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
 import { prepareArchivedPlaytest, prepareBrowserArtifact } from '@godot-js/project-tools/browser';
+import { readPlaytestBaseline } from './playtest-preview-context';
 
 async function request(path: string) {
   const response = await fetch(path);
@@ -13,27 +14,10 @@ async function request(path: string) {
 }
 
 const bytes = async (path: string) => new Uint8Array(await (await request(path)).arrayBuffer());
-const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-
-async function describe(session: PlaytestSession) {
-  for (let attempt = 0; attempt < 24; attempt++) {
-    try {
-      const status = await session.send('describe', {}, 300);
-      if (status.step !== 0 || !status.controlled || !validPlaytestContract(status.contract) || !validPlaytestState(status.initial))
-        throw Error('Playtest requires an untouched, controlled 60 Hz project on a matching Full/debug Direct release');
-      return { contract: status.contract, initial: status.initial };
-    } catch (error) {
-      if (!(error instanceof Error) || !['baseline-unavailable', 'Playtest command unconfirmed'].includes(error.message)) throw error;
-      await delay(50);
-    }
-  }
-  throw Error('Project did not declare a controlled playtest baseline');
-}
 
 let runner: WorkerPreviewRunner | undefined;
 let session: PlaytestSession;
 let recorder: PlaytestRecording | undefined;
-let declaration: Awaited<ReturnType<typeof describe>>;
 
 const playtestCLI = {
   async open(root: string, archived: boolean) {
@@ -71,9 +55,10 @@ const playtestCLI = {
       const manifest = artifact.manifest as Record<string, unknown>;
       const run = await runner.run({ ...artifact, manifest: { ...manifest, releaseContext } });
       session = new PlaytestSession(runner, run.runId);
-      declaration = await describe(session);
+      const { contract, initial, controlled } = await readPlaytestBaseline(session);
+      if (!controlled) throw Error('Playtest requires a controlled 60 Hz project on a matching Full/debug Direct release');
       const { runId, workerId, runConfigurationHash } = run;
-      return { ...declaration, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
+      return { contract, initial, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
     } catch (error) {
       if (!recent.length) throw error;
       throw Error(String(error) + '\n' + recent.join('\n'), { cause: error });
@@ -107,8 +92,6 @@ const playtestCLI = {
     single?: boolean;
     candidate?: { assertion: string; preserveThrough: number };
   }) {
-    if (options.candidate && !compatiblePlaytestCandidate(header.contract, declaration.contract))
-      throw Error('Candidate input or assertion contract is incompatible');
     const comparison = options.candidate &&
       new PlaytestCandidateComparison(options.candidate.assertion, options.candidate.preserveThrough);
     const operation = new AbortController();

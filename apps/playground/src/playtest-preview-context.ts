@@ -3,6 +3,8 @@ import type {BrowserArtifact} from '@godot-js/engine/browser/protocol';
 import type {VerifiedRelease} from '@godot-js/engine/browser/verified-loader';
 import {assertArtifactReceipt,canonicalIdentityJson} from '@godot-js/engine/identities';
 import {samePlaytestRuntime,type PlaytestReleaseDocument,type PlaytestSiteDocument} from '@godot-js/engine/playtest/archive';
+import {validPlaytestContract,validPlaytestState} from '@godot-js/engine/playtest/game';
+import type {PlaytestSession} from '@godot-js/engine/playtest/session';
 import {assertArtifactTarget,assertCompiledRelease,assertSameRelease,type ReleaseContext} from './release-context';
 
 export interface PlaytestReleaseInputs {
@@ -12,6 +14,24 @@ export interface PlaytestReleaseInputs {
 export interface PlaytestPreviewRelease extends VerifiedRelease {
  releaseContext:ReleaseContext;
  playtestReleaseInputs:PlaytestReleaseInputs;
+}
+
+export async function readPlaytestBaseline(session:PlaytestSession,signal?:AbortSignal){
+ for(let attempt=0;attempt<24;attempt++){
+  signal?.throwIfAborted();
+  try{
+   const status=await session.send('describe',{},300);
+   signal?.throwIfAborted();
+   if(validPlaytestContract(status.contract)&&validPlaytestState(status.initial)){
+    if(status.step!==0)throw Error('录制和重跑需要新启动的运行');
+    return {contract:status.contract,initial:status.initial,controlled:status.controlled===true};
+   }
+  }catch(error){
+   if(!(error instanceof Error)||!['baseline-unavailable','Playtest command unconfirmed'].includes(error.message))throw error;
+  }
+  await new Promise(resolve=>setTimeout(resolve,50));
+ }
+ throw Error('此运行未声明受控试玩协议。请使用试玩模板和匹配的 Full/debug 预览。');
 }
 
 /** Reuse this origin's runtime assets under the independently verified archived identity. */

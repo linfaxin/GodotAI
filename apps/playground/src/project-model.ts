@@ -125,12 +125,12 @@ export function projectCompileRequest(project:EditorProject):{runtime:'godot'|'r
  const receipts=project.engineDocument.baseDocument.importReceipts,resourceImports=project.engineDocument.baseDocument.resourceImports;
  return {runtime:'engine',launch:structuredClone(project.engineDocument.launch),...observed,...(Array.isArray(receipts)?{importReceipts:receipts.map(parseImportReceipt)}:{}),...(resourceImports!==undefined?{resourceImports:parseResourceImports(resourceImports)}:{})};
 }
-/** Opt-in new project; established native/React templates remain unchanged. */
-export function newEngineProject(engineProfile=DEFAULT_ENGINE_PROFILE):EditorProject {
+export function newEngineProject(engineProfile=DEFAULT_ENGINE_PROFILE, overrides: EditorProject['files'] = {}):EditorProject {
  return parseProject({schemaVersion:4,runtime:'engine',engineProfile,launch:{kind:'script',module:'res://src/start.ts',export:'start'},files:{
   '/src/start.ts':'import {Node, Label, Vector2} from "godot";\n\nexport function start({mount}: {mount: Node}) {\n  const label = new Label();\n  label.text = "Hello Engine Worker";\n  label.position = new Vector2(32, 32);\n  mount.add_child(label);\n}\n',
   '/project.godot':'config_version=5\n\n[application]\nconfig/name="Engine project"\n\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n',
   '/README.md':'Edit src/start.ts. The explicit script launch runs start(ctx) in the engine.\n',
+  ...overrides,
  },editor:{selected:'/src/start.ts',mode:'production'}});
 }
 /** Validate a complete batch before committing any file to the live project. */

@@ -5,6 +5,7 @@ import path from 'node:path';
 import {tmpdir} from 'node:os';
 import ts from 'typescript';
 import {compileNodeProject,prepareNodeProject,checkNodeProject} from '../dist/node/compiler.js';
+import {compileProject} from '../dist/compiler.js';
 import {prepareBuildPlan} from '../dist/build-plan.js';
 import {hashJson} from '../dist/hash.js';
 import {createEngineIdentity,nativeEngineIdentityInputs,createExtensionIdentity,nativeExtensionIdentityInputs} from '@godot-js/engine/identities';
@@ -141,7 +142,7 @@ test('directory launch data is captured before asynchronous preparation',async t
  const request=await pending;try{assert.deepEqual(request.plan.launch,{kind:'script',module:'res://start.ts',export:'start'});}finally{request.releaseSnapshot();}
 });
 
-test('directory builds leave generated playtest archives out of the source snapshot',async t=>{
+test('playtest preparation excludes captures from directory builds that opt in',async t=>{
  const f=await fixture(t),source=path.join(f.directory,'project');
  await mkdir(path.join(source,'.godotrecord-capture'),{recursive:true});
  await writeFile(path.join(source,'start.ts'),'export function start(){}');
@@ -149,9 +150,11 @@ test('directory builds leave generated playtest archives out of the source snaps
  const before=await compileNodeProject(options);
  await writeFile(path.join(source,'first.godotrecord'),'older recording');
  await writeFile(path.join(source,'.godotrecord-capture','capture.sqlite'),'recording in progress');
- const after=await compileNodeProject(options);
+ const after=await compileProject(await prepareNodeProject(options,{skipPlaytestOutputs:true}));
  assert.equal(after.sourceHash,before.sourceHash);
  assert.equal(after.buildKey,before.buildKey);
+ const ordinary=await compileNodeProject(options);
+ assert(ordinary.plan.snapshot.files.some(file=>file.path==='res://first.godotrecord'));
 });
 
 test('an invalid output request cannot supersede an admitted build ticket',async t=>{

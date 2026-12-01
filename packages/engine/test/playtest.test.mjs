@@ -201,6 +201,7 @@ function project(readyOptions) {
   controller.postStep(clock(0));
   return {
     controller, store, events, paused: () => paused,
+    pauseProject() { paused = true; },
     command(command, fields = {}) { controller.command({ channel: PLAYTEST_CHANNEL, command, ...fields }); },
     tick() { if (!paused) controller.advance(1 / 60); controller.postStep(clock(step)); },
   };
@@ -225,6 +226,15 @@ test('step zero stays paused until recording receives a new press', () => {
   assert(!owner.paused());
   owner.tick();
   assert.equal(owner.events.at(-1).frame.step, 1);
+});
+
+test('the first input in an ordinary preview does not clear a project pause', () => {
+  const owner = project({ pause: false });
+  owner.pauseProject();
+  owner.controller.input('right', true);
+  owner.tick();
+  assert(owner.paused());
+  assert.equal(owner.store.value.step, 0);
 });
 
 test('settled native snapshots stay current during live play and after recording ends', () => {

@@ -89,7 +89,8 @@ async function withPreview(site, input, execute, browser) {
 
 async function readBuild(project, site, entry, captureSource = false) {
   const request = await prepareNodeProject({ project, release: path.join(site, 'engine-release.json'),
-    ...(entry ? { launch: { kind: 'script', module: entry, export: 'start' } } : {}) });
+    ...(entry ? { launch: { kind: 'script', module: entry, export: 'start' } } : {}) },
+  { skipPlaytestOutputs: true });
   let source;
   try {
     if (request.plan.compatibility) throw Error('Use a Godot directory or a schema 4 project with an explicit playtest startup');
