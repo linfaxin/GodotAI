@@ -5,15 +5,16 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createStaticServer } from '../apps/playground/scripts/serve.mjs';
-import { launchBrowser } from '../apps/playground/scripts/browser-harness.mjs';
 import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
 import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
+import { resolveBrowserExecutable } from './test/browser-launch.mjs';
 
 const app = new URL('../apps/playground/', import.meta.url);
-const { build } = createRequire(new URL('package.json', app))('esbuild');
+const requirePlayground = createRequire(new URL('package.json', app));
+const { build } = requirePlayground('esbuild');
 const origin = server => 'http://127.0.0.1:' + server.address().port;
 const json = (response, value) => response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
 const listen = server => new Promise((resolve, reject) => {
@@ -58,8 +59,12 @@ async function withPreview(site, input, execute, browser) {
   let page;
   try {
     await Promise.all([listen(viewer), listen(preview)]);
-    if (!browser) ownedBrowser = await launchBrowser({ browser: 'chromium', headless: true,
-      args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+    if (!browser) {
+      const { chromium } = requirePlayground('playwright');
+      const { executablePath } = resolveBrowserExecutable(chromium, 'chromium');
+      ownedBrowser = await chromium.launch({ executablePath, headless: true,
+        args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+    }
     const chromium = browser ?? ownedBrowser;
     context = await chromium.newContext({ viewport: { width: 1000, height: 600 },
       ...(input.archived ? { serviceWorkers: 'block' } : {}) });
