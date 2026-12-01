@@ -141,6 +141,19 @@ test('directory launch data is captured before asynchronous preparation',async t
  const request=await pending;try{assert.deepEqual(request.plan.launch,{kind:'script',module:'res://start.ts',export:'start'});}finally{request.releaseSnapshot();}
 });
 
+test('directory builds leave generated playtest archives out of the source snapshot',async t=>{
+ const f=await fixture(t),source=path.join(f.directory,'project');
+ await mkdir(path.join(source,'.godotrecord-capture'),{recursive:true});
+ await writeFile(path.join(source,'start.ts'),'export function start(){}');
+ const options={project:source,release:f.release,launch:{kind:'script',module:'/start.ts'}};
+ const before=await compileNodeProject(options);
+ await writeFile(path.join(source,'first.godotrecord'),'older recording');
+ await writeFile(path.join(source,'.godotrecord-capture','capture.sqlite'),'recording in progress');
+ const after=await compileNodeProject(options);
+ assert.equal(after.sourceHash,before.sourceHash);
+ assert.equal(after.buildKey,before.buildKey);
+});
+
 test('an invalid output request cannot supersede an admitted build ticket',async t=>{
  const f=await fixture(t),output=path.join(f.directory,'valid.pck'),pause=barrier();
  const slow=compileNodeProject({project:f.project,release:f.release,output,preparePlan:pause.prepare});await pause.started;

@@ -9,6 +9,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import ts from 'typescript';
 import {assertNativeReleaseIdentity} from '@godot-js/engine/identities';
 import type {RawAssetReader} from '@godot-js/engine/release-assets';
+import {PLAYTEST_EXTENSION} from '@godot-js/engine/playtest/archive';
 import {prepareCompilerEnvironmentInput} from '../environment.js';
 import {readProjectDocument} from '../project-document.js';
 import {createSourceSnapshot, createBuildPlan, type BuildPlan, type PrepareBuildPlanOptions, type ProjectLaunch} from '../build-plan.js';
@@ -87,6 +88,9 @@ async function projectDocument(options: NodeCompileOptions, manifest: any): Prom
       const path = prefix + entry.name, absolute = resolve(directory, entry.name);
       if (excluded.has(absolute) || options.output&&absolute.startsWith(resolve(options.output)+'.')&&/\.[a-f0-9-]{36}\.tmp$/.test(absolute) || ['.git', 'node_modules'].includes(entry.name)
           || ['.godot/editor', '.godot/shader_cache', '.godot/GodotJS'].some(part => path === part || path.startsWith(part + '/'))) continue;
+      // Playtest captures and their staging directories are local build outputs.
+      if (entry.isFile() && entry.name.endsWith(PLAYTEST_EXTENSION)
+          || entry.isDirectory() && entry.name.startsWith(PLAYTEST_EXTENSION + '-')) continue;
       if (entry.isSymbolicLink()) throw new ProjectToolError('E_PROJECT_PATH', `Directory project contains a symlink: ${path}`);
       if (entry.isDirectory()) { await walk(absolute, path + '/'); continue; }
       if (!entry.isFile()) continue;

@@ -11,14 +11,14 @@ const app=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const readProjectFiles=async(directory,mapping)=>Object.fromEntries(await Promise.all(
  Object.entries(mapping).map(async ([name,file])=>[name,await fs.readFile(path.join(app,directory,file),'utf8')]),
 ));
-export async function readStoreStarterFiles(playtestSource) {
+async function readStoreStarterFiles(playtestSource) {
  const read=mapping=>readProjectFiles('playtest-starter',mapping);
  const [shared,native,react]=await Promise.all([
   read({'/src/Counter.ts':'Counter.ts','/src/mount-counter.ts':'mount-counter.ts','/counter.tscn':'counter.tscn'}),
   read({'/src/start.ts':'start-native.ts'}),
   read({'/src/start.ts':'start-react.ts','/src/App.tsx':'App.tsx'}),
  ]);
- shared['/src/Playtest.ts']=playtestSource??await fs.readFile(path.resolve(app,'../../packages/engine/src/playtest/game.ts'),'utf8');
+ shared['/src/Playtest.ts']=playtestSource;
  return {shared,native,react};
 }
 

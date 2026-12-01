@@ -188,7 +188,7 @@ test('an editable project snapshot can use the project document budget', () => {
   } finally { sqlite.close(); }
 });
 
-function project() {
+function project(readyOptions) {
   let step = 0, paused = false;
   const events = [];
   const store = new ControlledPlaytestStore(contract.stateVersion, { step }, contract.seed);
@@ -197,7 +197,7 @@ function project() {
     advance(value) { step = value; store.commit({ step }); },
     publish(message) { events.push(message); return true; },
   });
-  controller.ready();
+  controller.ready(readyOptions);
   controller.postStep(clock(0));
   return {
     controller, store, events, paused: () => paused,
@@ -207,8 +207,14 @@ function project() {
 }
 
 test('step zero stays paused until recording receives a new press', () => {
-  const owner = project();
+  const owner = project({ pause: false });
+  assert.equal(owner.paused(), false);
   owner.command('record');
+  assert(owner.paused());
+  const empty = project({ pause: false });
+  empty.command('record');
+  empty.command('end-recording');
+  assert.equal(empty.paused(), false);
   owner.tick();
   assert(owner.paused());
   owner.controller.input('right', false);

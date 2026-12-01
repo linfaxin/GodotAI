@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createStaticServer } from '../apps/playground/scripts/serve.mjs';
 import { launchBrowser } from '../apps/playground/scripts/browser-harness.mjs';
-import { MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
+import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
 import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
@@ -22,7 +22,7 @@ const listen = server => new Promise((resolve, reject) => {
 });
 const close = server => new Promise(resolve => server.close(resolve));
 
-async function withPreview(site, input, execute) {
+async function withPreview(site, input, execute, browser) {
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL('src/playtest-cli.ts', app))],
     bundle: true, platform: 'browser', format: 'esm', target: 'es2022', write: false,
@@ -45,45 +45,55 @@ async function withPreview(site, input, execute) {
       } else {
         const pack = /^\/packs\/([a-f0-9]{64})\.pck$/.exec(url.pathname);
         if (!pack || !input.header.packs.includes(pack[1])) response.writeHead(404).end();
-        else response.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(await input.loadPack(pack[1]));
+        else {
+          const bytes = await input.loadPack(pack[1]);
+          response.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(bytes);
+        }
       }
     } catch (error) { response.writeHead(422).end(String(error)); }
   });
   const preview = createStaticServer(site);
-  let browser;
+  let ownedBrowser;
+  let context;
   let page;
-  let opened = false;
   try {
     await Promise.all([listen(viewer), listen(preview)]);
-    browser = await launchBrowser({ browser: 'chromium', headless: true,
+    if (!browser) ownedBrowser = await launchBrowser({ browser: 'chromium', headless: true,
       args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
-    const context = await browser.newContext({ viewport: { width: 1000, height: 600 }, serviceWorkers: 'block' });
-    const roots = [origin(viewer) + '/', origin(preview) + '/'];
-    await context.route('**/*', route => roots.some(root => route.request().url().startsWith(root))
-      || route.request().url().startsWith('blob:') ? route.continue() : route.abort());
+    const chromium = browser ?? ownedBrowser;
+    context = await chromium.newContext({ viewport: { width: 1000, height: 600 },
+      ...(input.archived ? { serviceWorkers: 'block' } : {}) });
+    const externalOrigins = new Set();
+    if (input.archived) {
+      const roots = [origin(viewer) + '/', origin(preview) + '/', 'blob:'];
+      await context.route('**/*', route => {
+        const url = route.request().url();
+        if (roots.some(root => url.startsWith(root))) return route.continue();
+        externalOrigins.add(new URL(url).origin);
+        return route.abort();
+      });
+    }
     page = await context.newPage();
     await page.goto(origin(viewer));
     await page.waitForFunction(() => globalThis.godotPlaytestCLI, undefined, { timeout: 10_000 });
-    opened = true;
     const run = await page.evaluate(({ root, archived }) => globalThis.godotPlaytestCLI.open(root, archived),
       { root: origin(preview) + '/', archived: !!input.archived });
-    return await execute(page, run);
+    const result = await execute(page, run);
+    return input.archived ? { ...result, externalOrigins: [...externalOrigins] } : result;
   } finally {
-    try {
-      if (opened) await page.evaluate(() => globalThis.godotPlaytestCLI.close()).catch(() => {});
-    } finally {
-      await browser?.close();
-      await Promise.all([close(viewer), close(preview)]);
-    }
+    await page?.evaluate(() => globalThis.godotPlaytestCLI?.close()).catch(() => {});
+    try { await context?.close(); }
+    finally { await Promise.all([ownedBrowser?.close(), close(viewer), close(preview)]); }
   }
 }
-async function readBuild(project, site, entry) {
+
+async function readBuild(project, site, entry, captureSource = false) {
   const request = await prepareNodeProject({ project, release: path.join(site, 'engine-release.json'),
     ...(entry ? { launch: { kind: 'script', module: entry, export: 'start' } } : {}) });
   let source;
   try {
     if (request.plan.compatibility) throw Error('Use a Godot directory or a schema 4 project with an explicit playtest startup');
-    source = JSON.stringify({
+    if (captureSource) source = JSON.stringify({
       schemaVersion: 4, runtime: 'engine', engineProfile: request.plan.inputs.engineProfile,
       launch: request.plan.launch, files: snapshotFiles(request.plan.snapshot),
       ...(request.preparation.resourceImports ? { resourceImports: request.preparation.resourceImports } : {}),
@@ -98,13 +108,11 @@ async function readBuild(project, site, entry) {
 }
 
 async function readActions(filename) {
-  if ((await stat(filename)).size > 128 * 1024) throw Error('Playtest input exceeds its byte budget');
   const { actions } = JSON.parse(await readFile(filename, 'utf8'));
-  if (!Array.isArray(actions) || !actions.length || actions.length > 512)
-    throw Error('Expected an input script with one to 512 actions');
+  if (!Array.isArray(actions) || !actions.length) throw Error('Expected a nonempty input script');
   let steps = 0;
   return actions.map(({ key, holdSteps, waitSteps = 1 }) => {
-    if (typeof key !== 'string' || !/^[a-zA-Z0-9]{1,32}$/.test(key)
+    if (typeof key !== 'string' || !key
       || ![holdSteps, waitSteps].every(value => Number.isSafeInteger(value) && value >= 1)
       || (steps += holdSteps + waitSteps) > MAX_PLAYTEST_STEPS)
       throw Error('Invalid playtest action or step budget');
@@ -129,9 +137,9 @@ const adaptDatabase = db => ({
 
 export async function recordPlaytest(project, { site, entry, input, out, feedback }) {
   const actions = await readActions(input);
-  const build = await readBuild(project, site, entry);
+  const build = await readBuild(project, site, entry, true);
   const output = path.resolve(out);
-  const scratch = await mkdtemp(path.join(path.dirname(output), '.godotrecord-'));
+  const scratch = await mkdtemp(path.join(path.dirname(output), PLAYTEST_EXTENSION + '-'));
   const temporary = path.join(scratch, 'capture.sqlite');
   let database;
   try {
@@ -160,9 +168,8 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
       const wait = (start, steps) => page.waitForFunction(step => globalThis.godotPlaytestCLI.recordingThrough() >= step,
         start + steps, { timeout: 7_000 + Math.ceil(steps * 1000 / contract.tickRate) });
       for (const { key, holdSteps, waitSteps } of actions) {
-        const start = await through();
         await page.keyboard.down(key);
-        try { await wait(start, holdSteps); } finally { await page.keyboard.up(key); }
+        try { await wait(await through(), holdSteps); } finally { await page.keyboard.up(key); }
         await wait(await through(), waitSteps);
       }
       const capture = await page.evaluate(() => globalThis.godotPlaytestCLI.endRecording());
@@ -187,7 +194,7 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
 }
 
 export async function verifyPlaytest(archive, preview, { timeline = 'original', step, single, timeout = 90_000,
-  candidate, site, entry, assertion, preserveThrough = 0 }) {
+  candidate, site, entry, assertion, preserveThrough = 0, browser }) {
   const track = archive.paths().find(item => item.id === timeline);
   const through = step ?? track?.through;
   if (!track || !Number.isSafeInteger(through) || through < 1 || through > track.through)
@@ -203,9 +210,9 @@ export async function verifyPlaytest(archive, preview, { timeline = 'original', 
     { header, steps: track.through, through, options: { timeout, single, ...options } });
     return { ...result, run: run.identity, releaseId: run.target.releaseId,
       buildKey: input.header.compiled.buildKey, artifactId: input.header.compiled.artifactId };
-  });
+  }, browser);
   const original = await execute(preview, { header, archived: true,
-    loadPack: async sha => (await archive.asset('packs/' + sha + '.pck')).bytes });
+    loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')) });
   const verified = original.event.kind === 'parked' && original.event.step === through;
   const sourceTimelineSha256 = await archive.timelineDigest(timeline, through);
   const report = { ok: verified, sourceTimelineSha256, timeline, through, original };

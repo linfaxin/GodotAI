@@ -120,7 +120,6 @@ node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR --step N --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime]`;
 
 async function executePlaytest(operation, filename, args) {
-  const { recordPlaytest, verifyPlaytest } = await import('./playtest-run.mjs');
   if (operation === 'record') {
     const { values } = parseArgs({ args, options: {
       site: { type: 'string' }, entry: { type: 'string' }, input: { type: 'string' },
@@ -128,6 +127,7 @@ async function executePlaytest(operation, filename, args) {
     } });
     if (!values.site || !values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('record requires --site, --input and --out FILE.godotrecord');
+    const { recordPlaytest } = await import('./playtest-run.mjs');
     return recordPlaytest(filename, values);
   }
   const { values } = parseArgs({ args, options: {
@@ -147,11 +147,16 @@ async function executePlaytest(operation, filename, args) {
     throw Error('Candidate options require --candidate, --site and --assertion');
   const step = integer('step'), timeout = integer('timeout'), preserveThrough = integer('preserve-through');
   if (timeout !== undefined && (timeout < 1 || timeout > 2147483647)) throw Error('Invalid --timeout');
+  return verifyPlaytestArchive(filename, { ...values, step, timeout, preserveThrough });
+}
+
+export async function verifyPlaytestArchive(filename, options = {}) {
+  const { verifyPlaytest } = await import('./playtest-run.mjs');
   const scratch = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-'));
   try {
     const preview = path.join(scratch, 'preview');
     const { archive, close } = await readPlaytestArchive(filename, { extractTo: preview });
-    try { return await verifyPlaytest(archive, preview, { ...values, step, timeout, preserveThrough }); }
+    try { return await verifyPlaytest(archive, preview, options); }
     finally { close(); }
   } finally {
     await rm(scratch, { recursive: true, force: true });

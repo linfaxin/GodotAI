@@ -4,8 +4,6 @@ import { ControlledPlaytestStore, PLAYTEST_GROUP, PlaytestController } from './P
 export default class Counter extends Node {
   private readonly store = new ControlledPlaytestStore('counter-v1', { count: 0 }, 1);
   private count = 0;
-  private waitingForNativeHook = true;
-  private firstPhysicsFrame?: number;
   private readonly observers = new Set<() => void>();
   publish: (value: object) => boolean = () => false;
 
@@ -56,24 +54,13 @@ export default class Counter extends Node {
 
   _physics_process(delta: number) {
     if (this.get_tree()?.paused) return;
-    if (this.waitingForNativeHook) {
-      const frame = Number(Engine.get_physics_frames());
-      if (this.firstPhysicsFrame === undefined) this.firstPhysicsFrame = frame;
-      // The native post-step hook runs after the first step on a recording-capable release.
-      if (frame === this.firstPhysicsFrame) return;
-      this.waitingForNativeHook = false;
-      this.playtest.ready({ pause: false });
-    }
+    this.playtest.ready({ pause: false });
     this.playtest.advance(delta);
   }
 
   _godotai_playtest_budget() { return this.playtest.budget(); }
 
   _godotai_playtest_settled() {
-    if (this.waitingForNativeHook) {
-      this.waitingForNativeHook = false;
-      this.playtest.ready();
-    }
     this.playtest.postStep({
       physicsFrame: Number(Engine.get_physics_frames()),
       iteration: Number(Engine.get_process_frames()),

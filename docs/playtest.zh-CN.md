@@ -64,7 +64,7 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 {"actions":[{"key":"Space","holdSteps":3,"waitSteps":8}]}
 ```
 
-把输入脚本存为 `input.json`。脚本通过 Chromium 发出真实按键，`holdSteps` 和 `waitSteps` 规定等待的最少结算步数。归档保存引擎实际消费的步号，后续验证按该归档重放。
+把输入脚本存为 `input.json`。脚本通过 Chromium 发出真实按键，`holdSteps` 和 `waitSteps` 分别规定派发按下和释放后等待的最少结算步数。归档保存引擎实际消费的步号，后续验证按该归档重放。
 
 ```sh
 node scripts/playtest-archive.mjs record /path/to/project --entry src/start.ts \

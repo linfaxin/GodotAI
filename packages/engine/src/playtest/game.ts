@@ -318,7 +318,7 @@ export class PlaytestController {
     return this.game.publish({ channel: PLAYTEST_CHANNEL, kind, ...fields });
   }
 
-  /** Capture the baseline at the native post-solver boundary, or start unpaused in a live-only preview. */
+  /** Capture the initial state. Ordinary project previews may keep running. */
   ready({ pause = true } = {}) {
     if (this.initial) return;
     this.initial = JSON.parse(playtestJSON(this.observe())) as PlaytestState;
@@ -423,10 +423,14 @@ export class PlaytestController {
         if (this.step || this.mode !== 'idle') { reject('recording-needs-new-run'); break; }
         if (!this.configured) { reject('unqualified-clock'); break; }
         this.mode = 'record';
+        this.game.pause(true);
         acknowledge();
         break;
       case 'end-recording':
-        if (this.mode === 'record' || this.mode === 'branch') this.mode = 'live';
+        if (this.mode === 'record' || this.mode === 'branch') {
+          this.mode = 'live';
+          if (!this.step) this.game.pause(false);
+        }
         if (this.mode === 'takeover') {
           this.inputs = [];
           this.mode = 'parked';
