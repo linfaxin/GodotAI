@@ -162,6 +162,7 @@
   <header class="playtest-heading"><h2 id="playtest-title">试玩归档</h2><button id="playtest-close" type="button">关闭</button></header>
   <div class="playtest-controls">
     <button id="playtest-template" data-playtest-operation type="button">打开试玩模板</button>
+    <button id="playtest-store-template" data-playtest-operation type="button">打开 Store 试玩模板</button>
     <button id="playtest-record" data-playtest-operation type="button">开始录制</button>
     <button id="playtest-finish" data-playtest-operation type="button">结束录制</button>
     <button id="playtest-export" data-playtest-operation type="button">导出归档</button>
@@ -177,13 +178,16 @@
   </div>
   <div class="playtest-controls">
     <label>时间线 <select id="playtest-path"></select></label>
-    <label>物理步 <input id="playtest-step" type="number" value="1" min="1"></label>
+    <label>物理步 <input id="playtest-step" type="number" value="1" min="0"></label>
     <button id="playtest-read" data-playtest-operation type="button">查看该步</button>
+    <button id="playtest-view" data-playtest-operation type="button">浏览原画面</button>
+    <button id="playtest-restore" data-playtest-operation type="button" hidden>恢复到该步</button>
     <button id="playtest-seek" data-playtest-operation type="button">快进到该步</button>
     <button id="playtest-resume" data-playtest-operation type="button">继续原输入</button>
     <button id="playtest-takeover" data-playtest-operation type="button">接管分支</button>
     <button id="playtest-cancel" type="button">取消操作</button>
   </div>
+  <label id="playtest-view-scrubber" hidden>浏览进度 <input id="playtest-view-slider" type="range" min="0" value="0"></label>
   <div class="playtest-controls">
     <label>帧反馈 <input id="playtest-feedback" type="text" maxlength="2048"></label>
     <button id="playtest-note" data-playtest-operation type="button">保存反馈</button>

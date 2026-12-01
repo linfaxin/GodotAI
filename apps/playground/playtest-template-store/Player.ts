@@ -1,0 +1,156 @@
+import {
+  CharacterBody2D, CollisionShape2D, Engine, InputEvent, InputEventKey, Key, Label, Node, NodePath,
+  PhysicsServer2D, PhysicsShapeQueryParameters2D, PhysicsTestMotionParameters2D, PhysicsTestMotionResult2D,
+  Transform2D, Vector2,
+} from 'godot';
+import { ControlledPlaytestStore, PLAYTEST_GROUP, PlaytestController, type PlaytestInput, type PlaytestObject } from './Playtest';
+
+type Pose = { x: number; y: number; vx: number; vy: number; grounded: boolean };
+type JumpState = {
+  player: Pose; body: Pose; dropActive: boolean; zoneInside: boolean;
+  entered: number; jumps: number; jumpHeld: boolean; score: number; reachedTarget: boolean;
+};
+const pose = (x: number, y: number, grounded: boolean): Pose => ({ x, y, vx: 0, vy: 0, grounded });
+const transform = (x: number, y: number) => new Transform2D(new Vector2(1, 0), new Vector2(0, 1), new Vector2(x, y));
+
+function validPose(value: unknown): value is Pose {
+  if (!value || typeof value !== 'object') return false;
+  const point = value as Pose;
+  return [point.x, point.y, point.vx, point.vy].every(number => Number.isFinite(number)) && typeof point.grounded === 'boolean';
+}
+
+function validState(state: Readonly<PlaytestObject>): state is JumpState {
+  return validPose(state.player) && validPose(state.body)
+    && [state.dropActive, state.zoneInside, state.jumpHeld, state.reachedTarget].every(value => typeof value === 'boolean')
+    && [state.entered, state.jumps, state.score].every(value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
+}
+
+export default class Player extends CharacterBody2D {
+  private readonly store = new ControlledPlaytestStore<JumpState>('store-jump-v1', {
+    player: pose(64, 232, true), body: pose(350, 50, false), dropActive: false, zoneInside: false,
+    entered: 0, jumps: 0, jumpHeld: false, score: 0, reachedTarget: false,
+  }, 27931);
+  private readonly motion = new PhysicsTestMotionParameters2D();
+  private readonly contact = new PhysicsTestMotionResult2D();
+  private readonly area = new PhysicsShapeQueryParameters2D();
+  private body!: CharacterBody2D;
+  private reward?: Label;
+  private baselineReady = false;
+  publish: (message: object) => boolean = () => false;
+
+  readonly playtest = new PlaytestController({
+    contract: {
+      version: 1, checkpointVersion: 1, stateVersion: this.store.stateVersion, tickRate: 60, seed: this.store.seed,
+      actions: ['left', 'right', 'jump'], randomAlgorithm: 'xorshift32-v1',
+      assertions: { reachedTarget: 'target', checkpoint: 'checkpoint' },
+    },
+    store: this.store,
+    pause: paused => { const tree = this.get_tree(); if (tree) tree.paused = paused; },
+    observe: () => ({
+      native: { player: { x: this.position.x, y: this.position.y }, body: { x: this.body.position.x, y: this.body.position.y }, rewardExists: !!this.reward },
+      assertions: { reachedTarget: this.store.value.reachedTarget, checkpoint: this.store.value.entered > 0 },
+    }),
+    advance: (step, input, held, delta) => this.advance(step, input, held, delta),
+    publish: message => this.publish(message),
+    restore: { validate: validState, present: state => this.present(state as JumpState) },
+  });
+
+  _ready() {
+    this.process_mode = Node.ProcessMode.PROCESS_MODE_ALWAYS;
+    this.add_to_group(PLAYTEST_GROUP);
+    this.body = this.get_parent()!.get_node(new NodePath('FallingBody')) as CharacterBody2D;
+    this.area.shape = (this.body.get_node(new NodePath('Collision')) as CollisionShape2D).shape;
+    this.area.collision_mask = 2;
+    this.area.collide_with_areas = true;
+    this.area.collide_with_bodies = false;
+    this.motion.margin = 0.01;
+    this.present(this.store.value);
+  }
+
+  _input(event: InputEvent) {
+    if (!(event instanceof InputEventKey)) return;
+    const code = event.physical_keycode;
+    const action = code === Key.KEY_LEFT ? 'left' : code === Key.KEY_RIGHT ? 'right' : code === Key.KEY_SPACE ? 'jump' : undefined;
+    if (action) this.playtest.input(action, event.pressed, event.echo);
+  }
+
+  _notification(what: number) {
+    if (what === Node.NOTIFICATION_APPLICATION_FOCUS_OUT || what === Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+      this.playtest?.releaseInput();
+  }
+
+  _physics_process(delta: number) {
+    if (!this.baselineReady || this.get_tree()?.paused) return;
+    const previous = this.store.value;
+    this.playtest.advance(delta);
+    if (this.store.value !== previous) this.present(this.store.value);
+  }
+
+  _godotai_playtest_budget() { return this.playtest.budget(); }
+
+  _godotai_playtest_settled() {
+    if (!this.baselineReady) {
+      this.baselineReady = true;
+      this.playtest.ready();
+    }
+    this.playtest.postStep({
+      physicsFrame: Number(Engine.get_physics_frames()), iteration: Number(Engine.get_process_frames()),
+      rendersBeforeStep: Number(Engine.get_frames_drawn()),
+    }, Number(Engine.physics_ticks_per_second), Number(this.get_tree()?.get_node_count_in_group(PLAYTEST_GROUP)), Engine.time_scale);
+  }
+
+  private testMotion(body: CharacterBody2D, x: number, y: number, dx: number, dy: number) {
+    this.motion.from = transform(x, y);
+    this.motion.motion = new Vector2(dx, dy);
+    const hit = PhysicsServer2D.body_test_motion(body.get_rid(), this.motion, this.contact);
+    const travel = hit ? this.contact.get_travel() : this.motion.motion;
+    return { x: x + travel.x, y: y + travel.y, hit, grounded: hit && this.contact.get_collision_normal().y < -0.5 };
+  }
+
+  private move(body: CharacterBody2D, previous: Pose, vx: number, vy: number, delta: number): Pose {
+    const horizontal = this.testMotion(body, previous.x, previous.y, vx * delta, 0);
+    const vertical = this.testMotion(body, horizontal.x, horizontal.y, 0, vy * delta);
+    return { x: vertical.x, y: vertical.y, vx: horizontal.hit ? 0 : vx, vy: vertical.hit ? 0 : vy, grounded: vertical.grounded };
+  }
+
+  private advance(step: number, input: PlaytestInput[], held: ReadonlySet<string>, delta: number) {
+    const previous = this.store.value;
+    const next = { ...previous };
+    let jump = false;
+    for (const edge of input) {
+      if (edge.action !== 'jump') continue;
+      if (edge.pressed && !next.jumpHeld && previous.player.grounded) jump = true;
+      next.jumpHeld = edge.pressed;
+    }
+    if (jump && ++next.jumps === 1) {
+      next.dropActive = true;
+      this.store.schedule('reward', step + 12);
+    }
+    if (this.store.timerDue('reward')) next.score += 1 + this.store.random('reward') % 7;
+    next.entered += this.store.external('checkpoint-entered').length;
+    const vx = (Number(held.has('right')) - Number(held.has('left'))) * 300;
+    const vy = jump ? -342 : Math.min(720, previous.player.vy + 1080 * delta);
+    next.player = this.move(this, previous.player, vx, vy, delta);
+    if (next.dropActive) next.body = this.move(this.body, previous.body, 0, Math.min(720, previous.body.vy + 980 * delta), delta);
+    this.area.transform = transform(next.body.x, next.body.y);
+    next.zoneInside = !this.get_world_2d()!.direct_space_state!.intersect_shape(this.area, 1).is_empty();
+    if (next.zoneInside && !previous.zoneInside) this.store.enqueue('checkpoint-entered', 1, 'native');
+    next.reachedTarget ||= next.player.y < 160;
+    this.store.commit(next);
+  }
+
+  private present({ player, body, score }: Readonly<JumpState>) {
+    this.position = new Vector2(player.x, player.y);
+    this.body.position = new Vector2(body.x, body.y);
+    if (score > 0 && !this.reward) {
+      this.reward = new Label();
+      this.reward.position = new Vector2(24, 72);
+      this.get_parent()!.add_child(this.reward);
+    } else if (!score && this.reward) {
+      this.reward.get_parent()!.remove_child(this.reward);
+      this.reward.queue_free();
+      this.reward = undefined;
+    }
+    if (this.reward) this.reward.text = 'Score ' + score;
+  }
+}

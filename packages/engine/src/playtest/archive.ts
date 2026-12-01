@@ -2,7 +2,7 @@ import { createArtifactSetIdentity, type ArtifactSetManifest } from '../artifact
 import { MAX_PROJECT_DOCUMENT_BYTES } from '../browser/protocol.js';
 import { canonicalIdentityJson } from '../identities.js';
 import {
-  MAX_FRAME_BYTES, MAX_PLAYTEST_STEPS, playtestBytes, playtestJSON, validPlaytestContract, validPlaytestFrame, validPlaytestState,
+  MAX_FRAME_BYTES, MAX_PLAYTEST_STEPS, playtestBytes, playtestJSON, validPlaytestCheckpointFields, validPlaytestContract, validPlaytestFrame, validPlaytestState,
   type PlaytestContract, type PlaytestFrame, type PlaytestState,
 } from './game.js';
 
@@ -36,7 +36,7 @@ export interface PlaytestExcerpt {
   range: { first: number; last: number; anchor: number; tickRate: number };
   feedback: PlaytestFeedback;
   baseline?: PlaytestState;
-  frames: (Omit<PlaytestFrame, 'effects' | 'nativeSource'> & { ownerPath: string })[];
+  frames: (Omit<PlaytestFrame, 'effects' | 'nativeSource' | 'checkpoint'> & { ownerPath: string })[];
 }
 
 export function playtestExcerptJSON(value: unknown): string {
@@ -439,7 +439,7 @@ export class PlaytestArchive {
       timeline: { path, committedThrough: selected.through, state: selected.state },
       range: { first, last, anchor: note.step, tickRate: contract.tickRate },
       feedback: note,
-      ...(first === 0 ? { baseline: initial } : {}),
+      ...(first === 0 ? { baseline: { store: initial.store, native: initial.native, assertions: initial.assertions } } : {}),
       frames: [],
     };
     let bytes = playtestBytes(playtestExcerptJSON(excerpt));
@@ -467,6 +467,8 @@ export class PlaytestArchive {
       for (const [index, frame] of frames.entries()) {
         if (!validPlaytestFrame(frame, this.header.contract, first + index) || frame.step <= timeline.cut)
           throw Error('Invalid playtest batch frame');
+        if (this.header.contract.checkpointVersion === 1 && !validPlaytestCheckpointFields(frame))
+          throw Error('Invalid playtest batch checkpoint');
         const json = playtestJSON(frame);
         if (playtestBytes(json) > MAX_FRAME_BYTES) throw Error('Playtest frame exceeds budget');
         if (frame.step <= through) {

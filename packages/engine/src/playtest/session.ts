@@ -1,4 +1,4 @@
-import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, type PlaytestContract, type PlaytestFrame, type PlaytestState } from './game.js';
+import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, validPlaytestCheckpoint, type PlaytestContract, type PlaytestFrame, type PlaytestState } from './game.js';
 import type { PlaytestHeader } from './archive.js';
 
 export interface PlaytestSessionEvent {
@@ -17,6 +17,8 @@ export interface PlaytestSessionEvent {
   streaming?: boolean;
   controlled?: boolean;
   through?: number;
+  renderSerial?: number;
+  geometryEpoch?: number;
 }
 
 export type PlaytestRunnerEvent = { type: string; runId?: string; state?: string; report?: { runId?: string }; data?: unknown };
@@ -24,6 +26,9 @@ export interface PlaytestTransport {
   command(data: Record<string, unknown>): boolean;
   subscribe(listener: (event: PlaytestRunnerEvent) => void): () => void;
 }
+
+type ReadFrames = (first: number, last: number) => Promise<PlaytestFrame[]>;
+type SourceOptions = { signal?: AbortSignal; progress?: (step: number, target: number) => void };
 
 export class PlaytestSession {
   private nextRequest = 0;
@@ -82,14 +87,42 @@ export class PlaytestSession {
   }
 
   async prepare(header: Pick<PlaytestHeader, 'contract' | 'initial'>, steps: number, target: number,
-    read: (first: number, last: number) => Promise<PlaytestFrame[]>, options: { candidate?: boolean; fast?: boolean; single?: boolean; signal?: AbortSignal; progress?: (step: number, target: number) => void } = {}) {
+    read: ReadFrames, options: SourceOptions & { candidate?: boolean; fast?: boolean; single?: boolean } = {}) {
     if (!Number.isSafeInteger(steps) || steps > MAX_PLAYTEST_STEPS || !Number.isSafeInteger(target) || target < 1 || target > steps) throw Error('Target is outside the recorded prefix');
     options.signal?.throwIfAborted();
     const declaration = await this.send('prepare', {
       contract: header.contract, initial: header.initial, mode: options.candidate ? 'candidate' : 'verify', steps,
     });
     if (!declaration.streaming) throw Error('Playtest execution requires a driver with windowed replay');
-    let sent = 0;
+    const load = this.attachSource(0, steps, target, read, options);
+    await load(Math.min(32, target));
+    options.signal?.throwIfAborted();
+    await this.send('seek', { step: target, fast: options.fast !== false, single: options.single === true });
+  }
+
+  private async show(command: 'view-frame' | 'restore-checkpoint', step: number, payload: Record<string, unknown>) {
+    const receipt = await this.send(command, payload, 8000);
+    if (receipt.step !== step || !Number.isSafeInteger(receipt.renderSerial) || receipt.renderSerial! < 1
+      || !Number.isSafeInteger(receipt.geometryEpoch) || receipt.geometryEpoch! < 0) throw Error('Playtest frame was not drawn');
+    return receipt;
+  }
+
+  view(step: number, store: PlaytestState['store']) {
+    return this.show('view-frame', step, { step, store });
+  }
+
+  async restore(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions = {}) {
+    if (!validPlaytestCheckpoint(frame) || !Number.isSafeInteger(steps) || steps < frame.step || steps > MAX_PLAYTEST_STEPS)
+      throw Error('Invalid playtest checkpoint');
+    options.signal?.throwIfAborted();
+    const receipt = await this.show('restore-checkpoint', frame.step, { frame, steps });
+    options.signal?.throwIfAborted();
+    this.attachSource(frame.step, steps, frame.step, read, options);
+    return receipt;
+  }
+
+  private attachSource(start: number, steps: number, target: number, read: ReadFrames, options: SourceOptions) {
+    let sent = start;
     const load = async (through: number) => {
       while (sent < through) {
         options.signal?.throwIfAborted();
@@ -127,8 +160,6 @@ export class PlaytestSession {
       options.progress?.(sent, sent >= target ? steps : target);
       void load(through!).then(() => this.send('source-ready')).catch(() => this.send('source-failed').catch(() => {}));
     });
-    await load(Math.min(32, target));
-    options.signal?.throwIfAborted();
-    await this.send('seek', { step: target, fast: options.fast !== false, single: options.single === true });
+    return load;
   }
 }

@@ -75,7 +75,7 @@ const player = String.raw`
       el('no-screen').hidden = !!image;
       if (image) {
         el('png').src = 'data:image/png;base64,' + image.base64;
-        el('screen-caption').textContent = '重跑至第 ' + step + ' 步暂停后采集 · 渲染 ' + image.renderSerial;
+        el('screen-caption').textContent = '第 ' + step + ' 步停驻后采集 · 渲染 ' + image.renderSerial;
         show('probe', { runId: image.runId, iteration: image.iteration, renderSerial: image.renderSerial, properties: image.properties });
         el('probe-details').hidden = false;
       } else {
@@ -175,7 +175,7 @@ export async function createPlaytestReplayHtml(clip: PlaytestExcerpt, image?: Pl
     <output id="step-number" for="step-slider"></output></div>
     <input type="range" id="step-slider" aria-label="逻辑步">
     <p id="frame-owner"></p>
-    <figure id="screen" hidden><img id="png" alt="反馈点重跑截图"><figcaption id="screen-caption"></figcaption></figure>
+    <figure id="screen" hidden><img id="png" alt="反馈步截图"><figcaption id="screen-caption"></figcaption></figure>
     <p id="no-screen">此步没有截图</p>
   </section>
   <div class="grid">

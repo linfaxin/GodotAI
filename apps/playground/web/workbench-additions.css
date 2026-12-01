@@ -132,6 +132,21 @@
   border-radius: 8px;
 }
 #playtest-dialog::backdrop { background: #0d121bb0; }
+#playtest-dialog.playtest-show-frame::backdrop { background: #0d121b30; }
+#playtest-dialog.playtest-show-frame { width: min(42vw, 620px); margin: auto auto auto 1rem; }
+body:has(#playtest-dialog[open].playtest-show-frame) #preview {
+  position: fixed;
+  inset: 3rem 1rem 3rem 45%;
+  z-index: 12;
+  background: #15191f;
+}
+body:has(#playtest-dialog[open].playtest-show-frame) #preview iframe { width: 100%; height: 100%; }
+#playtest-view-scrubber:not([hidden]) { display: flex; align-items: center; gap: .55rem; margin-bottom: .7rem; }
+#playtest-view-slider { flex: 1; min-width: 4rem; }
+@media (max-width: 760px) {
+  #playtest-dialog.playtest-show-frame { width: calc(100% - 1rem); max-height: 51vh; margin: auto auto .5rem; }
+  body:has(#playtest-dialog[open].playtest-show-frame) #preview { inset: .5rem .5rem 54%; }
+}
 .playtest-heading, .playtest-controls {
   display: flex;
   flex-wrap: wrap;

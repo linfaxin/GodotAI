@@ -4,8 +4,8 @@
 
 1. 打开「试玩归档 → 打开试玩模板」，开始录制。准备期间关闭面板会取消这次录制。录制就绪后，预览停在初始状态，按下首个试玩键才开始推进。使用方向键移动，空格键跳跃。
 2. 离开预览并结束录制。按物理步查看输入、Store、原生观测、玩法断言和已保存的反馈。可对该步添加反馈并导出 `.godotrecord`。
-3. 在运行资产匹配的站点打开文件，选择时间线和目标步并快进。到达后可以继续原输入，或按新的按键接管并保存分支。续跑中也可导出已保存的数据。改选时间线或步数后，请先快进到新位置。
-4. 候选验证先核验原路径至末尾。保留原归档，打开其中的项目副本并修改代码，再选「验证当前候选」。模板可开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。
+3. 在运行资产匹配的站点打开文件，选择时间线和目标步。由「打开 Store 试玩模板」创建的归档可直接「浏览原画面」，在同一预览中拖动进度或切换时间线。第 0 步显示起始场景。从第 1 步起，可以点「恢复到该步」，随后「继续原输入」或按新键「接管分支」。缺少有效检查点时，恢复会沿原输入从起点核验。原生试玩模板可直接使用「快进到该步」。
+4. 候选验证要求先用「快进到该步」从起点核验原路径至末尾。检查点续跑的结果记录实际核验的后缀。保留原归档，打开其中的项目副本并修改代码，再选「验证当前候选」。原生模板可开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。
 5. 浏览器中断后可从「列出本地录制」恢复。显示的末尾步取自 SQLite 已提交的数据。未正常结束的档仍可查询或重跑到最后确认步。可以删除列表中所选的浏览器本地副本。
 
 ## 导出独立回放页面
@@ -14,17 +14,32 @@
 
 在支持打开本地 HTML 文件的浏览器中，双击下载文件即可断网查看。页面打开时定位到反馈，可以单步、拖动或播放时间线，查看输入、状态、断言和构建信息。同一个 HTML 可放在静态站点上，通过 `#step=数字` 定位绝对步号。静态站点应把文件作为 `text/html` 提供，并设置 `X-Content-Type-Options: nosniff`。需要重新执行或接管时，在 Playground 打开完整 `.godotrecord`，选择页上显示的构建对应的时间线和步。
 
-需要附图时，先在工作台点击「快进到该步」，核验停驻后点击「附上当前预览截图」。取图复用当前预览，采集同次绘制的原生属性和 PNG。截图只出现在对应的反馈步，取图失败或取消时仍可下载已准备的回放。导出的 HTML 只携带选段的审阅数据；源码、PCK 和配套引擎资产通过完整归档交付。
+需要附图时，先在工作台恢复或快进到反馈步，再点击「附上当前预览截图」。取图复用当前预览，采集同次绘制的原生属性和 PNG。截图出现在对应的反馈步，取图失败或取消时仍可下载已准备的回放。
+
+需要在独立页面逐步重绘原画面时，用 Node.js 24 和已构建的 SDK 打包声明检查点版本 1 的 Store 归档。命令在所选时间线的反馈步取最新可见反馈，前后范围按物理步设置。原生归档的反馈和状态可通过 Playground 下载单文件回放 HTML。
+
+```sh
+node scripts/playtest-archive.mjs bundle-replay sample.godotrecord \
+  --out replay-bundle --step 560 --timeline original --before 180 --after 120 \
+  --preview-base http://127.0.0.1:4174/ --include-runtime
+
+PLAYGROUND_DIRECTORY="$PWD/replay-bundle/player" PORT=4173 node apps/playground/scripts/serve.mjs
+PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground/scripts/serve.mjs
+```
+
+在两个终端启动静态服务后，打开 `http://127.0.0.1:4173/#step=560`。部署时使用两个不同的 HTTPS 源，预览源需允许跨源读取发行描述和清单。可以省略 `--include-runtime` 并把 `--preview-base` 指向提供同一份发行描述和站点清单的预览源。运行时缺失或身份校验失败时，页面仍可查看反馈和选段状态。独立页面是只读的，继续原输入和接管使用完整的 `.godotrecord`。Full/debug 游戏包可能包含源码与 sourcemap，发布前须确认这些内容可分享。
 
 ## 项目接入
 
 外部项目在自己的源码中接入与模板相同的 `ControlledPlaytestStore`。项目声明状态版本、动作、断言目录和随机种子，在每个固定 60 Hz 逻辑步中原子提交一次玩法状态。计时使用 `schedule`，随机使用版本化的 `random`，原生信号与外部结果通过 `enqueue` 进入实际消费步。重跑重新观测原生信号，外部结果使用原归档值。只读原生快照在 Godot 求解后写入 Store。影响玩法的渲染回调应迁入固定步。
 
-新录制要求有效 Store、单一驱动节点、60 Hz 物理时钟和原速时间。录制快照使用与项目导入相同的文档容量上限。项目接入验收用同一输入分别单步和批量重跑，单步对照最多取前 60 步。工作台每次跳转重跑一次。候选验证以前一次原路径核验为准。候选可升级状态版本，同时声明兼容的动作和断言目录。指定目标断言必须在末帧通过，其余断言逐步与原路线比较。
+新录制要求有效 Store、单一驱动节点、60 Hz 物理时钟和原速时间。声明 `checkpointVersion: 1` 的项目提供 `restore.validate(store)` 和 `restore.present(store)`。实时步、只读浏览与检查点恢复共用同一个场景投影。投影根据 Store 恢复节点及属性，且可重复调用。模板把位置、速度、接触、区域进入和奖励状态写入 Store，对静态碰撞体执行 Godot 形状查询。该契约覆盖由 Store 驱动的场景。
+
+提交步的检查点随原有 Store 帧一起保存 RNG、计时器顺序、下步待消费事件和按键顺序。恢复在新运行中加载检查点，回读 Store、原生属性与断言，收到 Worker 的新绘制回执后可接管。项目接入验收用同一输入分别单步和批量重跑，单步对照最多取前 60 步。候选可升级状态版本，同时声明兼容的动作和断言目录。指定目标断言必须在末帧通过，其余断言逐步与原路线比较。
 
 精确重跑按需读取最多 32 步的窗口，到达目标就停。续跑按原节拍读取余下窗口。同一构建出现首处差异时记录已核验前缀和差异字段。解释画面时可用同帧 Probe，默认保存暂停后节点观测及其迭代身份。归档记录项目自报字段、Worker 时钟、原生 Probe 和人工反馈的来源。每次核验结果留在归档里，含运行身份、源区间摘要及验证、差异或证据不足的终态。候选全程逐步核对，归档仅保存首处差异、首处断言失败的值及最终结果。证据写入失败时，工作台仍按实际结果停驻或停止，并显示保存提示。
 
-归档上传后先核对 SQLite 结构、记录归属和完整的构建资产，再公布为已打开。跨站点或跨编辑器更新重跑时，使用归档的原始发行描述和 PCK，复用站点上摘要相同的引擎和预览资产。运行配置摘要随记录留存，用于诊断。执行匹配依据发行资产、构建和受控 Store 试玩契约。从任意物理检查点直接开始执行仍属于后续能力。
+归档上传后先核对 SQLite 结构、记录归属和完整的构建资产，再公布为已打开。跨站点或跨编辑器更新重跑时，使用归档的原始发行描述和 PCK，复用站点上摘要相同的引擎和预览资产。预览资产升级后，重跑旧档需要打开与其匹配的版本。运行配置摘要随记录留存，用于诊断。执行匹配依据发行资产、构建和受控 Store 试玩契约。
 
 ## 独立读取与运行
 
@@ -44,6 +59,7 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 ```sh
 pnpm --filter @godot-js/engine test
 node apps/playground/scripts/browser-playtest-test.mjs --site /path/to/full-debug-site --out /path/to/evidence
+node apps/playground/scripts/browser-playtest-store-test.mjs --site /path/to/full-debug-site --out /path/to/store-evidence
 node apps/playground/scripts/browser-playtest-replay-test.mjs
 node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/evidence/standalone-replay.html
 ```

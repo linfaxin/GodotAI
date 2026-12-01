@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { PlaytestArchive, playtestExcerptJSON, samePlaytestRuntime } from '../dist/playtest/archive.js';
-import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController } from '../dist/playtest/game.js';
+import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController, validPlaytestCheckpoint } from '../dist/playtest/game.js';
 import { PlaytestRecording } from '../dist/playtest/recording.js';
 import { PlaytestSession } from '../dist/playtest/session.js';
 
@@ -89,7 +89,7 @@ test('replay excerpt keeps the committed branch prefix, exact feedback and raw s
   } finally { sqlite.close(); }
 });
 
-test('replay excerpt rejects escaped data that exceeds its byte budget', async () => {
+test('checkpoint archives enforce frame and replay excerpt byte budgets', async () => {
   const sqlite = new DatabaseSync(':memory:');
   const db = {
     exec(sql, ...args) { if (args.length) sqlite.prepare(sql).run(...args); else sqlite.exec(sql); },
@@ -97,9 +97,14 @@ test('replay excerpt rejects escaped data that exceeds its byte budget', async (
     all(sql, ...args) { return sqlite.prepare(sql).all(...args); },
   };
   try {
-    const archive = PlaytestArchive.create(db, header);
+    const archive = PlaytestArchive.create(db, { ...header, contract: { ...contract, checkpointVersion: 1 } });
+    const checkpoint = { rng: 19, timers: [], pending: [], heldOrder: [] };
+    assert.throws(() => archive.append('original', [frame(1)]), /Invalid playtest batch checkpoint/);
+    assert.throws(() => archive.append('original', [
+      { ...frame(1), checkpoint, store: { text: '界'.repeat(12_000) } },
+    ]), /Playtest frame exceeds budget/);
     archive.append('original', Array.from({ length: 60 }, (_, index) => ({
-      ...frame(index + 1), store: { text: '<'.repeat(28_000) },
+      ...frame(index + 1), checkpoint, store: { text: '<'.repeat(28_000) },
     })));
     archive.addObservation('original', 1, 'feedback', { text: 'Feedback' });
     await assert.rejects(archive.excerpt({ path: 'original', feedback: { ownerPath: 'original', id: 1 },
@@ -235,6 +240,107 @@ test('controller parks at a prefix end, releases historical input on takeover an
   divergent.tick();
   assert(divergent.paused());
   assert.equal(divergent.events.at(-1).verifiedThrough, 1);
+});
+
+test('checkpoint restore keeps timers, pending events, RNG and held order across a fresh run', () => {
+  const checkpointContract = { ...contract, checkpointVersion: 1 };
+  function game(presentCorrectly = true) {
+    let shown = 0, paused = false, advanced = 0;
+    const events = [];
+    const store = new ControlledPlaytestStore(contract.stateVersion, { step: 0 }, contract.seed);
+    const controller = new PlaytestController({
+      contract: checkpointContract, store,
+      pause(value) { paused = value; },
+      observe: () => ({ ...state(shown), store: { step: -1 }, input: [], held: ['forged'] }),
+      restore: { validate: value => Number.isSafeInteger(value.step), present(value) { if (presentCorrectly) shown = value.step; } },
+      advance(step) {
+        advanced++;
+        shown = step;
+        if (step === 1) {
+          store.random('initial');
+          store.schedule('second-name', 2);
+          store.schedule('first-name', 2);
+          store.enqueue('contact', 4, 'native');
+        } else store.random('next');
+        store.commit(step === 1 ? { step } : { step, reward: store.external('host')[0] ?? 0 });
+      },
+      publish(message) { events.push(message); return true; },
+    });
+    controller.ready();
+    controller.postStep(clock(0));
+    return {
+      controller, store, events, shown: () => shown, advanced: () => advanced,
+      send(command, args = {}) { controller.command({ channel: PLAYTEST_CHANNEL, command, ...args }); },
+      tick(beforeSettled) {
+        if (!paused) controller.advance(1 / 60);
+        beforeSettled?.();
+        controller.postStep(clock(advanced));
+      },
+    };
+  }
+  const original = game();
+  original.send('record');
+  original.controller.input('right', true);
+  original.controller.input('left', true);
+  original.tick();
+  original.tick(() => original.store.enqueue('host', 9));
+  const first = original.events.at(-1).frame;
+  assert(validPlaytestCheckpoint(first));
+  assert.deepEqual(first.checkpoint.heldOrder, ['right', 'left']);
+  assert.deepEqual(first.held, ['left', 'right']);
+  assert.deepEqual(first.input.map(edge => edge.action), ['right', 'left']);
+  assert.deepEqual(first.store, { step: 1 });
+  original.tick();
+  const second = original.events.at(-1).frame;
+  assert.deepEqual(second.effects.map(effect => effect.name), ['second-name', 'first-name', 'contact', 'host', 'next']);
+  assert.equal(second.store.reward, 9);
+
+  const restored = game();
+  restored.send('restore-checkpoint', { frame: first, steps: 2 });
+  assert.equal(restored.events.at(-1).afterDraw, true);
+  assert.equal(restored.advanced(), 0);
+  restored.send('takeover');
+  restored.controller.input('left', true);
+  restored.tick(); restored.tick();
+  const branch = restored.events.at(-1).frame;
+  assert.deepEqual(branch.effects, second.effects);
+  assert.deepEqual(branch.input.filter(edge => edge.cause === 'takeover').map(edge => edge.action), ['right', 'left']);
+  assert.equal(branch.checkpoint.rng, second.checkpoint.rng);
+  const sought = game();
+  sought.send('prepare', { contract: checkpointContract, initial: original.events[0].initial, steps: 2 });
+  sought.send('source', { frames: [first] });
+  sought.send('seek', { step: 1 });
+  sought.tick();
+  assert.equal(sought.events.at(-1).kind, 'parked');
+  assert.deepEqual(sought.events.at(-1).frame.checkpoint, first.checkpoint);
+  sought.send('takeover');
+  sought.controller.input('left', true);
+  sought.tick(); sought.tick();
+  const soughtBranch = sought.events.at(-1).frame;
+  assert.deepEqual(soughtBranch.effects, branch.effects);
+  assert.deepEqual(soughtBranch.store, branch.store);
+
+  const viewer = game();
+  viewer.send('view-frame', { step: 1, store: first.store });
+  viewer.controller.input('right', true);
+  viewer.tick(); viewer.tick();
+  assert.equal(viewer.shown(), 1);
+  assert.equal(viewer.store.step, 0);
+  assert.equal(viewer.advanced(), 0);
+  viewer.send('takeover');
+  assert.equal(viewer.events.at(-1).reason, 'view-only');
+  viewer.send('view-frame', { step: 0, store: { step: 0 } });
+  assert.equal(viewer.events.at(-1).afterDraw, true);
+  assert.equal(viewer.shown(), 0);
+
+  const invalid = game();
+  invalid.send('restore-checkpoint', { frame: { ...first, checkpoint: { ...first.checkpoint, rng: 0 } }, steps: 2 });
+  assert.equal(invalid.events.at(-1).reason, 'checkpoint-unavailable');
+  const mismatch = game(false);
+  mismatch.send('restore-checkpoint', { frame: first, steps: 2 });
+  assert.equal(mismatch.events.at(-1).reason, 'checkpoint-failed');
+  mismatch.send('takeover');
+  assert.equal(mismatch.events.at(-1).reason, 'takeover-unavailable');
 });
 
 test('slow durable writer drains only the already accepted consecutive prefix', async () => {

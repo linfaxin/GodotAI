@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {createHash} from 'node:crypto';
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PlaytestArchive } from '../../../packages/engine/dist/playtest/archive.js';
@@ -208,6 +209,14 @@ try {
   const actualFeedback = '第二次跳跃没触发 </script><b>保留原文</b>';
   await note(page, secondJumpStep, actualFeedback);
   assert.equal(await download(page, 'original.godotrecord'), firstArchive);
+  const nativeBundle = path.join(out, 'native-bundle');
+  const bundled = spawnSync(process.execPath, [new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname,
+    'bundle-replay', firstArchive, '--out', nativeBundle, '--step', String(secondJumpStep),
+    '--preview-base', root(servers[1]), '--include-runtime'], { encoding: 'utf8' });
+  assert.notEqual(bundled.status, 0);
+  assert.match(bundled.stderr, /请在 Playground 使用「下载回放 HTML」/);
+  await assert.rejects(stat(nativeBundle), { code: 'ENOENT' });
+  record('native-archive-bundle-rejected-without-writing-assets');
   await prepareReplay(page, secondJumpStep);
   assert.equal(await page.locator('#playtest-replay-feedback-picker').isVisible(), false);
   assert.equal(await page.locator('#playtest-replay-feedback-more').isVisible(), false);
@@ -279,6 +288,8 @@ try {
   await page.locator('#playtest-file').setInputFiles(firstArchive);
   await page.locator('#playtest-open').click();
   await status(page, /归档已打开/);
+  assert(await page.locator('#playtest-restore').isHidden());
+  assert(await page.locator('#playtest-seek').isVisible());
   await page.locator('#playtest-step').fill('8');
   await page.locator('#playtest-read').click();
   await page.waitForFunction(() => {
@@ -395,16 +406,12 @@ try {
   await page.locator('#playtest-seek').click();
   await status(page, new RegExp('已核验并停在第 ' + target.step + ' 步'), 85_000);
   await page.locator('#playtest-path').selectOption(fork.id);
-  await page.locator('#playtest-resume').click();
-  await status(page, /请先快进到所选时间线和步数/);
-  await page.locator('#playtest-takeover').click();
-  await status(page, /请先快进到所选时间线和步数/);
+  assert(await page.locator('#playtest-resume').isDisabled());
+  assert(await page.locator('#playtest-takeover').isDisabled());
   await page.locator('#playtest-path').selectOption('original');
   await page.locator('#playtest-step').fill(String(target.step + 1));
-  await page.locator('#playtest-resume').click();
-  await status(page, /请先快进到所选时间线和步数/);
-  await page.locator('#playtest-takeover').click();
-  await status(page, /请先快进到所选时间线和步数/);
+  assert(await page.locator('#playtest-resume').isDisabled());
+  assert(await page.locator('#playtest-takeover').isDisabled());
   assert.equal(await page.locator('#playtest-path option').count(), 2);
   await page.locator('#playtest-step').fill(String(target.step));
   record('resume-and-takeover-require-the-selected-paused-position');
@@ -412,8 +419,7 @@ try {
   await page.locator('#stop').click();
   await status(page, /预览已停止/);
   await showPanel(page);
-  await page.locator('#playtest-takeover').click();
-  await status(page, /请先重跑到指定帧/);
+  assert(await page.locator('#playtest-takeover').isDisabled());
   assert.equal(await page.locator('#playtest-path option').count(), 2);
   record('stopped-run-cannot-create-a-branch');
 
