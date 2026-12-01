@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {createHash} from 'node:crypto';
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PlaytestArchive } from '../../../packages/engine/dist/playtest/archive.js';
@@ -9,6 +10,7 @@ import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { launchBrowser } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 import { verifyIndependentPlaytest } from './browser-playtest-independent.mjs';
+import { verifyReplayHtml } from './browser-playtest-replay-test.mjs';
 import { canonical } from './site-evidence.mjs';
 
 const option = (name, fallback) => process.argv[process.argv.indexOf(name) + 1] && process.argv.includes(name)
@@ -93,10 +95,24 @@ try {
         return post.call(this, message, ...transfer);
       };
       const postCommand = MessagePort.prototype.postMessage;
+      let heldProbe;
       MessagePort.prototype.postMessage = function (message, ...transfer) {
         if (globalThis.rejectPlaytestRecord && message?.type === 'project-command'
           && message.data?.channel === 'godotai.playtest/1' && message.data.command === 'record') {
           message = { ...message, data: { ...message.data, command: 'test-rejected-record' } };
+        }
+        if (message?.type === 'game-probe-request' && message.query?.screenshot) {
+          if (globalThis.rejectReplayImage) throw Error('Injected screenshot failure');
+          if (globalThis.holdReplayImage) {
+            globalThis.holdReplayImage = false;
+            globalThis.replayImageHeld = true;
+            heldProbe = () => postCommand.call(this, message, ...transfer);
+            return;
+          }
+        }
+        if (message?.type === 'game-probe-cancel' && heldProbe) {
+          heldProbe();
+          heldProbe = undefined;
         }
         return postCommand.call(this, message, ...transfer);
       };
@@ -137,6 +153,26 @@ try {
 
   let page = await open();
   await showPanel(page);
+  async function note(page, step, text) {
+    await page.locator('#playtest-step').fill(String(step));
+    await page.locator('#playtest-feedback').fill(text);
+    await page.locator('#playtest-note').click();
+    await status(page, /已保存该帧反馈/);
+  }
+  async function prepareReplay(page, step) {
+    await page.locator('#playtest-step').fill(String(step));
+    await page.locator('#playtest-replay-open').click();
+    await status(page, /回放页面已准备好/);
+  }
+  async function downloadReplay(page, name) {
+    const done = page.waitForEvent('download');
+    await page.locator('#playtest-replay-download').click();
+    const file = await done;
+    assert.equal(file.suggestedFilename(), 'playtest-replay.html');
+    const target = path.join(out, name);
+    await file.saveAs(target);
+    return target;
+  }
   await page.locator('#playtest-template').click();
   await status(page, /模板已打开/);
   await page.locator('#playtest-record').click();
@@ -167,7 +203,66 @@ try {
   await page.locator('#playtest-feedback').fill('Second Space does not reach the marked height');
   await page.locator('#playtest-note').click();
   await status(page, /已保存该帧反馈/);
+  const secondJumpStep = await page.evaluate(() => globalThis.__playgroundWorkbench.inspect().events.filter(event =>
+    event.channel === 'godotai.playtest/1' && event.kind === 'frame'
+    && event.frame.input.some(edge => edge.action === 'jump' && edge.pressed)).at(1).frame.step);
+  const actualFeedback = '第二次跳跃没触发 </script><b>保留原文</b>';
+  await note(page, secondJumpStep, actualFeedback);
   assert.equal(await download(page, 'original.godotrecord'), firstArchive);
+  const nativeBundle = path.join(out, 'native-bundle');
+  const bundled = spawnSync(process.execPath, [new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname,
+    'bundle-replay', firstArchive, '--out', nativeBundle, '--step', String(secondJumpStep),
+    '--preview-base', root(servers[1]), '--include-runtime'], { encoding: 'utf8' });
+  assert.notEqual(bundled.status, 0);
+  assert.match(bundled.stderr, /请在 Playground 使用「下载回放 HTML」/);
+  await assert.rejects(stat(nativeBundle), { code: 'ENOENT' });
+  record('native-archive-bundle-rejected-without-writing-assets');
+  await prepareReplay(page, secondJumpStep);
+  assert.equal(await page.locator('#playtest-replay-feedback-picker').isVisible(), false);
+  assert.equal(await page.locator('#playtest-replay-feedback-more').isVisible(), false);
+  const attach = page.locator('#playtest-replay-attach');
+  const replayLink = page.locator('#playtest-replay-download');
+  assert.equal(await attach.isEnabled(), false);
+  await page.locator('#playtest-replay-preview summary').click();
+  const previewedFeedback = page.frameLocator('#playtest-replay-preview-frame').locator('#feedback');
+  await previewedFeedback.waitFor();
+  assert.equal(await previewedFeedback.textContent(), actualFeedback);
+  await page.locator('#playtest-replay-preview summary').click();
+  const staticReplay = await downloadReplay(page, 'standalone-replay.html');
+  const expectedReplay = {feedback: actualFeedback, anchor: secondJumpStep, path: 'original'};
+  record('standalone-html-offline-interaction', await verifyReplayHtml(browser, staticReplay, {expected: expectedReplay}));
+  const staticHref = await replayLink.getAttribute('href');
+  await page.locator('#playtest-seek').click();
+  await status(page, new RegExp('已核验并停在第 ' + secondJumpStep + ' 步'), 85_000);
+  const parkedPreview = await page.locator('#preview iframe').elementHandle();
+  assert.equal(await replayLink.getAttribute('href'), staticHref);
+  await page.evaluate(() => { globalThis.rejectReplayImage = true; });
+  await attach.click();
+  await status(page, /无法附带画面/);
+  await page.evaluate(() => { globalThis.rejectReplayImage = false; globalThis.holdReplayImage = true; });
+  assert.equal(await replayLink.getAttribute('href'), staticHref);
+  await attach.click();
+  await page.waitForFunction(() => globalThis.replayImageHeld);
+  assert.equal(await replayLink.getAttribute('href'), staticHref);
+  await page.locator('#playtest-cancel').click();
+  await status(page, /操作已取消/);
+  assert.equal(await replayLink.getAttribute('href'), staticHref);
+  assert(await replayLink.isVisible());
+  await attach.click();
+  await status(page, /已附带当前核验步的画面/);
+  assert(await parkedPreview.evaluate(frame => frame === document.querySelector('#preview iframe')));
+  assert.equal(await page.locator('#preview iframe').count(), 1);
+  const imageReplay = await downloadReplay(page, 'standalone-replay-image.html');
+  record('parked-replay-html-capture-preserves-static-download-on-failure-and-cancel',
+    await verifyReplayHtml(browser, imageReplay, {expected: expectedReplay, image: true}));
+  const afterReplayArchive = await readPlaytestArchive(await download(page, 'after-html.godotrecord'));
+  const beforeReplayArchive = await readPlaytestArchive(firstArchive);
+  try {
+    const observations = afterReplayArchive.archive.observations('original');
+    assert.deepEqual(observations.filter(note => note.kind === 'feedback'), beforeReplayArchive.archive.observations('original'));
+    assert.deepEqual(observations.filter(note => note.kind !== 'feedback').map(note => note.kind), ['replay-result', 'native-probe']);
+    assert.deepEqual(afterReplayArchive.archive.paths(), beforeReplayArchive.archive.paths());
+  } finally { afterReplayArchive.close(); beforeReplayArchive.close(); }
   await context.close();
 
   const original = await readPlaytestArchive(firstArchive);
@@ -193,6 +288,8 @@ try {
   await page.locator('#playtest-file').setInputFiles(firstArchive);
   await page.locator('#playtest-open').click();
   await status(page, /归档已打开/);
+  assert(await page.locator('#playtest-restore').isHidden());
+  assert(await page.locator('#playtest-seek').isVisible());
   await page.locator('#playtest-step').fill('8');
   await page.locator('#playtest-read').click();
   await page.waitForFunction(() => {
@@ -273,10 +370,18 @@ try {
   await showPanel(page);
   await page.locator('#playtest-finish').click();
   await status(page, /录制结束 · 已提交/);
+  const firstBranchStep = target.step + 1;
+  const branchFeedback = '接管后按左键';
+  await note(page, firstBranchStep, branchFeedback);
+  await prepareReplay(page, firstBranchStep);
+  assert.equal(await page.locator('#playtest-replay-attach').isEnabled(), false);
+  const branchReplay = await downloadReplay(page, 'branch-replay.html');
   const forkPath = await download(page, 'forked.godotrecord');
   const forked = await readPlaytestArchive(forkPath);
   const fork = forked.archive.paths().find(path => path.id.startsWith('branch-'));
   const next = forked.archive.frames(fork.id, target.step + 1, target.step + 1)[0];
+  record('standalone-html-crosses-takeover-cut', await verifyReplayHtml(browser, branchReplay,
+    {expected: {feedback: branchFeedback, anchor: firstBranchStep, path: fork.id, frame: next}}));
   const cleared = next.input.slice(0, target.held.length);
   assert(cleared.every(edge => !edge.pressed));
   assert.deepEqual(cleared.map(edge => edge.action).sort(), target.held.slice().sort());
@@ -301,16 +406,12 @@ try {
   await page.locator('#playtest-seek').click();
   await status(page, new RegExp('已核验并停在第 ' + target.step + ' 步'), 85_000);
   await page.locator('#playtest-path').selectOption(fork.id);
-  await page.locator('#playtest-resume').click();
-  await status(page, /请先快进到所选时间线和步数/);
-  await page.locator('#playtest-takeover').click();
-  await status(page, /请先快进到所选时间线和步数/);
+  assert(await page.locator('#playtest-resume').isDisabled());
+  assert(await page.locator('#playtest-takeover').isDisabled());
   await page.locator('#playtest-path').selectOption('original');
   await page.locator('#playtest-step').fill(String(target.step + 1));
-  await page.locator('#playtest-resume').click();
-  await status(page, /请先快进到所选时间线和步数/);
-  await page.locator('#playtest-takeover').click();
-  await status(page, /请先快进到所选时间线和步数/);
+  assert(await page.locator('#playtest-resume').isDisabled());
+  assert(await page.locator('#playtest-takeover').isDisabled());
   assert.equal(await page.locator('#playtest-path option').count(), 2);
   await page.locator('#playtest-step').fill(String(target.step));
   record('resume-and-takeover-require-the-selected-paused-position');
@@ -318,8 +419,7 @@ try {
   await page.locator('#stop').click();
   await status(page, /预览已停止/);
   await showPanel(page);
-  await page.locator('#playtest-takeover').click();
-  await status(page, /请先重跑到指定帧/);
+  assert(await page.locator('#playtest-takeover').isDisabled());
   assert.equal(await page.locator('#playtest-path option').count(), 2);
   record('stopped-run-cannot-create-a-branch');
 

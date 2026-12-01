@@ -1,4 +1,4 @@
-import { PlaytestArchiveError, type PlaytestArchive, type PlaytestAsset, type PlaytestHeader, type PlaytestPath } from './archive.js';
+import { PlaytestArchiveError, type PlaytestArchive, type PlaytestAsset, type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection } from './archive.js';
 import type { PlaytestFrame } from './game.js';
 
 export interface PlaytestArchiveSummary {
@@ -100,6 +100,14 @@ export class BrowserPlaytestStore {
 
   frames(path: string, first: number, last: number) {
     return this.request<PlaytestFrame[]>('frames', { path, first, last });
+  }
+
+  feedbackAt(expectedArchiveId: string, path: string, step: number, beforeId: number | null, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['feedbackAt']>>('feedback-at', { expectedArchiveId, path, step, beforeId }, signal);
+  }
+
+  excerpt(expectedArchiveId: string, selection: PlaytestExcerptSelection, signal?: AbortSignal) {
+    return this.request<PlaytestExcerpt>('excerpt', { expectedArchiveId, selection }, signal);
   }
 
   observations(path: string, step: number) {

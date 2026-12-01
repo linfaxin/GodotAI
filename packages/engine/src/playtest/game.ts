@@ -10,6 +10,12 @@ export type PlaytestObject = { [field: string]: PlaytestValue };
 export type PlaytestInput = { action: string; pressed: boolean; cause?: 'focus-lost' | 'takeover' };
 export type PlaytestClock = { physicsFrame: number; iteration: number; rendersBeforeStep: number; source?: 'worker' };
 export type PlaytestEffect = { kind: 'timer' | 'random' | 'native' | 'external'; name: string; value: PlaytestValue };
+export interface PlaytestCheckpoint {
+  rng: number;
+  timers: [string, number][];
+  pending: PlaytestEffect[];
+  heldOrder: string[];
+}
 export interface PlaytestState {
   store: PlaytestObject;
   native: PlaytestObject;
@@ -22,6 +28,7 @@ export interface PlaytestFrame extends PlaytestState {
   clock: PlaytestClock;
   effects: PlaytestEffect[];
   nativeSource?: 'project';
+  checkpoint?: PlaytestCheckpoint;
 }
 export interface PlaytestContract {
   version: 1;
@@ -31,6 +38,7 @@ export interface PlaytestContract {
   assertions: Record<string, 'target' | 'checkpoint' | 'invariant'>;
   seed: number;
   randomAlgorithm: 'xorshift32-v1';
+  checkpointVersion?: number;
   probes?: {path: string; property: 'position' | 'global_position' | 'linear_velocity' | 'sleeping'}[];
 }
 
@@ -41,6 +49,10 @@ export interface PlaytestGame {
   observe(): Omit<PlaytestState, 'store'>;
   advance(step: number, input: PlaytestInput[], held: ReadonlySet<string>, delta: number): void;
   publish(message: object): boolean;
+  restore?: {
+    validate(state: PlaytestObject): boolean;
+    present(state: Readonly<PlaytestObject>): void;
+  };
 }
 
 export function playtestJSON(value: unknown): string {
@@ -74,6 +86,8 @@ export function validPlaytestContract(value: unknown): value is PlaytestContract
         && (rule === 'target' || rule === 'checkpoint' || rule === 'invariant'))
     && typeof value.seed === 'number' && Number.isInteger(value.seed) && value.seed > 0 && value.seed <= 0xffffffff
     && value.randomAlgorithm === 'xorshift32-v1'
+    && (value.checkpointVersion === undefined || typeof value.checkpointVersion === 'number'
+      && Number.isSafeInteger(value.checkpointVersion) && value.checkpointVersion > 0)
     && (value.probes === undefined || Array.isArray(value.probes) && value.probes.length <= 16
       && value.probes.every(probe => isObject(probe) && typeof probe.path === 'string' && probe.path.startsWith('/root/')
         && probe.path.length <= 512 && ['position', 'global_position', 'linear_velocity', 'sleeping'].includes(String(probe.property))));
@@ -105,6 +119,26 @@ export function validPlaytestFrame(value: unknown, contract: PlaytestContract, s
         && idPattern.test(effect.name) && effect.value !== undefined)
       && Object.keys(frame.assertions).length === Object.keys(contract.assertions).length
       && Object.keys(contract.assertions).every(name => typeof frame.assertions[name] === 'boolean');
+}
+
+export function validPlaytestCheckpointFields(frame: PlaytestFrame): boolean {
+  const value = frame.checkpoint;
+  return isObject(value) && Number.isInteger(value.rng) && value.rng >= 1 && value.rng <= 0xffffffff
+    && Array.isArray(value.timers) && value.timers.length <= 64
+    && value.timers.every(timer => Array.isArray(timer) && timer.length === 2 && typeof timer[0] === 'string'
+      && idPattern.test(timer[0]) && Number.isSafeInteger(timer[1]) && timer[1] > frame.step)
+    && new Set(value.timers.map(timer => timer[0])).size === value.timers.length
+    && Array.isArray(value.pending) && value.pending.length <= 64
+    && value.pending.every(effect => isObject(effect) && (effect.kind === 'native' || effect.kind === 'external')
+      && typeof effect.name === 'string' && idPattern.test(effect.name) && effect.value !== undefined)
+    && Array.isArray(frame.held) && Array.isArray(value.heldOrder) && value.heldOrder.length === frame.held.length
+    && new Set(value.heldOrder).size === frame.held.length && value.heldOrder.every(action => frame.held.includes(action));
+}
+
+export function validPlaytestCheckpoint(frame: PlaytestFrame): boolean {
+  if (!validPlaytestCheckpointFields(frame)) return false;
+  try { return playtestBytes(playtestJSON(frame)) <= MAX_FRAME_BYTES; }
+  catch { return false; }
 }
 
 function validClock(clock: PlaytestClock | undefined): boolean {
@@ -156,6 +190,26 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   get value(): Readonly<State> { return this.#value; }
   get step(): number { return this.#step; }
   get native(): Readonly<PlaytestObject> { return this.#native; }
+
+  captureCheckpoint(held: ReadonlySet<string>): PlaytestCheckpoint {
+    if (this.#active) throw Error('Checkpoint requires a settled Store');
+    return { rng: this.#rng, timers: [...this.#timers], pending: this.#pending.slice(), heldOrder: [...held] };
+  }
+
+  restoreCheckpoint(step: number, state: State, checkpoint: PlaytestCheckpoint) {
+    if (this.#active || this.#step !== 0) throw Error('Checkpoint needs a fresh Store');
+    const value = clone(state);
+    this.restorePendingEvents(checkpoint.pending);
+    this.#value = value;
+    this.#step = step;
+    this.#rng = checkpoint.rng;
+    this.#timers = new Map(checkpoint.timers);
+  }
+
+  restorePendingEvents(pending: readonly PlaytestEffect[]) {
+    if (this.#active) throw Error('Pending events require a settled Store');
+    this.#pending = pending.map(effect => clone(effect));
+  }
 
   attachNative(observation: PlaytestObject) {
     if (this.#active) throw Error('Native observation must follow the controlled commit');
@@ -229,7 +283,7 @@ export function playtestDifferences(expected: PlaytestFrame, actual: PlaytestFra
   return comparedFields.filter(field => playtestJSON(expected[field] ?? null) !== playtestJSON(actual[field] ?? null));
 }
 
-type Mode = 'idle' | 'live' | 'record' | 'preparing' | 'replay' | 'buffering' | 'parked' | 'takeover' | 'branch' | 'failed';
+type Mode = 'idle' | 'viewing' | 'live' | 'record' | 'preparing' | 'replay' | 'buffering' | 'parked' | 'takeover' | 'branch' | 'failed';
 
 export class PlaytestController {
   private mode: Mode = 'idle';
@@ -257,6 +311,7 @@ export class PlaytestController {
     if (!validPlaytestContract(game.contract) || !(game.store instanceof ControlledPlaytestStore)
       || game.store.stateVersion !== game.contract.stateVersion || game.store.seed !== game.contract.seed)
       throw Error('Invalid playtest project contract');
+    if (game.contract.checkpointVersion === 1 && !game.restore) throw Error('Checkpoint-capable projects require a scene presenter');
   }
 
   private emit(kind: string, fields: object = {}) {
@@ -299,8 +354,8 @@ export class PlaytestController {
   }
 
   private observe(): PlaytestState {
-    const state = this.game.observe();
-    return { ...state, store: this.game.store.value, native: this.game.store.attachNative(state.native) };
+    const { native, assertions } = this.game.observe();
+    return { store: this.game.store.value, native: this.game.store.attachNative(native), assertions };
   }
 
   command(message: unknown): boolean {
@@ -309,10 +364,61 @@ export class PlaytestController {
     const reject = (reason: string) => this.emit('rejected', { command, request: message.request ?? null, reason, step: this.step });
     const acknowledge = (fields: object = {}) => this.emit('ack', { command, request: message.request ?? null, ...fields });
     if (!this.initial) { reject('baseline-unavailable'); return true; }
+    if (this.mode === 'viewing' && command !== 'describe' && command !== 'view-frame') { reject('view-only'); return true; }
     switch (command) {
       case 'describe':
         acknowledge({ contract: this.game.contract, initial: this.initial, step: this.step, mode: this.mode, controlled: this.configured });
         break;
+      case 'view-frame': {
+        const presenter = this.game.restore;
+        const { step, store } = message;
+        if (this.game.contract.checkpointVersion !== 1 || !presenter || !this.configured
+          || (this.mode !== 'idle' && this.mode !== 'viewing') || this.step || this.inputs.length
+          || typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0 || step > MAX_PLAYTEST_STEPS
+          || !isObject(store)) { reject('view-unavailable'); break; }
+        try {
+          const state = clone(store);
+          if (!presenter.validate(state)) { reject('view-unavailable'); break; }
+          this.mode = 'viewing';
+          this.game.pause(true);
+          presenter.present(state);
+          acknowledge({ step, afterDraw: true });
+        } catch {
+          this.mode = 'failed';
+          reject('view-failed');
+        }
+        break;
+      }
+      case 'restore-checkpoint': {
+        const presenter = this.game.restore;
+        const { frame, steps } = message;
+        if (this.game.contract.checkpointVersion !== 1 || !presenter || !this.configured
+          || this.mode !== 'idle' || this.step || this.inputs.length
+          || !isObject(frame) || typeof frame.step !== 'number' || typeof steps !== 'number'
+          || !Number.isSafeInteger(steps) || steps < frame.step || steps > MAX_PLAYTEST_STEPS
+          || !validPlaytestFrame(frame, this.game.contract, frame.step) || !validPlaytestCheckpoint(frame)) {
+          reject('checkpoint-unavailable'); break;
+        }
+        try {
+          if (!presenter.validate(frame.store)) { reject('checkpoint-unavailable'); break; }
+          this.game.pause(true);
+          this.game.store.restoreCheckpoint(frame.step, frame.store, frame.checkpoint!);
+          this.held = new Set(frame.checkpoint!.heldOrder);
+          presenter.present(this.game.store.value);
+          const observed = this.observe();
+          const expected = { store: frame.store, native: frame.native, assertions: frame.assertions };
+          if (playtestJSON(observed) !== playtestJSON(expected)
+            || playtestJSON(this.game.store.captureCheckpoint(this.held)) !== playtestJSON(frame.checkpoint)) throw Error('Checkpoint readback differs');
+          this.step = this.settled = this.sourceThrough = frame.step;
+          this.sourceEnd = steps;
+          this.mode = 'parked';
+          acknowledge({ step: this.step, afterDraw: true });
+        } catch {
+          this.mode = 'failed';
+          reject('checkpoint-failed');
+        }
+        break;
+      }
       case 'record':
         if (this.step || this.mode !== 'idle') { reject('recording-needs-new-run'); break; }
         if (!this.configured) { reject('unqualified-clock'); break; }
@@ -418,7 +524,7 @@ export class PlaytestController {
   }
 
   advance(delta: number) {
-    if (!this.initial || ['preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
+    if (!this.initial || ['viewing', 'preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
     if (this.step === 0 && this.mode !== 'replay' && !this.inputs.some(input => input.pressed)) return;
     if (this.mode === 'idle') this.mode = 'live';
     if (this.step === MAX_PLAYTEST_STEPS && (this.mode === 'record' || this.mode === 'branch')) {
@@ -471,6 +577,7 @@ export class PlaytestController {
     const frame: PlaytestFrame = {
       step: this.step, input: this.applied, held: [...this.held].sort(), ...state,
       clock, effects: this.effects, nativeSource: 'project',
+      ...(this.game.contract.checkpointVersion === 1 ? { checkpoint: this.game.store.captureCheckpoint(this.held) } : {}),
     };
     if (!validPlaytestFrame(frame, this.game.contract, this.step) || playtestBytes(playtestJSON(frame)) > MAX_FRAME_BYTES) {
       if (this.mode === 'replay') this.fail('frame-capacity');
@@ -488,6 +595,18 @@ export class PlaytestController {
     const expected = this.source.shift()!;
     if (!this.compareModel) {
       const differences = playtestDifferences(expected, frame);
+      if (frame.checkpoint && expected.checkpoint && validPlaytestCheckpoint(expected)) {
+        // Host effects are supplied at their recorded consumption step. Their
+        // arrival time between two live steps is not replayed.
+        const replayable = (checkpoint: PlaytestCheckpoint) =>
+          ({ ...checkpoint, pending: checkpoint.pending.filter(effect => effect.kind === 'native') });
+        if (playtestJSON(replayable(frame.checkpoint)) !== playtestJSON(replayable(expected.checkpoint))) differences.push('checkpoint');
+        if (!differences.length && this.step === this.target) {
+          // A branch can consume pending host effects without a next source frame.
+          this.game.store.restorePendingEvents(expected.checkpoint.pending);
+          frame.checkpoint.pending = expected.checkpoint.pending;
+        }
+      }
       if (differences.length) { this.fail('diverged', differences); return; }
       this.verifiedThrough = this.step;
     }

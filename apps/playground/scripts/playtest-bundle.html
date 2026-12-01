@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GodotAI 试玩回放</title>
+<style>
+  body { color-scheme: dark; background: #181d25; color: #edf2fa; font: 16px/1.5 system-ui, sans-serif; margin: 0; }
+  main { max-width: 960px; margin: 0 auto; padding: 1rem; }
+  h1 { margin: .3rem 0; font-size: 1.45rem; }
+  #timeline, #status { color: #c0c9d8; }
+  #feedback { margin: .7rem 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+  #viewport { width: 100%; height: min(55vh, 540px); background: #10141a; }
+  iframe { width: 100%; height: 100%; border: 0; }
+  nav { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .75rem 0; }
+  button { font: inherit; padding: .15rem .6rem; }
+  input { flex: 1; min-width: 7rem; }
+  pre { background: #11161e; padding: 1rem; max-height: 30vh; overflow: auto; }
+</style>
+<main>
+  <h1>GodotAI 试玩回放</h1>
+  <div id="timeline"></div>
+  <blockquote id="feedback"></blockquote>
+  <div id="viewport" inert hidden></div>
+  <nav aria-label="回放控制">
+    <button id="previous" disabled>上一帧</button>
+    <button id="play" disabled>播放</button>
+    <button id="next" disabled>下一帧</button>
+    <input id="step" type="range" aria-label="物理步" disabled>
+    <output id="position" for="step"></output>
+  </nav>
+  <p id="status" role="status">正在打开回放…</p>
+  <details><summary>录制状态</summary><pre id="state"></pre></details>
+</main>
+<script type="module" src="./player.js"></script>
+</html>

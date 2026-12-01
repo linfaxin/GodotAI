@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { PlaytestArchive, samePlaytestRuntime } from '../dist/playtest/archive.js';
-import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController } from '../dist/playtest/game.js';
+import { PlaytestArchive, playtestExcerptJSON, samePlaytestRuntime } from '../dist/playtest/archive.js';
+import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController, validPlaytestCheckpoint } from '../dist/playtest/game.js';
 import { PlaytestRecording } from '../dist/playtest/recording.js';
 import { PlaytestSession } from '../dist/playtest/session.js';
 
@@ -44,6 +44,71 @@ test('SQLite preserves committed contiguous frames, nested branch references and
     assert.deepEqual(reopened.observations('original', 0, 1), []);
     assert.equal(reopened.paths().find(path => path.id === 'branch').state, 'recording');
     assert.throws(() => reopened.frames('branch', 2, 4), /committed prefix/);
+  } finally { sqlite.close(); }
+});
+
+test('replay excerpt keeps the committed branch prefix, exact feedback and raw step numbers', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  const db = {
+    exec(sql, ...args) { if (args.length) sqlite.prepare(sql).run(...args); else sqlite.exec(sql); },
+    one(sql, ...args) { return sqlite.prepare(sql).get(...args); },
+    all(sql, ...args) { return sqlite.prepare(sql).all(...args); },
+  };
+  try {
+    const archive = PlaytestArchive.create(db, header);
+    archive.append('original', [frame(1), frame(2), frame(3), frame(4)]);
+    archive.addObservation('original', 3, 'feedback', { text: 'After the child cut' });
+    archive.fork('parent', 'original', 3);
+    archive.addObservation('parent', 2, 'feedback', { text: 'Parent note on an inherited frame' });
+    archive.fork('child', 'parent', 2);
+    archive.append('child', [frame(3, [{ action: 'left', pressed: true }], ['left'])]);
+    for (let index = 1; index <= 64; index++) archive.addObservation('child', 2, 'feedback', { text: 'Child ' + index });
+    archive.addObservation('child', 2, 'feedback', { text: '中文 </script><b>literal</b>' });
+    const firstPage = archive.feedbackAt('child', 2, null);
+    const lastPage = archive.feedbackAt('child', 2, firstPage.next);
+    assert.equal(firstPage.items.length, 64);
+    assert.equal(firstPage.items[0].text, '中文 </script><b>literal</b>');
+    assert.equal(lastPage.next, null);
+    assert.equal(lastPage.items.at(-1).ownerPath, 'parent');
+    const feedback = firstPage.items[0];
+    const selection = { path: 'child', feedback, before: 5, after: 2 };
+    const result = await archive.excerpt(selection);
+    assert.equal(result.feedback.text, feedback.text);
+    assert.equal(result.timeline.state, 'recording');
+    assert.deepEqual(result.range, { first: 0, last: 3, anchor: 2, tickRate: 60 });
+    assert.deepEqual(result.baseline, state(0));
+    assert.deepEqual(result.frames.map(entry => [entry.step, entry.ownerPath]), [[1, 'original'], [2, 'original'], [3, 'child']]);
+    assert.deepEqual(result.frames.at(-1).held, ['left']);
+    assert.equal(result.originalRunId, header.recordingRun.runId);
+    assert(!playtestExcerptJSON(result).includes('</script>'));
+    assert.deepEqual(JSON.parse(playtestExcerptJSON(result)), JSON.parse(JSON.stringify(result)));
+    assert.equal(archive.feedbackAt('child', 3, null).items.length, 0);
+    await assert.rejects(archive.excerpt({ ...selection, feedback: { ownerPath: 'original', id: 1 } }), /分叉点之后/);
+    await assert.rejects(archive.excerpt(selection, async () => { throw Error('cancelled'); }), /cancelled/);
+    assert.equal(archive.observations('child', 0, 2).length, 64);
+  } finally { sqlite.close(); }
+});
+
+test('checkpoint archives enforce frame and replay excerpt byte budgets', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  const db = {
+    exec(sql, ...args) { if (args.length) sqlite.prepare(sql).run(...args); else sqlite.exec(sql); },
+    one(sql, ...args) { return sqlite.prepare(sql).get(...args); },
+    all(sql, ...args) { return sqlite.prepare(sql).all(...args); },
+  };
+  try {
+    const archive = PlaytestArchive.create(db, { ...header, contract: { ...contract, checkpointVersion: 1 } });
+    const checkpoint = { rng: 19, timers: [], pending: [], heldOrder: [] };
+    assert.throws(() => archive.append('original', [frame(1)]), /Invalid playtest batch checkpoint/);
+    assert.throws(() => archive.append('original', [
+      { ...frame(1), checkpoint, store: { text: '界'.repeat(12_000) } },
+    ]), /Playtest frame exceeds budget/);
+    archive.append('original', Array.from({ length: 60 }, (_, index) => ({
+      ...frame(index + 1), checkpoint, store: { text: '<'.repeat(28_000) },
+    })));
+    archive.addObservation('original', 1, 'feedback', { text: 'Feedback' });
+    await assert.rejects(archive.excerpt({ path: 'original', feedback: { ownerPath: 'original', id: 1 },
+      before: 0, after: 59 }), /8 MiB/);
   } finally { sqlite.close(); }
 });
 
@@ -175,6 +240,107 @@ test('controller parks at a prefix end, releases historical input on takeover an
   divergent.tick();
   assert(divergent.paused());
   assert.equal(divergent.events.at(-1).verifiedThrough, 1);
+});
+
+test('checkpoint restore keeps timers, pending events, RNG and held order across a fresh run', () => {
+  const checkpointContract = { ...contract, checkpointVersion: 1 };
+  function game(presentCorrectly = true) {
+    let shown = 0, paused = false, advanced = 0;
+    const events = [];
+    const store = new ControlledPlaytestStore(contract.stateVersion, { step: 0 }, contract.seed);
+    const controller = new PlaytestController({
+      contract: checkpointContract, store,
+      pause(value) { paused = value; },
+      observe: () => ({ ...state(shown), store: { step: -1 }, input: [], held: ['forged'] }),
+      restore: { validate: value => Number.isSafeInteger(value.step), present(value) { if (presentCorrectly) shown = value.step; } },
+      advance(step) {
+        advanced++;
+        shown = step;
+        if (step === 1) {
+          store.random('initial');
+          store.schedule('second-name', 2);
+          store.schedule('first-name', 2);
+          store.enqueue('contact', 4, 'native');
+        } else store.random('next');
+        store.commit(step === 1 ? { step } : { step, reward: store.external('host')[0] ?? 0 });
+      },
+      publish(message) { events.push(message); return true; },
+    });
+    controller.ready();
+    controller.postStep(clock(0));
+    return {
+      controller, store, events, shown: () => shown, advanced: () => advanced,
+      send(command, args = {}) { controller.command({ channel: PLAYTEST_CHANNEL, command, ...args }); },
+      tick(beforeSettled) {
+        if (!paused) controller.advance(1 / 60);
+        beforeSettled?.();
+        controller.postStep(clock(advanced));
+      },
+    };
+  }
+  const original = game();
+  original.send('record');
+  original.controller.input('right', true);
+  original.controller.input('left', true);
+  original.tick();
+  original.tick(() => original.store.enqueue('host', 9));
+  const first = original.events.at(-1).frame;
+  assert(validPlaytestCheckpoint(first));
+  assert.deepEqual(first.checkpoint.heldOrder, ['right', 'left']);
+  assert.deepEqual(first.held, ['left', 'right']);
+  assert.deepEqual(first.input.map(edge => edge.action), ['right', 'left']);
+  assert.deepEqual(first.store, { step: 1 });
+  original.tick();
+  const second = original.events.at(-1).frame;
+  assert.deepEqual(second.effects.map(effect => effect.name), ['second-name', 'first-name', 'contact', 'host', 'next']);
+  assert.equal(second.store.reward, 9);
+
+  const restored = game();
+  restored.send('restore-checkpoint', { frame: first, steps: 2 });
+  assert.equal(restored.events.at(-1).afterDraw, true);
+  assert.equal(restored.advanced(), 0);
+  restored.send('takeover');
+  restored.controller.input('left', true);
+  restored.tick(); restored.tick();
+  const branch = restored.events.at(-1).frame;
+  assert.deepEqual(branch.effects, second.effects);
+  assert.deepEqual(branch.input.filter(edge => edge.cause === 'takeover').map(edge => edge.action), ['right', 'left']);
+  assert.equal(branch.checkpoint.rng, second.checkpoint.rng);
+  const sought = game();
+  sought.send('prepare', { contract: checkpointContract, initial: original.events[0].initial, steps: 2 });
+  sought.send('source', { frames: [first] });
+  sought.send('seek', { step: 1 });
+  sought.tick();
+  assert.equal(sought.events.at(-1).kind, 'parked');
+  assert.deepEqual(sought.events.at(-1).frame.checkpoint, first.checkpoint);
+  sought.send('takeover');
+  sought.controller.input('left', true);
+  sought.tick(); sought.tick();
+  const soughtBranch = sought.events.at(-1).frame;
+  assert.deepEqual(soughtBranch.effects, branch.effects);
+  assert.deepEqual(soughtBranch.store, branch.store);
+
+  const viewer = game();
+  viewer.send('view-frame', { step: 1, store: first.store });
+  viewer.controller.input('right', true);
+  viewer.tick(); viewer.tick();
+  assert.equal(viewer.shown(), 1);
+  assert.equal(viewer.store.step, 0);
+  assert.equal(viewer.advanced(), 0);
+  viewer.send('takeover');
+  assert.equal(viewer.events.at(-1).reason, 'view-only');
+  viewer.send('view-frame', { step: 0, store: { step: 0 } });
+  assert.equal(viewer.events.at(-1).afterDraw, true);
+  assert.equal(viewer.shown(), 0);
+
+  const invalid = game();
+  invalid.send('restore-checkpoint', { frame: { ...first, checkpoint: { ...first.checkpoint, rng: 0 } }, steps: 2 });
+  assert.equal(invalid.events.at(-1).reason, 'checkpoint-unavailable');
+  const mismatch = game(false);
+  mismatch.send('restore-checkpoint', { frame: first, steps: 2 });
+  assert.equal(mismatch.events.at(-1).reason, 'checkpoint-failed');
+  mismatch.send('takeover');
+  assert.equal(mismatch.events.at(-1).reason, 'takeover-unavailable');
 });
 
 test('slow durable writer drains only the already accepted consecutive prefix', async () => {

@@ -1,0 +1,399 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { launchBrowser } from './browser-harness.mjs';
+import { createStaticServer } from './serve.mjs';
+import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+
+const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
+const site = path.resolve(option('--site', 'apps/playground/dist'));
+const output = path.resolve(option('--out', '.artifacts/playtest-store'));
+await mkdir(output, { recursive: true });
+const bundle = path.join(output, 'bundle');
+const original = path.join(output, 'store.godotrecord');
+const branched = path.join(output, 'branched.godotrecord');
+const servers = [createStaticServer(site), createStaticServer(site), createStaticServer(path.join(bundle, 'player')), createStaticServer(path.join(bundle, 'preview'))];
+const [editor, preview, player, mirror] = servers;
+const origin = server => 'http://127.0.0.1:' + server.address().port;
+const serve = editor.listeners('request')[0];
+editor.removeAllListeners('request');
+editor.on('request', (request, response) => {
+  if (request.url === '/preview-config.json') {
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(preview) }));
+  } else serve(request, response);
+});
+await Promise.all(servers.map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
+const browser = await launchBrowser({ headless: true, executablePath: '/usr/bin/chromium',
+  args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-dev-shm-usage'] });
+const report = { browser: browser.version(), checks: [] };
+const errors = [];
+const check = (name, details = {}) => { report.checks.push({ name, ...details }); console.log(name, details); };
+const anchor = 560;
+const text = 'Store 回放，原文 </script><b>保留</b>';
+const context = await browser.newContext({ viewport: { width: 1440, height: 940 } });
+const page = await context.newPage();
+page.on('pageerror', error => errors.push(error.message));
+page.setDefaultTimeout(35_000);
+await page.addInitScript(() => {
+  globalThis.playtestCommands = [];
+  const postArchive = Worker.prototype.postMessage;
+  Worker.prototype.postMessage = function (message, ...transfer) {
+    if (message?.op && message.op === globalThis.heldArchiveOperation) {
+      globalThis.heldArchiveOperation = undefined;
+      globalThis.releaseArchiveOperation = () => postArchive.call(this, message, ...transfer);
+      return;
+    }
+    return postArchive.call(this, message, ...transfer);
+  };
+  const post = MessagePort.prototype.postMessage;
+  MessagePort.prototype.postMessage = function (message, ...transfer) {
+    if (message?.type === 'project-command' && message.data?.channel === 'godotai.playtest/1') {
+      const { command, step, frames } = message.data;
+      globalThis.playtestCommands.push({ command, step, first: frames?.[0]?.step, last: frames?.at(-1)?.step });
+      if (command === 'takeover' && globalThis.dropTakeover) return;
+    }
+    return post.call(this, message, ...transfer);
+  };
+});
+const press = name => page.locator('#playtest-' + name).click();
+const input = name => page.locator('#playtest-' + name);
+const canvas = page.locator('#preview iframe').contentFrame().locator('canvas');
+const setStep = step => input('step').fill(String(step));
+const evidence = async () => JSON.parse(await input('evidence').textContent());
+const status = async value => page.waitForFunction(value => document.querySelector('#playtest-status').textContent.includes(value), value)
+  .catch(async error => { throw Error('Expected ' + value + ', got ' + await input('status').textContent() + '\n' + (await page.locator('#logs').textContent()).slice(-4500), { cause: error }); });
+const panel = async () => { if (!(await input('dialog').evaluate(dialog => dialog.open))) await press('toggle'); };
+const stepAtLeast = step => page.waitForFunction(step => globalThis.__playgroundWorkbench.inspect().events
+  .some(event => event.kind === 'frame' && event.frame.step >= step), step);
+const commands = () => page.evaluate(() => globalThis.playtestCommands);
+const clearCommands = () => page.evaluate(() => { globalThis.playtestCommands = []; });
+const holdArchive = operation => page.evaluate(operation => { globalThis.heldArchiveOperation = operation; }, operation);
+const waitForHeldArchive = () => page.waitForFunction(() => typeof globalThis.releaseArchiveOperation === 'function');
+const releaseArchive = () => page.evaluate(() => {
+  const release = globalThis.releaseArchiveOperation;
+  delete globalThis.releaseArchiveOperation;
+  release();
+});
+async function download(target) {
+  const event = page.waitForEvent('download');
+  await press('export');
+  await (await event).saveAs(target);
+}
+async function note(step, content) {
+  await setStep(step);
+  await input('feedback').fill(content);
+  await press('note');
+  await status('已保存该帧反馈');
+}
+async function importFile(filename) {
+  await panel();
+  await input('file').setInputFiles(filename);
+  await press('open');
+  await status('归档已打开');
+}
+try {
+  await page.goto(origin(editor) + '/?project=native');
+  await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  await panel();
+  await press('store-template');
+  await status('模板已打开');
+  await press('record');
+  await status('正在录制。');
+  await canvas.focus();
+  await page.keyboard.down('ArrowRight');
+  await stepAtLeast(4);
+  await page.keyboard.press('Space', { delay: 70 });
+  await stepAtLeast(75);
+  await page.keyboard.up('ArrowRight');
+  await stepAtLeast(520);
+  await page.keyboard.down('ArrowRight');
+  await stepAtLeast(546);
+  await page.keyboard.down('ArrowLeft');
+  await stepAtLeast(568);
+  await page.keyboard.up('ArrowRight');
+  await stepAtLeast(583);
+  await page.keyboard.up('ArrowLeft');
+  await stepAtLeast(617);
+  await panel();
+  await press('finish');
+  await status('录制结束');
+  await note(anchor, text);
+  await download(original);
+  let through;
+  {
+    const { archive, close } = await readPlaytestArchive(original);
+    try {
+      through = archive.paths()[0].through;
+      assert(through >= 617);
+      assert.equal(archive.header.contract.checkpointVersion, 1);
+      const frames = [];
+      for (let first = 1; first <= through; first += 32)
+        frames.push(...archive.frames('original', first, Math.min(first + 31, through)));
+      assert(frames.every(frame => frame.checkpoint));
+      assert(frames.some(frame => frame.checkpoint.timers.length));
+      assert(frames.some(frame => frame.checkpoint.pending.length));
+      assert.deepEqual(frames[anchor - 1].checkpoint.heldOrder, ['right', 'left']);
+    } finally { close(); }
+  }
+  check('真实按键录制和检查点', { through });
+
+  await setStep(8);
+  await clearCommands();
+  await holdArchive('frames');
+  await press('view');
+  await waitForHeldArchive();
+  await press('cancel');
+  await releaseArchive();
+  await status('操作已取消');
+  assert.equal(await page.locator('#preview iframe').count(), 0);
+  assert(!(await commands()).some(command => command.command === 'view-frame'));
+  check('启动浏览期间取消后，未发送绘制命令');
+
+  await setStep('0');
+  await clearCommands();
+  await press('view');
+  await status('正在浏览第 0 步');
+  const baseline = await evidence();
+  const baselineImage = await canvas.screenshot();
+  await input('view-slider').evaluate(slider => {
+    for (const step of [8, 20, 4, 32, 96, 15, 50]) {
+      slider.value = step;
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
+  await status('正在浏览第 50 步');
+  const at50 = await evidence();
+  const viewedImage = await canvas.screenshot();
+  assert(at50.renderSerial > baseline.renderSerial);
+  assert.notDeepEqual(viewedImage, baselineImage);
+  assert.deepEqual((await commands()).filter(command => command.command === 'view-frame').map(command => command.step), [0, 50]);
+  assert((await commands()).every(({ command }) => ['describe', 'view-frame'].includes(command)));
+  assert(await input('view').isDisabled());
+  assert(await input('resume').isDisabled());
+  assert(await input('takeover').isDisabled());
+  check('原画面浏览复用 Worker，拖动合并，无物理重跑', { baseline, at50 });
+
+  await holdArchive('export');
+  const viewingExport = page.waitForEvent('download');
+  await press('export');
+  await waitForHeldArchive();
+  for (const name of ['step', 'path', 'view-slider']) assert(await input(name).isDisabled());
+  await releaseArchive();
+  await viewingExport;
+  await status('已导出试玩归档');
+  assert.equal(await input('step').inputValue(), '50');
+  assert.equal((await evidence()).step, 50);
+  for (const name of ['step', 'path', 'view-slider']) assert(await input(name).isEnabled());
+  await setStep(51);
+  await status('正在浏览第 51 步');
+  assert.equal((await evidence()).step, 51);
+  check('导出时统一锁定步数、时间线和滑条，完成后可继续浏览');
+
+  await setStep(anchor);
+  await clearCommands();
+  await press('restore');
+  await status('已恢复第 ' + anchor);
+  const restored = await evidence();
+  assert.equal(restored.restoredFrom, anchor);
+  assert(restored.renderSerial > 0);
+  assert((await commands()).some(command => command.command === 'restore-checkpoint'));
+  assert((await commands()).every(({ command }) => !['seek', 'source'].includes(command)));
+  await press('replay-open');
+  await status('回放页面已准备好');
+  await press('replay-attach');
+  await status('已附带当前恢复步的画面');
+  await input('replay-preview').locator('summary').click();
+  const caption = page.frameLocator('#playtest-replay-preview-frame').locator('#screen-caption');
+  await caption.waitFor({ state: 'visible' });
+  assert.match(await caption.textContent(), new RegExp('^第 ' + anchor + ' 步停驻后采集'));
+  await input('replay-preview').locator('summary').click();
+  check('直接恢复的附图使用停驻描述');
+  await press('compare');
+  await status('请先把原构建核验到所选路径末尾');
+  await press('resume');
+  await status('已核验第 ' + (anchor + 1) + '–' + through);
+  const windows = (await commands()).filter(command => command.command === 'source');
+  assert.equal(windows[0].first, anchor + 1);
+  assert.equal(windows.at(-1).last, through);
+  assert(windows.length >= 3);
+  await panel();
+  await press('compare');
+  await status('请先把原构建核验到所选路径末尾');
+  check('冷恢复直接绘制，续跑只读取后缀，候选仍要求从头核验', { windows });
+
+  await setStep(anchor);
+  await press('restore');
+  await status('已恢复第 ' + anchor);
+  await press('takeover');
+  await status('分支已就绪');
+  await canvas.focus();
+  await page.keyboard.down('ArrowLeft');
+  await page.waitForFunction(cut => {
+    const events = globalThis.__playgroundWorkbench.inspect().events;
+    const start = events.findIndex(event => event.kind === 'started-branch' && event.step === cut);
+    return start >= 0 && events.slice(start + 1).some(event => event.kind === 'frame'
+      && event.frame.step >= cut + 24 && event.frame.store.player.vx < 0);
+  }, anchor);
+  await page.keyboard.up('ArrowLeft');
+  await panel();
+  await press('finish');
+  await status('录制结束');
+  const branch = await input('path').inputValue();
+  assert.match(branch, /^branch-/);
+  await note(anchor, '较早的分支反馈');
+  await note(anchor, text);
+  await download(branched);
+  {
+    const { archive, close } = await readPlaytestArchive(branched);
+    try {
+      assert.deepEqual(archive.frames(branch, anchor, anchor), archive.frames('original', anchor, anchor));
+      assert.deepEqual(archive.frames(branch, anchor + 1, anchor + 1)[0].input.slice(0, 3), [
+        { action: 'right', cause: 'takeover', pressed: false },
+        { action: 'left', cause: 'takeover', pressed: false },
+        { action: 'left', pressed: true },
+      ]);
+      assert.equal(archive.feedbackAt(branch, anchor, null).items[0].text, text);
+      const observations = archive.observations('original', 0);
+      assert(observations.some(entry => entry.kind === 'replay-result' && entry.data.outcome === 'suffix-verified'));
+      assert(!observations.some(entry => entry.kind === 'replay-result' && entry.data.outcome === 'verified'));
+    } finally { close(); }
+  }
+  await page.reload();
+  await panel();
+  await press('recover-list');
+  await status('请选择本地归档');
+  const localWithBranch = await input('local').inputValue();
+  assert(localWithBranch);
+  await press('recover');
+  await status('已打开最后一次提交的数据');
+  await input('path').selectOption(branch);
+  await setStep(anchor + 1);
+  await clearCommands();
+  await press('view');
+  await status('正在浏览第 ' + (anchor + 1));
+  const branchView = await evidence();
+  await input('path').selectOption('original');
+  await page.waitForFunction(({ step, serial }) => {
+    const evidence = JSON.parse(document.querySelector('#playtest-evidence').textContent);
+    return evidence.path === 'original' && evidence.step === step && evidence.renderSerial > serial;
+  }, { step: anchor + 1, serial: branchView.renderSerial });
+  assert.equal((await commands()).filter(message => message.command === 'describe').length, 1);
+  check('真实键盘接管、OPFS 重开、同 Worker 切时间线', { branch });
+
+  await setStep(anchor);
+  await press('restore');
+  await status('已恢复第 ' + anchor);
+  await page.evaluate(() => { globalThis.dropTakeover = true; });
+  await press('takeover');
+  await status('接管未确认，预览已停止');
+  assert(await input('dialog').evaluate(dialog => dialog.open));
+  assert(await input('takeover').isDisabled());
+  assert.equal(await page.locator('#preview iframe').count(), 0);
+  await page.evaluate(() => { globalThis.dropTakeover = false; });
+  check('接管无回执时终止 Worker，保持面板打开');
+
+  await input('path').selectOption('original');
+  await setStep(anchor);
+  await press('restore');
+  await status('已恢复第 ' + anchor);
+  await clearCommands();
+  await holdArchive('fork');
+  await press('takeover');
+  await waitForHeldArchive();
+  await press('cancel');
+  await releaseArchive();
+  await status('接管已取消，预览已停止');
+  assert(await input('dialog').evaluate(dialog => dialog.open));
+  assert(await input('takeover').isDisabled());
+  assert.equal(await page.locator('#preview iframe').count(), 0);
+  assert(!(await commands()).some(command => command.command === 'takeover'));
+  assert.equal((await evidence()).reason, 'takeover-cancelled');
+  check('分支写入期间取消后，关闭已提交分支并终止预览');
+
+  const invalid = path.join(output, 'invalid-checkpoint.godotrecord');
+  await writeFile(invalid, await readFile(original));
+  const db = new DatabaseSync(invalid);
+  db.prepare("UPDATE frames SET json=json_remove(json,'$.checkpoint') WHERE path='original' AND step=?").run(anchor);
+  db.close();
+  await importFile(invalid);
+  await clearCommands();
+  await setStep(anchor);
+  await press('restore');
+  await status('已核验并停在第 ' + anchor);
+  assert((await commands()).some(command => command.command === 'prepare'));
+  assert((await commands()).every(command => command.command !== 'restore-checkpoint'));
+  check('缺失检查点自动走匹配构建的从头核验');
+
+  const cli = spawnSync(process.execPath, [new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname,
+    'bundle-replay', branched, '--out', bundle, '--timeline', branch, '--step', String(anchor),
+    '--before', String(anchor), '--after', '10', '--preview-base', origin(mirror), '--include-runtime'], { encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  const launch = JSON.parse(await readFile(path.join(bundle, 'player', 'launch.json')));
+  const clip = JSON.parse(await readFile(path.join(bundle, 'player', 'clip.json')));
+  assert.equal(clip.feedback.text, text);
+  assert.equal(clip.feedback.ownerPath, branch);
+  assert(!('releaseRoot' in launch.compiled.releaseContext));
+  for (const key of ['initial', 'contract', 'recordingRun']) assert(!(key in launch));
+  assert(clip.frames.every(frame => !('checkpoint' in frame) && !('effects' in frame)));
+  const shared = await context.newPage();
+  shared.on('pageerror', error => errors.push(error.message));
+  const external = [];
+  await shared.route('**/*', route => {
+    const url = route.request().url();
+    if (url.startsWith(origin(player) + '/') || url.startsWith(origin(mirror) + '/') || url.startsWith('blob:')) return route.continue();
+    external.push(url);
+    return route.abort();
+  });
+  const drawn = async step => shared.locator('#viewport[data-step="' + step + '"]').waitFor();
+  const runtimeURL = origin(mirror) + '/engine-release.json';
+  let releaseRuntime;
+  const runtimeGate = new Promise(resolve => { releaseRuntime = resolve; });
+  const holdRuntime = async route => { await runtimeGate; await route.continue(); };
+  await shared.route(runtimeURL, holdRuntime);
+  const runtimeRequested = shared.waitForRequest(runtimeURL);
+  try {
+    await shared.goto(origin(player) + '/#step=0');
+    await runtimeRequested;
+    assert.equal(await shared.locator('#feedback').textContent(), text);
+    assert(await shared.locator('#play').isDisabled());
+    await shared.locator('#play').evaluate(button => button.click());
+    assert.equal(await shared.locator('#step').inputValue(), '0');
+  } finally {
+    releaseRuntime();
+  }
+  await drawn(0);
+  await shared.unroute(runtimeURL, holdRuntime);
+  assert(await shared.locator('#play').isEnabled());
+  check('运行时加载期间保持回放位置，首帧绘制后启用播放');
+  assert.equal(await shared.locator('#feedback b').count(), 0);
+  const frameZero = await shared.locator('#viewport').screenshot();
+  await shared.locator('#next').click();
+  await drawn(1);
+  await shared.evaluate(step => { location.hash = 'step=' + step; }, anchor);
+  await drawn(anchor);
+  assert.notDeepEqual(await shared.locator('#viewport').screenshot(), frameZero);
+  await shared.locator('#play').click();
+  await drawn(anchor + 10);
+  assert.deepEqual(external, []);
+  await shared.route('**/launch.json', route => route.fulfill({ json: { ...launch, candidateId: '0'.repeat(64) } }));
+  await shared.reload();
+  await shared.waitForFunction(() => document.querySelector('#status').textContent.includes('运行时身份不一致'));
+  assert.equal(await shared.locator('#feedback').textContent(), text);
+  assert(await shared.locator('#play').isEnabled());
+  await shared.locator('#step').fill(String(anchor));
+  await shared.locator('#play').click();
+  await shared.waitForFunction(last => document.querySelector('#step').valueAsNumber === last
+    && document.querySelector('#play').textContent === '播放', clip.range.last);
+  await shared.locator('details summary').click();
+  assert.equal(JSON.parse(await shared.locator('#state').textContent()).step, anchor + 10);
+  assert.equal(await shared.locator('#viewport').isHidden(), true);
+  assert.deepEqual(errors, []);
+  check('CLI 双源发布，原画面跳转、播放、身份校验失败后仍可播放状态', { range: clip.range });
+} finally {
+  report.errors = errors;
+  await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
+  await browser.close();
+  await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
+}
