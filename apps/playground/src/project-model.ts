@@ -60,7 +60,13 @@ export function parseProject(value:unknown):EditorProject {
  if(!data||typeof data!=='object'||!data.files||typeof data.files!=='object'||Array.isArray(data.files))throw Error('项目缺少 files');
  const entries=Object.entries(data.files);if(!entries.length||entries.length>64)throw Error('项目须包含 1–64 个文件');
  let bytes=0;const files:EditorProject['files']={};
- for(const [name,contents] of entries){const path=filePath(name);if(Object.hasOwn(files,path))throw Error('文件路径重复');if(typeof contents==='string'){bytes+=new TextEncoder().encode(contents).length;files[path]=contents;}else if(Array.isArray(contents)&&contents.length<=1048576&&contents.every(n=>Number.isInteger(n)&&n>=0&&n<=255)){bytes+=contents.length;files[path]=contents.slice();}else throw Error('文件内容须为文本或字节数组');}
+ for(const [name,contents] of entries){
+  const path=filePath(engineDocument&&name.startsWith('res://')?name.slice(6):name);
+  if(Object.hasOwn(files,path))throw Error('文件路径重复');
+  if(typeof contents==='string'){bytes+=new TextEncoder().encode(contents).length;files[path]=contents;}
+  else if(Array.isArray(contents)&&contents.length<=1048576&&contents.every(n=>Number.isInteger(n)&&n>=0&&n<=255)){bytes+=contents.length;files[path]=contents.slice();}
+  else throw Error('文件内容须为文本或字节数组');
+ }
  if(bytes>8388608)throw Error('项目内容不能超过 8 MB');
  const importCacheObservations=data.importCacheObservations===undefined?createImportCacheObservations(files):parseImportCacheObservations(data.importCacheObservations);
  const launch=engineDocument?.launch;

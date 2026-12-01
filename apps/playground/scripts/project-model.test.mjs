@@ -63,6 +63,15 @@ test('UI UID resolution uses native metadata semantics for comments, byte text a
  assert.throws(()=>parseProject({...doc,files:{...doc.files,'/other.tscn':header}}),/UID.*both/);
 });
 
+test('UI opens schema 4 snapshots with CLI playtest resource paths',()=>{
+ const files={'res://src/start.ts':'export function start(){}','res://assets/sample.bin':[0,128,255]};
+ const doc={schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',launch:{kind:'script',module:'res://src/start.ts'},files};
+ const project=parseProject(doc);
+ assert.equal(project.entry,'/src/start.ts');
+ assert.deepEqual(exportProject(project).files,{'/src/start.ts':files['res://src/start.ts'],'/assets/sample.bin':files['res://assets/sample.bin']});
+ assert.deepEqual(exportProject(project,'original'),doc);
+ assert.throws(()=>parseProject({...doc,files:{...files,'/src/start.ts':'duplicate'}}),/路径重复/);
+});
 test('UI preserves legacy-cache observations across edit/export/reload and an explicit recipe restores compilation',async()=>{
  const wav=[...Buffer.from('UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACA/w==','base64')];
  const doc={schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',launch:{kind:'script',module:'res://start.ts'},files:{'/start.ts':'export function start(){}','/tone.wav':wav,'/tone.wav.import':'[remap]\npath="res://.godot/imported/tone.tres"\n','/.godot/imported/tone.tres':'[gd_resource type="AudioStreamWAV" format=3]\n[resource]\ndata=PackedByteArray(0,127)\n'}};
