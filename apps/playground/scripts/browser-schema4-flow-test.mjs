@@ -53,7 +53,11 @@ try{
  await page.goto(editorRoot+'?project=native&previewOrigin='+encodeURIComponent(previewRoot));await ready();
  if((release.execution??release.engine?.execution)?.requiresCrossOriginIsolation)assert.equal(await page.evaluate(()=>crossOriginIsolated),true);
  await menu('new-engine-project');await page.waitForFunction(()=>globalThis.__playgroundWorkbench?.inspect().project.engineDocument&&document.querySelector('#saved').textContent==='已自动保存',null,{timeout});
- let current=await inspect();assert.equal(current.project.engineDocument.launch.kind,'script');assert.equal((await downloaded('export')).runtime,'engine');checks.push('new engine project button creates an explicit schema4 script project');
+ let current=await inspect();assert.equal(current.project.engineDocument.launch.kind,'script');
+ const starter=await downloaded('export');assert.equal(starter.runtime,'engine');
+ assert.match(starter.files['/src/Counter.ts'],/ControlledPlaytestStore/);
+ assert.match(starter.files['/src/Playtest.ts'],/class PlaytestController/);
+ checks.push('new engine project button creates an explicit schema4 script project with the playtest Store');
  const original={schemaVersion:4,runtime:'engine',engineProfile:release.runtimeProfile,launch:{kind:'script',module:'res://src/start.ts',export:'start'},files:{
   '/src/start.ts':source('SCHEMA4_WORKER_START_ONE'),'/project.godot':'config_version=5\n[application]\nrun/main_scene="res://unused-old.tscn"\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n',
   '/asset.bin':[0,255,17],'/README.md':'schema4 original attachment',

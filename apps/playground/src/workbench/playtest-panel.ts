@@ -1,8 +1,8 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary } from '@godot-js/engine/playtest/browser-store';
 import { PLAYTEST_EXTENSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback } from '@godot-js/engine/playtest/archive';
-import { PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestDifferences, playtestJSON, validPlaytestCheckpoint, validPlaytestContract, validPlaytestState, type PlaytestFrame } from '@godot-js/engine/playtest/game';
+import { PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, validPlaytestCheckpoint, validPlaytestContract, validPlaytestState, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
-import { PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
+import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
 import type { PlaytestReleaseInputs } from '../playtest-preview-context';
@@ -798,36 +798,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     label('正在构建和验证候选…');
     const candidate = await bindings.startCurrent(signal);
     const owner = listen(candidate);
-    const expected = new Map<number, PlaytestFrame>();
-    let firstDifference: number | null = null;
-    let firstDifferenceFields: string[] = [];
-    let firstAssertionMismatch: { step: number; names: string[]; values: Record<string, { expected: unknown; actual: unknown }> } | null = null;
-    let through = 0;
-    let last: PlaytestFrame | undefined;
-    let gap = false;
+    const comparison = new PlaytestCandidateComparison(assertion, preserveThrough);
     const unbind = owner.subscribe(event => {
-      if (event.kind !== 'frame' || !event.frame) return;
-      const current = event.frame;
-      const original = expected.get(current.step);
-      if (!original || current.step !== through + 1) { gap = true; return; }
-      through = current.step;
-      if (firstDifference === null) {
-        firstDifferenceFields = playtestDifferences(original, current);
-        if (firstDifferenceFields.length) firstDifference = through;
-      }
-      if (!firstAssertionMismatch) {
-        const names = Object.keys(original.assertions).filter(name => name !== assertion && original.assertions[name] !== current.assertions[name]);
-        if (names.length) firstAssertionMismatch = {
-          step: through, names,
-          values: Object.fromEntries(names.map(name => [name, { expected: original.assertions[name], actual: current.assertions[name] }])),
-        };
-      }
-      expected.delete(through);
-      last = current;
+      if (event.kind === 'frame' && event.frame) comparison.receive(event.frame);
     });
     const operation = new AbortController();
     const operationSignal = AbortSignal.any([signal, operation.signal]);
-    let outcome: 'verified' | 'mismatch' | 'insufficient-evidence' = 'insufficient-evidence';
+    let parked: number | undefined;
     let reason: string | undefined;
     try {
       const declaration = await describe(owner, operationSignal);
@@ -836,35 +813,34 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const terminal = waitParked(owner, operationSignal);
       await owner.prepare(source.header, item.through, item.through, async (first, end) => {
         const frames = await archive().frames(item.id, first, end);
-        for (const frame of frames) expected.set(frame.step, frame);
+        comparison.expect(frames);
         return frames;
       }, { candidate: true, signal: operationSignal, progress: (step, end) => label('正验证候选第 ' + step + ' / ' + end + ' 步') });
       const result = await terminal;
       if (result.kind !== 'parked') throw terminalError(result);
-      if (gap || through !== item.through || !last || result.step !== through) throw Error('候选回执不连续');
-      outcome = last.assertions[assertion] === true && !firstAssertionMismatch && (firstDifference === null || firstDifference > preserveThrough)
-        ? 'verified' : 'mismatch';
+      parked = result.step;
+      if (comparison.report(item.through, parked).outcome === 'insufficient-evidence') throw Error('候选回执不连续');
     } catch (error) {
       reason = signal.aborted ? 'cancelled' : error instanceof Error ? error.message : String(error);
     } finally { operation.abort(); unbind(); }
-    if (outcome === 'insufficient-evidence') await closeRun();
+    const compared = comparison.report(item.through, parked);
+    if (compared.outcome === 'insufficient-evidence') await closeRun();
     const report = {
       sourceTimelineSha256: null as string | null,
       buildKey: candidate.compiled.buildKey, artifactId: candidate.compiled.artifactId,
-      releaseId: candidate.context.releaseId, runId: candidate.runId, run: candidate.identity, through,
-      outcome, assertion, passed: outcome === 'verified', preserveThrough, firstDifference, firstDifferenceFields, firstAssertionMismatch,
-      candidateAssertions: last?.assertions ?? null, ...(reason ? { reason } : {}),
+      releaseId: candidate.context.releaseId, runId: candidate.runId, run: candidate.identity,
+      ...compared, ...(reason ? { reason } : {}),
     };
     let evidenceSaveError: string | undefined;
     try {
       const storage = archive();
       report.sourceTimelineSha256 = await storage.timelineDigest(item.id, item.through);
-      await storage.note(item.id, through, 'candidate-result', report);
+      await storage.note(item.id, compared.through, 'candidate-result', report);
     } catch (error) {
       evidenceSaveError = String(error);
     }
     show({ ...report, evidenceSaveError });
-    const outcomeLabel = outcome === 'verified' ? '候选验证通过' : outcome === 'mismatch' ? '候选验证未通过' : '候选证据不足 · ' + reason;
+    const outcomeLabel = compared.outcome === 'verified' ? '候选验证通过' : compared.outcome === 'mismatch' ? '候选验证未通过' : '候选证据不足 · ' + reason;
     label(outcomeLabel + (evidenceSaveError ? ' · 证据未保存' : ''));
   });
   refreshReplayControls();

@@ -318,12 +318,12 @@ export class PlaytestController {
     return this.game.publish({ channel: PLAYTEST_CHANNEL, kind, ...fields });
   }
 
-  /** Called once the project baseline is ready, at the native post-solver boundary. */
-  ready() {
+  /** Capture the baseline at the native post-solver boundary, or start unpaused in a live-only preview. */
+  ready({ pause = true } = {}) {
     if (this.initial) return;
     this.initial = JSON.parse(playtestJSON(this.observe())) as PlaytestState;
     // Hold the native world at step zero while the host prepares recording or replay.
-    this.game.pause(true);
+    if (pause) this.game.pause(true);
     this.emit('ready', { contract: this.game.contract, initial: this.initial });
   }
 

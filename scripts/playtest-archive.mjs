@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { DatabaseSync } from 'node:sqlite';
 import { createRequire } from 'node:module';
-import { copyFile, mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -112,12 +113,62 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [operation, filename, ...args] = process.argv.slice(2);
+const usage = `node scripts/playtest-archive.mjs inspect|frames|observations|materialize FILE [path or destination] [first] [last]
+node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT]
+node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS]
+node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N]
+node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR --step N --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime]`;
+
+async function executePlaytest(operation, filename, args) {
+  const { recordPlaytest, verifyPlaytest } = await import('./playtest-run.mjs');
+  if (operation === 'record') {
+    const { values } = parseArgs({ args, options: {
+      site: { type: 'string' }, entry: { type: 'string' }, input: { type: 'string' },
+      out: { type: 'string' }, feedback: { type: 'string' },
+    } });
+    if (!values.site || !values.input || !values.out?.endsWith('.godotrecord'))
+      throw Error('record requires --site, --input and --out FILE.godotrecord');
+    return recordPlaytest(filename, values);
+  }
+  const { values } = parseArgs({ args, options: {
+    timeline: { type: 'string', default: 'original' }, step: { type: 'string' },
+    single: { type: 'boolean' }, timeout: { type: 'string' },
+    candidate: { type: 'string' }, site: { type: 'string' }, entry: { type: 'string' },
+    assertion: { type: 'string' }, 'preserve-through': { type: 'string' },
+  } });
+  const integer = key => {
+    const value = values[key];
+    if (value === undefined) return undefined;
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw Error('Expected a nonnegative integer for --' + key);
+    return Number(value);
+  };
+  if (values.candidate ? !values.site || !values.assertion :
+    values.site || values.entry || values.assertion || values['preserve-through'] !== undefined)
+    throw Error('Candidate options require --candidate, --site and --assertion');
+  const step = integer('step'), timeout = integer('timeout'), preserveThrough = integer('preserve-through');
+  if (timeout !== undefined && (timeout < 1 || timeout > 2147483647)) throw Error('Invalid --timeout');
+  const scratch = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-'));
+  try {
+    const preview = path.join(scratch, 'preview');
+    const { archive, close } = await readPlaytestArchive(filename, { extractTo: preview });
+    try { return await verifyPlaytest(archive, preview, { ...values, step, timeout, preserveThrough }); }
+    finally { close(); }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function main([operation, filename, ...args]) {
+  if (operation === 'help' || operation === '--help') { console.log(usage); return; }
+  if (filename && ['record', 'verify'].includes(operation)) {
+    const result = await executePlaytest(operation, filename, args);
+    console.log(JSON.stringify(result));
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
   const [timeline, from, to] = args;
   if (!filename || !['inspect', 'frames', 'observations', 'materialize', 'bundle-replay'].includes(operation))
-    throw Error('Usage: node scripts/playtest-archive.mjs <inspect|frames|observations|materialize> <file> [path or destination] [first] [last]\n'
-      + '       node scripts/playtest-archive.mjs bundle-replay <file> --out NEW_DIR --step N --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime]');
+    throw Error(usage);
   if (operation === 'materialize' && !timeline) throw Error('Choose a new destination directory');
   const { archive, close, extracted } = await readPlaytestArchive(filename,
     operation === 'materialize' ? { extractTo: timeline } : undefined);
@@ -141,4 +192,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     else result = extracted;
     console.log(JSON.stringify(result, null, 2));
   } finally { close(); }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try { await main(process.argv.slice(2)); }
+  catch (error) {
+    console.error(JSON.stringify({ ok: false, code: error.code ?? 'E_PLAYTEST', error: String(error),
+      ...(error.diagnostics ? { diagnostics: error.diagnostics } : {}) }));
+    process.exitCode = 1;
+  }
 }
