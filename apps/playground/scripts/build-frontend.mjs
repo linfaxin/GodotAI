@@ -11,15 +11,11 @@ const app=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const readProjectFiles=async(directory,mapping)=>Object.fromEntries(await Promise.all(
  Object.entries(mapping).map(async ([name,file])=>[name,await fs.readFile(path.join(app,directory,file),'utf8')]),
 ));
-async function readStoreStarterFiles(playtestSource) {
- const read=mapping=>readProjectFiles('playtest-starter',mapping);
- const [shared,native,react]=await Promise.all([
-  read({'/src/Counter.ts':'Counter.ts','/src/mount-counter.ts':'mount-counter.ts','/counter.tscn':'counter.tscn'}),
-  read({'/src/start.ts':'start-native.ts'}),
-  read({'/src/start.ts':'start-react.ts','/src/App.tsx':'App.tsx'}),
- ]);
- shared['/src/Playtest.ts']=playtestSource;
- return {shared,native,react};
+async function readStoreStarterFiles(playtestFiles) {
+ return {...playtestFiles,...await readProjectFiles('playtest-starter',{
+  '/src/Counter.ts':'Counter.ts','/src/mount-counter.ts':'mount-counter.ts','/counter.tscn':'counter.tscn',
+  '/src/start.ts':'start-react.ts','/src/App.tsx':'App.tsx',
+ })};
 }
 
 export async function buildFrontend(dist,mainSource,options={}){
@@ -36,16 +32,26 @@ export async function buildFrontend(dist,mainSource,options={}){
  await fs.writeFile(path.join(dist,'catalog.json'),JSON.stringify(demos));
  for(const demo of demos)await fs.writeFile(path.join(dist,'examples',demo.id+'.project.json'),JSON.stringify(demoProject(demo,runtimeProfile),null,2)+'\n');
  const common={bundle:true,format:'iife',platform:'browser',target:'es2022',minify:true,sourcemap:true,define:{'process.env.NODE_ENV':'"production"'}};
- const playtestSource=await fs.readFile(path.resolve(app,'../../packages/engine/src/playtest/game.ts'),'utf8');
- const starters=await readStoreStarterFiles(playtestSource);
- await build({...common,define:{...common.define,GODOTAI_STORE_STARTER_FILES:JSON.stringify(starters)},
+ const playtestDirectory=path.resolve(app,'../../packages/engine/src/playtest');
+ const [playtestSource,storeSource]=await Promise.all(['game.ts','store.ts'].map(name=>fs.readFile(path.join(playtestDirectory,name),'utf8')));
+ const playtestFiles={'/src/Playtest.ts':playtestSource,'/src/store.ts':storeSource};
+ const starters=await readStoreStarterFiles(playtestFiles);
+ const archiveVersion=process.env.GODOTAI_PLAYTEST_ARCHIVE_VERSION??'1';
+ const archiveWrites=process.env.GODOTAI_PLAYTEST_V2_WRITES??'1';
+ if(!['1','2'].includes(archiveVersion)||!['0','1'].includes(archiveWrites)||archiveVersion==='2'&&archiveWrites==='0')
+  throw Error('Invalid GodotAI playtest archive write configuration');
+ await build({...common,define:{...common.define,GODOTAI_STORE_STARTER_FILES:JSON.stringify(starters),
+  GODOTAI_PLAYTEST_ARCHIVE_OPTIONS:JSON.stringify({schemaVersion:Number(archiveVersion),allowVersion2Writes:archiveWrites==='1'})},
   ...(mainSource?{stdin:{contents:mainSource,loader:'ts',resolveDir:path.join(app,'src')}}:{entryPoints:[path.join(app,'src/main.ts')]}),outfile:path.join(dist,'main.js'),loader:{'.ttf':'file'},assetNames:'assets/[name]-[hash]'});
  await fs.mkdir(path.join(dist,'playtest'),{recursive:true});
+ const levelEntry=await fs.readFile(path.join(app,'playtest-starter/start-level.ts'),'utf8');
  for(const [directory,name] of [['playtest-template','template'],['playtest-template-store','store-template']]){
   const files=await readProjectFiles(directory,{
-   '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/start.ts':'start.ts','/src/Player.ts':'Player.ts','/README.md':'README.md',
+   '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/Player.ts':'Player.ts','/README.md':'README.md',
   });
-  files['/src/Playtest.ts']=playtestSource;
+  Object.assign(files,playtestFiles);
+  files['/src/start.ts']=levelEntry;
+  files['/package.json']=JSON.stringify({private:true,dependencies:{react:'19.3.1','@godot-js/react':'0.1.0'}});
   await fs.writeFile(path.join(dist,'playtest',name+'.json'),JSON.stringify({schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
    launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/Player.ts',mode:'production'},files}));
  }

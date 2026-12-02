@@ -2,13 +2,25 @@ import { createArtifactSetIdentity, type ArtifactSetManifest } from '../artifact
 import { MAX_PROJECT_DOCUMENT_BYTES } from '../browser/protocol.js';
 import { canonicalIdentityJson } from '../identities.js';
 import {
+  decodePlaytestStore, encodePlaytestStore, MAX_PLAYTEST_STORE_DELTA_CHAIN, PLAYTEST_STORE_FULL_INTERVAL,
+} from './archive-store-codec.js';
+import {
   MAX_FRAME_BYTES, MAX_PLAYTEST_STEPS, playtestBytes, playtestJSON, validPlaytestCheckpointFields, validPlaytestContract, validPlaytestFrame, validPlaytestState,
-  type PlaytestContract, type PlaytestFrame, type PlaytestState,
+  type PlaytestContract, type PlaytestFrame, type PlaytestObject, type PlaytestState,
 } from './game.js';
 
 export const PLAYTEST_EXTENSION = '.godotrecord';
 export const PLAYTEST_APPLICATION_ID = 0x47415231;
-export const PLAYTEST_SCHEMA_VERSION = 1;
+export const PLAYTEST_SCHEMA_VERSION = 2;
+export type PlaytestArchiveVersion = 1 | 2;
+export interface PlaytestArchiveOptions {
+  schemaVersion?: PlaytestArchiveVersion;
+  allowVersion2Writes?: boolean;
+}
+export interface PlaytestFirstFrameReceipt {
+  through: number;
+  committedThrough: number;
+}
 export const MAX_PLAYTEST_FILE_BYTES = 320 * 1024 * 1024;
 export const PLAYTEST_ASSET_BYTES = 110 * 1024 * 1024;
 export const MAX_PLAYTEST_EXCERPT_POSITIONS = 600;
@@ -178,43 +190,64 @@ function transaction<T>(db: PlaytestDatabase, operation: () => T): T {
   }
 }
 
-export class PlaytestArchive {
-  private constructor(private readonly db: PlaytestDatabase, readonly header: PlaytestHeader) {}
+function readSnapshot<T>(db: PlaytestDatabase, operation: () => T): T {
+  db.exec('SAVEPOINT playtest_readback');
+  try {
+    return operation();
+  } finally {
+    db.exec('RELEASE playtest_readback');
+  }
+}
 
-  static create(db: PlaytestDatabase, header: PlaytestHeader) {
+export class PlaytestArchive {
+  private constructor(private readonly db: PlaytestDatabase, readonly header: PlaytestHeader,
+    readonly schemaVersion: PlaytestArchiveVersion, private readonly allowVersion2Writes: boolean) {}
+
+  get version2Writable() { return this.allowVersion2Writes; }
+
+  static create(db: PlaytestDatabase, header: PlaytestHeader, options: PlaytestArchiveOptions = {}) {
     verifyPlaytestHeader(header);
+    const version = options.schemaVersion ?? 1;
+    const allowVersion2Writes = options.allowVersion2Writes === true;
+    if (version !== 1 && version !== 2) throw Error('Unsupported playtest archive version');
+    if (version === 2 && !allowVersion2Writes) throw Error('Playtest archive v2 writes are disabled');
     const json = JSON.stringify(header);
     if (playtestBytes(json) > metadataBytes) throw Error('Playtest metadata exceeds budget');
     transaction(db, () => {
       db.exec(`
         PRAGMA application_id=${PLAYTEST_APPLICATION_ID};
-        PRAGMA user_version=${PLAYTEST_SCHEMA_VERSION};
+        PRAGMA user_version=${version};
         CREATE TABLE header (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
         CREATE TABLE initial_project (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
         CREATE TABLE assets (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes BLOB NOT NULL);
         CREATE TABLE paths (id TEXT PRIMARY KEY, parent TEXT REFERENCES paths(id), cut INTEGER NOT NULL,
           state TEXT NOT NULL, through INTEGER NOT NULL, CHECK(cut>=0 AND through>=cut));
         CREATE TABLE frames (path TEXT NOT NULL REFERENCES paths(id), step INTEGER NOT NULL, json TEXT NOT NULL,
+          ${version === 2 ? "store_kind TEXT NOT NULL CHECK(store_kind IN ('full','delta')), store_json TEXT NOT NULL," : ''}
           PRIMARY KEY(path, step));
         CREATE TABLE observations (id INTEGER PRIMARY KEY, path TEXT NOT NULL REFERENCES paths(id), step INTEGER NOT NULL,
           kind TEXT NOT NULL, json TEXT NOT NULL);
       `);
+      if (version === 2) db.exec("CREATE INDEX frames_full_store ON frames(path,step) WHERE store_kind='full'");
       db.exec('INSERT INTO header VALUES (1,?)', json);
       db.exec("INSERT INTO paths VALUES ('original',NULL,0,'recording',0)");
     });
-    return new PlaytestArchive(db, header);
+    return new PlaytestArchive(db, header, version, allowVersion2Writes);
   }
 
-  static open(db: PlaytestDatabase) {
+  static open(db: PlaytestDatabase, options: Pick<PlaytestArchiveOptions, 'allowVersion2Writes'> = {}) {
+    const version = db.one('PRAGMA user_version')?.user_version;
     if (db.one('PRAGMA application_id')?.application_id !== PLAYTEST_APPLICATION_ID
-      || db.one('PRAGMA user_version')?.user_version !== PLAYTEST_SCHEMA_VERSION
+      || version !== 1 && version !== 2
       || db.one('PRAGMA quick_check')?.quick_check !== 'ok') throw new PlaytestArchiveError('invalid_archive', 'Invalid or unsupported playtest archive');
     for (const [name, columns] of Object.entries({
       header: 'id json', initial_project: 'id json', assets: 'path sha256 bytes',
-      paths: 'id parent cut state through', frames: 'path step json', observations: 'id path step kind json',
+      paths: 'id parent cut state through', frames: version === 1 ? 'path step json' : 'path step json store_kind store_json',
+      observations: 'id path step kind json',
     })) {
       const actual = db.all(`PRAGMA table_info(${name})`).map(column => column.name).join(' ');
-      if (actual !== columns) throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest archive table ' + name);
+      if (actual !== columns || db.one('SELECT type FROM sqlite_schema WHERE name=?', name)?.type !== 'table')
+        throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest archive table ' + name);
     }
     const source = db.one('SELECT json FROM header WHERE id=1 AND length(CAST(json AS BLOB))<=?', metadataBytes)?.json;
     if (typeof source !== 'string') throw Error('Missing playtest header');
@@ -224,9 +257,14 @@ export class PlaytestArchive {
       verifyPlaytestHeader(value);
       header = value;
     } catch { throw new PlaytestArchiveError('invalid_identity', 'Invalid playtest archive header'); }
-    const archive = new PlaytestArchive(db, header);
+    const archive = new PlaytestArchive(db, header, version, options.allowVersion2Writes === true);
+    const badFrame = `SELECT 1 FROM frames f LEFT JOIN paths p ON f.path=p.id WHERE p.id IS NULL OR typeof(f.step)<>'integer'
+      OR typeof(f.json)<>'text' OR NOT json_valid(f.json) OR ${version === 1 ? 'length(CAST(f.json AS BLOB))>?' : `
+        typeof(f.store_kind)<>'text' OR f.store_kind NOT IN ('full','delta') OR typeof(f.store_json)<>'text'
+        OR NOT json_valid(f.store_json) OR length(CAST(f.json AS BLOB))+length(CAST(f.store_json AS BLOB))>?
+        OR (f.step=p.cut+1 AND f.store_kind<>'full')`} LIMIT 1`;
     if (db.one('SELECT 1 FROM pragma_foreign_key_check LIMIT 1') ||
-        db.one("SELECT 1 FROM frames f LEFT JOIN paths p ON f.path=p.id WHERE p.id IS NULL OR typeof(f.step)<>'integer' OR typeof(f.json)<>'text' OR length(CAST(f.json AS BLOB))>? OR NOT json_valid(f.json) LIMIT 1", MAX_FRAME_BYTES) ||
+        db.one(badFrame, MAX_FRAME_BYTES) ||
         db.one("SELECT 1 FROM observations o LEFT JOIN paths p ON o.path=p.id WHERE p.id IS NULL OR typeof(o.step)<>'integer' OR o.step<0 OR o.step>p.through OR length(o.kind)>80 OR typeof(o.json)<>'text' OR length(CAST(o.json AS BLOB))>? OR NOT json_valid(o.json) LIMIT 1", maxObservationBytes))
       throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest event ownership, encoding or budget');
     const paths = archive.paths();
@@ -242,10 +280,11 @@ export class PlaytestArchive {
   }
 
   /** Verify the complete runtime included for a portable read or a browser import. */
-  async validatePortable({ check = () => {}, assetsAlreadyVerified = false, onAsset }: {
+  async validatePortable({ check = () => {}, assetsAlreadyVerified = false, onAsset, yieldPage = () => {} }: {
     check?: () => void;
     assetsAlreadyVerified?: boolean;
     onAsset?: (asset: PlaytestAsset) => Promise<void>;
+    yieldPage?: () => void | Promise<void>;
   } = {}) {
     const { compiled, artifactSet, artifactId, buildKey, releaseId, descriptorHash, candidateId, packs } = this.header;
     if (compiled.buildKey !== buildKey || compiled.artifactId !== artifactId || compiled.engineReleaseId !== releaseId
@@ -303,6 +342,15 @@ export class PlaytestArchive {
         await onAsset?.(asset);
       }
     }
+    if (this.schemaVersion === 2) {
+      for (const entry of this.paths()) {
+        for (let first = entry.cut + 1; first <= entry.through; first += 128) {
+          check();
+          this.readOwnFrames(entry.id, first, Math.min(first + 127, entry.through));
+          await yieldPage();
+        }
+      }
+    }
     check();
   }
 
@@ -351,12 +399,48 @@ export class PlaytestArchive {
   }
 
   fork(id: string, parent: string, cut: number) {
+    this.assertFrameWrites();
     if (!pathPattern.test(id) || id === 'original' || !Number.isSafeInteger(cut) || cut < 1)
       throw Error('Invalid playtest branch');
     transaction(this.db, () => {
       const ancestor = this.chain(parent).at(-1)!;
       if (cut > ancestor.through || this.paths().length >= 128) throw Error('Branch is outside its parent or exceeds capacity');
       this.db.exec("INSERT INTO paths VALUES (?,?,?,'recording',?)", id, parent, cut, cut);
+    });
+  }
+
+  private firstBranchFrame(id: string, parent: string, cut: number, frame: PlaytestFrame) {
+    if (typeof id !== 'string' || !pathPattern.test(id) || id === 'original'
+      || typeof parent !== 'string' || !pathPattern.test(parent) || id === parent
+      || !Number.isSafeInteger(cut) || cut < 1 || cut >= MAX_PLAYTEST_STEPS) throw Error('Invalid playtest branch');
+    return this.validatedFrameJSON(frame, cut + 1);
+  }
+
+  private matchFirstBranchFrame(id: string, parent: string, cut: number, json: string): PlaytestFirstFrameReceipt | null {
+    const entry = this.db.one('SELECT parent,cut,through FROM paths WHERE id=?', id);
+    if (!entry) return null;
+    if (entry.parent !== parent || entry.cut !== cut || typeof entry.through !== 'number' || entry.through <= cut
+      || playtestJSON(this.readOwnFrames(id, cut + 1, cut + 1)[0]) !== json)
+      throw Error('Playtest branch first frame conflicts with committed data');
+    return { through: cut + 1, committedThrough: entry.through };
+  }
+
+  confirmBranchFirst(id: string, parent: string, cut: number, frame: PlaytestFrame): PlaytestFirstFrameReceipt | null {
+    const json = this.firstBranchFrame(id, parent, cut, frame);
+    return readSnapshot(this.db, () => this.matchFirstBranchFrame(id, parent, cut, json));
+  }
+
+  forkAndAppendFirst(id: string, parent: string, cut: number, frame: PlaytestFrame): PlaytestFirstFrameReceipt {
+    this.assertFrameWrites();
+    const json = this.firstBranchFrame(id, parent, cut, frame);
+    return transaction(this.db, () => {
+      const committed = this.matchFirstBranchFrame(id, parent, cut, json);
+      if (committed) return committed;
+      if (this.paths().length >= 128) throw Error('Branch exceeds capacity');
+      this.frames(parent, cut, cut);
+      this.db.exec("INSERT INTO paths VALUES (?,?,?,'recording',?)", id, parent, cut, cut + 1);
+      this.insertFrame(id, cut + 1, json);
+      return { through: cut + 1, committedThrough: cut + 1 };
     });
   }
 
@@ -378,15 +462,63 @@ export class PlaytestArchive {
       const from = Math.max(first, current.cut + 1);
       const to = Math.min(last, this.prefixEnd(chain, index));
       if (from > to) continue;
-      for (const row of this.db.all('SELECT step,json FROM frames WHERE path=? AND step BETWEEN ? AND ? AND length(CAST(json AS BLOB))<=? ORDER BY step',
-        current.id, from, to, MAX_FRAME_BYTES)) {
-        const frame: unknown = JSON.parse(String(row.json));
-        if (!validPlaytestFrame(frame, this.header.contract, first + result.length) || frame.step !== row.step)
-          throw Error('Invalid playtest frame');
+      for (const frame of this.readOwnFrames(current.id, from, to)) {
+        if (frame.step !== first + result.length) throw Error('Invalid playtest frame');
         result.push({ frame, ownerPath: current.id });
       }
     }
     if (result.length !== last - first + 1) throw Error('Playtest range has a gap');
+    return result;
+  }
+
+  private invalidFrame(path: string, step: number) {
+    return new PlaytestArchiveError('invalid_archive', `Invalid playtest frame at ${path}:${step}`);
+  }
+
+  private storeAnchor(path: string, step: number): number {
+    const anchor = this.db.one("SELECT max(step) AS step FROM frames WHERE path=? AND step<=? AND store_kind='full'", path, step)?.step;
+    if (typeof anchor !== 'number' || !Number.isSafeInteger(anchor) || step - anchor > MAX_PLAYTEST_STORE_DELTA_CHAIN)
+      throw this.invalidFrame(path, step);
+    return anchor;
+  }
+
+  private readOwnFrames(path: string, first: number, last: number): PlaytestFrame[] {
+    if (this.schemaVersion === 1) {
+      const rows = this.db.all('SELECT step,json FROM frames WHERE path=? AND step BETWEEN ? AND ? AND length(CAST(json AS BLOB))<=? ORDER BY step',
+        path, first, last, MAX_FRAME_BYTES);
+      if (rows.length !== last - first + 1) throw this.invalidFrame(path, first);
+      return rows.map((row, index) => {
+        const frame: unknown = JSON.parse(String(row.json));
+        if (!validPlaytestFrame(frame, this.header.contract, first + index) || frame.step !== row.step)
+          throw this.invalidFrame(path, first + index);
+        return frame;
+      });
+    }
+
+    const anchor = this.storeAnchor(path, first);
+    const rows = this.db.all(`SELECT step,json,store_kind,store_json FROM frames WHERE path=? AND step BETWEEN ? AND ?
+      AND length(CAST(json AS BLOB))+length(CAST(store_json AS BLOB))<=? ORDER BY step`, path, anchor, last, MAX_FRAME_BYTES);
+    const result: PlaytestFrame[] = [];
+    let previous: PlaytestObject | undefined;
+    let lastFull = anchor;
+    for (const [index, row] of rows.entries()) {
+      const step = anchor + index;
+      try {
+        if (row.step !== step || typeof row.json !== 'string' || typeof row.store_json !== 'string') throw Error();
+        if (row.store_kind === 'full') lastFull = step;
+        else if (step - lastFull > MAX_PLAYTEST_STORE_DELTA_CHAIN) throw Error();
+        const receipt: unknown = JSON.parse(row.json);
+        if (typeof receipt !== 'object' || !receipt || Array.isArray(receipt) || Object.hasOwn(receipt, 'store')) throw Error();
+        const store = decodePlaytestStore(row.store_kind, row.store_json, previous);
+        const frame = { ...receipt, store };
+        this.validatedFrameJSON(frame, step);
+        previous = store;
+        if (step >= first) result.push(frame as PlaytestFrame);
+      } catch {
+        throw this.invalidFrame(path, step);
+      }
+    }
+    if (result.length !== last - first + 1) throw this.invalidFrame(path, anchor + rows.length);
     return result;
   }
 
@@ -457,27 +589,73 @@ export class PlaytestArchive {
     return excerpt;
   }
 
+  private assertFrameWrites() {
+    if (this.schemaVersion === 2 && !this.allowVersion2Writes) throw Error('Playtest archive v2 writes are disabled');
+  }
+
+  private validatedFrameJSON(frame: unknown, step: number) {
+    if (!validPlaytestFrame(frame, this.header.contract, step)) throw Error('Invalid playtest batch frame');
+    if (this.header.contract.checkpointVersion === 1 && !validPlaytestCheckpointFields(frame, this.header.contract))
+      throw Error('Invalid playtest batch checkpoint');
+    const json = playtestJSON(frame);
+    if (playtestBytes(json) > MAX_FRAME_BYTES) throw Error('Playtest frame exceeds budget');
+    return json;
+  }
+
+  private insertFrame(path: string, step: number, json: string, base?: { store: PlaytestObject; anchor: number }) {
+    if (this.schemaVersion === 1) {
+      this.db.exec('INSERT INTO frames VALUES (?,?,?)', path, step, json);
+      return undefined;
+    }
+    const { store, ...receipt } = JSON.parse(json) as PlaytestFrame;
+    const encoded = encodePlaytestStore(store, base && step - base.anchor < PLAYTEST_STORE_FULL_INTERVAL ? base.store : undefined);
+    this.db.exec('INSERT INTO frames VALUES (?,?,?,?,?)', path, step, JSON.stringify(receipt), encoded.kind, encoded.json);
+    return { store, anchor: encoded.kind === 'full' ? step : base!.anchor };
+  }
+
+  private batchRange(frames: readonly PlaytestFrame[]) {
+    if (!Array.isArray(frames) || !frames.length || frames.length > 64) throw Error('Invalid playtest batch');
+    const first = frames[0]?.step;
+    const last = first + frames.length - 1;
+    if (!Number.isSafeInteger(first) || first < 1 || last > MAX_PLAYTEST_STEPS) throw Error('Invalid playtest batch frame');
+    return { first, last };
+  }
+
+  confirmAppend(path: string, frames: readonly PlaytestFrame[]): PlaytestFirstFrameReceipt | null {
+    const { first, last } = this.batchRange(frames);
+    const expected = frames.map((frame, index) => this.validatedFrameJSON(frame, first + index));
+    return readSnapshot(this.db, () => {
+      const timeline = this.chain(path).at(-1)!;
+      if (first <= timeline.cut) throw Error('Invalid playtest batch frame');
+      if (first > timeline.through) return null;
+      if (last > timeline.through) throw Error('Playtest batch partially overlaps committed data');
+      if (this.readOwnFrames(path, first, last).some((frame, index) => playtestJSON(frame) !== expected[index]))
+        throw Error('Playtest batch conflicts with committed data');
+      return { through: last, committedThrough: timeline.through };
+    });
+  }
+
   append(path: string, frames: readonly PlaytestFrame[]) {
-    if (!frames.length || frames.length > 64) throw Error('Invalid playtest batch');
+    this.assertFrameWrites();
+    const { first, last } = this.batchRange(frames);
     return transaction(this.db, () => {
       const timeline = this.chain(path).at(-1)!;
       if (timeline.state !== 'recording') throw Error('Playtest path is closed');
+      if (first <= timeline.cut) throw Error('Invalid playtest batch frame');
+      if (first > timeline.through + 1) throw Error('Playtest frame gap');
+      const committed = first <= timeline.through ? this.readOwnFrames(path, first, Math.min(last, timeline.through)) : [];
       let through = timeline.through;
-      const first = frames[0].step;
+      let base = this.schemaVersion === 2 && last > through && through > timeline.cut
+        ? { store: this.readOwnFrames(path, through, through)[0].store, anchor: this.storeAnchor(path, through) }
+        : undefined;
       for (const [index, frame] of frames.entries()) {
-        if (!validPlaytestFrame(frame, this.header.contract, first + index) || frame.step <= timeline.cut)
-          throw Error('Invalid playtest batch frame');
-        if (this.header.contract.checkpointVersion === 1 && !validPlaytestCheckpointFields(frame, this.header.contract))
-          throw Error('Invalid playtest batch checkpoint');
-        const json = playtestJSON(frame);
-        if (playtestBytes(json) > MAX_FRAME_BYTES) throw Error('Playtest frame exceeds budget');
-        if (frame.step <= through) {
-          if (this.db.one('SELECT json FROM frames WHERE path=? AND step=?', path, frame.step)?.json !== json)
-            throw Error('Playtest frame conflicts with committed data');
+        const step = first + index;
+        const json = this.validatedFrameJSON(frame, step);
+        if (step <= through) {
+          if (playtestJSON(committed[index]) !== json) throw Error('Playtest frame conflicts with committed data');
         } else {
-          if (frame.step !== through + 1) throw Error('Playtest frame gap');
-          this.db.exec('INSERT INTO frames VALUES (?,?,?)', path, frame.step, json);
-          through = frame.step;
+          base = this.insertFrame(path, step, json, base);
+          through = step;
         }
       }
       this.db.exec('UPDATE paths SET through=? WHERE id=?', through, path);

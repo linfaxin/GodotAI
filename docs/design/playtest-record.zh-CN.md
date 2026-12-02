@@ -2,11 +2,13 @@
 
 首期以 Chromium Full/debug Dedicated Worker Direct 上的受控 2D 物理关卡为验收对象。共享运行时、SQLite 归档 SDK、Node 读取器和 Playground 已接入录制、容量受限的持久化、快进续玩、分支与候选验证。设备矩阵和外部生产项目准入按首次发布范围验收。 [使用与独立接入](../playtest.zh-CN.md) · [产品路线图](../product-strategy.zh-CN.md#路线图与阶段验收)
 
-## 归档 v1
+## SQLite 归档
 
 交付一个有独立格式版本的单文件试玩归档。创作者可以打开归档查看原来发生了什么，Agent 可以从匹配构建重跑输入并检查结果，第三方工具可以脱离 Playground 读取记录并调用匹配的预览宿主。文件扩展名与公开接口名称随首版一起确定。
 
-**SQLite 单文件**是 v1 容器。SQLite 支持按帧范围和事件类型查询、分批提交采集结果，并按摘要保存构建与引擎资产。浏览器录制在独立 Worker 中使用 SQLite WASM 和 OPFS 同步访问句柄池持久化，Node 侧按相同 schema 查询。导出生成已提交数据的独立一致副本，文件本身可完整打开。 [SQLite 浏览器持久化](https://sqlite.org/wasm/doc/trunk/persistence.md) · [1Game 容器与写入边界](https://github.com/1GameEngine/1game-engine/blob/b971f61b/packages-public/cli-1gameplay/README.md#安装与最小流程)
+**SQLite 单文件**支持 v1 完整帧和 v2 Store 增量。v2 在每条路径的首个自有帧和周期锚点保存全量 Store，其余步可保存有界路径变化。输入、观察和检查点随原帧保留。读端恢复完整帧，时间线摘要基于逻辑数据。浏览器录制在独立 Worker 中使用 SQLite WASM 和 OPFS 同步访问句柄池持久化，Node 侧使用同一读取逻辑。导出生成已提交数据的独立一致副本。 [SQLite 浏览器持久化](https://sqlite.org/wasm/doc/trunk/persistence.md) · [1Game 容器与写入边界](https://github.com/1GameEngine/1game-engine/blob/9bc1f8876f55f63e3594654bfdac7fd383778316/packages-public/cli-1gameplay/README.md)
+
+默认写入 v1，v2 可单独开启。同一段 625 步的真实 2D 录制用 Node SQLite 重新写入，两种格式的时间线摘要一致。扣除运行资产后，帧库从 500 KiB 降至 404 KiB，32 步窗口读取的 P95 上升。合成大 Store 的收益取决于状态变化密度。运行 Worker 继续发送完整帧，增量编码只发生在归档写入阶段。
 
 归档 Worker 就绪并写入构建身份后才开始接收帧。录制分别确认运行时送达和 SQLite 持久化。待写和正在提交的回执共同占用帧数及字节预算，持久化回执只在事务提交后推进。写入中断或回执不确定时重新打开数据库，以已提交末尾步为准。重复提交同一帧时核对内容，重复且一致视为已完成，冲突或缺步则拒绝。
 
@@ -28,7 +30,7 @@
 
 ## 项目须采用受控 Store
 
-GodotAI 新建项目与接入的外部工程遵循同一套玩法状态规范。模板直接使用受控 Store。外部工程须在自己的源码中重构状态定义、读写入口与依赖这些状态的玩法，直接满足项目准入要求。检查器核对版本化状态定义和 Store 接入，运行回归验证关键玩法通过 Store 提交了预期变化。
+GodotAI 新建 React 项目与接入录制的外部工程遵循同一套玩法状态规范。录制和接管要求实际运行中的 React root 与 Store 已绑定。模板直接使用受控 Store。外部工程按相同契约整理状态定义、读写入口与依赖这些状态的玩法。运行回归验证关键玩法通过 Store 提交了预期变化。普通 Native 预览和旧归档读取与核验有独立入口。
 
 影响后续玩法的业务状态应通过 Store 提交，例如解锁能力、拾取标记、关卡进度和动态实体的生成记录。一次玩法操作中必须同时生效的变更归入同一次提交。Godot 推进原生物理，采集器在明确的物理帧边界把受追踪对象的位置、速度、休眠状态等同步进 Store 的只读快照。快照保留原生观测来源与物理帧身份。
 
@@ -36,7 +38,7 @@ GodotAI 新建项目与接入的外部工程遵循同一套玩法状态规范。
 
 ## Godot 上的回放与恢复路径
 
-1Game 的分支回放依靠 Store 的状态历史以及引擎记录的时钟、已消费输入和持有态。GodotAI 可以沿用同一份记录的导入、查询和重跑体验，恢复机制按 Godot 的运行边界选择。 [1Game 状态历史与检查点](https://github.com/1GameEngine/1game-engine/blob/b971f61b/docs/1gamerecord-branch-contract.md#保存与结构变更)
+1Game 的分支回放依靠 Store 的状态历史以及引擎记录的时钟、已消费输入和持有态。GodotAI 可以沿用同一份记录的导入、查询和重跑体验，恢复机制按 Godot 的运行边界选择。 [1Game 状态历史与检查点](https://github.com/1GameEngine/1game-engine/blob/9bc1f8876f55f63e3594654bfdac7fd383778316/docs/1gamerecord-branch-contract.md#保存与结构变更)
 
 | 方案 | 在 GodotAI 中怎么做 | 适用阶段 |
 | --- | --- | --- |

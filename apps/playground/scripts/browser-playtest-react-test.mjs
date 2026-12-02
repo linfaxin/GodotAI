@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
@@ -11,6 +11,7 @@ import { createStaticServer } from './serve.mjs';
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', fileURLToPath(new URL('../dist', import.meta.url))));
 const output = path.resolve(option('--out', '.artifacts/playtest-react'));
+const dropBranchReceipt = process.argv.includes('--drop-branch-receipt');
 await mkdir(output, { recursive: true });
 const original = path.join(output, 'react.godotrecord');
 const branched = path.join(output, 'react-branched.godotrecord');
@@ -25,6 +26,31 @@ try {
     args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-dev-shm-usage'] });
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
   page.setDefaultTimeout(45_000);
+  if (dropBranchReceipt) await page.addInitScript(() => {
+    const receipts = new WeakMap();
+    const post = Worker.prototype.postMessage;
+    const listen = Worker.prototype.addEventListener;
+    globalThis.branchWriteRequests = [];
+    Worker.prototype.postMessage = function (message, ...args) {
+      if (message?.op === 'fork-and-append-first' || message?.op === 'confirm-branch-first') {
+        globalThis.branchWriteRequests.push(message.op);
+        if (globalThis.branchWriteRequests.length === 1) receipts.set(this, message.id);
+      }
+      return post.call(this, message, ...args);
+    };
+    Worker.prototype.addEventListener = function (type, listener, ...args) {
+      return listen.call(this, type, type === 'message' && typeof listener === 'function' ? function (event) {
+        if (receipts.has(this) && event.data?.id === receipts.get(this)) {
+          receipts.delete(this);
+          if (!event.data.error) {
+            globalThis.branchReceiptDropped = true;
+            return;
+          }
+        }
+        return listener.call(this, event);
+      } : listener, ...args);
+    };
+  });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const control = name => page.locator('#playtest-' + name);
@@ -34,7 +60,7 @@ try {
     await canvas.screenshot({ path: path.join(output, name + '.png'),
       style: '#playtest-dialog, #playtest-dialog::backdrop { visibility: hidden }' }),
   ).digest('hex');
-  const status = async text => page.waitForFunction(text => document.querySelector('#playtest-status').textContent.includes(text), text)
+  const status = async (text, timeout = 45_000) => page.waitForFunction(text => document.querySelector('#playtest-status').textContent.includes(text), text, { timeout })
     .catch(async error => {
       const current = await control('status').textContent();
       const logs = (await page.locator('#logs').textContent()).slice(-3500);
@@ -57,6 +83,19 @@ try {
 
   await page.goto(origin(editor) + '/?project=react&presentationBackend=direct&previewOrigin=' + encodeURIComponent(origin(preview)));
   await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  const initialProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
+  await page.locator('#project-menu summary').click();
+  await page.locator('#new-engine-project').click();
+  await page.waitForFunction(id => globalThis.godotPlayground.get_project_context().result.projectId !== id
+    && globalThis.godotPlayground.get_project_context().result.capabilities.play === 'available', initialProject);
+  await openPanel();
+  await press('record');
+  await status('React 项目支持新录制');
+  assert.equal(await control('path').locator('option').count(), 0);
+  await press('recover-list');
+  assert.equal(await control('local').locator('option').count(), 0);
+  await press('close');
+
   const previous = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
   await page.locator('#project-menu summary').click();
   await page.locator('#new-react-project').click();
@@ -67,7 +106,7 @@ try {
 
   await openPanel();
   await press('record');
-  await status('正在录制。');
+  await status('正在录制。', 90_000);
   await canvas.focus();
   await page.keyboard.press('Space', { delay: 45 });
   await frameAtCount(1, 8);
@@ -78,11 +117,12 @@ try {
   await status('录制结束');
   await download(original);
 
-  let cut, second, through;
+  let cut, second, through, source;
   {
     const { archive, close } = await readPlaytestArchive(original);
     try {
       const { contract } = archive.header;
+      source = archive.project();
       assert.equal(archive.header.initial.store.count, 0);
       assert(!Object.hasOwn(contract, 'seed') && !Object.hasOwn(contract, 'randomAlgorithm'));
       through = archive.paths()[0].through;
@@ -145,6 +185,12 @@ try {
   await status('录制结束');
   const branch = await control('path').inputValue();
   assert.match(branch, /^branch-/);
+  if (dropBranchReceipt) {
+    assert.equal((await evidence()).reason, 'complete');
+    assert.deepEqual(await page.evaluate(() => [globalThis.branchReceiptDropped, globalThis.branchWriteRequests]),
+      [true, ['fork-and-append-first', 'confirm-branch-first']]);
+    console.log('Recovered the committed first branch frame after losing its archive Worker receipt');
+  }
   await download(branched);
 
   const command = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8' }));
@@ -161,6 +207,17 @@ try {
   assert.deepEqual((await evidence()).store, { count: 2 });
   assert.deepEqual(errors, []);
   console.log('Verified the original from zero and queried the diverging branch', { branch, step: cut + 1 });
+  const project = path.join(output, 'independent-project.json');
+  const input = path.join(output, 'input.json');
+  const v2 = path.join(output, 'independent-v2.godotrecord');
+  assert.equal(typeof source, 'string');
+  await writeFile(project, source);
+  await writeFile(input, JSON.stringify({ actions: [{ key: 'Space', holdSteps: 3, waitSteps: 5 }] }));
+  const captured = command('record', project, '--site', site, '--input', input, '--out', v2, '--archive-version', '2');
+  assert.equal(captured.schemaVersion, 2);
+  assert.equal(command('frame', 'query', v2, '--step', '1', '--field', '/count').value, 1);
+  assert.equal(command('verify', v2).sourceTimelineSha256, captured.sourceTimelineSha256);
+  console.log('Recorded and verified a v2 archive from an independent project', { through: captured.committedThrough });
 } finally {
   await browser?.close();
   await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));

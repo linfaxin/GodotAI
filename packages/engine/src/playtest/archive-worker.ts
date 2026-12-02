@@ -67,7 +67,10 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   const post = (id: number, value: unknown) => scope.postMessage({ id, value });
   const progress = (id: number, completed: number, total: number) => scope.postMessage({ id, progress: { completed, total } });
   const check = (id: number) => { if (cancelled.has(id)) throw Error('Playtest archive operation cancelled'); };
-  const summary = ({ name, archive }: OpenArchive) => ({ id: name, header: archive.header, paths: archive.paths() });
+  const summary = ({ name, archive }: OpenArchive) => ({
+    id: name, schemaVersion: archive.schemaVersion, version2Writable: archive.version2Writable,
+    header: archive.header, paths: archive.paths(),
+  });
   const makeName = () => '/' + crypto.randomUUID() + PLAYTEST_EXTENSION;
   function switchArchive(next: OpenArchive) {
     current?.db.close();
@@ -165,7 +168,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       let db: OpfsSAHPoolDatabase | undefined;
       try {
         db = openDatabase(pool, name);
-        const archive = PlaytestArchive.create(database(db), request.header);
+        const archive = PlaytestArchive.create(database(db), request.header, request.options);
         archive.setProject(request.source);
         staged = { name, archive, db };
         return summary(staged);
@@ -202,8 +205,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       try {
         db = new pool.OpfsSAHPoolDb(name);
         db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096;');
-        const archive = PlaytestArchive.open(database(db));
-        await archive.validatePortable({ check: () => check(id) });
+        const archive = PlaytestArchive.open(database(db), request.options);
+        await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask });
         db.exec('PRAGMA query_only=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;');
         db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(db.selectValue('PRAGMA page_size'))));
         if (op === 'open') await removeEntry(staging, name.slice(1));
@@ -239,6 +242,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     if (!current) throw Error('Open a playtest archive first');
     if ((op === 'feedback-at' || op === 'excerpt') && request.expectedArchiveId !== current.name)
       throw Error('归档已切换，请重新选择反馈');
+    if ((op === 'fork-and-append-first' || op === 'confirm-branch-first' || op === 'confirm-append'
+      || (op === 'append' || op === 'finish') && request.expectedArchiveId !== undefined)
+      && request.expectedArchiveId !== current.name) throw Error('Playtest archive changed during recording');
     const { archive, db } = current;
     switch (op) {
       case 'complete-build':
@@ -247,6 +253,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'append': return archive.append(request.path, request.frames);
       case 'finish': return archive.finish(request.path, request.state);
       case 'fork': archive.fork(request.path, request.parent, request.cut); return summary(current);
+      case 'fork-and-append-first': return archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame);
+      case 'confirm-branch-first': return archive.confirmBranchFirst(request.path, request.parent, request.cut, request.frame);
+      case 'confirm-append': return archive.confirmAppend(request.path, request.frames);
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
       case 'frames': return archive.frames(request.path, request.first, request.last);
       case 'observations': return archive.observations(request.path, 0, request.step);

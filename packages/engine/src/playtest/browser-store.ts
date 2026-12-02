@@ -1,12 +1,16 @@
-import { PlaytestArchiveError, type PlaytestArchive, type PlaytestAsset, type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection } from './archive.js';
+import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveOptions, type PlaytestArchiveVersion, type PlaytestAsset,
+  type PlaytestFirstFrameReceipt, type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection } from './archive.js';
 import type { PlaytestFrame } from './game.js';
+import { PlaytestWriteUnconfirmedError } from './recording.js';
 
 export interface PlaytestArchiveSummary {
   id: string;
+  schemaVersion: PlaytestArchiveVersion;
+  version2Writable: boolean;
   header: PlaytestHeader;
   paths: PlaytestPath[];
 }
-type Result<T> = { id: number; value?: T; error?: string; code?: PlaytestArchiveError['code']; progress?: { completed: number; total: number } };
+type Result<T> = { id: number; value?: T; error?: string; unconfirmed?: boolean; code?: PlaytestArchiveError['code']; progress?: { completed: number; total: number } };
 
 export class BrowserPlaytestStore {
   private sequence = 0;
@@ -18,7 +22,7 @@ export class BrowserPlaytestStore {
 
   get available() { return !this.closed; }
 
-  constructor(private readonly worker: Worker) {
+  constructor(private readonly worker: Worker, private readonly options: PlaytestArchiveOptions = {}) {
     worker.addEventListener('message', ({ data }: MessageEvent<Result<unknown> | { startupError: string }>) => {
       if ('startupError' in data) {
         this.close(data.startupError);
@@ -30,13 +34,14 @@ export class BrowserPlaytestStore {
       else call.finish(data);
     });
     worker.addEventListener('error', () => this.close('Playtest archive Worker failed'));
+    worker.addEventListener('messageerror', () => this.close('Playtest archive Worker response could not be read'));
   }
 
   close(reason = 'Playtest archive Worker closed') {
     if (this.closed) return;
     this.closed = true;
     this.worker.terminate();
-    for (const [id, call] of this.pending) call.finish({ id, error: reason });
+    for (const [id, call] of this.pending) call.finish({ id, error: reason, unconfirmed: true });
   }
 
   private request<T>(op: string, fields: object = {}, signal?: AbortSignal, progress?: (completed: number, total: number) => void): Promise<T> {
@@ -44,15 +49,17 @@ export class BrowserPlaytestStore {
     const id = ++this.sequence;
     return new Promise<T>((resolve, reject) => {
       const cancel = () => { if (!this.closed) this.worker.postMessage({ op: 'cancel', target: id }); };
+      const durableReceipt = ['append', 'finish', 'fork-and-append-first', 'confirm-branch-first', 'confirm-append'].includes(op);
       const timer = setTimeout(() => {
         // Do not keep accepting writes on a transport whose last commit is unknown.
         this.close('Playtest archive Worker timed out; reopen to recover the committed prefix');
-      }, op === 'append' || op === 'finish' ? 5000 : 120_000);
+      }, durableReceipt ? 5000 : 120_000);
       const finish = (message: Result<unknown>) => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);
         this.pending.delete(id);
-        if (message.error) reject(message.code ? new PlaytestArchiveError(message.code, message.error) : Error(message.error));
+        if (message.error) reject(message.unconfirmed && durableReceipt ? new PlaytestWriteUnconfirmedError(message.error)
+          : message.code ? new PlaytestArchiveError(message.code, message.error) : Error(message.error));
         else resolve(message.value as T);
       };
       this.pending.set(id, { finish, progress });
@@ -63,7 +70,7 @@ export class BrowserPlaytestStore {
   }
 
   create(header: PlaytestHeader, source: string) {
-    return this.request<PlaytestArchiveSummary>('create', { header, source });
+    return this.request<PlaytestArchiveSummary>('create', { header, source, options: this.options });
   }
 
   completeBuild(signal?: AbortSignal) { return this.request<PlaytestArchiveSummary>('complete-build', {}, signal); }
@@ -74,24 +81,38 @@ export class BrowserPlaytestStore {
 
   remove(name: string) { return this.request<void>('remove', { name }); }
 
-  reopen(name: string) { return this.request<PlaytestArchiveSummary>('reopen', { name }); }
+  reopen(name: string) { return this.request<PlaytestArchiveSummary>('reopen', { name, options: this.options }); }
 
   open(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
-    return this.request<PlaytestArchiveSummary>('open', { file }, signal, progress);
+    return this.request<PlaytestArchiveSummary>('open', { file, options: this.options }, signal, progress);
   }
 
   summary() { return this.request<PlaytestArchiveSummary>('summary'); }
 
   project() { return this.request<string | null>('project'); }
 
-  append(path: string, frames: readonly PlaytestFrame[]) {
-    return this.request<{ through: number }>('append', { path, frames });
+  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId?: string) {
+    return this.request<{ through: number }>('append', { path, frames, expectedArchiveId });
   }
 
-  finish(path: string, state: string) { return this.request<void>('finish', { path, state }); }
+  finish(path: string, state: string, expectedArchiveId?: string) {
+    return this.request<void>('finish', { path, state, expectedArchiveId });
+  }
 
   fork(id: string, parent: string, cut: number) {
     return this.request<PlaytestArchiveSummary>('fork', { path: id, parent, cut });
+  }
+
+  forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame) {
+    return this.request<PlaytestFirstFrameReceipt>('fork-and-append-first', { expectedArchiveId, path, parent, cut, frame });
+  }
+
+  confirmBranchFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame) {
+    return this.request<PlaytestFirstFrameReceipt | null>('confirm-branch-first', { expectedArchiveId, path, parent, cut, frame });
+  }
+
+  confirmAppend(expectedArchiveId: string, path: string, frames: readonly PlaytestFrame[]) {
+    return this.request<PlaytestFirstFrameReceipt | null>('confirm-append', { expectedArchiveId, path, frames });
   }
 
   timelineDigest(path: string, through: number) {

@@ -81,8 +81,8 @@ async function withPreview(site, input, execute, browser) {
     page = await context.newPage();
     await page.goto(origin(viewer));
     await page.waitForFunction(() => globalThis.godotPlaytestCLI, undefined, { timeout: 10_000 });
-    const run = await page.evaluate(({ root, archived }) => globalThis.godotPlaytestCLI.open(root, archived),
-      { root: origin(preview) + '/', archived: !!input.archived });
+    const run = await page.evaluate(({ root, archived, capture }) => globalThis.godotPlaytestCLI.open(root, archived, capture),
+      { root: origin(preview) + '/', archived: !!input.archived, capture: input.capture === true });
     const result = await execute(page, run);
     return input.archived ? { ...result, externalOrigins: [...externalOrigins] } : result;
   } finally {
@@ -141,7 +141,7 @@ const adaptDatabase = db => ({
   all(sql, ...bindings) { return db.prepare(sql).all(...bindings); },
 });
 
-export async function recordPlaytest(project, { site, entry, input, out, feedback }) {
+export async function recordPlaytest(project, { site, entry, input, out, feedback, schemaVersion, allowVersion2Writes }) {
   const actions = await readActions(input);
   const build = await readBuild(project, site, entry, true);
   const output = path.resolve(out);
@@ -153,13 +153,13 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
     const pageSize = 4096;
     database.exec(`PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
       PRAGMA page_size=${pageSize}; PRAGMA max_page_count=${MAX_PLAYTEST_FILE_BYTES / pageSize};`);
-    const report = await withPreview(site, build, async (page, run) => {
+    const report = await withPreview(site, { ...build, capture: true }, async (page, run) => {
       const { target, contract, initial, identity, releaseContext } = run;
       const header = { ...build.header, buildKey: build.header.compiled.buildKey, artifactId: build.header.compiled.artifactId,
         releaseId: target.releaseId, descriptorHash: target.descriptorSha256, candidateId: target.candidateId,
         sourceRevision: 0, recordingRun: identity, contract, initial,
         compiled: { ...build.header.compiled, releaseContext } };
-      const archive = PlaytestArchive.create(adaptDatabase(database), header);
+      const archive = PlaytestArchive.create(adaptDatabase(database), header, { schemaVersion, allowVersion2Writes });
       archive.setProject(build.source);
       await writeRuntime(archive, site, target);
       const [sha256] = header.packs;
@@ -185,7 +185,7 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
       if (feedback) archive.addObservation('original', capture.committedThrough, 'feedback', { text: feedback });
       await archive.validatePortable({ assetsAlreadyVerified: true });
       const sourceTimelineSha256 = await archive.timelineDigest('original', capture.committedThrough);
-      return { ok: true, out: output, buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId,
+      return { ok: true, out: output, schemaVersion: archive.schemaVersion, buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId,
         run: identity, committedThrough: capture.committedThrough, sourceTimelineSha256 };
     });
     database.close();

@@ -118,7 +118,7 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
 const usage = `node scripts/playtest-archive.mjs inspect|frames|observations|materialize FILE [path or destination] [first] [last]
 node scripts/playtest-archive.mjs frame query FILE --step N [--timeline original] [--field JSON_POINTER]
 node scripts/playtest-archive.mjs frame diff FILE --from N --to N [--timeline original] [--from-timeline PATH] [--field JSON_POINTER]
-node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT]
+node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--archive-version 1|2] [--disable-v2-writes]
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N]
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR --step N --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime]`;
@@ -128,11 +128,15 @@ async function executePlaytest(operation, filename, args) {
     const { values } = parseArgs({ args, options: {
       site: { type: 'string' }, entry: { type: 'string' }, input: { type: 'string' },
       out: { type: 'string' }, feedback: { type: 'string' },
+      'archive-version': { type: 'string' }, 'disable-v2-writes': { type: 'boolean' },
     } });
     if (!values.site || !values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('record requires --site, --input and --out FILE.godotrecord');
+    const version = values['archive-version'] ?? '1';
+    if (version !== '1' && version !== '2') throw Error('Expected --archive-version 1 or 2');
+    if (version === '2' && values['disable-v2-writes']) throw Error('Version 2 archive writing is disabled');
     const { recordPlaytest } = await import('./playtest-run.mjs');
-    return recordPlaytest(filename, values);
+    return recordPlaytest(filename, { ...values, schemaVersion: Number(version), allowVersion2Writes: !values['disable-v2-writes'] });
   }
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string', default: 'original' }, step: { type: 'string' },
@@ -211,7 +215,7 @@ async function main([operation, filename, ...args]) {
     operation === 'materialize' ? { extractTo: timeline } : undefined);
   try {
     let result;
-    if (operation === 'inspect') result = { header: archive.header, paths: archive.paths(), assets: archive.assetEntries() };
+    if (operation === 'inspect') result = { schemaVersion: archive.schemaVersion, header: archive.header, paths: archive.paths(), assets: archive.assetEntries() };
     else if (operation === 'bundle-replay') {
       const { values } = parseArgs({ args, options: {
         out: { type: 'string' }, step: { type: 'string' }, timeline: { type: 'string', default: 'original' },

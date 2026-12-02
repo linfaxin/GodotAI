@@ -16,22 +16,25 @@ export interface PlaytestPreviewRelease extends VerifiedRelease {
  playtestReleaseInputs:PlaytestReleaseInputs;
 }
 
-export async function readPlaytestBaseline(session:PlaytestSession,signal?:AbortSignal){
+export async function readPlaytestBaseline(session:PlaytestSession,signal?:AbortSignal,capture=false){
  for(let attempt=0;attempt<24;attempt++){
   signal?.throwIfAborted();
   try{
    const status=await session.send('describe',{},300);
    signal?.throwIfAborted();
+   if(capture&&status.recording==='unsupported')throw Error('仅已绑定玩法 Store 的 React 项目支持新录制');
    if(validPlaytestContract(status.contract)&&validPlaytestState(status.initial)){
     if(status.step!==0)throw Error('录制和重跑需要新启动的运行');
-    return {contract:status.contract,initial:status.initial,controlled:status.controlled===true};
+    if(status.controlled===true&&(!capture||status.recording==='eligible'))
+     return {contract:status.contract,initial:status.initial,controlled:true,recording:status.recording};
    }
   }catch(error){
-   if(!(error instanceof Error)||!['baseline-unavailable','Playtest command unconfirmed'].includes(error.message))throw error;
+   if(!(error instanceof Error)||!['baseline-unavailable','playtest-command-unavailable','Playtest command unconfirmed'].includes(error.message))throw error;
   }
   await new Promise(resolve=>setTimeout(resolve,50));
  }
- throw Error('此运行未声明受控试玩协议。请使用试玩模板和匹配的 Full/debug 预览。');
+ throw Error(capture?'仅已绑定玩法 Store 的 React 项目支持新录制。请使用匹配的 Full/debug 预览。'
+  :'此运行未声明受控试玩协议。请使用试玩模板和匹配的 Full/debug 预览。');
 }
 
 /** Reuse this origin's runtime assets under the independently verified archived identity. */

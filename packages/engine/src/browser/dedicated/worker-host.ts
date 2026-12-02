@@ -1,4 +1,5 @@
 import { factsFromRuntimeSummary, isRuntimeSummary, sessionExitReason, type RuntimeSummary } from '../../session-facts.js';
+import {PLAYTEST_CHANNEL} from '../../playtest/game.js';
 import {isScriptDiagnosticWatermark, readScriptDiagnostic, SCRIPT_DIAGNOSTICS_VERSION, type ScriptDiagnosticWatermark} from './worker-script-diagnostics.js';
 import { isPreviewDiagnostic, isProjectData, previewDiagnostic, type PreviewDiagnostic,type BrowserArtifact } from '../protocol.js';
 import { WORKER_PROTOCOL, isWorkerEnvelope, prepareWorkerRunConfiguration, sameWorkerRun, type WorkerRunIdentity, type WorkerRunConfiguration } from './worker-protocol.js';
@@ -59,6 +60,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
   let probe: (NonNullable<ReturnType<typeof readGameProbeRequest>> & {minGeometryEpoch: number}) | undefined;
   let captureRequest: string | undefined, inputOperation: string | undefined;
   let configuration: Readonly<WorkerRunConfiguration> | undefined;
+  let playtestInputGeneration:number|undefined;
   let runtime: Awaited<ReturnType<typeof loadVerifiedRuntimeWorker>> | undefined;
   let control: MessagePort | undefined, data: MessagePort | undefined;
   let presentation: ReturnType<typeof createPresentationHost> | undefined;
@@ -453,7 +455,11 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
           maxBytes: configuration.budgets.maxPresentationBytes, setupTimeoutMs: configuration.budgets.hostSetupTimeoutMs },
         onGesture: () => { if(lease.active)void audio?.resumeFromGesture().catch(fail); },
         onActiveChange: active => { if (!lease.active) return; if (!active) resize(); publish(); }, onError: fail });
-      input = createInputHost({ canvas: options.canvas, geometry: initial, sendInput: packet => toData({ type: 'input', packet }),
+      if(configuration.playtestPurpose)playtestInputGeneration=0;
+      input = createInputHost({ canvas: options.canvas, geometry: initial, sendInput: packet => {
+        if(playtestInputGeneration===0)return;
+        toData({ type: 'input', packet,...(playtestInputGeneration===undefined?{}:{playtestInputGeneration}) });
+      },
         sendState: state => toData({ type: 'host-state', state }), onGesture: () => { if(lease.active)void audio?.resumeFromGesture().catch(fail); }, onError: fail,benchmarkTimings:configuration.budgets.benchmarkTimingSamples>0 });
       control.onmessage = event => {
         const raw = event.data;
@@ -542,7 +548,15 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
           post(m); return;
         }
         if(m.type==='project'){
-          if(lease.active&&isProjectData(m.data))post(m);
+          if(lease.active&&isProjectData(m.data)){
+            const message=m.data;
+            if(message.channel===PLAYTEST_CHANNEL&&message.kind==='ack'&&(message.command==='record'||message.command==='takeover')&&
+              typeof message.captureId==='number'&&Number.isSafeInteger(message.captureId)&&message.captureId>(playtestInputGeneration??0)){
+              input?.releaseHeld();
+              playtestInputGeneration=message.captureId;
+            }
+            post(m);
+          }
           else if(Number.isSafeInteger(m.projectSequence)&&m.projectSequence>0)toWorker({type:'project-receipt',projectSequence:m.projectSequence});
           return;
         }

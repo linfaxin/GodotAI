@@ -169,6 +169,10 @@
       "types": "./dist/playtest/game.d.ts",
       "import": "./dist/playtest/game.js"
     },
+    "./playtest/store": {
+      "types": "./dist/playtest/store.d.ts",
+      "import": "./dist/playtest/store.js"
+    },
     "./playtest/archive": {
       "types": "./dist/playtest/archive.d.ts",
       "import": "./dist/playtest/archive.js"

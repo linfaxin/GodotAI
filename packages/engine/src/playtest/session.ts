@@ -4,6 +4,8 @@ import type { PlaytestHeader } from './archive.js';
 export interface PlaytestSessionEvent {
   channel: typeof PLAYTEST_CHANNEL;
   kind: string;
+  command?: string;
+  captureId?: number;
   request?: number;
   reason?: string;
   step?: number;
@@ -16,6 +18,7 @@ export interface PlaytestSessionEvent {
   mode?: string;
   streaming?: boolean;
   controlled?: boolean;
+  recording?: 'pending' | 'eligible' | 'unsupported';
   through?: number;
   renderSerial?: number;
   geometryEpoch?: number;

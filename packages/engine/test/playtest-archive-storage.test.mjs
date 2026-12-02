@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
+
+const hash = '1'.repeat(64);
+const contract = { version: 1, stateVersion: 'fixture-v1', tickRate: 60, actions: ['right'],
+  assertions: { reached: 'target' }, checkpointVersion: 1 };
+const playing = step => ({ store: { count: step, tag: '静'.repeat(100), list: [null, { key: 'value' }] },
+  native: {}, assertions: { reached: step >= 5 } });
+const header = { buildKey: hash, artifactId: hash, releaseId: hash, descriptorHash: hash, candidateId: hash,
+  recordingRun: { runId: 'fixture-run', workerId: 'fixture-worker', runConfigurationHash: hash },
+  sourceRevision: 0, compiled: {}, packs: [hash], contract, initial: playing(0) };
+const frame = (step, store = playing(step).store) => ({ ...playing(step), store, step, input: [], held: [], effects: [],
+  clock: { physicsFrame: step, iteration: step, rendersBeforeStep: step }, checkpoint: { timers: [], pending: [], heldOrder: [] },
+  extension: { step, owner: 'fixture' } });
+
+function adapt(sqlite, beforeExec) {
+  return {
+    exec(sql, ...args) {
+      beforeExec?.(sql, args);
+      if (args.length) sqlite.prepare(sql).run(...args); else sqlite.exec(sql);
+    },
+    one(sql, ...args) { return sqlite.prepare(sql).get(...args); },
+    all(sql, ...args) { return sqlite.prepare(sql).all(...args); },
+  };
+}
+
+test('first branch write rolls back the path on failure and confirms the committed first frame after reopen', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'godotrecord-first-'));
+  const filename = join(directory, 'capture.godotrecord');
+  try {
+    let sqlite = new DatabaseSync(filename);
+    try {
+      const db = adapt(sqlite, (sql, [path]) => {
+        if (path === 'failed' && sql.startsWith('INSERT INTO frames')) throw Error('Injected frame write failure');
+      });
+      const archive = PlaytestArchive.create(db, header);
+      assert.equal(archive.schemaVersion, 1);
+      archive.append('original', [frame(1), frame(2), frame(3)]);
+      assert.throws(() => archive.forkAndAppendFirst('failed', 'original', 2, frame(3)), /Injected/);
+      assert.equal(archive.confirmBranchFirst('failed', 'original', 2, frame(3)), null);
+      assert.equal(archive.paths().some(path => path.id === 'failed'), false);
+      assert.deepEqual(archive.forkAndAppendFirst('branch', 'original', 2, frame(3)), { through: 3, committedThrough: 3 });
+      archive.append('branch', [frame(4)]);
+      archive.finish('branch', 'complete');
+    } finally { sqlite.close(); }
+
+    sqlite = new DatabaseSync(filename);
+    try {
+      const reopened = PlaytestArchive.open(adapt(sqlite));
+      assert.deepEqual(reopened.confirmBranchFirst('branch', 'original', 2, frame(3)), { through: 3, committedThrough: 4 });
+      assert.deepEqual(reopened.forkAndAppendFirst('branch', 'original', 2, frame(3)), { through: 3, committedThrough: 4 });
+      assert.deepEqual(reopened.confirmAppend('branch', [frame(3)]), { through: 3, committedThrough: 4 });
+      assert.equal(reopened.confirmAppend('branch', [frame(5)]), null);
+      assert.throws(() => reopened.confirmAppend('branch', [frame(4), frame(5)]), /partially overlaps/);
+      assert.throws(() => reopened.confirmAppend('branch', [frame(4, { count: 99 })]), /conflicts/);
+      assert.throws(() => reopened.confirmBranchFirst('branch', 'original', 2, frame(3, { count: 99 })), /conflicts/);
+      assert.throws(() => reopened.forkAndAppendFirst('branch', 'original', 1, frame(2)), /conflicts/);
+      reopened.fork('legacy-empty', 'original', 2);
+      assert.throws(() => reopened.forkAndAppendFirst('legacy-empty', 'original', 2, frame(3)), /conflicts/);
+      assert.deepEqual(reopened.frames('branch', 1, 4), [1, 2, 3, 4].map(step => frame(step)));
+    } finally { sqlite.close(); }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('v2 encodes periodic full frames and branch-local deltas without changing logical frames or digest', async () => {
+  const first = new DatabaseSync(':memory:');
+  const second = new DatabaseSync(':memory:');
+  try {
+    const v1 = PlaytestArchive.create(adapt(first), header, { allowVersion2Writes: true });
+    assert.equal(v1.schemaVersion, 1);
+    assert.throws(() => PlaytestArchive.create(adapt(second), header, { schemaVersion: 2 }), /writes are disabled/);
+    const v2 = PlaytestArchive.create(adapt(second), header, { schemaVersion: 2, allowVersion2Writes: true });
+    const source = Array.from({ length: 64 }, (_, index) => frame(index + 1));
+    source[33].store = JSON.parse('{"count":34,"tag":"' + '静'.repeat(100) + '","__proto__":{"safe":true},"list":[false]}');
+    source[34].store = { ...source[34].store, tag: null };
+    for (const archive of [v1, v2]) {
+      archive.append('original', source.slice(0, 32));
+      archive.append('original', source.slice(30));
+      archive.forkAndAppendFirst('parent', 'original', 35, frame(36, { ...playing(36).store, branch: 'parent' }));
+      archive.forkAndAppendFirst('child', 'parent', 33, frame(34, { ...playing(34).store, branch: 'child' }));
+      archive.append('child', [frame(35, { ...playing(35).store, branch: 'child' })]);
+      archive.addObservation('child', 34, 'feedback', { text: 'nested' });
+    }
+    assert.deepEqual(second.prepare("SELECT step FROM frames WHERE path='original' AND store_kind='full' ORDER BY step")
+      .all().map(row => row.step), [1, 33, 35]);
+    assert.deepEqual(second.prepare("SELECT store_kind FROM frames WHERE path='child' ORDER BY step")
+      .all().map(row => row.store_kind), ['full', 'delta']);
+    const reopened = PlaytestArchive.open(adapt(second));
+    assert.equal(reopened.schemaVersion, 2);
+    assert.equal(reopened.version2Writable, false);
+    assert.throws(() => reopened.append('original', [frame(65)]), /writes are disabled/);
+    assert.throws(() => reopened.forkAndAppendFirst('new', 'original', 35, frame(36)), /writes are disabled/);
+    assert.deepEqual(reopened.frames('original', 28, 41), source.slice(27, 41));
+    assert.deepEqual(reopened.frames('child', 32, 35), v1.frames('child', 32, 35));
+    assert.deepEqual(reopened.confirmBranchFirst('child', 'parent', 33, frame(34, { ...playing(34).store, branch: 'child' })),
+      { through: 34, committedThrough: 35 });
+    assert.deepEqual(reopened.confirmAppend('original', source.slice(31, 33)), { through: 33, committedThrough: 64 });
+    assert.deepEqual(reopened.feedbackAt('child', 34, null), v1.feedbackAt('child', 34, null));
+    assert.equal(await reopened.timelineDigest('original', 64), await v1.timelineDigest('original', 64));
+    assert.equal(await reopened.timelineDigest('child', 35), await v1.timelineDigest('child', 35));
+    const enabled = PlaytestArchive.open(adapt(second), { allowVersion2Writes: true });
+    assert.deepEqual(enabled.append('original', [frame(65)]), { through: 65 });
+    assert.deepEqual(enabled.frames('original', 65, 65), [frame(65)]);
+  } finally { first.close(); second.close(); }
+});
+
+test('v2 validates decoded frames and detects corruption before a later full anchor during portable audit', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const encode = new TextEncoder();
+    const asset = encode.encode('fixture');
+    const assetHash = await playtestDigest(asset);
+    const payload = { sha256: assetHash, bytes: asset.length };
+    const release = encode.encode(JSON.stringify({ id: hash, engine: {
+      javascript: { path: 'engine.js', ...payload }, wasm: { path: 'engine.wasm', ...payload },
+    } }));
+    const assetPaths = ['preview.html', 'demo-release.json', 'engine.js', 'engine.wasm'];
+    const manifest = encode.encode(JSON.stringify({ engineReleaseId: hash,
+      payloads: Object.fromEntries(assetPaths.map(path => [path, payload])) }));
+    const descriptorHash = await playtestDigest(release), candidateId = await playtestDigest(manifest);
+    const portable = { ...header, descriptorHash, candidateId, packs: [assetHash],
+      compiled: { buildKey: hash, artifactId: hash, engineReleaseId: hash, packSha256: assetHash } };
+    const db = adapt(sqlite);
+    const archive = PlaytestArchive.create(db, portable, { schemaVersion: 2, allowVersion2Writes: true });
+    archive.setProject('{}');
+    await archive.addAsset({ path: 'engine-release.json', sha256: descriptorHash, bytes: release });
+    await archive.addAsset({ path: 'manifest.json', sha256: candidateId, bytes: manifest });
+    for (const path of [...assetPaths, `packs/${assetHash}.pck`]) await archive.addAsset({ path, sha256: assetHash, bytes: asset });
+    archive.append('original', Array.from({ length: 34 }, (_, index) => frame(index + 1)));
+    await archive.validatePortable();
+    db.exec('UPDATE frames SET store_json=? WHERE path=? AND step=?', '[["set",["missing","child"],null]]', 'original', 2);
+    const reopened = PlaytestArchive.open(db);
+    assert.deepEqual(reopened.frames('original', 33, 34), [frame(33), frame(34)]);
+    assert.throws(() => reopened.frames('original', 2, 2), /original:2/);
+    await assert.rejects(reopened.validatePortable(), /original:2/);
+    sqlite.exec('PRAGMA user_version=1');
+    assert.throws(() => PlaytestArchive.open(db), /archive table frames/);
+  } finally { sqlite.close(); }
+});
