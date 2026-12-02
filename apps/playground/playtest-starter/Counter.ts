@@ -2,7 +2,7 @@ import { Engine, InputEvent, InputEventKey, Key, Node } from 'godot';
 import { ControlledPlaytestStore, PLAYTEST_GROUP, PlaytestController } from './Playtest';
 
 export default class Counter extends Node {
-  private readonly store = new ControlledPlaytestStore('counter-v1', { count: 0 }, 1);
+  private readonly store = new ControlledPlaytestStore('counter-v1', { count: 0 });
   private count = 0;
   private readonly observers = new Set<() => void>();
   publish: (value: object) => boolean = () => false;
@@ -15,8 +15,7 @@ export default class Counter extends Node {
 
   readonly playtest = new PlaytestController({
     contract: {
-      version: 1, stateVersion: this.store.stateVersion, seed: this.store.seed,
-      tickRate: 60, randomAlgorithm: 'xorshift32-v1', checkpointVersion: 1,
+      version: 1, stateVersion: this.store.stateVersion, tickRate: 60, checkpointVersion: 1,
       actions: ['increment'], assertions: { counted: 'target', validCount: 'invariant' },
     },
     store: this.store,

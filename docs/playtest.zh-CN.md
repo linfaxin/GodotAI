@@ -31,13 +31,15 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 ## 项目接入
 
-Playground 的普通「新建引擎项目」和「新建 React 项目」从同一个 Store 计数示例起步。预览中按空格增加计数。修改 `src/Counter.ts` 可改变状态、输入和断言。Native 更新 Godot Label，React 订阅同一场景投影。支持录制的发行构建可浏览和恢复计数检查点。
+Playground 的「新建 React 项目」从受控 Store 计数示例起步。预览中按空格增加计数。修改 `src/Counter.ts` 可改变状态、输入和断言。React 订阅 Store 的场景投影，支持录制的发行构建可浏览和恢复计数检查点。
 
-外部项目在自己的源码中接入与模板相同的 `ControlledPlaytestStore`。项目声明状态版本、动作、断言目录和随机种子，在每个固定 60 Hz 逻辑步中原子提交一次玩法状态。计时使用 `schedule`，随机使用版本化的 `random`，原生信号与外部结果通过 `enqueue` 进入实际消费步。重跑重新观测原生信号，外部结果使用原归档值。只读原生快照在 Godot 求解后写入 Store。影响玩法的渲染回调应迁入固定步。
+外部项目在自己的源码中接入与模板相同的 `ControlledPlaytestStore`。项目声明状态版本、动作和断言目录，在每个固定 60 Hz 逻辑步中原子提交一次玩法状态。计时使用 `schedule`，原生信号与外部结果通过 `enqueue` 进入实际消费步。重跑重新观测原生信号，外部结果使用原归档值。只读原生快照在 Godot 求解后写入 Store。影响玩法的渲染回调应迁入固定步。
+
+历史浏览直接投影已提交的 Store，接管后的新结果随分支记录。需要精确重跑随机玩法时，在录制前向 Store 传入 seed，在协议中成对声明 `seed` 和 `randomAlgorithm: 'xorshift32-v1'`，在固定步内调用 `store.random(name)`。确定性玩法可省略这组字段，并照常核验原输入。
 
 新录制要求有效 Store、单一驱动节点、60 Hz 物理时钟和原速时间。声明 `checkpointVersion: 1` 的项目提供 `restore.validate(store)` 和 `restore.present(store)`。实时步、只读浏览与检查点恢复共用同一个场景投影。投影根据 Store 恢复节点及属性，且可重复调用。模板把位置、速度、接触、区域进入和奖励状态写入 Store，对静态碰撞体执行 Godot 形状查询。该契约覆盖由 Store 驱动的场景。
 
-提交步的检查点随原有 Store 帧一起保存 RNG、计时器顺序、下步待消费事件和按键顺序。恢复在新运行中加载检查点，回读 Store、原生属性与断言，收到 Worker 的新绘制回执后可接管。项目接入验收用同一输入分别单步和批量重跑，单步对照最多取前 60 步。候选可升级状态版本，同时声明兼容的动作和断言目录。指定目标断言必须在末帧通过，其余断言逐步与原路线比较。
+提交步的检查点随 Store 帧一起保存计时器顺序、下步待消费事件和按键顺序。启用了确定性随机的项目还保存生成器的当前状态。恢复在新运行中加载检查点，回读 Store、原生属性与断言，收到 Worker 的新绘制回执后可接管。项目接入验收用同一输入分别单步和批量重跑，单步对照最多取前 60 步。候选可升级状态版本，同时声明兼容的动作和断言目录。指定目标断言必须在末帧通过，其余断言逐步与原路线比较。
 
 精确重跑按需读取最多 32 步的窗口，到达目标就停。续跑按原节拍读取余下窗口。同一构建出现首处差异时记录已核验前缀和差异字段。解释画面时可用同帧 Probe，默认保存暂停后节点观测及其迭代身份。归档记录项目自报字段、Worker 时钟、原生 Probe 和人工反馈的来源。每次核验结果留在归档里，含运行身份、源区间摘要及验证、差异或证据不足的终态。候选全程逐步核对，归档仅保存首处差异、首处断言失败的值及最终结果。证据写入失败时，工作台仍按实际结果停驻或停止，并显示保存提示。
 
@@ -50,9 +52,13 @@ Playground 的普通「新建引擎项目」和「新建 React 项目」从同�
 ```sh
 node scripts/playtest-archive.mjs inspect sample.godotrecord
 node scripts/playtest-archive.mjs frames sample.godotrecord original 1 10
+node scripts/playtest-archive.mjs frame query sample.godotrecord --step 1 --field /count
+node scripts/playtest-archive.mjs frame diff sample.godotrecord --from 1 --to 2 --field /count
 node scripts/playtest-archive.mjs observations sample.godotrecord original
 node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-directory
 ```
+
+`frame query` 和 `frame diff` 直接读取归档的 Store，可用 `--step 0` 或 `--from 0` 引用初始状态。省略 `--field` 时读取整个 Store，指定字段时使用 JSON Pointer，例如 `/players/0/score`。`query` 的 `found` 区分缺失字段和显式的 `null`。`diff` 返回新增、删除和变更的路径，默认比较同一条时间线，跨分支比较时用 `--from-timeline` 指定起点的时间线，用 `--timeline` 指定终点的时间线。
 
 `materialize` 在新目录恢复归档中按摘要校验的预览资源、PCK 和项目快照。独立消费者在受信的匹配预览地址使用 `prepareWorkerRelease`，再用 `@godot-js/project-tools/browser` 的 `prepareArchivedPlaytest` 核验并装载归档 PCK。已启动的运行可以用 `@godot-js/engine/playtest/session` 按帧窗口投递归档数据。
 
@@ -84,6 +90,7 @@ node scripts/playtest-archive.mjs verify run.godotrecord \
 pnpm --filter @godot-js/engine test
 node apps/playground/scripts/browser-playtest-test.mjs --site /path/to/full-debug-site --out /path/to/evidence
 node apps/playground/scripts/browser-playtest-store-test.mjs --site /path/to/full-debug-site --out /path/to/store-evidence
+node apps/playground/scripts/browser-playtest-react-test.mjs --site /path/to/full-debug-site --out /path/to/react-evidence
 node apps/playground/scripts/browser-playtest-replay-test.mjs
 node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/evidence/standalone-replay.html
 ```

@@ -11,7 +11,7 @@ export type PlaytestInput = { action: string; pressed: boolean; cause?: 'focus-l
 export type PlaytestClock = { physicsFrame: number; iteration: number; rendersBeforeStep: number; source?: 'worker' };
 export type PlaytestEffect = { kind: 'timer' | 'random' | 'native' | 'external'; name: string; value: PlaytestValue };
 export interface PlaytestCheckpoint {
-  rng: number;
+  rng?: number;
   timers: [string, number][];
   pending: PlaytestEffect[];
   heldOrder: string[];
@@ -36,8 +36,8 @@ export interface PlaytestContract {
   actions: string[];
   tickRate: 60;
   assertions: Record<string, 'target' | 'checkpoint' | 'invariant'>;
-  seed: number;
-  randomAlgorithm: 'xorshift32-v1';
+  seed?: number;
+  randomAlgorithm?: 'xorshift32-v1';
   checkpointVersion?: number;
   probes?: {path: string; property: 'position' | 'global_position' | 'linear_velocity' | 'sleeping'}[];
 }
@@ -75,6 +75,10 @@ function isObject(value: unknown): value is PlaytestObject {
 }
 
 const idPattern = /^[A-Za-z0-9_.-]{1,80}$/;
+function validRandomState(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 0xffffffff;
+}
+
 export function validPlaytestContract(value: unknown): value is PlaytestContract {
   if (!isObject(value)) return false;
   return value.version === 1 && value.tickRate === PLAYTEST_TICK_RATE && typeof value.stateVersion === 'string'
@@ -84,8 +88,8 @@ export function validPlaytestContract(value: unknown): value is PlaytestContract
     && isObject(value.assertions) && Object.keys(value.assertions).length > 0 && Object.keys(value.assertions).length <= 32
       && Object.entries(value.assertions).every(([name, rule]) => idPattern.test(name)
         && (rule === 'target' || rule === 'checkpoint' || rule === 'invariant'))
-    && typeof value.seed === 'number' && Number.isInteger(value.seed) && value.seed > 0 && value.seed <= 0xffffffff
-    && value.randomAlgorithm === 'xorshift32-v1'
+    && (!Object.hasOwn(value, 'seed') && !Object.hasOwn(value, 'randomAlgorithm')
+      || validRandomState(value.seed) && value.randomAlgorithm === 'xorshift32-v1')
     && (value.checkpointVersion === undefined || typeof value.checkpointVersion === 'number'
       && Number.isSafeInteger(value.checkpointVersion) && value.checkpointVersion > 0)
     && (value.probes === undefined || Array.isArray(value.probes) && value.probes.length <= 16
@@ -116,14 +120,16 @@ export function validPlaytestFrame(value: unknown, contract: PlaytestContract, s
     && validClock(frame.clock) && Array.isArray(frame.effects)
       && frame.effects.length <= 64 && frame.effects.every(effect => isObject(effect)
         && ['timer', 'random', 'native', 'external'].includes(effect.kind) && typeof effect.name === 'string'
-        && idPattern.test(effect.name) && effect.value !== undefined)
+        && idPattern.test(effect.name) && effect.value !== undefined
+        && (effect.kind !== 'random' || contract.seed !== undefined && validRandomState(effect.value)))
       && Object.keys(frame.assertions).length === Object.keys(contract.assertions).length
       && Object.keys(contract.assertions).every(name => typeof frame.assertions[name] === 'boolean');
 }
 
-export function validPlaytestCheckpointFields(frame: PlaytestFrame): boolean {
+export function validPlaytestCheckpointFields(frame: PlaytestFrame, contract?: PlaytestContract): boolean {
   const value = frame.checkpoint;
-  return isObject(value) && Number.isInteger(value.rng) && value.rng >= 1 && value.rng <= 0xffffffff
+  return isObject(value) && (!Object.hasOwn(value, 'rng') || validRandomState(value.rng))
+    && (contract === undefined || (value.rng !== undefined) === (contract.seed !== undefined))
     && Array.isArray(value.timers) && value.timers.length <= 64
     && value.timers.every(timer => Array.isArray(timer) && timer.length === 2 && typeof timer[0] === 'string'
       && idPattern.test(timer[0]) && Number.isSafeInteger(timer[1]) && timer[1] > frame.step)
@@ -135,8 +141,8 @@ export function validPlaytestCheckpointFields(frame: PlaytestFrame): boolean {
     && new Set(value.heldOrder).size === frame.held.length && value.heldOrder.every(action => frame.held.includes(action));
 }
 
-export function validPlaytestCheckpoint(frame: PlaytestFrame): boolean {
-  if (!validPlaytestCheckpointFields(frame)) return false;
+export function validPlaytestCheckpoint(frame: PlaytestFrame, contract?: PlaytestContract): boolean {
+  if (!validPlaytestCheckpointFields(frame, contract)) return false;
   try { return playtestBytes(playtestJSON(frame)) <= MAX_FRAME_BYTES; }
   catch { return false; }
 }
@@ -175,12 +181,12 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   #timers = new Map<string, number>();
   #events: PlaytestEffect[] = [];
   #pending: PlaytestEffect[] = [];
-  #rng: number;
-  readonly seed: number;
+  #rng?: number;
+  readonly seed?: number;
   readonly stateVersion: string;
 
-  constructor(stateVersion: string, initial: State, seed: number) {
-    if (!idPattern.test(stateVersion) || !Number.isInteger(seed) || seed < 1 || seed > 0xffffffff)
+  constructor(stateVersion: string, initial: State, seed?: number) {
+    if (!idPattern.test(stateVersion) || seed !== undefined && !validRandomState(seed))
       throw Error('Invalid controlled store identity');
     this.stateVersion = stateVersion;
     this.seed = this.#rng = seed;
@@ -193,11 +199,15 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
 
   captureCheckpoint(held: ReadonlySet<string>): PlaytestCheckpoint {
     if (this.#active) throw Error('Checkpoint requires a settled Store');
-    return { rng: this.#rng, timers: [...this.#timers], pending: this.#pending.slice(), heldOrder: [...held] };
+    return { ...(this.#rng === undefined ? {} : { rng: this.#rng }),
+      timers: [...this.#timers], pending: this.#pending.slice(), heldOrder: [...held] };
   }
 
   restoreCheckpoint(step: number, state: State, checkpoint: PlaytestCheckpoint) {
     if (this.#active || this.#step !== 0) throw Error('Checkpoint needs a fresh Store');
+    if ((checkpoint.rng === undefined) !== (this.seed === undefined)
+      || checkpoint.rng !== undefined && !validRandomState(checkpoint.rng))
+      throw Error('Checkpoint random state does not match the Store');
     const value = clone(state);
     this.restorePendingEvents(checkpoint.pending);
     this.#value = value;
@@ -258,6 +268,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   random(name: string): number {
     if (!this.#active || !idPattern.test(name)) throw Error('Invalid controlled random read');
     let value = this.#rng;
+    if (value === undefined) throw Error('Controlled random requires a configured seed');
     value ^= value << 13;
     value ^= value >>> 17;
     this.#rng = (value ^ (value << 5)) >>> 0;
@@ -398,7 +409,7 @@ export class PlaytestController {
           || this.mode !== 'idle' || this.step || this.inputs.length
           || !isObject(frame) || typeof frame.step !== 'number' || typeof steps !== 'number'
           || !Number.isSafeInteger(steps) || steps < frame.step || steps > MAX_PLAYTEST_STEPS
-          || !validPlaytestFrame(frame, this.game.contract, frame.step) || !validPlaytestCheckpoint(frame)) {
+          || !validPlaytestFrame(frame, this.game.contract, frame.step) || !validPlaytestCheckpoint(frame, this.game.contract)) {
           reject('checkpoint-unavailable'); break;
         }
         try {
@@ -607,7 +618,7 @@ export class PlaytestController {
     const expected = this.source.shift()!;
     if (!this.compareModel) {
       const differences = playtestDifferences(expected, frame);
-      if (frame.checkpoint && expected.checkpoint && validPlaytestCheckpoint(expected)) {
+      if (frame.checkpoint && expected.checkpoint && validPlaytestCheckpoint(expected, this.game.contract)) {
         // Host effects are supplied at their recorded consumption step. Their
         // arrival time between two live steps is not replayed.
         const replayable = (checkpoint: PlaytestCheckpoint) =>

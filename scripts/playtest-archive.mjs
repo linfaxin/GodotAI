@@ -9,6 +9,8 @@ import { parseArgs } from 'node:util';
 import {
   MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
+import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
+import { diffPlaytestFrames, queryPlaytestFrame } from './playtest-frame.mjs';
 
 export async function readPlaytestArchive(filename, { extractTo } = {}) {
   const size = (await stat(filename)).size;
@@ -114,6 +116,8 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
 }
 
 const usage = `node scripts/playtest-archive.mjs inspect|frames|observations|materialize FILE [path or destination] [first] [last]
+node scripts/playtest-archive.mjs frame query FILE --step N [--timeline original] [--field JSON_POINTER]
+node scripts/playtest-archive.mjs frame diff FILE --from N --to N [--timeline original] [--from-timeline PATH] [--field JSON_POINTER]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT]
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N]
@@ -163,8 +167,36 @@ export async function verifyPlaytestArchive(filename, options = {}) {
   }
 }
 
+async function readFrameCommand(operation, filename, args) {
+  if (!filename || !['query', 'diff'].includes(operation)) throw Error(usage);
+  const query = operation === 'query';
+  const { values } = parseArgs({ args, options: {
+    timeline: { type: 'string', default: 'original' }, field: { type: 'string', default: '' },
+    ...(query ? { step: { type: 'string' } } : {
+      from: { type: 'string' }, to: { type: 'string' }, 'from-timeline': { type: 'string' },
+    }),
+  } });
+  const step = key => {
+    const value = values[key];
+    if (!/^\d+$/.test(value ?? '') || Number(value) > MAX_PLAYTEST_STEPS)
+      throw Error('Expected a playtest step for --' + key + ' (0–' + MAX_PLAYTEST_STEPS + ')');
+    return Number(value);
+  };
+  const to = { timeline: values.timeline, step: step(query ? 'step' : 'to') };
+  const from = query ? undefined : { timeline: values['from-timeline'] ?? values.timeline, step: step('from') };
+  const { archive, close } = await readPlaytestArchive(filename);
+  try {
+    return query ? queryPlaytestFrame(archive, to.timeline, to.step, values.field)
+      : diffPlaytestFrames(archive, from, to, values.field);
+  } finally { close(); }
+}
+
 async function main([operation, filename, ...args]) {
   if (operation === 'help' || operation === '--help') { console.log(usage); return; }
+  if (operation === 'frame') {
+    console.log(JSON.stringify(await readFrameCommand(filename, args[0], args.slice(1)), null, 2));
+    return;
+  }
   if (filename && ['record', 'verify'].includes(operation)) {
     const result = await executePlaytest(operation, filename, args);
     console.log(JSON.stringify(result));
