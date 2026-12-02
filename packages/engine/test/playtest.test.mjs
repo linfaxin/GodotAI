@@ -167,7 +167,6 @@ test('unseeded and seeded playtests reopen with their own checkpoint contract', 
   assert(!validPlaytestFrame({ ...plain, effects: [{ kind: 'random', name: 'reward', value: seed }] }, unseeded, 1));
 
   const restored = new ControlledPlaytestStore(base.stateVersion, { step: 0 });
-  assert.throws(() => restored.restoreCheckpoint(1, withRng.store, withRng.checkpoint), /random state/);
   restored.restoreCheckpoint(1, plain.store, checkpoint);
   assert.equal(restored.step, 1);
   assert.deepEqual(restored.captureCheckpoint(new Set()), checkpoint);

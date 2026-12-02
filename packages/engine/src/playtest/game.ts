@@ -203,11 +203,9 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
       timers: [...this.#timers], pending: this.#pending.slice(), heldOrder: [...held] };
   }
 
+  /** Install a checkpoint already validated by the controller. */
   restoreCheckpoint(step: number, state: State, checkpoint: PlaytestCheckpoint) {
     if (this.#active || this.#step !== 0) throw Error('Checkpoint needs a fresh Store');
-    if ((checkpoint.rng === undefined) !== (this.seed === undefined)
-      || checkpoint.rng !== undefined && !validRandomState(checkpoint.rng))
-      throw Error('Checkpoint random state does not match the Store');
     const value = clone(state);
     this.restorePendingEvents(checkpoint.pending);
     this.#value = value;

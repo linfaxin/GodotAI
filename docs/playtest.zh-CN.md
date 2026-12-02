@@ -58,7 +58,7 @@ node scripts/playtest-archive.mjs observations sample.godotrecord original
 node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-directory
 ```
 
-`frame query` 和 `frame diff` 直接读取归档的 Store，可用 `--step 0` 或 `--from 0` 引用初始状态。省略 `--field` 时读取整个 Store，指定字段时使用 JSON Pointer，例如 `/players/0/score`。`query` 的 `found` 区分缺失字段和显式的 `null`。`diff` 返回新增、删除和变更的路径，默认比较同一条时间线，跨分支比较时用 `--from-timeline` 指定起点的时间线，用 `--timeline` 指定终点的时间线。
+`frame query` 和 `frame diff` 从 SQLite 读取已提交的 Store，运行资产缺失时也可以查询。可用 `--step 0` 或 `--from 0` 引用初始状态。省略 `--field` 时读取整个 Store，指定字段时使用 JSON Pointer，例如 `/players/0/score`。`query` 的 `found` 区分缺失字段和显式的 `null`。`diff` 返回新增、删除和变更的路径，默认比较同一条时间线，跨分支比较时用 `--from-timeline` 指定起点的时间线，用 `--timeline` 指定终点的时间线。
 
 `materialize` 在新目录恢复归档中按摘要校验的预览资源、PCK 和项目快照。独立消费者在受信的匹配预览地址使用 `prepareWorkerRelease`，再用 `@godot-js/project-tools/browser` 的 `prepareArchivedPlaytest` 核验并装载归档 PCK。已启动的运行可以用 `@godot-js/engine/playtest/session` 按帧窗口投递归档数据。
 

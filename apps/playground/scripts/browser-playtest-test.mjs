@@ -522,6 +522,15 @@ try {
   damaged.prepare('DELETE FROM assets WHERE path=?').run('engine/game.wasm');
   damaged.close();
   await assert.rejects(readPlaytestArchive(missingEngine), { code: 'missing_asset' });
+  const readState = (operation, ...args) => {
+    const result = spawnSync(process.execPath, [new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname,
+      'frame', operation, missingEngine, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(readState('query', '--step', String(target.step)).value, target.store);
+  assert.deepEqual(readState('diff', '--from', '0', '--to', String(target.step), '--field', '/jumps').changes,
+    [{ path: '/jumps', kind: 'changed', before: 0, after: target.store.jumps }]);
   await page.locator('#playtest-file').setInputFiles(missingEngine);
   await page.locator('#playtest-open').click();
   await status(page, /Missing required playtest asset engine\/game\.wasm/);

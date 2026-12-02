@@ -12,7 +12,7 @@ import {
 import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
 import { diffPlaytestFrames, queryPlaytestFrame } from './playtest-frame.mjs';
 
-export async function readPlaytestArchive(filename, { extractTo } = {}) {
+export async function readPlaytestArchive(filename, { extractTo, stateOnly = false } = {}) {
   const size = (await stat(filename)).size;
   if (size < 512 || size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest file exceeds budget or is empty');
   const db = new DatabaseSync(filename, { readOnly: true });
@@ -24,7 +24,7 @@ export async function readPlaytestArchive(filename, { extractTo } = {}) {
       all(sql, ...bindings) { return db.prepare(sql).all(...bindings); },
     });
     if (extractTo === undefined) {
-      await archive.validatePortable();
+      if (!stateOnly) await archive.validatePortable();
       return { archive, close: () => db.close() };
     }
     const extracted = await materializePlaytest(archive, extractTo);
@@ -184,7 +184,7 @@ async function readFrameCommand(operation, filename, args) {
   };
   const to = { timeline: values.timeline, step: step(query ? 'step' : 'to') };
   const from = query ? undefined : { timeline: values['from-timeline'] ?? values.timeline, step: step('from') };
-  const { archive, close } = await readPlaytestArchive(filename);
+  const { archive, close } = await readPlaytestArchive(filename, { stateOnly: true });
   try {
     return query ? queryPlaytestFrame(archive, to.timeline, to.step, values.field)
       : diffPlaytestFrames(archive, from, to, values.field);
