@@ -467,7 +467,7 @@ export class PlaytestArchive {
       for (const [index, frame] of frames.entries()) {
         if (!validPlaytestFrame(frame, this.header.contract, first + index) || frame.step <= timeline.cut)
           throw Error('Invalid playtest batch frame');
-        if (this.header.contract.checkpointVersion === 1 && !validPlaytestCheckpointFields(frame))
+        if (this.header.contract.checkpointVersion === 1 && !validPlaytestCheckpointFields(frame, this.header.contract))
           throw Error('Invalid playtest batch checkpoint');
         const json = playtestJSON(frame);
         if (playtestBytes(json) > MAX_FRAME_BYTES) throw Error('Playtest frame exceeds budget');

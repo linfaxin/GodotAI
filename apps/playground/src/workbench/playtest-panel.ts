@@ -265,13 +265,15 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }
     await current.end(terminal);
   }
-  async function runArchive(header: PlaytestHeader, signal: AbortSignal) {
+  async function runArchive(header: PlaytestHeader, signal: AbortSignal, showFrame = false) {
     await closeRun();
     signal.throwIfAborted();
     const storage = archive();
     const loadAsset = async (path: string) => (await storage.asset(path, signal)).bytes;
     const descriptorBytes = await loadAsset('engine-release.json');
     const siteManifestBytes = await loadAsset('manifest.json');
+    // Start with the final canvas geometry so the first drawing receipt matches the displayed frame.
+    if (showFrame) dialog.classList.add('playtest-show-frame');
     return listen(await bindings.startArchive(header, { descriptorBytes, siteManifestBytes },
       sha => loadAsset('packs/' + sha + '.pck'), signal));
   }
@@ -658,10 +660,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const item = selected(), source = summary!, step = boundary(true);
     label('正在准备归档画面…');
     try {
-      const owner = await runArchive(source.header, signal);
+      const owner = await runArchive(source.header, signal, true);
       await checkArchiveRun(source, owner, signal);
       viewing = { owner, initial: source.header.initial };
-      dialog.classList.add('playtest-show-frame');
       await queueView(viewing, { path: item.id, step }, signal);
       signal.throwIfAborted();
     } catch (error) {
@@ -694,11 +695,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const item = selected(), source = summary!, step = boundary();
     const read = (first: number, last: number) => archive().frames(item.id, first, last);
     const [frame] = await read(step, step);
-    if (!frame || !validPlaytestCheckpoint(frame))
+    if (!frame || !validPlaytestCheckpoint(frame, source.header.contract))
       return seekArchive(source, item, step, signal);
     label('正在从第 ' + step + ' 步恢复…');
     try {
-      const owner = await runArchive(source.header, signal);
+      const owner = await runArchive(source.header, signal, true);
       await checkArchiveRun(source, owner, signal);
       let receipt: PlaytestSessionEvent;
       try { receipt = await owner.restore(frame, item.through, read, { signal }); }
@@ -706,7 +707,6 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         signal.throwIfAborted();
         return await seekArchive(source, item, step, signal);
       }
-      dialog.classList.add('playtest-show-frame');
       showParked(source, item, frame, false, true, step, receipt.renderSerial);
       try {
         await archive().note(item.id, step, 'checkpoint-restored', {

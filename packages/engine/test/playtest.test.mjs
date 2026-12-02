@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { PlaytestArchive, playtestExcerptJSON, samePlaytestRuntime } from '../dist/playtest/archive.js';
-import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController, validPlaytestCheckpoint } from '../dist/playtest/game.js';
+import { compatiblePlaytestCandidate, ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController,
+  validPlaytestCheckpoint, validPlaytestContract, validPlaytestFrame } from '../dist/playtest/game.js';
 import { PlaytestRecording } from '../dist/playtest/recording.js';
 import { PlaytestCandidateComparison, PlaytestSession } from '../dist/playtest/session.js';
 
@@ -141,6 +142,54 @@ test('checkpoint archives enforce frame and replay excerpt byte budgets', async 
     await assert.rejects(archive.excerpt({ path: 'original', feedback: { ownerPath: 'original', id: 1 },
       before: 0, after: 59 }), /8 MiB/);
   } finally { sqlite.close(); }
+});
+
+test('unseeded and seeded playtests reopen with their own checkpoint contract', () => {
+  const { seed, randomAlgorithm, ...base } = contract;
+  const unseeded = { ...base, checkpointVersion: 1 };
+  const seeded = { ...contract, checkpointVersion: 1 };
+  assert(validPlaytestContract(unseeded));
+  assert(!validPlaytestContract({ ...unseeded, seed }));
+  assert(!validPlaytestContract({ ...unseeded, randomAlgorithm }));
+  assert(!validPlaytestContract({ ...unseeded, seed: undefined, randomAlgorithm: undefined }));
+  assert(compatiblePlaytestCandidate(unseeded, { ...unseeded, stateVersion: 'fixture-v2' }));
+  assert(!compatiblePlaytestCandidate(unseeded, seeded));
+
+  const store = new ControlledPlaytestStore(base.stateVersion, { step: 0 });
+  store.begin(1);
+  assert.throws(() => store.random('reward'), /requires a configured seed/);
+  store.commit({ step: 1 });
+  assert.deepEqual(store.finish(), []);
+  const checkpoint = store.captureCheckpoint(new Set());
+  const plain = { ...frame(1), checkpoint };
+  const withRng = { ...plain, checkpoint: { ...checkpoint, rng: seed } };
+  assert(!Object.hasOwn(checkpoint, 'rng'));
+  assert(!validPlaytestFrame({ ...plain, effects: [{ kind: 'random', name: 'reward', value: seed }] }, unseeded, 1));
+
+  const restored = new ControlledPlaytestStore(base.stateVersion, { step: 0 });
+  restored.restoreCheckpoint(1, plain.store, checkpoint);
+  assert.equal(restored.step, 1);
+  assert.deepEqual(restored.captureCheckpoint(new Set()), checkpoint);
+
+  for (const [archiveContract, accepted, rejected] of [[unseeded, plain, withRng], [seeded, withRng, plain]]) {
+    const sqlite = new DatabaseSync(':memory:');
+    const db = {
+      exec(sql, ...args) { if (args.length) sqlite.prepare(sql).run(...args); else sqlite.exec(sql); },
+      one(sql, ...args) { return sqlite.prepare(sql).get(...args); },
+      all(sql, ...args) { return sqlite.prepare(sql).all(...args); },
+    };
+    try {
+      const archive = PlaytestArchive.create(db, { ...header, contract: archiveContract });
+      assert.throws(() => archive.append('original', [rejected]), /Invalid playtest batch checkpoint/);
+      archive.append('original', [accepted]);
+      const reopened = PlaytestArchive.open(db);
+      assert.deepEqual(reopened.frames('original', 1, 1), [accepted]);
+      sqlite.prepare('UPDATE frames SET json=? WHERE step=1').run(JSON.stringify(rejected));
+      const [readable] = reopened.frames('original', 1, 1);
+      assert.deepEqual(readable.store, accepted.store);
+      assert(!validPlaytestCheckpoint(readable, reopened.header.contract));
+    } finally { sqlite.close(); }
+  }
 });
 
 test('playtest compatibility compares the whole runtime closure across releases', () => {
@@ -341,6 +390,18 @@ test('checkpoint restore keeps timers, pending events, RNG and held order across
   const second = original.events.at(-1).frame;
   assert.deepEqual(second.effects.map(effect => effect.name), ['second-name', 'first-name', 'contact', 'host', 'next']);
   assert.equal(second.store.reward, 9);
+
+  const damaged = structuredClone(first);
+  delete damaged.checkpoint.rng;
+  const fallback = game();
+  fallback.send('restore-checkpoint', { frame: damaged, steps: 2 });
+  assert.equal(fallback.events.at(-1).reason, 'checkpoint-unavailable');
+  fallback.send('prepare', { contract: checkpointContract, initial: original.events[0].initial, steps: 2 });
+  fallback.send('source', { frames: [damaged] });
+  fallback.send('seek', { step: 1 });
+  fallback.tick();
+  assert.equal(fallback.events.at(-1).kind, 'parked');
+  assert.deepEqual(fallback.events.at(-1).frame.store, first.store);
 
   const restored = game();
   restored.send('restore-checkpoint', { frame: first, steps: 2 });
