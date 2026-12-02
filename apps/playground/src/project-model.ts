@@ -60,7 +60,13 @@ export function parseProject(value:unknown):EditorProject {
  if(!data||typeof data!=='object'||!data.files||typeof data.files!=='object'||Array.isArray(data.files))throw Error('项目缺少 files');
  const entries=Object.entries(data.files);if(!entries.length||entries.length>64)throw Error('项目须包含 1–64 个文件');
  let bytes=0;const files:EditorProject['files']={};
- for(const [name,contents] of entries){const path=filePath(name);if(Object.hasOwn(files,path))throw Error('文件路径重复');if(typeof contents==='string'){bytes+=new TextEncoder().encode(contents).length;files[path]=contents;}else if(Array.isArray(contents)&&contents.length<=1048576&&contents.every(n=>Number.isInteger(n)&&n>=0&&n<=255)){bytes+=contents.length;files[path]=contents.slice();}else throw Error('文件内容须为文本或字节数组');}
+ for(const [name,contents] of entries){
+  const path=filePath(engineDocument&&name.startsWith('res://')?name.slice(6):name);
+  if(Object.hasOwn(files,path))throw Error('文件路径重复');
+  if(typeof contents==='string'){bytes+=new TextEncoder().encode(contents).length;files[path]=contents;}
+  else if(Array.isArray(contents)&&contents.length<=1048576&&contents.every(n=>Number.isInteger(n)&&n>=0&&n<=255)){bytes+=contents.length;files[path]=contents.slice();}
+  else throw Error('文件内容须为文本或字节数组');
+ }
  if(bytes>8388608)throw Error('项目内容不能超过 8 MB');
  const importCacheObservations=data.importCacheObservations===undefined?createImportCacheObservations(files):parseImportCacheObservations(data.importCacheObservations);
  const launch=engineDocument?.launch;
@@ -125,12 +131,12 @@ export function projectCompileRequest(project:EditorProject):{runtime:'godot'|'r
  const receipts=project.engineDocument.baseDocument.importReceipts,resourceImports=project.engineDocument.baseDocument.resourceImports;
  return {runtime:'engine',launch:structuredClone(project.engineDocument.launch),...observed,...(Array.isArray(receipts)?{importReceipts:receipts.map(parseImportReceipt)}:{}),...(resourceImports!==undefined?{resourceImports:parseResourceImports(resourceImports)}:{})};
 }
-/** Opt-in new project; established native/React templates remain unchanged. */
-export function newEngineProject(engineProfile=DEFAULT_ENGINE_PROFILE):EditorProject {
+export function newEngineProject(engineProfile=DEFAULT_ENGINE_PROFILE, overrides: EditorProject['files'] = {}):EditorProject {
  return parseProject({schemaVersion:4,runtime:'engine',engineProfile,launch:{kind:'script',module:'res://src/start.ts',export:'start'},files:{
   '/src/start.ts':'import {Node, Label, Vector2} from "godot";\n\nexport function start({mount}: {mount: Node}) {\n  const label = new Label();\n  label.text = "Hello Engine Worker";\n  label.position = new Vector2(32, 32);\n  mount.add_child(label);\n}\n',
   '/project.godot':'config_version=5\n\n[application]\nconfig/name="Engine project"\n\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n',
   '/README.md':'Edit src/start.ts. The explicit script launch runs start(ctx) in the engine.\n',
+  ...overrides,
  },editor:{selected:'/src/start.ts',mode:'production'}});
 }
 /** Validate a complete batch before committing any file to the live project. */

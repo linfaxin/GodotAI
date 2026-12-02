@@ -244,14 +244,14 @@ async function newReactTemplate(){
  // UI and per-key input for one short marker. Bulk insertText/paste/IME is not
  // part of this RuntimeHost acceptance. A ref observes the actual native node.
  const draftMarker='RUNTIME_HOST_REACT_SCHEMA4_DRAFT',marker='RUNTIME_HOST_REACT_SCHEMA4';
- const draftSource=authored['/src/App.tsx'].replace('import {EngineNode}', 'import {EngineNode,useRuntimeHost}')
-  .replace('export default function App() {',`export default function App() {
+ const draftSource=authored['/src/App.tsx'].replace('import { EngineNode }', 'import {EngineNode,useRuntimeHost}')
+  .replace('export default function App({ count }: { count: number }) {',`export default function App({ count }: { count: number }) {
   const marker = "RUNTIME_HOST_REACT_SCHEMA4_DRAFT";
   const host = useRuntimeHost();
   const label = React.useRef<Label | null>(null);
   React.useEffect(() => {
     if (!host || host.apiVersion !== 1 || host.role !== "engine") throw Error("RUNTIME_HOST_REACT_SCHEMA4_CONTEXT_MISSING");
-    if (!label.current || label.current.text !== "Hello React + Godot") throw Error("RUNTIME_HOST_REACT_SCHEMA4_NATIVE_LABEL_MISSING");
+    if (!label.current || label.current.text !== "Hello React + Godot\\nSpace · 0") throw Error("RUNTIME_HOST_REACT_SCHEMA4_NATIVE_LABEL_MISSING");
     if (host.emitProjectEvent({type: "runtime-host-ready", marker, sessionId: host.sessionId, role: host.role, apiVersion: host.apiVersion, nativeText: label.current.text}) !== true) throw Error("RUNTIME_HOST_REACT_SCHEMA4_EVENT_REJECTED");
     return () => {
       if (host.emitProjectEvent({type: "runtime-host-after-close", marker}) !== false) throw Error("RUNTIME_HOST_REACT_SCHEMA4_CLOSED_ENTRY_ACTIVE");
@@ -279,7 +279,7 @@ async function newReactTemplate(){
  },'The real editor did not save the per-key RuntimeHost marker replacement');
  const edited=await inspect();assert.equal(edited.project.files['/src/start.ts'],authored['/src/start.ts']);
  assert.deepEqual(edited.project.engineDocument.originalDocument,observerDocument);
- await page.locator('#run').click();const ready=await readyEvent(marker);assert.equal(ready.nativeText,'Hello React + Godot');
+ await page.locator('#run').click();const ready=await readyEvent(marker);assert.equal(ready.nativeText,'Hello React + Godot\nSpace · 0');
  const packet=(await observation()).messages.find(item=>item.type==='project'&&item.data?.marker==='RUNTIME_HOST_REACT_SCHEMA4'&&item.data?.sessionId===ready.sessionId);assert(packet);
  assert.notEqual(packet.runId,firstRun);assert.notEqual(packet.runId,draftPacket.runId);const terminal=await stopClean(packet.runId);
  const cleanup=await until(async()=>{

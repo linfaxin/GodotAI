@@ -3,12 +3,12 @@ import {createExplorer} from './workbench/explorer';
 import {createCodeEditor} from './workbench/code-editor';
 import {createFileMenu} from './workbench/file-menu';
 import {createDebugPanel} from './workbench/debug-panel';
-import {filePath,parseProject,addProjectFiles,renameProjectFile,canRenameProjectFile,MAX_PROJECT_DOCUMENT_BYTES,exportProject,projectCompileRequest,newEngineProject,type EditorProject} from './project-model';
+import {filePath,parseProject,addProjectFiles,renameProjectFile,canRenameProjectFile,MAX_PROJECT_DOCUMENT_BYTES,exportProject,projectCompileRequest,type EditorProject} from './project-model';
 import {importProjectAssets} from './project-asset-import';
 import {applyCompiledImportReceipts} from './compiled-project-metadata';
 import {createProjectStorage,openProjectDatabase,projectBlobDatabaseName,isProjectPersistenceUnavailable} from './project-storage';
 import type {TypeDiagnostic} from './compiler-types';
-import {defaultProject,demoProject,newEngineReactProject,migrateDemoProject as migrateDemo} from './project-templates';
+import {defaultProject,demoProject,newStoreProject,migrateDemoProject as migrateDemo,type StoreStarterFiles} from './project-templates';
 import {createEnginePreview} from './engine-preview';
 import {loadEngineRelease,loadReleaseContext,loadSiteConfiguration,type ReleaseContext} from './engine-assets';
 import {assertCompiledRelease} from './release-context';
@@ -515,8 +515,13 @@ $<HTMLInputElement>('asset-import').onchange=async event=>{
 };
 function download(name:string,value:unknown){let text=JSON.stringify(value);if(text.length<=16*1024*1024)text=JSON.stringify(value,null,2);const url=URL.createObjectURL(new Blob([text],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 $('export').onclick=()=>download('godot-playground-project.json',exportProject(current));
-$('new-engine-project').onclick=()=>{const project=newEngineProject(siteEngineProfile),id='project-'+crypto.randomUUID();projects.set(id,project);storage.stage(id,project);select(registerProjectDemo(id,project));menu.open=false;};
-$('new-react-project').onclick=()=>{const project=newEngineReactProject(siteEngineProfile),id='project-'+crypto.randomUUID();projects.set(id,project);storage.stage(id,project);select(registerProjectDemo(id,project));menu.open=false;};
+declare const GODOTAI_STORE_STARTER_FILES: StoreStarterFiles;
+const createStarter=(runtime: 'native' | 'react')=>{
+ const project=newStoreProject(runtime,siteEngineProfile,GODOTAI_STORE_STARTER_FILES),id='project-'+crypto.randomUUID();
+ projects.set(id,project);storage.stage(id,project);select(registerProjectDemo(id,project));menu.open=false;
+};
+$('new-engine-project').onclick=()=>createStarter('native');
+$('new-react-project').onclick=()=>createStarter('react');
 $('export-original').onclick=()=>download('godot-playground-original.json',exportProject(current,'original'));
 $('restore-recovery').onclick=async()=>{
  const started=revision,startedEdit=storage.editRevision;

@@ -1,4 +1,4 @@
-import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, validPlaytestCheckpoint, type PlaytestContract, type PlaytestFrame, type PlaytestState } from './game.js';
+import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, validPlaytestCheckpoint, type PlaytestContract, type PlaytestFrame, type PlaytestState } from './game.js';
 import type { PlaytestHeader } from './archive.js';
 
 export interface PlaytestSessionEvent {
@@ -29,6 +29,52 @@ export interface PlaytestTransport {
 
 type ReadFrames = (first: number, last: number) => Promise<PlaytestFrame[]>;
 type SourceOptions = { signal?: AbortSignal; progress?: (step: number, target: number) => void };
+
+export class PlaytestCandidateComparison {
+  private readonly expected = new Map<number, PlaytestFrame>();
+  private gap = false;
+  private last?: PlaytestFrame;
+  private firstDifference: number | null = null;
+  private firstDifferenceFields: string[] = [];
+  private firstAssertionMismatch: { step: number; names: string[]; values: Record<string, { expected: unknown; actual: unknown }> } | null = null;
+
+  constructor(private readonly assertion: string, private readonly preserveThrough: number) {}
+
+  get through() { return this.last?.step ?? 0; }
+
+  expect(frames: readonly PlaytestFrame[]) {
+    for (const frame of frames) this.expected.set(frame.step, frame);
+  }
+
+  receive(frame: PlaytestFrame) {
+    const original = this.expected.get(frame.step);
+    if (!original || frame.step !== this.through + 1) { this.gap = true; return; }
+    if (this.firstDifference === null) {
+      this.firstDifferenceFields = playtestDifferences(original, frame);
+      if (this.firstDifferenceFields.length) this.firstDifference = frame.step;
+    }
+    if (!this.firstAssertionMismatch) {
+      const names = Object.keys(original.assertions)
+        .filter(name => name !== this.assertion && original.assertions[name] !== frame.assertions[name]);
+      if (names.length) this.firstAssertionMismatch = {
+        step: frame.step, names,
+        values: Object.fromEntries(names.map(name => [name, { expected: original.assertions[name], actual: frame.assertions[name] }])),
+      };
+    }
+    this.expected.delete(frame.step);
+    this.last = frame;
+  }
+
+  report(target: number, parked: number | undefined) {
+    const complete = !this.gap && this.through === target && parked === target && !!this.last;
+    const passed = complete && this.last?.assertions[this.assertion] === true && !this.firstAssertionMismatch
+      && (this.firstDifference === null || this.firstDifference > this.preserveThrough);
+    const outcome = !complete ? 'insufficient-evidence' : passed ? 'verified' : 'mismatch';
+    return { outcome, passed, through: this.through, assertion: this.assertion, preserveThrough: this.preserveThrough,
+      firstDifference: this.firstDifference, firstDifferenceFields: this.firstDifferenceFields,
+      firstAssertionMismatch: this.firstAssertionMismatch, candidateAssertions: this.last?.assertions ?? null } as const;
+  }
+}
 
 export class PlaytestSession {
   private nextRequest = 0;

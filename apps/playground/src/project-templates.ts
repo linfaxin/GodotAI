@@ -1,4 +1,4 @@
-import {parseProject,type EditorProject} from './project-model.ts';
+import {newEngineProject,parseProject,type EditorProject} from './project-model.ts';
 
 /** Native scripts and React scenes share the Worker runtime; imported v1 projects keep their data. */
 export function defaultProject(runtime:'godot'|'react'='godot',engineProfile='full-engine-v1'):EditorProject {
@@ -33,7 +33,7 @@ export default function App() {
 
 /** New React projects use an ordinary explicit script entry. Existing demo and
  * imported component documents retain their established startup adapter. */
-export function newEngineReactProject(engineProfile='full-engine-v1'):EditorProject {
+export function newEngineReactProject(engineProfile='full-engine-v1', overrides: EditorProject['files'] = {}):EditorProject {
  return parseProject({schemaVersion:4,runtime:'engine',engineProfile,launch:{kind:'script',module:'res://src/start.ts',export:'start'},files:{
   '/src/start.ts':`import React from "react";
 import {createRoot, type EngineEntryCapability, type EngineRuntimeHost} from "@godot-js/react/engine";
@@ -57,7 +57,25 @@ export default function App() {
   '/project.godot':'config_version=5\n\n[application]\nconfig/name="React engine project"\n\n[display]\nwindow/size/viewport_width=960\nwindow/size/viewport_height=640\n\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n',
   '/package.json':JSON.stringify({private:true,dependencies:{react:'19.3.1','@godot-js/react':'0.1.0'}},null,2),
   '/README.md':'# React engine project\n\nEdit src/App.tsx and run. src/start.ts mounts the component and registers shutdown with the project entry.\n',
+  ...overrides,
  },editor:{selected:'/src/App.tsx',mode:'production',demoId:'engine-react'}});
+}
+
+export type StoreStarterFiles = {
+  shared: Record<string, string>;
+  native: Record<string, string>;
+  react: Record<string, string>;
+};
+
+export function newStoreProject(runtime: 'native' | 'react', engineProfile: string, starter: StoreStarterFiles): EditorProject {
+ const createProject=runtime==='native'?newEngineProject:newEngineReactProject;
+ return createProject(engineProfile,{
+  ...starter.shared,...starter[runtime],
+  '/README.md':`Press Space in the preview to increment the counter. Edit src/Counter.ts to change gameplay and ${runtime==='native'?'src/start.ts':'src/App.tsx'} to change its presentation.
+
+In a matching Full/debug Direct preview, start recording from the playtest panel before pressing Space. The archive captures the counter and its assertions on each logical step.
+`,
+ });
 }
 
 export function demoProject(demo:{id:string;file:string;source:string;name:string;hint:string;controls:readonly {key:string;value:number;min?:number;max?:number}[]},engineProfile='full-engine-v1'):EditorProject {

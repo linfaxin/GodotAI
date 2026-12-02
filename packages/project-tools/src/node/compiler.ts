@@ -9,6 +9,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import ts from 'typescript';
 import {assertNativeReleaseIdentity} from '@godot-js/engine/identities';
 import type {RawAssetReader} from '@godot-js/engine/release-assets';
+import {PLAYTEST_EXTENSION} from '@godot-js/engine/playtest/archive';
 import {prepareCompilerEnvironmentInput} from '../environment.js';
 import {readProjectDocument} from '../project-document.js';
 import {createSourceSnapshot, createBuildPlan, type BuildPlan, type PrepareBuildPlanOptions, type ProjectLaunch} from '../build-plan.js';
@@ -70,7 +71,7 @@ function captureNodeOptions(input:NodeCompileOptions):NodeCompileOptions {
     launch:launch===undefined?undefined:Object.freeze(parseProjectLaunch(launch))});
 }
 
-async function projectDocument(options: NodeCompileOptions, manifest: any): Promise<{document: any; directory: boolean}> {
+async function projectDocument(options: NodeCompileOptions, manifest: any, skipPlaytestOutputs: boolean): Promise<{document: any; directory: boolean}> {
   const filename = resolve(options.project), info = await stat(filename);
   if (!info.isDirectory()) {
     if (options.launch) throw new ProjectToolError('E_PROJECT_LAUNCH', 'Directory launch overrides do not change stored project document semantics');
@@ -87,6 +88,8 @@ async function projectDocument(options: NodeCompileOptions, manifest: any): Prom
       const path = prefix + entry.name, absolute = resolve(directory, entry.name);
       if (excluded.has(absolute) || options.output&&absolute.startsWith(resolve(options.output)+'.')&&/\.[a-f0-9-]{36}\.tmp$/.test(absolute) || ['.git', 'node_modules'].includes(entry.name)
           || ['.godot/editor', '.godot/shader_cache', '.godot/GodotJS'].some(part => path === part || path.startsWith(part + '/'))) continue;
+      if (skipPlaytestOutputs && (entry.isFile() && entry.name.endsWith(PLAYTEST_EXTENSION)
+          || entry.isDirectory() && entry.name.startsWith(PLAYTEST_EXTENSION + '-'))) continue;
       if (entry.isSymbolicLink()) throw new ProjectToolError('E_PROJECT_PATH', `Directory project contains a symlink: ${path}`);
       if (entry.isDirectory()) { await walk(absolute, path + '/'); continue; }
       if (!entry.isFile()) continue;
@@ -188,11 +191,11 @@ async function legacyPreparer(options: NodeCompileOptions, plan: BuildPlan): Pro
 
 /** Local files and release decoding stop at this boundary; all checking and
  * artifact production below use exactly the same neutral compiler as browser. */
-export async function prepareNodeProject(options: NodeCompileOptions) {
-  return prepareNodeProjectInput(options, 'build');
+export async function prepareNodeProject(options: NodeCompileOptions, {skipPlaytestOutputs = false} = {}) {
+  return prepareNodeProjectInput(options, 'build', skipPlaytestOutputs);
 }
 
-async function prepareNodeProjectInput(options: NodeCompileOptions, scope: 'build' | 'typecheck') {
+async function prepareNodeProjectInput(options: NodeCompileOptions, scope: 'build' | 'typecheck', skipPlaytestOutputs = false) {
   options=captureNodeOptions(options);
   const descriptorBytes = await readBounded(resolve(options.release), 16 * 1024 * 1024);
   const manifest = JSON.parse(new TextDecoder().decode(descriptorBytes));
@@ -200,7 +203,7 @@ async function prepareNodeProjectInput(options: NodeCompileOptions, scope: 'buil
   if(scope==='build'&&options.artifactSetDirectory&&(manifest.execution??manifest.engine?.execution)?.artifactSetAbi!==1)
     throw new ProjectToolError('E_ARTIFACT_SET_TARGET','The matched engine does not support ArtifactSet startup');
   if (typeof manifest.runtimeProfile !== 'string') throw new ProjectToolError('E_PROJECT_ENGINE_PROFILE', 'Release is missing its engine profile');
-  const input = await projectDocument(options, manifest), document = input.document;
+  const input = await projectDocument(options, manifest, skipPlaytestOutputs), document = input.document;
   const context=projectContext(options.project),workspace=options.workspace??context.workspace;
   const inputFiles=(document.project??document)?.files;
   if(!inputFiles||typeof inputFiles!=='object')throw new ProjectToolError('E_PROJECT_SCHEMA','Project must contain files');

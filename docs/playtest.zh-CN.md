@@ -31,6 +31,8 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 ## 项目接入
 
+Playground 的普通「新建引擎项目」和「新建 React 项目」从同一个 Store 计数示例起步。预览中按空格增加计数。修改 `src/Counter.ts` 可改变状态、输入和断言。Native 更新 Godot Label，React 订阅同一场景投影。支持录制的发行构建可浏览和恢复计数检查点。
+
 外部项目在自己的源码中接入与模板相同的 `ControlledPlaytestStore`。项目声明状态版本、动作、断言目录和随机种子，在每个固定 60 Hz 逻辑步中原子提交一次玩法状态。计时使用 `schedule`，随机使用版本化的 `random`，原生信号与外部结果通过 `enqueue` 进入实际消费步。重跑重新观测原生信号，外部结果使用原归档值。只读原生快照在 Godot 求解后写入 Store。影响玩法的渲染回调应迁入固定步。
 
 新录制要求有效 Store、单一驱动节点、60 Hz 物理时钟和原速时间。声明 `checkpointVersion: 1` 的项目提供 `restore.validate(store)` 和 `restore.present(store)`。实时步、只读浏览与检查点恢复共用同一个场景投影。投影根据 Store 恢复节点及属性，且可重复调用。模板把位置、速度、接触、区域进入和奖励状态写入 Store，对静态碰撞体执行 Godot 形状查询。该契约覆盖由 Store 驱动的场景。
@@ -53,6 +55,28 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 ```
 
 `materialize` 在新目录恢复归档中按摘要校验的预览资源、PCK 和项目快照。独立消费者在受信的匹配预览地址使用 `prepareWorkerRelease`，再用 `@godot-js/project-tools/browser` 的 `prepareArchivedPlaytest` 核验并装载归档 PCK。已启动的运行可以用 `@godot-js/engine/playtest/session` 按帧窗口投递归档数据。
+
+### 从命令行录制和验证
+
+需要已构建的 SDK、Chromium 和一个本地 Full/debug Direct 站点。项目输入可以是 schema 4 JSON 或 Godot 工程目录。目录默认使用主场景，可用 `--entry` 指定负责绑定试玩协议的 `start` 脚本。
+
+```json
+{"actions":[{"key":"Space","holdSteps":3,"waitSteps":8}]}
+```
+
+把输入脚本存为 `input.json`。脚本通过 Chromium 发出真实按键，`holdSteps` 和 `waitSteps` 分别规定派发按下和释放后等待的最少结算步数。归档保存引擎实际消费的步号，后续验证按该归档重放。
+
+```sh
+node scripts/playtest-archive.mjs record /path/to/project --entry src/start.ts \
+  --site /path/to/full-debug-site --input input.json --out run.godotrecord --feedback "检查末尾状态"
+node scripts/playtest-archive.mjs frames run.godotrecord original 1 3
+node scripts/playtest-archive.mjs verify run.godotrecord
+node scripts/playtest-archive.mjs verify run.godotrecord \
+  --candidate /path/to/candidate --entry src/start.ts --site /path/to/full-debug-site \
+  --assertion counted --preserve-through 0
+```
+
+验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。结果包含源时间线摘要、两次运行和构建身份、首处差异及断言结果。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。录制输出需要使用新文件名。
 
 ## 验收
 

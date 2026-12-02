@@ -8,6 +8,20 @@ import {demoProject} from '../src/project-templates.ts';
 import {profileCatalog} from './profile-resources.mjs';
 import {buildPreviewHost,assertPreviewHost,writePreviewHtml} from './build-preview-host.mjs';
 const app=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const readProjectFiles=async(directory,mapping)=>Object.fromEntries(await Promise.all(
+ Object.entries(mapping).map(async ([name,file])=>[name,await fs.readFile(path.join(app,directory,file),'utf8')]),
+));
+async function readStoreStarterFiles(playtestSource) {
+ const read=mapping=>readProjectFiles('playtest-starter',mapping);
+ const [shared,native,react]=await Promise.all([
+  read({'/src/Counter.ts':'Counter.ts','/src/mount-counter.ts':'mount-counter.ts','/counter.tscn':'counter.tscn'}),
+  read({'/src/start.ts':'start-native.ts'}),
+  read({'/src/start.ts':'start-react.ts','/src/App.tsx':'App.tsx'}),
+ ]);
+ shared['/src/Playtest.ts']=playtestSource;
+ return {shared,native,react};
+}
+
 export async function buildFrontend(dist,mainSource,options={}){
  const runtimeProfile=options.runtimeProfile??'full-engine-v1';
  if(options.executionBackend!==undefined&&options.executionBackend!=='worker')throw Error('E_EXECUTION_BACKEND_RETIRED: build a Worker release');
@@ -22,13 +36,15 @@ export async function buildFrontend(dist,mainSource,options={}){
  await fs.writeFile(path.join(dist,'catalog.json'),JSON.stringify(demos));
  for(const demo of demos)await fs.writeFile(path.join(dist,'examples',demo.id+'.project.json'),JSON.stringify(demoProject(demo,runtimeProfile),null,2)+'\n');
  const common={bundle:true,format:'iife',platform:'browser',target:'es2022',minify:true,sourcemap:true,define:{'process.env.NODE_ENV':'"production"'}};
- await build({...common,...(mainSource?{stdin:{contents:mainSource,loader:'ts',resolveDir:path.join(app,'src')}}:{entryPoints:[path.join(app,'src/main.ts')]}),outfile:path.join(dist,'main.js'),loader:{'.ttf':'file'},assetNames:'assets/[name]-[hash]'});
  const playtestSource=await fs.readFile(path.resolve(app,'../../packages/engine/src/playtest/game.ts'),'utf8');
+ const starters=await readStoreStarterFiles(playtestSource);
+ await build({...common,define:{...common.define,GODOTAI_STORE_STARTER_FILES:JSON.stringify(starters)},
+  ...(mainSource?{stdin:{contents:mainSource,loader:'ts',resolveDir:path.join(app,'src')}}:{entryPoints:[path.join(app,'src/main.ts')]}),outfile:path.join(dist,'main.js'),loader:{'.ttf':'file'},assetNames:'assets/[name]-[hash]'});
  await fs.mkdir(path.join(dist,'playtest'),{recursive:true});
  for(const [directory,name] of [['playtest-template','template'],['playtest-template-store','store-template']]){
-  const files=Object.fromEntries(await Promise.all(Object.entries({
+  const files=await readProjectFiles(directory,{
    '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/start.ts':'start.ts','/src/Player.ts':'Player.ts','/README.md':'README.md',
-  }).map(async ([name,file])=>[name,await fs.readFile(path.join(app,directory,file),'utf8')])));
+  });
   files['/src/Playtest.ts']=playtestSource;
   await fs.writeFile(path.join(dist,'playtest',name+'.json'),JSON.stringify({schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
    launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/Player.ts',mode:'production'},files}));

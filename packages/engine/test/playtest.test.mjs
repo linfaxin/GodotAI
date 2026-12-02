@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { PlaytestArchive, playtestExcerptJSON, samePlaytestRuntime } from '../dist/playtest/archive.js';
 import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController, validPlaytestCheckpoint } from '../dist/playtest/game.js';
 import { PlaytestRecording } from '../dist/playtest/recording.js';
-import { PlaytestSession } from '../dist/playtest/session.js';
+import { PlaytestCandidateComparison, PlaytestSession } from '../dist/playtest/session.js';
 
 const contract = { version: 1, stateVersion: 'fixture-v1', tickRate: 60, actions: ['right', 'left'],
   assertions: { reached: 'target' }, seed: 19, randomAlgorithm: 'xorshift32-v1' };
@@ -15,6 +15,37 @@ const hash = '1'.repeat(64);
 const header = { buildKey: hash, artifactId: hash, releaseId: hash, descriptorHash: hash, candidateId: hash,
   recordingRun: { runId: 'fixture-run', workerId: 'fixture-worker', runConfigurationHash: hash },
   sourceRevision: 0, compiled: {}, packs: [hash], contract, initial: state(0) };
+
+test('a live starter without the native post-step hook accepts input and refuses recording', () => {
+  const store = new ControlledPlaytestStore(contract.stateVersion, { step: 0 }, contract.seed);
+  const messages = [];
+  const controller = new PlaytestController({
+    contract, store, pause() { assert.fail('Ordinary previews must remain unpaused'); },
+    observe: () => ({ native: {}, assertions: { reached: false } }),
+    advance: step => store.commit({ step }),
+    publish: message => { messages.push(message); return true; },
+  });
+  controller.ready({ pause: false });
+  controller.command({ channel: PLAYTEST_CHANNEL, command: 'record', request: 1 });
+  assert.equal(messages.at(-1).reason, 'unqualified-clock');
+  controller.input('right', true);
+  controller.advance(1 / 60);
+  assert.equal(store.value.step, 1);
+});
+
+test('candidate reports require a contiguous run and unchanged non-target assertions', () => {
+  const comparison = new PlaytestCandidateComparison('reached', 1);
+  const original = [1, 2, 3].map(step => ({ ...frame(step), assertions: { reached: false, invariant: true } }));
+  comparison.expect(original);
+  comparison.receive(original[0]);
+  comparison.receive({ ...original[1], assertions: { reached: true, invariant: false } });
+  comparison.receive({ ...original[2], assertions: { reached: true, invariant: true } });
+  const result = comparison.report(3, 3);
+  assert.equal(result.outcome, 'mismatch');
+  assert.equal(result.firstDifference, 2);
+  assert.equal(result.firstAssertionMismatch.step, 2);
+  assert.equal(comparison.report(3, undefined).outcome, 'insufficient-evidence');
+});
 
 test('SQLite preserves committed contiguous frames, nested branch references and recovery state', async () => {
   const sqlite = new DatabaseSync(':memory:');
@@ -157,7 +188,7 @@ test('an editable project snapshot can use the project document budget', () => {
   } finally { sqlite.close(); }
 });
 
-function project() {
+function project(readyOptions) {
   let step = 0, paused = false;
   const events = [];
   const store = new ControlledPlaytestStore(contract.stateVersion, { step }, contract.seed);
@@ -166,18 +197,25 @@ function project() {
     advance(value) { step = value; store.commit({ step }); },
     publish(message) { events.push(message); return true; },
   });
-  controller.ready();
+  controller.ready(readyOptions);
   controller.postStep(clock(0));
   return {
     controller, store, events, paused: () => paused,
+    pauseProject() { paused = true; },
     command(command, fields = {}) { controller.command({ channel: PLAYTEST_CHANNEL, command, ...fields }); },
     tick() { if (!paused) controller.advance(1 / 60); controller.postStep(clock(step)); },
   };
 }
 
 test('step zero stays paused until recording receives a new press', () => {
-  const owner = project();
+  const owner = project({ pause: false });
+  assert.equal(owner.paused(), false);
   owner.command('record');
+  assert(owner.paused());
+  const empty = project({ pause: false });
+  empty.command('record');
+  empty.command('end-recording');
+  assert.equal(empty.paused(), false);
   owner.tick();
   assert(owner.paused());
   owner.controller.input('right', false);
@@ -188,6 +226,15 @@ test('step zero stays paused until recording receives a new press', () => {
   assert(!owner.paused());
   owner.tick();
   assert.equal(owner.events.at(-1).frame.step, 1);
+});
+
+test('the first input in an ordinary preview does not clear a project pause', () => {
+  const owner = project({ pause: false });
+  owner.pauseProject();
+  owner.controller.input('right', true);
+  owner.tick();
+  assert(owner.paused());
+  assert.equal(owner.store.value.step, 0);
 });
 
 test('settled native snapshots stay current during live play and after recording ends', () => {
