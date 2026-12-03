@@ -1,16 +1,16 @@
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
-import { link, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createStaticServer } from '../apps/playground/scripts/serve.mjs';
-import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
-import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
+import { playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
 import { resolveBrowserExecutable } from './test/browser-launch.mjs';
+import { readPlaytestActions } from './playtest-action-script.mjs';
+import { publishPlaytestRecording, requireNewPlaytestOutput } from './playtest-record-output.mjs';
 
 const app = new URL('../apps/playground/', import.meta.url);
 const requirePlayground = createRequire(new URL('package.json', app));
@@ -23,7 +23,17 @@ const listen = server => new Promise((resolve, reject) => {
 });
 const close = server => new Promise(resolve => server.close(resolve));
 
-async function withPreview(site, input, execute, browser) {
+function interruptible(task, signal) {
+  if (!signal) return task;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    task.then(resolve, reject).then(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+async function withPreview(site, input, execute, browser, signal) {
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL('src/playtest-cli.ts', app))],
     bundle: true, platform: 'browser', format: 'esm', target: 'es2022', write: false,
@@ -57,14 +67,18 @@ async function withPreview(site, input, execute, browser) {
   let ownedBrowser;
   let context;
   let page;
+  let failed = false;
   try {
     await Promise.all([listen(viewer), listen(preview)]);
+    signal?.throwIfAborted();
     if (!browser) {
       const { chromium } = requirePlayground('playwright');
       const { executablePath } = resolveBrowserExecutable(chromium, 'chromium');
       ownedBrowser = await chromium.launch({ executablePath, headless: true,
+        ...(signal && { handleSIGINT: false, handleSIGTERM: false }),
         args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
     }
+    signal?.throwIfAborted();
     const chromium = browser ?? ownedBrowser;
     context = await chromium.newContext({ viewport: { width: 1000, height: 600 },
       ...(input.archived ? { serviceWorkers: 'block' } : {}) });
@@ -79,16 +93,28 @@ async function withPreview(site, input, execute, browser) {
       });
     }
     page = await context.newPage();
-    await page.goto(origin(viewer));
-    await page.waitForFunction(() => globalThis.godotPlaytestCLI, undefined, { timeout: 10_000 });
-    const run = await page.evaluate(({ root, archived, capture }) => globalThis.godotPlaytestCLI.open(root, archived, capture),
-      { root: origin(preview) + '/', archived: !!input.archived, capture: input.capture === true });
+    await interruptible(page.goto(origin(viewer)), signal);
+    await interruptible(page.waitForFunction(() => !!globalThis.godotPlaytestCLI, undefined, { timeout: 10_000 }), signal);
+    const run = await interruptible(page.evaluate(({ root, archived, capture }) => globalThis.godotPlaytestCLI.open(root, archived, capture),
+      { root: origin(preview) + '/', archived: !!input.archived, capture: input.capture === true }), signal);
     const result = await execute(page, run);
     return input.archived ? { ...result, externalOrigins: [...externalOrigins] } : result;
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    await page?.evaluate(() => globalThis.godotPlaytestCLI?.close()).catch(() => {});
-    try { await context?.close(); }
-    finally { await Promise.all([ownedBrowser?.close(), close(viewer), close(preview)]); }
+    try {
+      if (page) await interruptible(page.evaluate(() => globalThis.godotPlaytestCLI?.close()), AbortSignal.timeout(5_000)).catch(() => {});
+      await context?.close();
+    } catch (error) {
+      if (!failed) throw error;
+    } finally {
+      const cleanup = await Promise.allSettled([ownedBrowser?.close(), close(viewer), close(preview)]);
+      if (!failed) {
+        const rejected = cleanup.find(result => result.status === 'rejected');
+        if (rejected) throw rejected.reason;
+      }
+    }
   }
 }
 
@@ -113,19 +139,6 @@ async function readBuild(project, site, entry, captureSource = false) {
   return { source, header: { compiled, packs: [compiled.packSha256] }, loadPack: () => pack };
 }
 
-async function readActions(filename) {
-  const { actions } = JSON.parse(await readFile(filename, 'utf8'));
-  if (!Array.isArray(actions) || !actions.length) throw Error('Expected a nonempty input script');
-  let steps = 0;
-  return actions.map(({ key, holdSteps, waitSteps = 1 }) => {
-    if (typeof key !== 'string' || !key
-      || ![holdSteps, waitSteps].every(value => Number.isSafeInteger(value) && value >= 1)
-      || (steps += holdSteps + waitSteps) > MAX_PLAYTEST_STEPS)
-      throw Error('Invalid playtest action or step budget');
-    return { key, holdSteps, waitSteps };
-  });
-}
-
 async function writeRuntime(archive, site, target) {
   const add = async (name, sha256) => archive.addAsset({ path: name, sha256, bytes: await readFile(path.join(site, name)) });
   const release = JSON.parse(await readFile(path.join(site, 'engine-release.json'), 'utf8'));
@@ -135,72 +148,149 @@ async function writeRuntime(archive, site, target) {
   for (const asset of playtestRuntimeAssets(release, manifest)) await add(asset.path, asset.sha256);
 }
 
-const adaptDatabase = db => ({
-  exec(sql, ...bindings) { if (bindings.length) db.prepare(sql).run(...bindings); else db.exec(sql); },
-  one(sql, ...bindings) { return db.prepare(sql).get(...bindings); },
-  all(sql, ...bindings) { return db.prepare(sql).all(...bindings); },
-});
+async function runRecordingScript(page, script, tickRate, signal) {
+  const wait = task => interruptible(task, signal);
+  if (script.kind === 'manual') {
+    for (const step of script.steps) {
+      signal.throwIfAborted();
+      const outcome = await wait(page.evaluate(step => globalThis.godotPlaytestCLI.stepRecording(step), step));
+      if (step.until && !outcome.matched) return 'state-condition-not-met';
+    }
+  } else {
+    await wait(page.frameLocator('#viewport iframe').locator('canvas').focus());
+    const through = () => wait(page.evaluate(() => globalThis.godotPlaytestCLI.recordingThrough()));
+    const reached = async (start, steps) => {
+      const result = await wait(page.waitForFunction(step => globalThis.godotPlaytestCLI.recordingProgress(step),
+        start + steps, { timeout: 7_000 + Math.ceil(steps * 1000 / tickRate) }));
+      try { return await result.jsonValue() === 'reached'; }
+      finally { await result.dispose(); }
+    };
+    for (const { key, holdSteps, waitSteps } of script.actions) {
+      signal.throwIfAborted();
+      await wait(page.keyboard.down(key));
+      let held;
+      try { held = await reached(await through(), holdSteps); }
+      finally {
+        if (signal.aborted) void page.keyboard.up(key).catch(() => {});
+        else await page.keyboard.up(key).catch(() => {});
+      }
+      if (!held || !await reached(await through(), waitSteps)) return 'capture-ended';
+    }
+  }
+  return 'complete';
+}
 
 export async function recordPlaytest(project, { site, entry, input, out, feedback }) {
-  const actions = await readActions(input);
-  const build = await readBuild(project, site, entry, true);
   const output = path.resolve(out);
-  const scratch = await mkdtemp(path.join(path.dirname(output), PLAYTEST_EXTENSION + '-'));
-  const temporary = path.join(scratch, 'capture.sqlite');
-  let database;
+  const interruption = new AbortController();
+  const { signal } = interruption;
+  const stop = name => interruption.abort(Object.assign(Error('Playtest recording interrupted by ' + name), { signal: name }));
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  let outputSession;
   try {
-    database = new DatabaseSync(temporary);
-    const pageSize = 4096;
-    database.exec(`PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
-      PRAGMA page_size=${pageSize}; PRAGMA max_page_count=${MAX_PLAYTEST_FILE_BYTES / pageSize};`);
-    const report = await withPreview(site, { ...build, capture: true }, async (page, run) => {
-      const { target, contract, initial, identity, releaseContext } = run;
-      const header = { ...build.header, buildKey: build.header.compiled.buildKey, artifactId: build.header.compiled.artifactId,
-        releaseId: target.releaseId, descriptorHash: target.descriptorSha256, candidateId: target.candidateId,
-        sourceRevision: 0, recordingRun: identity, contract, initial,
-        compiled: { ...build.header.compiled, releaseContext } };
-      const archive = PlaytestArchive.create(adaptDatabase(database), header);
-      archive.setProject(build.source);
-      await writeRuntime(archive, site, target);
-      const [sha256] = header.packs;
-      await archive.addAsset({ path: 'packs/' + sha256 + '.pck', sha256, bytes: build.loadPack() });
-      await page.exposeBinding('commitPlaytestFrames', ({ frame }, frames) => {
-        if (frame !== page.mainFrame()) throw Error('Only the playtest host can commit frames');
-        return archive.append('original', frames);
-      });
-      await page.evaluate(() => globalThis.godotPlaytestCLI.beginRecording());
-      await page.frameLocator('#viewport iframe').locator('canvas').focus();
-      const through = () => page.evaluate(() => globalThis.godotPlaytestCLI.recordingThrough());
-      const wait = (start, steps) => page.waitForFunction(step => globalThis.godotPlaytestCLI.recordingThrough() >= step,
-        start + steps, { timeout: 7_000 + Math.ceil(steps * 1000 / contract.tickRate) });
-      for (const { key, holdSteps, waitSteps } of actions) {
-        await page.keyboard.down(key);
-        try { await wait(await through(), holdSteps); } finally { await page.keyboard.up(key); }
-        await wait(await through(), waitSteps);
+    await requireNewPlaytestOutput(output);
+    const script = await readPlaytestActions(input);
+    signal.throwIfAborted();
+    const build = await readBuild(project, site, entry, true);
+    signal.throwIfAborted();
+    let capture;
+    let failure;
+    let termination = 'complete';
+    try {
+      await withPreview(site, { ...build, capture: true }, async (page, run) => {
+        const { target, contract, initial, identity, releaseContext } = run;
+        const header = { ...build.header, buildKey: build.header.compiled.buildKey, artifactId: build.header.compiled.artifactId,
+          releaseId: target.releaseId, descriptorHash: target.descriptorSha256, candidateId: target.candidateId,
+          sourceRevision: 0, recordingRun: identity, contract, initial,
+          compiled: { ...build.header.compiled, releaseContext } };
+        outputSession = await publishPlaytestRecording(output, header, async archive => {
+          archive.setProject(build.source);
+          await writeRuntime(archive, site, target);
+          const [sha256] = header.packs;
+          await archive.addAsset({ path: 'packs/' + sha256 + '.pck', sha256, bytes: build.loadPack() });
+        }, signal);
+        try {
+          signal.throwIfAborted();
+          await interruptible(page.exposeBinding('commitPlaytestFrames', ({ frame }, frames) => {
+            if (frame !== page.mainFrame()) throw Error('Only the playtest host can commit frames');
+            return outputSession.archive.append('original', frames);
+          }), signal);
+          await interruptible(page.evaluate(manual => globalThis.godotPlaytestCLI.beginRecording(manual), script.kind === 'manual'), signal);
+          termination = await runRecordingScript(page, script, contract.tickRate, signal);
+        } catch (error) {
+          failure = error;
+          termination = signal.aborted ? 'signal-interrupted' : 'recording-failed';
+        }
+        if (signal.aborted) {
+          failure ??= signal.reason;
+          termination = 'signal-interrupted';
+        }
+        try {
+          capture = await interruptible(page.evaluate(({ reason, error }) => globalThis.godotPlaytestCLI.endRecording(reason, error),
+            { reason: termination, error: failure && String(failure) }), AbortSignal.timeout(5_000));
+        } catch (error) {
+          failure ??= error;
+          if (termination === 'complete') termination = 'recording-unconfirmed';
+        }
+      }, undefined, signal);
+    } catch (error) {
+      if (!outputSession) {
+        if (error.recoverableOutput === output)
+          return { ok: false, out: output, reason: 'start-failed', error: String(error), committedThrough: 0, firstMissing: 1 };
+        throw error;
       }
-      const capture = await page.evaluate(() => globalThis.godotPlaytestCLI.endRecording());
-      if (capture.reason !== 'complete' || capture.observedThrough !== capture.committedThrough || !capture.committedThrough)
-        throw Error('Playtest recording did not commit a complete prefix: ' + JSON.stringify(capture));
-      archive.finish('original', 'complete');
-      if (feedback) archive.addObservation('original', capture.committedThrough, 'feedback', { text: feedback });
-      await archive.validatePortable({ assetsAlreadyVerified: true });
-      const sourceTimelineSha256 = await archive.timelineDigest('original', capture.committedThrough);
-      return { ok: true, out: output, schemaVersion: archive.schemaVersion, buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId,
-        run: identity, committedThrough: capture.committedThrough, sourceTimelineSha256 };
-    });
-    database.close();
-    database = undefined;
-    if ((await stat(temporary)).size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest archive exceeds its byte budget');
-    await link(temporary, output);
+      failure ??= error;
+      if (termination === 'complete') termination = 'recording-failed';
+    }
+
+    const { archive } = outputSession;
+    const { header } = archive;
+    const { through: committedThrough } = archive.paths().find(timeline => timeline.id === 'original');
+    const interrupted = signal.aborted;
+    const captureReason = capture?.reason === 'complete' ? undefined : capture?.reason;
+    let reason = captureReason ?? (interrupted ? 'signal-interrupted' : termination);
+    if (reason === 'complete' && (!committedThrough || capture?.observedThrough !== committedThrough)) reason = 'incomplete-prefix';
+    const firstMissing = reason === 'complete' ? null : committedThrough + 1;
+    const report = { ok: reason === 'complete', out: output, schemaVersion: archive.schemaVersion, buildKey: header.buildKey,
+      artifactId: header.artifactId, releaseId: header.releaseId, run: header.recordingRun, reason, committedThrough, firstMissing,
+      ...(capture && { acceptedThrough: capture.acceptedThrough }),
+      ...(capture?.observedThrough !== undefined && { observedThrough: capture.observedThrough }),
+      ...(interrupted && { signal: signal.reason.signal }),
+      ...(capture?.sourceReason && { sourceReason: capture.sourceReason }),
+      ...((capture?.error || failure || interrupted) && { error: capture?.error ?? String(failure ?? signal.reason) }),
+    };
+    try {
+      archive.finish('original', reason);
+      if (feedback && committedThrough) archive.addObservation('original', committedThrough, 'feedback', { text: feedback });
+      if (!report.ok) archive.addObservation('original', committedThrough, 'recording-result', report);
+      report.sourceTimelineSha256 = await archive.timelineDigest('original', committedThrough);
+    } catch (error) {
+      if (report.ok) { report.ok = false; report.reason = 'finalize-failed'; }
+      report.finalizationError = String(error);
+    }
+    try {
+      outputSession.close();
+    } catch (error) {
+      if (report.ok) { report.ok = false; report.reason = 'export-failed'; }
+      report.exportError = String(error);
+    } finally {
+      outputSession = undefined;
+    }
     return report;
+  } catch (error) {
+    if (!outputSession && error === signal.reason)
+      return { ok: false, reason: 'signal-interrupted', signal: error.signal, error: String(error), committedThrough: 0, firstMissing: 1 };
+    throw error;
   } finally {
-    database?.close();
-    await rm(scratch, { recursive: true, force: true });
+    process.removeListener('SIGINT', stop);
+    process.removeListener('SIGTERM', stop);
+    outputSession?.close();
   }
 }
 
 export async function verifyPlaytest(archive, preview, { timeline = 'original', step, single, timeout = 90_000,
-  candidate, site, entry, assertion, preserveThrough = 0, browser }) {
+  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', browser }) {
   const track = archive.paths().find(item => item.id === timeline);
   const through = step ?? track?.through;
   if (!track || !Number.isSafeInteger(through) || through < 1 || through > track.through)
@@ -208,12 +298,14 @@ export async function verifyPlaytest(archive, preview, { timeline = 'original', 
   if (candidate && (through !== track.through || archive.header.contract.assertions[assertion] !== 'target'
     || !Number.isSafeInteger(preserveThrough) || preserveThrough < 0 || preserveThrough > through))
     throw Error('Candidate verification requires the full source timeline, a declared target assertion and a valid preserved prefix');
+  if (candidateMode !== 'regression' && candidateMode !== 'repair') throw Error('Candidate mode must be regression or repair');
   const { header } = archive;
   const readFrames = (first, last) => archive.frames(timeline, first, last);
   const execute = (root, input, options) => withPreview(root, { ...input, readFrames }, async (page, run) => {
+    const candidate = options?.candidate && { ...options.candidate, initial: run.initial };
     const result = await page.evaluate(({ header, steps, through, options }) =>
       globalThis.godotPlaytestCLI.replay(header, steps, through, options),
-    { header, steps: track.through, through, options: { timeout, single, ...options } });
+    { header, steps: track.through, through, options: { timeout, single, candidate } });
     return { ...result, run: run.identity, releaseId: run.target.releaseId,
       buildKey: input.header.compiled.buildKey, artifactId: input.header.compiled.artifactId };
   }, browser);
@@ -221,9 +313,11 @@ export async function verifyPlaytest(archive, preview, { timeline = 'original', 
     loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')) });
   const verified = original.event.kind === 'parked' && original.event.step === through;
   const sourceTimelineSha256 = await archive.timelineDigest(timeline, through);
-  const report = { ok: verified, sourceTimelineSha256, timeline, through, original };
+  const source = { schemaVersion: archive.schemaVersion, path: timeline, digestThrough: through, sha256: sourceTimelineSha256,
+    buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, recordingRun: header.recordingRun };
+  const report = { ok: verified, sourceTimelineSha256, timeline, through, source, original };
   if (!verified || !candidate) return report;
   const build = await readBuild(candidate, site, entry);
-  const compared = await execute(site, build, { candidate: { assertion, preserveThrough } });
+  const compared = await execute(site, build, { candidate: { assertion, preserveThrough, mode: candidateMode } });
   return { ...report, ok: compared.comparison?.passed === true, candidate: compared };
 }

@@ -29,6 +29,28 @@ function adapt(sqlite, beforeExec) {
   };
 }
 
+async function createPortableFixture(db) {
+  const encode = new TextEncoder();
+  const asset = encode.encode('fixture');
+  const assetHash = await playtestDigest(asset);
+  const payload = { sha256: assetHash, bytes: asset.length };
+  const release = encode.encode(JSON.stringify({ id: hash, engine: {
+    javascript: { path: 'engine.js', ...payload }, wasm: { path: 'engine.wasm', ...payload },
+  } }));
+  const assetPaths = ['preview.html', 'demo-release.json', 'engine.js', 'engine.wasm'];
+  const manifest = encode.encode(JSON.stringify({ engineReleaseId: hash,
+    payloads: Object.fromEntries(assetPaths.map(path => [path, payload])) }));
+  const descriptorHash = await playtestDigest(release), candidateId = await playtestDigest(manifest);
+  const portable = { ...header, descriptorHash, candidateId, packs: [assetHash],
+    compiled: { buildKey: hash, artifactId: hash, engineReleaseId: hash, packSha256: assetHash } };
+  const archive = PlaytestArchive.create(db, portable);
+  archive.setProject('{}');
+  await archive.addAsset({ path: 'engine-release.json', sha256: descriptorHash, bytes: release });
+  await archive.addAsset({ path: 'manifest.json', sha256: candidateId, bytes: manifest });
+  for (const path of [...assetPaths, `packs/${assetHash}.pck`]) await archive.addAsset({ path, sha256: assetHash, bytes: asset });
+  return archive;
+}
+
 function writeExperimentalFrames(sqlite) {
   sqlite.exec(`
     ALTER TABLE frames RENAME TO v1_frames;
@@ -128,25 +150,8 @@ test('existing v2 full frames and branch-local deltas decode to the same frames 
 test('v2 validates decoded frames and detects corruption before a later full anchor during portable audit', async () => {
   const sqlite = new DatabaseSync(':memory:');
   try {
-    const encode = new TextEncoder();
-    const asset = encode.encode('fixture');
-    const assetHash = await playtestDigest(asset);
-    const payload = { sha256: assetHash, bytes: asset.length };
-    const release = encode.encode(JSON.stringify({ id: hash, engine: {
-      javascript: { path: 'engine.js', ...payload }, wasm: { path: 'engine.wasm', ...payload },
-    } }));
-    const assetPaths = ['preview.html', 'demo-release.json', 'engine.js', 'engine.wasm'];
-    const manifest = encode.encode(JSON.stringify({ engineReleaseId: hash,
-      payloads: Object.fromEntries(assetPaths.map(path => [path, payload])) }));
-    const descriptorHash = await playtestDigest(release), candidateId = await playtestDigest(manifest);
-    const portable = { ...header, descriptorHash, candidateId, packs: [assetHash],
-      compiled: { buildKey: hash, artifactId: hash, engineReleaseId: hash, packSha256: assetHash } };
     const db = adapt(sqlite);
-    const archive = PlaytestArchive.create(db, portable);
-    archive.setProject('{}');
-    await archive.addAsset({ path: 'engine-release.json', sha256: descriptorHash, bytes: release });
-    await archive.addAsset({ path: 'manifest.json', sha256: candidateId, bytes: manifest });
-    for (const path of [...assetPaths, `packs/${assetHash}.pck`]) await archive.addAsset({ path, sha256: assetHash, bytes: asset });
+    const archive = await createPortableFixture(db);
     archive.append('original', Array.from({ length: 34 }, (_, index) => frame(index + 1)));
     writeExperimentalFrames(sqlite);
     const reopened = PlaytestArchive.open(db);
@@ -157,5 +162,74 @@ test('v2 validates decoded frames and detects corruption before a later full anc
     await assert.rejects(reopened.validatePortable(), /original:2/);
     sqlite.exec('PRAGMA user_version=1');
     assert.throws(() => PlaytestArchive.open(db), /archive table frames/);
+  } finally { sqlite.close(); }
+});
+
+test('v1 audit locates bad and missing frames without withholding another path or requiring runtime assets', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    const archive = await createPortableFixture(db);
+    archive.append('original', [frame(1), frame(2), frame(3), frame(4), frame(5)]);
+    archive.forkAndAppendFirst('independent', 'original', 1, frame(2, { count: 20 }));
+    archive.append('independent', [frame(3, { count: 30 }), frame(4, { count: 40 })]);
+    archive.forkAndAppendFirst('inherits-error', 'original', 3, frame(4));
+    archive.forkAndAppendFirst('missing-own-frame', 'independent', 2, frame(3));
+    archive.append('missing-own-frame', [frame(4)]);
+    archive.addObservation('original', 1, 'feedback', { text: 'readable even without WASM' });
+    db.exec("UPDATE frames SET json='{}' WHERE path='original' AND step=2");
+    db.exec("DELETE FROM frames WHERE path='missing-own-frame' AND step=3");
+    const opened = PlaytestArchive.open(db);
+    const { invalidFrames, paths } = await opened.auditFrames();
+    assert.deepEqual(invalidFrames, [{ path: 'missing-own-frame', step: 3 }, { path: 'original', step: 2 }]);
+    assert.deepEqual(Object.fromEntries(paths.map(path => [path.id, path.readableThrough])), {
+      independent: 4, 'inherits-error': 1, 'missing-own-frame': 2, original: 1,
+    });
+    assert.equal(opened.frameEvidence('independent', 1).observations[0].data.text, 'readable even without WASM');
+    assert.equal(opened.frameEvidence('independent', 2).ownerPath, 'independent');
+    assert.equal(opened.queryFrame('independent', 4, '/count').value, 40);
+    assert.deepEqual(opened.diffFrames({ timeline: 'original', step: 0 }, { timeline: 'independent', step: 2 }, '/count').changes,
+      [{ path: '/count', kind: 'changed', before: 0, after: 20 }]);
+    assert.throws(() => opened.queryFrame('inherits-error', 4, ''), /original:2/);
+    assert.throws(() => opened.frameEvidence('missing-own-frame', 4), /missing-own-frame:3/);
+    assert.throws(() => opened.forkAndAppendFirst('unsafe', 'inherits-error', 4, frame(5)), /original:2/);
+    assert.throws(() => opened.append('original', [frame(6)]), /original:2/);
+    await opened.validateExecution();
+    await assert.rejects(opened.validatePortable(), /missing-own-frame:3/);
+    db.exec("DELETE FROM assets WHERE path='engine.wasm'");
+    await assert.rejects(opened.validateExecution(), { code: 'missing_asset' });
+    assert.equal(opened.frames('independent', 4, 4)[0].store.count, 40);
+  } finally { sqlite.close(); }
+});
+
+test('v1 frame evidence inherits and paginates observations and branch capture provenance is atomic', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite, (sql, [timeline]) => {
+      if (timeline === 'failed-branch' && sql.includes("'branch-origin'")) throw Error('Injected origin write failure');
+    });
+    const archive = PlaytestArchive.create(db, header);
+    archive.append('original', [frame(1), frame(2), frame(3)]);
+    const origin = { run: { ...header.recordingRun, runId: 'branch-run' }, captureId: 2 };
+    assert.throws(() => archive.forkAndAppendFirst('failed-branch', 'original', 2, frame(3), origin), /Injected/);
+    assert.equal(archive.paths().some(path => path.id === 'failed-branch'), false);
+    archive.forkAndAppendFirst('branch', 'original', 2, frame(3), origin);
+    archive.forkAndAppendFirst('branch', 'original', 2, frame(3), origin);
+    assert.throws(() => archive.forkAndAppendFirst('branch', 'original', 2, frame(3), { ...origin, captureId: 3 }), /conflicts/);
+    assert.deepEqual(archive.frameEvidence('branch', 3).observations.map(({ kind, data }) => ({ kind, data })),
+      [{ kind: 'branch-origin', data: origin }]);
+    archive.addObservation('original', 0, 'feedback', { text: 'initial' });
+    const baseline = archive.frameEvidence('branch', 0);
+    assert.equal(baseline.ownerPath, 'original');
+    assert.equal(baseline.observations[0].data.text, 'initial');
+    for (let i = 1; i <= 65; i++) archive.addObservation('original', 2, 'feedback', { text: String(i) });
+    archive.addObservation('original', 3, 'feedback', { text: 'outside branch' });
+    archive.addObservation('branch', 2, 'feedback', { text: 'branch overlay' });
+    const evidence = archive.frameEvidence('branch', 2);
+    assert.equal(evidence.ownerPath, 'original');
+    assert.equal(evidence.observations.length, 64);
+    assert.deepEqual(evidence.observations.slice(0, 2).map(item => [item.ownerPath, item.data.text]), [['branch', 'branch overlay'], ['original', '65']]);
+    assert.deepEqual(archive.observationsAt('branch', 2, evidence.nextObservationId).items.map(item => item.data.text), ['2', '1']);
+    assert.deepEqual(archive.observationsAt('branch', 3, null).items.map(item => item.kind), ['branch-origin']);
   } finally { sqlite.close(); }
 });

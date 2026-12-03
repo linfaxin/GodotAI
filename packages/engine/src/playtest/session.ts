@@ -1,5 +1,6 @@
-import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, validPlaytestCheckpoint, type PlaytestContract, type PlaytestFrame, type PlaytestState } from './game.js';
+import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON, validPlaytestCheckpoint, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
 import type { PlaytestHeader } from './archive.js';
+import { diffStoreValues } from './frame-selection.js';
 
 export interface PlaytestSessionEvent {
   channel: typeof PLAYTEST_CHANNEL;
@@ -22,6 +23,8 @@ export interface PlaytestSessionEvent {
   through?: number;
   renderSerial?: number;
   geometryEpoch?: number;
+  manual?: boolean;
+  matched?: boolean;
 }
 
 export type PlaytestRunnerEvent = { type: string; runId?: string; state?: string; report?: { runId?: string }; data?: unknown };
@@ -33,17 +36,41 @@ export interface PlaytestTransport {
 type ReadFrames = (first: number, last: number) => Promise<PlaytestFrame[]>;
 type SourceOptions = { signal?: AbortSignal; progress?: (step: number, target: number) => void };
 
+export type PlaytestCandidateMode = 'regression' | 'repair';
+
+const initialFields = ['store', 'native', 'assertions'] as const;
+type ComparedState = PlaytestState & Partial<Pick<PlaytestFrame, 'input' | 'held' | 'effects'>>;
+
+interface CandidateDifference {
+  path: string;
+  beforeFound: boolean;
+  afterFound: boolean;
+  before: PlaytestValue;
+  after: PlaytestValue;
+}
+
 export class PlaytestCandidateComparison {
   private readonly expected = new Map<number, PlaytestFrame>();
+  private initialCompared = false;
   private gap = false;
   private last?: PlaytestFrame;
+  private lastOriginal?: PlaytestFrame;
   private firstDifference: number | null = null;
   private firstDifferenceFields: string[] = [];
+  private firstDifferenceDetail: CandidateDifference | null = null;
   private firstAssertionMismatch: { step: number; names: string[]; values: Record<string, { expected: unknown; actual: unknown }> } | null = null;
 
-  constructor(private readonly assertion: string, private readonly preserveThrough: number) {}
+  constructor(private readonly assertion: string, private readonly preserveThrough: number,
+    private readonly mode: PlaytestCandidateMode = 'regression') {}
 
   get through() { return this.last?.step ?? 0; }
+
+  compareInitial(original: PlaytestState, candidate: PlaytestState) {
+    if (this.initialCompared || this.last) throw Error('Candidate baseline has already been compared');
+    const differences = initialFields.filter(field => playtestJSON(original[field]) !== playtestJSON(candidate[field]));
+    this.compareState(0, original, candidate, differences);
+    this.initialCompared = true;
+  }
 
   expect(frames: readonly PlaytestFrame[]) {
     for (const frame of frames) this.expected.set(frame.step, frame);
@@ -51,30 +78,54 @@ export class PlaytestCandidateComparison {
 
   receive(frame: PlaytestFrame) {
     const original = this.expected.get(frame.step);
-    if (!original || frame.step !== this.through + 1) { this.gap = true; return; }
-    if (this.firstDifference === null) {
-      this.firstDifferenceFields = playtestDifferences(original, frame);
-      if (this.firstDifferenceFields.length) this.firstDifference = frame.step;
-    }
-    if (!this.firstAssertionMismatch) {
-      const names = Object.keys(original.assertions)
-        .filter(name => name !== this.assertion && original.assertions[name] !== frame.assertions[name]);
-      if (names.length) this.firstAssertionMismatch = {
-        step: frame.step, names,
-        values: Object.fromEntries(names.map(name => [name, { expected: original.assertions[name], actual: frame.assertions[name] }])),
-      };
-    }
+    if (!this.initialCompared || !original || frame.step !== this.through + 1) { this.gap = true; return; }
+    this.compareState(frame.step, original, frame,
+      this.firstDifference === null ? playtestDifferences(original, frame) : []);
     this.expected.delete(frame.step);
+    this.lastOriginal = original;
     this.last = frame;
   }
 
+  private compareState(step: number, original: ComparedState, candidate: ComparedState,
+    differences: readonly string[]) {
+    if (this.firstDifference === null && differences.length) {
+      const field = differences[0] as keyof ComparedState;
+      this.firstDifference = step;
+      this.firstDifferenceFields = [...differences];
+      const [change] = diffStoreValues(original[field], candidate[field], '/' + field, 1);
+      if (change) this.firstDifferenceDetail = {
+        path: change.path,
+        beforeFound: 'before' in change, afterFound: 'after' in change,
+        before: 'before' in change ? change.before : null, after: 'after' in change ? change.after : null,
+      };
+    }
+    if (!this.firstAssertionMismatch) {
+      const names = Object.keys(original.assertions)
+        .filter(name => name !== this.assertion && original.assertions[name] !== candidate.assertions[name]);
+      if (names.length) this.firstAssertionMismatch = {
+        step, names,
+        values: Object.fromEntries(names.map(name => [name, { expected: original.assertions[name], actual: candidate.assertions[name] ?? null }])),
+      };
+    }
+  }
+
   report(target: number, parked: number | undefined) {
-    const complete = !this.gap && this.through === target && parked === target && !!this.last;
-    const passed = complete && this.last?.assertions[this.assertion] === true && !this.firstAssertionMismatch
-      && (this.firstDifference === null || this.firstDifference > this.preserveThrough);
+    const complete = this.initialCompared && !this.gap && this.through === target && parked === target && !!this.last;
+    const original = this.lastOriginal?.assertions[this.assertion] ?? null;
+    const candidate = this.last?.assertions[this.assertion] ?? null;
+    let failure: 'original-target-already-met' | 'original-target-unavailable' | 'candidate-target-not-met'
+      | 'non-target-assertion-changed' | 'preserved-prefix-changed' | null = null;
+    if (complete) {
+      if (this.mode === 'repair' && original !== false) failure = original === true ? 'original-target-already-met' : 'original-target-unavailable';
+      else if (candidate !== true) failure = 'candidate-target-not-met';
+      else if (this.firstAssertionMismatch) failure = 'non-target-assertion-changed';
+      else if (this.firstDifference !== null && this.firstDifference <= this.preserveThrough) failure = 'preserved-prefix-changed';
+    }
+    const passed = complete && failure === null;
     const outcome = !complete ? 'insufficient-evidence' : passed ? 'verified' : 'mismatch';
-    return { outcome, passed, through: this.through, assertion: this.assertion, preserveThrough: this.preserveThrough,
-      firstDifference: this.firstDifference, firstDifferenceFields: this.firstDifferenceFields,
+    return { outcome, passed, mode: this.mode, failure, through: this.through, assertion: this.assertion, preserveThrough: this.preserveThrough,
+      assertionValues: { step: this.last?.step ?? null, original, candidate },
+      firstDifference: this.firstDifference, firstDifferenceFields: this.firstDifferenceFields, firstDifferenceDetail: this.firstDifferenceDetail,
       firstAssertionMismatch: this.firstAssertionMismatch, candidateAssertions: this.last?.assertions ?? null } as const;
   }
 }
@@ -147,6 +198,13 @@ export class PlaytestSession {
     await load(Math.min(32, target));
     options.signal?.throwIfAborted();
     await this.send('seek', { step: target, fast: options.fast !== false, single: options.single === true });
+  }
+
+  async captureStep(advance: import('./game.js').PlaytestStepRequest) {
+    const receipt = await this.send('capture-step', { advance }, 15_000);
+    if (typeof receipt.step !== 'number' || !Number.isSafeInteger(receipt.step) || receipt.step < 1
+      || typeof receipt.matched !== 'boolean') throw Error('Invalid playtest step receipt');
+    return { step: receipt.step, matched: receipt.matched };
   }
 
   private async show(command: 'view-frame' | 'restore-checkpoint', step: number, payload: Record<string, unknown>) {

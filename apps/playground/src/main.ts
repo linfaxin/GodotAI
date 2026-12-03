@@ -83,6 +83,7 @@ const playground=createPlaygroundApi(debugRecorder,{
  runtimeCall:()=>nativePreview?.runtimeCall,
  gameProbe:()=>nativePreview?.runtimeCall,
  inputScript:()=>nativePreview?.inputScript,
+ playtestArchive:()=>playtestPanel,
  summerCall:(input,signal,selected)=>summerDispatcher(input,signal,selected),
 });
 const summerDispatcher=createSummerDispatcher({
@@ -573,7 +574,8 @@ async function importDocument(document:unknown,{shared=false,convert=false}:{sha
  if(!shared){select(demo,!convert);toast(convert?'已创建独立副本，请检查 API 与资源兼容性':'项目已导入，可编辑、运行和导出');}
  return demo.id;
 }
-createPlaytestPanel({
+const playtestPanel=createPlaytestPanel({
+ isCurrentBuild(build){return revision===build.sourceRevision&&nativePreview?.context.engineReleaseId===build.context.releaseId;},
  async newProject(document){
   const project=parseProject(document);
   if(project.engineProfile!==siteEngineProfile)throw Error(`项目需要 ${project.engineProfile}，本站使用 ${siteEngineProfile}`);

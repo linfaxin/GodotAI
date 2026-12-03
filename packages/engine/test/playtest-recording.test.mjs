@@ -175,6 +175,7 @@ test('a matching retry with a newer durable tail does not overwrite that tail', 
   assert.equal(result.acceptedThrough, 6);
   assert.equal(result.committedThrough, 8);
   assert.equal(result.firstMissing, 9);
+  assert.equal(result.finalizationError, undefined);
 });
 
 test('an existing-path writer can retry a normal batch after reopening', async () => {
@@ -211,4 +212,36 @@ test('a lost finalization acknowledgement retries only the terminal state', asyn
     reason: 'complete', acceptedThrough: 1, committedThrough: 1, firstMissing: null,
   });
   assert.deepEqual(events, ['append', ['finish', 'original', 'complete'], 'reopen', ['finish', 'original', 'complete']]);
+});
+
+test('an interrupted recording drains accepted frames and preserves its original reason', async () => {
+  const recorder = new PlaytestRecording({
+    async append(_path, frames) { return { through: frames.at(-1).step }; },
+    async finish(_path, state) {
+      assert.equal(state, 'signal-interrupted');
+      throw Error('Disk is unavailable for finalization');
+    },
+  }, 'original');
+  recorder.frame(frame(1));
+  recorder.frame(frame(2));
+  const result = await recorder.end('signal-interrupted', 'SIGTERM');
+  assert.deepEqual(result, {
+    reason: 'signal-interrupted', error: 'SIGTERM', finalizationError: 'Error: Disk is unavailable for finalization',
+    acceptedThrough: 2, committedThrough: 2, firstMissing: 3,
+  });
+});
+
+test('an existing path records write failure and retains the earlier source cutoff', async () => {
+  let state;
+  const recorder = new PlaytestRecording({
+    async append() { throw Error('SQLite write failed'); },
+    async finish(_path, terminal) { state = terminal; },
+  }, 'original');
+  recorder.frame(frame(1));
+  const result = await recorder.end('input-capacity');
+  assert.deepEqual(result, {
+    reason: 'write-failed', sourceReason: 'input-capacity', error: 'Error: SQLite write failed',
+    acceptedThrough: 1, committedThrough: 0, firstMissing: 1,
+  });
+  assert.equal(state, 'write-failed');
 });

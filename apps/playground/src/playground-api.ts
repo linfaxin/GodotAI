@@ -5,6 +5,7 @@ import type {
   createDebugRecorder, DebugBuild, DebugCheck, DebugRun, DebugContext, DebugExit, ReadRunEventsOptions,
 } from './debug-api';
 import type {WorkerRunIdentity} from '@godot-js/engine/browser/dedicated/worker-protocol';
+import type {createPlaytestPanel} from './workbench/playtest-panel';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
   type RuntimeSetInput, type RuntimeSetResult, type WaitForInput, type WorkerPreviewRunner,
@@ -87,6 +88,7 @@ interface Actions {
   runtimeProperties?(): Pick<WorkerPreviewRunner, 'runtimePropertiesState' | 'describeRuntimeProperties' | 'readRuntimeProperties' | 'writeRuntimeProperty'> | undefined;
   gameProbe?(): Pick<WorkerPreviewRunner, 'gameProbe' | 'gameProbeState'> | undefined;
   inputScript?(): Pick<WorkerPreviewRunner, 'runGameInputScript' | 'inputScriptState'> | undefined;
+  playtestArchive?(): ReturnType<typeof createPlaytestPanel> | undefined;
   runtimeCall?(): Pick<WorkerPreviewRunner, 'runtimeCallState' | 'describeRuntimeMethods' | 'callRuntimeMethod' | 'getRuntimeTree'> | undefined;
   summerCall?(input: unknown, signal?: AbortSignal, selected?: SelectedRuntimeMethod): Promise<FacadeReply>;
 }
@@ -529,6 +531,16 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     actions.summerCall?.(input, signal, selected) ??
     Promise.resolve({ok: false, error: {code: 'unsupported', message: 'Summer adapter is unavailable', retry: 'no', details: {godotai: {compatibility: {input: 'subset', semantics: 'partial', payload: 'godotai-typed-v1', summerNativeFixture: false}}}}}));
 
+  const validPosition = (input: {timeline?: unknown; step?: unknown} | undefined) => !!input && isId(input.timeline) && isRevision(input.step);
+  async function archivedEvidence<T>(read: () => Promise<T | undefined> | undefined, signal?: AbortSignal) {
+    try {
+      signal?.throwIfAborted();
+      const result = await read();
+      signal?.throwIfAborted();
+      return result === undefined ? fail('not_found', '请先打开指定的试玩归档') : ok(result);
+    } catch (error) { return fail(signal?.aborted ? 'cancelled' : 'invalid_input', error instanceof Error ? error.message : String(error)); }
+  }
+
   const api = Object.freeze({
     schemaVersion: 1 as const,
     describe_runtime_methods: tool('describe_runtime_methods', (input: DescribeMethodsInput, signal?: AbortSignal) =>
@@ -556,6 +568,18 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     summer_call: (input: unknown, signal?: AbortSignal) => summerCall(input, signal),
     run_game_input_script: tool('run_game_input_script', (input: InputScriptInput, signal?: AbortSignal) =>
       actions.inputScript?.()?.runGameInputScript(input, signal) ?? Promise.resolve(inputScriptFailure('unsupported'))),
+    get_playtest_archive: tool('get_playtest_archive', () => {
+      const context = actions.playtestArchive?.()?.context();
+      return context ? ok(context) : fail('not_ready', '尚未打开试玩归档');
+    }),
+    read_playtest_frame: tool('read_playtest_frame', async (input: {archiveId: string; timeline: string; step: number}, signal?: AbortSignal) =>
+      !validPosition(input) || !isId(input?.archiveId) ? fail('invalid_input', '需要归档、时间线和步号')
+        : archivedEvidence(() => actions.playtestArchive?.()?.frame(input, signal), signal)),
+    diff_playtest_frames: tool('diff_playtest_frames', async (input: {archiveId: string; from: {timeline: string; step: number}; to: {timeline: string; step: number}; field?: string}, signal?: AbortSignal) =>
+      !isId(input?.archiveId) || !validPosition(input.from) || !validPosition(input.to)
+        || input.field !== undefined && (typeof input.field !== 'string' || input.field.length > 512)
+        ? fail('invalid_input', '需要归档及有效的起始和目标位置')
+        : archivedEvidence(() => actions.playtestArchive?.()?.diff(input, signal), signal)),
     get_project_context: tool('get_project_context', getProjectContext),
     check: tool('check', async (input: ProjectInput) => {
       const rejected = admit(input, 'check');

@@ -6,6 +6,8 @@ export interface PlaytestRecordingResult {
   committedThrough: number;
   firstMissing: number | null;
   error?: string;
+  sourceReason?: string;
+  finalizationError?: string;
 }
 
 /** The caller did not receive a response establishing whether the write committed. */
@@ -29,7 +31,7 @@ export class PlaytestRecording {
   private active = 0;
   private acceptedThrough: number;
   private committedThrough: number;
-  private terminal?: Pick<PlaytestRecordingResult, 'reason' | 'firstMissing' | 'error'>;
+  private terminal?: Omit<PlaytestRecordingResult, 'acceptedThrough' | 'committedThrough'>;
   private settle!: (result: PlaytestRecordingResult) => void;
   private finalizing = false;
   readonly result = new Promise<PlaytestRecordingResult>(resolve => { this.settle = resolve; });
@@ -42,13 +44,14 @@ export class PlaytestRecording {
   }
 
   get receivedThrough() { return this.acceptedThrough; }
+  get stopping() { return this.terminal !== undefined; }
 
   frame(frame: PlaytestFrame) {
     if (this.terminal) return;
     if (frame.step !== this.acceptedThrough + 1) { this.end('sequence-gap'); return; }
     let json: string;
     try { json = playtestJSON(frame); }
-    catch { this.end('invalid-frame'); return; }
+    catch (error) { this.end('invalid-frame', String(error)); return; }
     const bytes = playtestBytes(json);
     if (this.queue.length + this.active >= 96 || this.bytes + bytes > 512 * 1024) {
       this.end('queue-capacity');
@@ -61,9 +64,10 @@ export class PlaytestRecording {
     this.flush();
   }
 
-  end(reason = 'complete'): Promise<PlaytestRecordingResult> {
+  end(reason = 'complete', error?: string): Promise<PlaytestRecordingResult> {
     if (!this.terminal) {
-      this.terminal = { reason, firstMissing: reason === 'complete' ? null : this.acceptedThrough + 1 };
+      this.terminal = { reason, firstMissing: reason === 'complete' ? null : this.acceptedThrough + 1,
+        ...(error === undefined ? {} : { error }) };
       try { this.stopSource?.(); } catch { /* The durable queue still needs to drain. */ }
     }
     this.flush();
@@ -108,8 +112,10 @@ export class PlaytestRecording {
   }
 
   private failWrite(reason: string, error: unknown) {
+    const sourceReason = this.terminal?.reason;
     this.end(reason);
-    this.terminal = { reason, firstMissing: this.committedThrough + 1, error: String(error) };
+    this.terminal = { reason, firstMissing: this.committedThrough + 1, error: String(error),
+      ...(sourceReason && sourceReason !== 'complete' ? { sourceReason } : {}) };
     for (const item of this.queue) this.bytes -= item.bytes;
     this.queue.length = 0;
   }
@@ -129,10 +135,14 @@ export class PlaytestRecording {
     const terminal = this.terminal!;
     try {
       const emptyInitial = this.writer.appendInitial && this.committedThrough === this.cut;
-      const writeFailed = ['write-failed', 'write-unconfirmed', 'write-conflict'].includes(terminal.reason);
-      if (!emptyInitial && !writeFailed) await this.commit(() => this.writer.finish(this.path, terminal.reason));
+      // An unconfirmed write can still be pending, and a conflict may belong to another writer.
+      if (!emptyInitial && terminal.reason !== 'write-unconfirmed' && terminal.reason !== 'write-conflict')
+        await this.commit(() => this.writer.finish(this.path, terminal.reason));
     } catch (error) {
-      this.settle({ ...terminal, reason: 'finalize-failed', error: String(error),
+      const failure = terminal.reason === 'complete'
+        ? { ...terminal, reason: 'finalize-failed', error: String(error) }
+        : { ...terminal, finalizationError: String(error) };
+      this.settle({ ...failure,
         acceptedThrough: this.acceptedThrough, committedThrough: this.committedThrough });
       return;
     }

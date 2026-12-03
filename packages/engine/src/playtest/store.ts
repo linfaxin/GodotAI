@@ -5,6 +5,20 @@ export type StoreSnapshot<T> = { readonly [K in keyof T]: StoreSnapshot<T[K]> };
 export type StoreRecipe<T> = (draft: T) => void;
 export type StorePath = readonly (string | number)[];
 
+export function selectStoreValue<Value>(store: Value, field: string): Value | undefined {
+  if (field === '') return store;
+  if (typeof field !== 'string' || !field.startsWith('/') || /~(?![01])/.test(field))
+    throw Error('Expected a JSON Pointer (e.g. /player/position/x)');
+  let value: Value | undefined = store;
+  for (const token of field.slice(1).split('/')) {
+    const key = token.replaceAll('~1', '/').replaceAll('~0', '~');
+    if (!value || typeof value !== 'object' || Array.isArray(value) && !/^(0|[1-9]\d*)$/.test(key)
+      || !Object.hasOwn(value, key)) return undefined;
+    value = (value as Record<string, Value>)[key];
+  }
+  return value;
+}
+
 export interface GameStoreReader<T> {
   getSnapshot(): StoreSnapshot<T>;
   subscribe(listener: () => void): () => void;

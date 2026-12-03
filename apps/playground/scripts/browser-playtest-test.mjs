@@ -96,7 +96,15 @@ try {
       };
       const postCommand = MessagePort.prototype.postMessage;
       let heldProbe;
+      globalThis.playtestCommandTrace = [];
       MessagePort.prototype.postMessage = function (message, ...transfer) {
+        const command = message?.data?.channel === 'godotai.playtest/1' ? message.data.command : undefined;
+        if (message?.type === 'stop' || command && !['describe', 'source'].includes(command)) {
+          const trace = globalThis.playtestCommandTrace;
+          trace.push({ at: performance.now(), type: message.type, runId: message.runId, command,
+            ...(message.type === 'stop' ? { stack: Error().stack } : {}) });
+          if (trace.length > 80) trace.shift();
+        }
         if (globalThis.rejectPlaytestRecord && message?.type === 'project-command'
           && message.data?.channel === 'godotai.playtest/1' && message.data.command === 'record') {
           message = { ...message, data: { ...message.data, command: 'test-rejected-record' } };
@@ -131,13 +139,14 @@ try {
       { source: pattern.source, flags: pattern.flags }, { timeout }).catch(async error => {
       const text = await page.locator('#playtest-status').textContent();
       const logs = await page.locator('#logs').textContent();
-      const run = await page.evaluate(() => {
+      const { run, trace } = await page.evaluate(() => {
         const evidence = document.querySelector('#playtest-evidence').textContent;
         const runId = evidence && JSON.parse(evidence)?.runId;
-        return runId ? globalThis.godotPlayground.get_run({ runId }) : null;
+        return { run: runId ? globalThis.godotPlayground.get_run({ runId }) : null,
+          trace: globalThis.playtestCommandTrace?.slice(-12) };
       });
       throw Error('Expected ' + pattern + ', status: ' + text + ', run: ' + JSON.stringify(run)
-        + ', logs: ' + logs?.slice(-4500), { cause: error });
+        + ', playtest commands: ' + JSON.stringify(trace) + ', logs: ' + logs?.slice(-4500), { cause: error });
     });
   }
   const canvas = page => page.locator('#preview iframe').contentFrame().locator('canvas');
@@ -487,6 +496,7 @@ try {
       && !document.querySelector('#run').disabled);
     await showPanel(page);
     await page.locator('#playtest-path').selectOption('original');
+    await page.locator('#playtest-candidate-mode').selectOption('repair');
     await page.locator('#playtest-preserve-through').fill(String(secondJump.step - 1));
     await page.locator('#playtest-compare').click();
   }
@@ -497,6 +507,11 @@ try {
   const result = JSON.parse(await page.locator('#playtest-evidence').textContent());
   assert.equal(result.firstDifference, secondJump.step);
   assert.equal(result.candidateAssertions.reachedTarget, true);
+  assert.deepEqual(result.assertionValues, { step: result.through, original: false, candidate: true });
+  assert.equal(result.mode, 'repair');
+  assert(result.firstDifferenceDetail.path.startsWith('/'));
+  assert.notDeepEqual(result.firstDifferenceDetail.before, result.firstDifferenceDetail.after);
+  assert.equal(result.source.sha256, result.sourceTimelineSha256);
   const compared = await readPlaytestArchive(await download(page, 'candidate.godotrecord'));
   const candidateNotes = compared.archive.observations('original').filter(note => note.kind.startsWith('candidate-'));
   assert.equal(candidateNotes.length, 1);
@@ -506,6 +521,57 @@ try {
   assert.notEqual(candidateNotes[0].data.run.runConfigurationHash, compared.archive.header.recordingRun.runConfigurationHash);
   compared.close();
   record('candidate-verified-and-saved', { firstDifference: result.firstDifference, passed: result.passed });
+
+  const candidateSource = path.join(out, 'corrected-project.json');
+  await writeFile(candidateSource, JSON.stringify(project));
+  const cliRepair = spawnSync(process.execPath, [new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname,
+    'verify', firstArchive, '--candidate', candidateSource, '--site', site, '--assertion', 'reachedTarget',
+    '--preserve-through', String(secondJump.step - 1), '--candidate-mode', 'repair'], { encoding: 'utf8', timeout: 120_000 });
+  assert.equal(cliRepair.status, 0, String(cliRepair.error ?? cliRepair.stderr));
+  const cliResult = JSON.parse(cliRepair.stdout);
+  assert.deepEqual(cliResult.candidate.comparison.assertionValues, result.assertionValues);
+  assert.deepEqual(cliResult.candidate.comparison.firstDifferenceDetail, result.firstDifferenceDetail);
+  assert.equal(cliResult.source.sha256, result.source.sha256);
+  record('candidate-cli-repair-agrees-with-playground');
+
+  const archiveContext = () => page.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result);
+  await page.locator('#playtest-adopt').click();
+  await status(page, /已采纳候选并保存固定构建/, 90_000);
+  const accepted = await archiveContext();
+  assert.notEqual(accepted.archiveId, result.source.archiveId);
+  assert.equal(accepted.build.buildKey, result.buildKey);
+  assert.equal(accepted.build.artifactId, result.artifactId);
+  await page.locator('#playtest-previous-version').click();
+  await status(page, /已打开上一个版本/);
+  const previous = await archiveContext();
+  assert.equal(previous.archiveId, result.source.archiveId);
+  assert.equal(previous.build.buildKey, result.source.buildKey);
+  await page.locator('#playtest-open-version').click();
+  await status(page, /正在试玩归档中的固定构建/, 90_000);
+  await page.locator('#playtest-dialog').waitFor({ state: 'hidden' });
+  await canvas(page).waitFor({ state: 'visible' });
+  await showPanel(page);
+  await page.locator('#playtest-step').fill(String(originalPath.through));
+  await page.locator('#playtest-seek').click();
+  await status(page, /原记录已核验到末尾/, 90_000);
+  record('adopted-candidate-keeps-previous-fixed-build-reopenable');
+
+  const initialRegression = structuredClone(project);
+  const starter = initialRegression.files['/src/Player.ts'];
+  assert(starter.includes('score: 0') && starter.includes('let jump = false;'));
+  initialRegression.files['/src/Player.ts'] = starter
+    .replace('score: 0', 'score: 1').replace('let jump = false;', 'if (step === 1) score--;\n    let jump = false;');
+  await compare(initialRegression);
+  await status(page, /候选验证未通过/, 90_000);
+  const initialResult = JSON.parse(await page.locator('#playtest-evidence').textContent());
+  assert.equal(initialResult.firstDifference, 0);
+  assert.equal(initialResult.failure, 'preserved-prefix-changed');
+  assert.deepEqual(initialResult.firstDifferenceDetail, {
+    path: '/store/score', beforeFound: true, afterFound: true, before: 0, after: 1,
+  });
+  assert(await page.locator('#playtest-adopt').isDisabled());
+  record('candidate-rejects-baseline-regression-that-disappears-after-first-step');
+
   // A checkpoint can regress after the comparison prefix and recover before the terminal frame.
   const checkpointStep = originalFrames.find(frame => frame.assertions.checkpoint)?.step;
   assert(checkpointStep);
@@ -539,10 +605,44 @@ try {
   assert.deepEqual(readState('query', '--step', String(target.step)).value, target.store);
   assert.deepEqual(readState('diff', '--from', '0', '--to', String(target.step), '--field', '/jumps').changes,
     [{ path: '/jumps', kind: 'changed', before: 0, after: target.store.jumps }]);
+  const receipt = readState('evidence', '--step', String(target.step));
+  assert.equal(receipt.ownerPath, 'original');
+  assert.deepEqual(receipt.frame.store, target.store);
   await page.locator('#playtest-file').setInputFiles(missingEngine);
   await page.locator('#playtest-open').click();
+  await status(page, /归档已打开/);
+  await page.locator('#playtest-step').fill(String(target.step));
+  await page.locator('#playtest-read').click();
+  await status(page, /正在查看第.*步的记录/);
+  const browserReceipt = JSON.parse(await page.locator('#playtest-evidence').textContent());
+  assert.equal(browserReceipt.ownerPath, receipt.ownerPath);
+  assert.deepEqual(browserReceipt.store, receipt.frame.store);
+  assert.deepEqual(browserReceipt.observations, receipt.observations);
+  await page.locator('#playtest-seek').click();
   await status(page, /Missing required playtest asset engine\/game\.wasm/);
-  record('rejects-missing-engine-asset');
+  record('opens-state-and-rejects-execution-with-missing-engine-asset');
+
+  const corruptFrame = path.join(out, 'invalid-frame.godotrecord');
+  await cp(firstArchive, corruptFrame);
+  const corruptDb = new DatabaseSync(corruptFrame);
+  const corruptStep = target.step + 1;
+  corruptDb.prepare("UPDATE frames SET json='{}' WHERE path='original' AND step=?").run(corruptStep);
+  corruptDb.close();
+  await page.locator('#playtest-file').setInputFiles(corruptFrame);
+  await page.locator('#playtest-open').click();
+  await status(page, new RegExp('归档已打开.*original:' + corruptStep));
+  assert.equal(await page.locator('#playtest-step').getAttribute('max'), String(target.step));
+  await page.locator('#playtest-step').fill(String(target.step));
+  await page.locator('#playtest-read').click();
+  await status(page, /正在查看第.*步的记录/);
+  assert.deepEqual(JSON.parse(await page.locator('#playtest-evidence').textContent()).store, target.store);
+  await page.locator('#playtest-seek').click();
+  await status(page, new RegExp('已核验并停在第 ' + target.step + ' 步'), 85_000);
+  const verifyPrefix = spawnSync(process.execPath, [new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname,
+    'verify', corruptFrame, '--step', String(target.step)], { encoding: 'utf8', timeout: 120_000 });
+  assert.equal(verifyPrefix.status, 0, String(verifyPrefix.error ?? verifyPrefix.stderr));
+  assert.equal(JSON.parse(verifyPrefix.stdout).through, target.step);
+  record('opens-and-runs-safe-prefix-before-invalid-frame', { corruptStep });
 
   const longArchive = path.join(out, 'large-source.godotrecord');
   await cp(firstArchive, longArchive);

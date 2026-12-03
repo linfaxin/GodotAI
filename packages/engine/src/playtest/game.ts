@@ -1,12 +1,14 @@
 /** The project side of playtest v1. Also shipped as source in the Godot template. */
-import { applyStoreRecipe, createStorePublisher, readStoreScope, requireSynchronous, snapshotStore, updateStoreScope,
+import { applyStoreRecipe, createStorePublisher, readStoreScope, requireSynchronous, selectStoreValue, snapshotStore, updateStoreScope,
   type GameStoreReader, type StoreObject, type StorePath, type StoreRecipe, type StoreScope, type StoreSnapshot } from './store.js';
+export { selectStoreValue as readPlaytestStoreField } from './store.js';
 
 export const PLAYTEST_CHANNEL = 'godotai.playtest/1';
 export const PLAYTEST_GROUP = '__godotai_playtest_v1';
 export const PLAYTEST_TICK_RATE = 60;
 export const MAX_PLAYTEST_STEPS = 36_000;
 export const MAX_FRAME_BYTES = 32_768;
+export const MAX_CAPTURE_STEP_BATCH = 120;
 
 export type PlaytestValue = null | boolean | number | string | PlaytestValue[] | { [field: string]: PlaytestValue };
 export type PlaytestObject = { [field: string]: PlaytestValue };
@@ -19,6 +21,29 @@ export interface PlaytestEntry {
   };
 }
 export type PlaytestInput = { action: string; pressed: boolean; cause?: 'focus-lost' | 'takeover' };
+export interface PlaytestStepRequest {
+  steps: number;
+  input?: { action: string; pressed: boolean }[];
+  until?: { field: string; equals: PlaytestValue };
+}
+
+export function validPlaytestStep(value: unknown): value is PlaytestStepRequest {
+  if (!isObject(value) || !Number.isSafeInteger(value.steps) || Number(value.steps) < 1 || Number(value.steps) > MAX_CAPTURE_STEP_BATCH
+    || value.input !== undefined && (!Array.isArray(value.input) || value.input.length > 48 || !value.input.every(edge =>
+      isObject(edge) && typeof edge.action === 'string' && idPattern.test(edge.action) && typeof edge.pressed === 'boolean'
+      && Object.keys(edge).length === 2))) return false;
+  const until = value.until;
+  if (until === undefined) return true;
+  if (!isObject(until) || typeof until.field !== 'string' || until.field.length > 512
+    || until.field !== '' && (!until.field.startsWith('/') || /~(?![01])/.test(until.field)) || !Object.hasOwn(until, 'equals')) return false;
+  try { return playtestBytes(playtestJSON(until.equals)) <= MAX_FRAME_BYTES; }
+  catch { return false; }
+}
+
+function matchesStoreValue(store: PlaytestObject, condition: NonNullable<PlaytestStepRequest['until']>) {
+  const value = selectStoreValue<PlaytestValue>(store, condition.field);
+  return value !== undefined && playtestJSON(value) === playtestJSON(condition.equals);
+}
 export type PlaytestClock = { physicsFrame: number; iteration: number; rendersBeforeStep: number; source?: 'worker' };
 export type PlaytestEffect = { kind: 'timer' | 'random' | 'native' | 'external'; name: string; value: PlaytestValue };
 export interface PlaytestCheckpoint {
@@ -485,6 +510,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private streamFailed = false;
   private transfer = false;
   private waitingForFirstInput = false;
+  private manualCapture = false;
+  private captureStep?: { request: number; end: number; until?: NonNullable<PlaytestStepRequest['until']> };
   private pendingStep?: PendingStep;
   private settling = false;
 
@@ -510,7 +537,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   input(action: string, pressed: boolean, repeated = false) {
-    if (!this.initial || repeated || !this.game.contract.actions.includes(action)) return;
+    if (!this.initial || this.manualCapture || repeated || !this.game.contract.actions.includes(action)) return;
     if (!['idle', 'live', 'record', 'takeover', 'branch'].includes(this.mode)) return;
     // A release from before takeover must not start the new input session.
     if (this.mode === 'takeover' && !pressed && !this.inputs.length) return;
@@ -525,7 +552,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   releaseInput() {
-    if (!['idle', 'live', 'record', 'branch', 'takeover'].includes(this.mode)) return;
+    if (this.manualCapture || !['idle', 'live', 'record', 'branch', 'takeover'].includes(this.mode)) return;
     const held = new Set(this.held);
     for (const edge of this.inputs) {
       if (edge.pressed) held.add(edge.action);
@@ -637,12 +664,33 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         if (this.step || this.mode !== 'idle') { reject('recording-needs-new-run'); break; }
         if (!this.configured) { reject('unqualified-clock'); break; }
         this.mode = 'record';
-        this.waitingForFirstInput = true;
+        this.manualCapture = message.manual === true;
+        this.waitingForFirstInput = !this.manualCapture;
+        if (this.manualCapture) this.inputs = [];
         this.game.pause(true);
-        acknowledge();
+        acknowledge(this.manualCapture ? { manual: true } : {});
         break;
+      case 'capture-step': {
+        if (!this.manualCapture || this.mode !== 'record' || this.streamFailed || !this.configured
+          || this.captureStep) { reject('capture-step-unavailable'); break; }
+        const { advance, request } = message;
+        if (typeof request !== 'number' || !Number.isSafeInteger(request) || request < 1 || !validPlaytestStep(advance)
+          || this.step + advance.steps > MAX_PLAYTEST_STEPS || advance.input?.some(edge => !this.game.contract.actions.includes(edge.action))) {
+          reject('invalid-capture-step'); break;
+        }
+        this.inputs = (advance.input ?? []).map(edge => ({ action: edge.action, pressed: edge.pressed }));
+        this.captureStep = { request, end: this.step + advance.steps, ...(advance.until && { until: clone(advance.until) }) };
+        this.game.pause(false);
+        break;
+      }
       case 'end-recording':
         if (this.mode === 'record' || this.mode === 'branch') {
+          if (this.manualCapture) {
+            this.rejectCaptureStep('recording-ended');
+            this.manualCapture = false;
+            this.inputs = [];
+            this.game.pause(true);
+          }
           this.mode = 'live';
           if (this.step === 0 && this.waitingForFirstInput) {
             this.waitingForFirstInput = false;
@@ -741,13 +789,15 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   budget(): number {
+    if (this.captureStep) return 1;
     if (this.mode !== 'replay' || !this.fast && !this.single) return 0;
     return Math.min(this.target - this.step, this.source.length, this.single ? 1 : 24);
   }
 
   advance(delta: number) {
     if (this.settling || !this.initial || ['presenting', 'viewing', 'preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
-    if (this.step === 0 && this.mode !== 'replay' && !this.inputs.some(input => input.pressed)) return;
+    if (this.manualCapture && !this.captureStep) return;
+    if (this.step === 0 && this.mode !== 'replay' && !this.captureStep && !this.inputs.some(input => input.pressed)) return;
     if (this.mode === 'idle') this.mode = 'live';
     if (this.step === MAX_PLAYTEST_STEPS && (this.mode === 'record' || this.mode === 'branch')) {
       this.emit('capture-ended', { through: this.settled, reason: 'step-capacity' });
@@ -809,6 +859,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     if (!this.game.staged) { this.interruptCapture(reason, true); return; }
     this.mode = 'failed';
     this.streamFailed = true;
+    this.rejectCaptureStep(reason);
     try { this.game.pause(true); }
     finally { this.emit('capture-ended', { through: this.settled, reason }); }
   }
@@ -877,6 +928,15 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         return;
       }
     }
+    const captureStep = this.captureStep;
+    if (captureStep) {
+      const matched = captureStep.until !== undefined && matchesStoreValue(frame.store, captureStep.until);
+      if (matched || this.step === captureStep.end) {
+        this.captureStep = undefined;
+        this.game.pause(true);
+        this.emit('ack', { command: 'capture-step', request: captureStep.request, step: this.step, matched });
+      }
+    }
     if (this.mode !== 'replay') return;
     const expected = this.source.shift()!;
     if (!this.compareModel) {
@@ -911,8 +971,18 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   private interruptCapture(reason: string, contractFailed = false) {
+    if (this.captureStep) {
+      this.rejectCaptureStep(reason);
+      this.game.pause(true);
+    }
     this.mode = contractFailed ? 'failed' : 'live';
     this.streamFailed = true;
     this.emit('capture-ended', { through: this.step - 1, reason });
+  }
+
+  private rejectCaptureStep(reason: string) {
+    const pending = this.captureStep;
+    this.captureStep = undefined;
+    if (pending) this.emit('rejected', { command: 'capture-step', request: pending.request, step: this.settled, reason });
   }
 }

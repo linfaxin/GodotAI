@@ -36,6 +36,7 @@ test('a live starter without the native post-step hook accepts input and refuses
 
 test('candidate reports require a contiguous run and unchanged non-target assertions', () => {
   const comparison = new PlaytestCandidateComparison('reached', 1);
+  comparison.compareInitial(state(0), state(0));
   const original = [1, 2, 3].map(step => ({ ...frame(step), assertions: { reached: false, invariant: true } }));
   comparison.expect(original);
   comparison.receive(original[0]);
@@ -46,6 +47,48 @@ test('candidate reports require a contiguous run and unchanged non-target assert
   assert.equal(result.firstDifference, 2);
   assert.equal(result.firstAssertionMismatch.step, 2);
   assert.equal(comparison.report(3, undefined).outcome, 'insufficient-evidence');
+});
+
+test('the preserved prefix includes step zero even if the first settled steps match', () => {
+  const comparison = new PlaytestCandidateComparison('reached', 0);
+  const original = { ...state(0), store: { 'scores/best~': [null] } };
+  const candidate = { ...original, store: { 'scores/best~': [5] } };
+  comparison.compareInitial(original, candidate);
+  const settled = { ...frame(1), assertions: { reached: true } };
+  comparison.expect([settled]);
+  comparison.receive(structuredClone(settled));
+  const report = comparison.report(1, 1);
+  assert.equal(report.outcome, 'mismatch');
+  assert.equal(report.failure, 'preserved-prefix-changed');
+  assert.equal(report.firstDifference, 0);
+  assert.deepEqual(report.firstDifferenceFields, ['store']);
+  assert.deepEqual(report.firstDifferenceDetail, {
+    path: '/store/scores~1best~0/0', beforeFound: true, afterFound: true, before: null, after: 5,
+  });
+});
+
+test('repair requires false before and true after while regression can confirm an existing target', () => {
+  const passed = { ...frame(1), assertions: { reached: true } };
+  const failed = { ...passed, assertions: { reached: false } };
+  const compare = (mode, original, candidate = passed) => {
+    const comparison = new PlaytestCandidateComparison('reached', 0, mode);
+    comparison.compareInitial(state(0), state(0));
+    comparison.expect([original]);
+    comparison.receive(candidate);
+    return comparison.report(1, 1);
+  };
+  assert.equal(compare(undefined, passed).outcome, 'verified');
+  const unchanged = compare('repair', passed);
+  assert.equal(unchanged.outcome, 'mismatch');
+  assert.equal(unchanged.failure, 'original-target-already-met');
+  assert.deepEqual(unchanged.assertionValues, { step: 1, original: true, candidate: true });
+  const repaired = compare('repair', failed);
+  assert.equal(repaired.outcome, 'verified');
+  assert.deepEqual(repaired.assertionValues, { step: 1, original: false, candidate: true });
+  assert.deepEqual(repaired.firstDifferenceDetail, {
+    path: '/assertions/reached', beforeFound: true, afterFound: true, before: false, after: true,
+  });
+  assert.equal(compare('repair', failed, failed).failure, 'candidate-target-not-met');
 });
 
 test('SQLite preserves committed contiguous frames, nested branch references and recovery state', async () => {
