@@ -28,7 +28,6 @@ export async function start({ mount, host, entry }: { mount: Node; host?: Engine
   mount.add_child(scene);
   root.render(React.createElement(Score, { player, binding }));
   await binding.ready;
-  player.playtestRootReady = true;
   return async () => {
     binding.dispose();
     await root.shutdown();

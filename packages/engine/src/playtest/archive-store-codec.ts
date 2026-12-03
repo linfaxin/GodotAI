@@ -1,53 +1,11 @@
-import { playtestBytes, type PlaytestObject, type PlaytestValue } from './game.js';
+import type { PlaytestObject } from './game.js';
 
 export const MAX_PLAYTEST_STORE_DELTA_CHAIN = 63;
-export const PLAYTEST_STORE_FULL_INTERVAL = 32;
 const maxOperations = 128;
 const maxPathDepth = 16;
 
-type StoreOperation = ['set', string[], PlaytestValue] | ['delete', string[]];
-export type EncodedPlaytestStore = { kind: 'full' | 'delta'; json: string };
-
 function isObject(value: unknown): value is PlaytestObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function equalValue(before: PlaytestValue, after: PlaytestValue): boolean {
-  if (before === after) return true;
-  if (Array.isArray(before) && Array.isArray(after)) {
-    return before.length === after.length && before.every((value, index) => equalValue(value, after[index]));
-  }
-  if (!isObject(before) || !isObject(after)) return false;
-  const keys = Object.keys(before);
-  return keys.length === Object.keys(after).length
-    && keys.every(key => Object.hasOwn(after, key) && equalValue(before[key], after[key]));
-}
-
-function collectOperations(before: PlaytestObject, after: PlaytestObject, prefix: string[], operations: StoreOperation[]): boolean {
-  const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
-  for (const key of keys) {
-    const path = [...prefix, key];
-    if (!Object.hasOwn(after, key)) operations.push(['delete', path]);
-    else if (!Object.hasOwn(before, key)) operations.push(['set', path, after[key]]);
-    else if (isObject(before[key]) && isObject(after[key])) {
-      if (!collectOperations(before[key], after[key], path, operations)) return false;
-    } else if (!equalValue(before[key], after[key])) operations.push(['set', path, after[key]]);
-    if (operations.length > maxOperations) return false;
-  }
-  return true;
-}
-
-/** Inputs are the owned JSON stores of validated frames. */
-export function encodePlaytestStore(store: PlaytestObject, previous?: PlaytestObject): EncodedPlaytestStore {
-  const full = JSON.stringify(store);
-  if (previous) {
-    const operations: StoreOperation[] = [];
-    if (collectOperations(previous, store, [], operations)) {
-      const delta = JSON.stringify(operations);
-      if (playtestBytes(delta) < playtestBytes(full)) return { kind: 'delta', json: delta };
-    }
-  }
-  return { kind: 'full', json: full };
 }
 
 function followsPath(path: string[], previous: string[]): boolean {

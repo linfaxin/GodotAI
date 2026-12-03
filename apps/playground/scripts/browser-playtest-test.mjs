@@ -593,6 +593,10 @@ try {
   const movingProject = await readFile(path.join(site, 'playtest/template.json'), 'utf8').then(JSON.parse);
   assert(movingProject.files['/main.tscn'].includes('freeze = true'));
   movingProject.files['/main.tscn'] = movingProject.files['/main.tscn'].replace('freeze = true', 'freeze = false');
+  const startup = 'await binding.ready;';
+  assert(movingProject.files['/src/start.ts'].includes(startup));
+  movingProject.files['/src/start.ts'] = movingProject.files['/src/start.ts'].replace(startup, startup + '\n'
+    + "  if (binding.purpose === 'capture') await new Promise<void>(resolve => setTimeout(() => resolve(), 575));");
   const previousProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
   await page.locator('#import').setInputFiles({ name: 'moving-body.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(movingProject)) });
   await page.waitForFunction(id => globalThis.godotPlayground.get_project_context().result.projectId !== id && !document.querySelector('#run').disabled, previousProject);
@@ -609,7 +613,7 @@ try {
   await page.locator('#playtest-step').fill('5');
   await page.locator('#playtest-seek').click();
   await status(page, /已核验并停在第 5 步/, 85_000);
-  record('moving-body-keeps-the-baseline-until-first-input', { verifiedThrough: 5 });
+  record('moving-body-replays-with-different-react-startup-timing', { verifiedThrough: 5 });
   assert.deepEqual(report.errors, []);
 } catch (error) {
   report.failure = String(error.stack ?? error);

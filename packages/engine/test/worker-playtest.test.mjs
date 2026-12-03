@@ -45,6 +45,22 @@ test('only a mounted React capture admits input across Worker ports',()=>{
   assert.equal(runtime.acceptsInput(1),false);
 });
 
+test('ending capture restores scripted input while late physical packets still need the capture identity',()=>{
+  const harness=playtest('capture'),{runtime,outgoing}=harness;
+  const owner={};
+  harness.setStatus({identity:owner,ready:true});
+  assert.equal(runtime.acceptsScriptedInput(),false);
+  assert(harness.command('record',1));
+  assert(harness.event({kind:'ack',command:'record',request:1},owner));
+  const {captureId}=outgoing.at(-1);
+  assert.equal(runtime.acceptsScriptedInput(),false);
+  assert(harness.command('end-recording',2));
+  assert(harness.event({kind:'ack',command:'end-recording',request:2},owner));
+  assert(runtime.acceptsScriptedInput());
+  assert(runtime.acceptsInput(captureId));
+  assert.equal(runtime.acceptsInput(undefined),false);
+});
+
 test('opt-in run purposes affect identity while the legacy default keeps its wire shape',async()=>{
   const ordinary=await prepareWorkerRunConfiguration(),capture=await prepareWorkerRunConfiguration({playtestPurpose:'capture'});
   const verify=await prepareWorkerRunConfiguration({playtestPurpose:'verify'});

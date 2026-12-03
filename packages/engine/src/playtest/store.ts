@@ -7,22 +7,12 @@ export type StorePath = readonly (string | number)[];
 
 export interface GameStoreReader<T> {
   getSnapshot(): StoreSnapshot<T>;
-  getRevision(): number;
   subscribe(listener: () => void): () => void;
 }
 
 export interface StoreScope<T> {
   read(): StoreSnapshot<T>;
   update(recipe: StoreRecipe<T>): void;
-}
-
-export interface StoreTransaction<T> extends StoreScope<T> {
-  /** Scope paths are checked on every access and are valid only for this transaction. */
-  scope<U extends object = StoreObject>(path: StorePath): StoreScope<U>;
-}
-
-export interface GameStore<T> extends GameStoreReader<T> {
-  transact(recipe: (transaction: StoreTransaction<T>) => void): void;
 }
 
 type Container = Record<string, unknown> | unknown[];
@@ -190,85 +180,24 @@ function scopeAt(value: unknown, path: StorePath): Container {
   return value;
 }
 
-/** Owner-private publication API shared by a standalone store and the playtest adapter. */
-export function createStorePublisher<T>(initial: StoreSnapshot<T>, onObserverError?: (error: unknown) => void) {
+/** Publication belongs to the controlled Store, while consumers only get a reader. */
+export function createStorePublisher<T>(initial: StoreSnapshot<T>) {
   let value = initial;
-  let revision = 0;
   const listeners = new Set<() => void>();
   const reader: GameStoreReader<T> = Object.freeze({
     getSnapshot: () => value,
-    getRevision: () => revision,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
   });
   return { reader, publish(next: StoreSnapshot<T>) {
-    if (Object.is(value, next)) return false;
+    if (Object.is(value, next)) return;
     value = next;
-    revision++;
     for (const listener of [...listeners]) {
       if (!listeners.has(listener)) continue;
       try { listener(); }
-      catch (error) {
-        try { onObserverError?.(error); } catch { /* Observer failures cannot change a committed revision. */ }
-      }
+      catch { /* Observer failures cannot change a committed snapshot. */ }
     }
-    return true;
   } };
-}
-
-export function createGameStore<T extends StoreObject | StoreValue[]>(initial: T,
-  options: { onObserverError?: (error: unknown) => void } = {}): GameStore<T> {
-  const publisher = createStorePublisher<T>(snapshotStore(initial), options.onObserverError);
-  let active = false;
-  return Object.freeze({ ...publisher.reader,
-    transact(recipe: (transaction: StoreTransaction<T>) => void) {
-      if (active) throw Error('Store transactions cannot reenter');
-      const base = publisher.reader.getSnapshot();
-      let next = base;
-      let open = true;
-      let writing = false;
-      let failure: { error: unknown } | undefined;
-      const assertOpen = () => {
-        if (!open) throw Error('Store transaction has ended');
-        if (failure) throw failure.error;
-      };
-      const update = (change: () => StoreSnapshot<T>) => {
-        assertOpen();
-        try {
-          if (writing) throw Error('Store recipes cannot reenter');
-          writing = true;
-          next = change();
-        } catch (error) {
-          failure ??= { error };
-          throw error;
-        } finally {
-          writing = false;
-        }
-      };
-      const transaction: StoreTransaction<T> = Object.freeze({
-        read: () => { assertOpen(); return next; },
-        update: (change: StoreRecipe<T>) => update(() => applyStoreRecipe(next, change)),
-        scope<U extends object>(path: StorePath): StoreScope<U> {
-          assertOpen();
-          const keys = [...path];
-          return Object.freeze({
-            read: () => { assertOpen(); return readStoreScope<U>(next, keys); },
-            update: (change: StoreRecipe<U>) => update(() => updateStoreScope(next, keys, change)),
-          });
-        },
-      });
-      active = true;
-      try {
-        requireSynchronous(recipe(transaction), 'Store transactions');
-        assertOpen();
-        open = false;
-        publisher.publish(snapshotStore(next as T, base));
-      } finally {
-        open = false;
-        active = false;
-      }
-    },
-  });
 }

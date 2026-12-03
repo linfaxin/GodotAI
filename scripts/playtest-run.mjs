@@ -141,7 +141,7 @@ const adaptDatabase = db => ({
   all(sql, ...bindings) { return db.prepare(sql).all(...bindings); },
 });
 
-export async function recordPlaytest(project, { site, entry, input, out, feedback, schemaVersion, allowVersion2Writes }) {
+export async function recordPlaytest(project, { site, entry, input, out, feedback }) {
   const actions = await readActions(input);
   const build = await readBuild(project, site, entry, true);
   const output = path.resolve(out);
@@ -159,7 +159,7 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
         releaseId: target.releaseId, descriptorHash: target.descriptorSha256, candidateId: target.candidateId,
         sourceRevision: 0, recordingRun: identity, contract, initial,
         compiled: { ...build.header.compiled, releaseContext } };
-      const archive = PlaytestArchive.create(adaptDatabase(database), header, { schemaVersion, allowVersion2Writes });
+      const archive = PlaytestArchive.create(adaptDatabase(database), header);
       archive.setProject(build.source);
       await writeRuntime(archive, site, target);
       const [sha256] = header.packs;

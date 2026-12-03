@@ -37,7 +37,6 @@ export default class Player extends CharacterBody2D {
   private body!: CharacterBody2D;
   private reward?: Label;
   private baselineReady = false;
-  playtestRootReady = false;
   publish: (message: object) => boolean = () => false;
   presentReact: () => void | Promise<void> = () => {};
 
@@ -91,7 +90,6 @@ export default class Player extends CharacterBody2D {
   _godotai_playtest_budget() { return this.playtest.budget(); }
 
   _godotai_playtest_settled() {
-    if (!this.playtestRootReady) return;
     if (!this.baselineReady) {
       this.baselineReady = true;
       this.playtest.ready();

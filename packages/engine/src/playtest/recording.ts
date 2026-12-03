@@ -8,30 +8,18 @@ export interface PlaytestRecordingResult {
   error?: string;
 }
 
-export interface PlaytestWriteReceipt {
-  /** Last step acknowledged from this request. */
-  through: number;
-  /** Durable tail when a matching retry found the path had advanced. */
-  committedThrough?: number;
-}
-
 /** The caller did not receive a response establishing whether the write committed. */
 export class PlaytestWriteUnconfirmedError extends Error {
   override name = 'PlaytestWriteUnconfirmedError';
 }
 
 export interface PlaytestFrameWriter {
-  append(path: string, frames: readonly PlaytestFrame[]): Promise<PlaytestWriteReceipt>;
+  append(path: string, frames: readonly PlaytestFrame[]): Promise<{ through: number }>;
   finish(path: string, state: string): Promise<void>;
-  appendInitial?(path: string, cut: number, frame: PlaytestFrame): Promise<PlaytestWriteReceipt>;
-  /** Confirm matching durable data. Return null only when the bound transaction did not commit. */
-  confirmInitial?(path: string, cut: number, frame: PlaytestFrame): Promise<PlaytestWriteReceipt | null>;
-  confirmAppend?(path: string, frames: readonly PlaytestFrame[]): Promise<PlaytestWriteReceipt | null>;
-}
-
-export interface PlaytestRecordingOptions {
-  /** Do not create or finalize a path until its first frame is committed. */
-  initial?: 'first-frame';
+  /** Create a branch with its first frame in one transaction. */
+  appendInitial?(path: string, cut: number, frame: PlaytestFrame): Promise<{ through: number }>;
+  /** Reopen the same archive so a write with an unknown outcome can be retried once. */
+  reopen?(): Promise<void>;
 }
 
 export class PlaytestRecording {
@@ -44,15 +32,11 @@ export class PlaytestRecording {
   private terminal?: Pick<PlaytestRecordingResult, 'reason' | 'firstMissing' | 'error'>;
   private settle!: (result: PlaytestRecordingResult) => void;
   private finalizing = false;
-  private readonly firstFrameOnly: boolean;
   readonly result = new Promise<PlaytestRecordingResult>(resolve => { this.settle = resolve; });
   private readonly clock: ReturnType<typeof setInterval>;
 
   constructor(private readonly writer: PlaytestFrameWriter, private readonly path: string, private readonly cut = 0,
-    private readonly stopSource?: () => void, options: PlaytestRecordingOptions = {}) {
-    this.firstFrameOnly = options.initial === 'first-frame';
-    if (this.firstFrameOnly && (!writer.appendInitial || !writer.confirmInitial))
-      throw Error('First-frame recording requires an initial writer and readback');
+    private readonly stopSource?: () => void) {
     this.acceptedThrough = this.committedThrough = cut;
     this.clock = setInterval(() => this.flush(), 20);
   }
@@ -92,7 +76,7 @@ export class PlaytestRecording {
       if (this.terminal) void this.complete();
       return;
     }
-    const initial = this.firstFrameOnly && this.committedThrough === this.cut;
+    const initial = !!this.writer.appendInitial && this.committedThrough === this.cut;
     if (!initial && !this.terminal && this.queue.length < 8 && performance.now() - this.queuedAt < 50) return;
     const batch = this.queue.splice(0, initial ? 1 : 8);
     this.active = batch.length;
@@ -101,20 +85,21 @@ export class PlaytestRecording {
 
   private async write(batch: typeof this.queue, initial: boolean) {
     const through = batch.at(-1)!.step;
-    // Keep the admitted JSON so readback and retry cannot observe a mutated frame.
+    // A retry sends the same admitted frames even if the first writer held on to them.
     const frames = () => batch.map(item => JSON.parse(item.json) as PlaytestFrame);
     const append = initial
       ? () => this.writer.appendInitial!(this.path, this.cut, frames()[0])
       : () => this.writer.append(this.path, frames());
-    const confirm = initial
-      ? () => this.writer.confirmInitial!(this.path, this.cut, frames()[0])
-      : this.writer.confirmAppend && (() => this.writer.confirmAppend!(this.path, frames()));
     try {
-      this.committedThrough = await this.commit(through, append, confirm);
-      if (this.committedThrough > through)
-        this.failWrite('write-conflict', Error('The durable playtest path advanced past the captured batch'));
+      const receipt = await this.commit(append);
+      if (!Number.isSafeInteger(receipt?.through) || receipt.through < through)
+        throw new PlaytestWriteUnconfirmedError('Unexpected playtest commit acknowledgement');
+      this.committedThrough = receipt.through;
+      if (receipt.through > through) throw Error('The durable playtest path advanced past the captured batch');
     } catch (error) {
-      this.failWrite(error instanceof PlaytestWriteUnconfirmedError ? 'write-unconfirmed' : 'write-failed', error);
+      const reason = this.committedThrough > through ? 'write-conflict'
+        : error instanceof PlaytestWriteUnconfirmedError ? 'write-unconfirmed' : 'write-failed';
+      this.failWrite(reason, error);
     } finally {
       this.bytes -= batch.reduce((sum, item) => sum + item.bytes, 0);
       this.active = 0;
@@ -129,27 +114,12 @@ export class PlaytestRecording {
     this.queue.length = 0;
   }
 
-  private async commit(through: number, append: () => Promise<PlaytestWriteReceipt>,
-    confirm?: () => Promise<PlaytestWriteReceipt | null>) {
-    const durableTail = (receipt: PlaytestWriteReceipt) => {
-      const tail = receipt?.committedThrough ?? receipt?.through;
-      if (receipt?.through !== through || !Number.isSafeInteger(tail) || tail < through)
-        throw new PlaytestWriteUnconfirmedError('Unexpected playtest commit acknowledgement');
-      return tail;
-    };
-    try { return durableTail(await append()); }
+  private async commit(append: () => Promise<{ through: number }>) {
+    try { return await append(); }
     catch (error) {
-      if (!confirm || !(error instanceof PlaytestWriteUnconfirmedError)) throw error;
-    }
-    const recorded = await confirm();
-    if (recorded !== null) return durableTail(recorded);
-
-    try { return durableTail(await append()); }
-    catch (error) {
-      if (!(error instanceof PlaytestWriteUnconfirmedError)) throw error;
-      const recorded = await confirm();
-      if (recorded !== null) return durableTail(recorded);
-      throw Error('The retried playtest write did not commit', { cause: error });
+      if (!this.writer.reopen || !(error instanceof PlaytestWriteUnconfirmedError)) throw error;
+      await this.writer.reopen();
+      return append();
     }
   }
 
@@ -158,7 +128,7 @@ export class PlaytestRecording {
     clearInterval(this.clock);
     const terminal = this.terminal!;
     try {
-      const emptyInitial = this.firstFrameOnly && this.committedThrough === this.cut;
+      const emptyInitial = this.writer.appendInitial && this.committedThrough === this.cut;
       const writeFailed = ['write-failed', 'write-unconfirmed', 'write-conflict'].includes(terminal.reason);
       if (!emptyInitial && !writeFailed) await this.writer.finish(this.path, terminal.reason);
     } catch (error) {

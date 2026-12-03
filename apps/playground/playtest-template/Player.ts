@@ -20,7 +20,6 @@ export default class Player extends CharacterBody2D {
   private warm = 0;
   private warmY = -1;
   private baselineReady = false;
-  playtestRootReady = false;
   publish: (message: object) => boolean = () => false;
   presentReact: () => void | Promise<void> = () => {};
 
@@ -92,7 +91,7 @@ export default class Player extends CharacterBody2D {
   _godotai_playtest_budget() { return this.playtest.budget(); }
 
   _godotai_playtest_settled() {
-    if (!this.baselineReady && this.playtestRootReady && this.warm >= 4) {
+    if (!this.baselineReady && this.warm >= 4) {
       this.baselineReady = true;
       this.playtest.ready();
     }

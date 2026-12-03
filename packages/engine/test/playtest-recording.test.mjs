@@ -19,10 +19,10 @@ function initialRecorder(overrides = {}, stopSource) {
   return new PlaytestRecording({
     async append() { assert.fail('unexpected later write'); },
     async appendInitial() { assert.fail('unexpected first write'); },
-    async confirmInitial() { assert.fail('unexpected readback'); },
+    async reopen() { assert.fail('unexpected reopen'); },
     async finish() { assert.fail('unexpected finalization'); },
     ...overrides,
-  }, 'branch-example', 4, stopSource, { initial: 'first-frame' });
+  }, 'branch-example', 4, stopSource);
 }
 
 test('ending an armed branch without input neither creates nor finalizes a path', async () => {
@@ -86,74 +86,71 @@ test('a known first write rejection drops the queued suffix without retry or fin
   assert.equal(stops, 1);
 });
 
-test('the readback confirms an exact first write after a lost acknowledgement without retrying', async () => {
+test('a lost first-frame acknowledgement reopens the archive and retries the same frame', async () => {
   const original = frame(5);
   let persisted;
   let attempts = 0;
-  let readbacks = 0;
+  let reopens = 0;
   const recorder = initialRecorder({
     async appendInitial(_path, _cut, first) {
       attempts++;
+      if (attempts === 2) {
+        assert.deepEqual(first, persisted);
+        return { through: first.step };
+      }
       persisted = structuredClone(first);
       first.store.count = 100;
       throw new PlaytestWriteUnconfirmedError('Response lost');
     },
-    async confirmInitial(_path, _cut, first) {
-      readbacks++;
-      assert.deepEqual(first, persisted);
-      return { through: first.step, committedThrough: first.step };
-    },
+    async reopen() { reopens++; },
     async finish() {},
   });
   recorder.frame(original);
   original.store.count = 0;
   assert.equal((await recorder.end()).committedThrough, 5);
-  assert.equal(attempts, 1);
-  assert.equal(readbacks, 1);
+  assert.equal(attempts, 2);
+  assert.equal(reopens, 1);
 });
 
-test('an absent first commit gets one exact retry and reconciles a second lost acknowledgement', async () => {
+test('an absent first commit gets one exact retry and can finish', async () => {
   const events = [];
   const recorder = initialRecorder({
     async appendInitial(_path, cut, first) {
       events.push('append');
       assert.equal(cut, 4);
       assert.deepEqual(first, frame(5));
+      if (events.length === 3) return { through: first.step };
       first.store.count = 100;
       throw new PlaytestWriteUnconfirmedError('Connection interrupted');
     },
-    async confirmInitial(_path, _cut, first) {
-      events.push('confirm');
-      assert.deepEqual(first, frame(5));
-      return events.length === 2 ? null : { through: first.step };
-    },
+    async reopen() { events.push('reopen'); },
     async finish() { events.push('finish'); },
   });
   recorder.frame(frame(5));
   assert.equal((await recorder.end()).committedThrough, 5);
-  assert.deepEqual(events, ['append', 'confirm', 'append', 'confirm', 'finish']);
+  assert.deepEqual(events, ['append', 'reopen', 'append', 'finish']);
 });
 
-test('a second confirmed absence stops without a third write', async () => {
+test('a second lost acknowledgement stops without a third write', async () => {
   let attempts = 0;
-  let readbacks = 0;
+  let reopens = 0;
   const recorder = initialRecorder({
     async appendInitial() { attempts++; throw new PlaytestWriteUnconfirmedError('Response lost'); },
-    async confirmInitial() { readbacks++; return null; },
+    async reopen() { reopens++; },
   });
   recorder.frame(frame(5));
   const result = await recorder.end();
-  assert.equal(result.reason, 'write-failed');
+  assert.equal(result.reason, 'write-unconfirmed');
   assert.equal(result.committedThrough, 4);
   assert.equal(attempts, 2);
-  assert.equal(readbacks, 2);
+  assert.equal(reopens, 1);
 });
 
-test('a readback that cannot inspect the archive preserves uncertainty', async () => {
+test('failure to reopen preserves uncertainty', async () => {
   let attempts = 0;
   const recorder = initialRecorder({
     async appendInitial() { attempts++; throw new PlaytestWriteUnconfirmedError('Response lost'); },
-    async confirmInitial() { throw new PlaytestWriteUnconfirmedError('Archive could not be reopened'); },
+    async reopen() { throw new PlaytestWriteUnconfirmedError('Archive could not be reopened'); },
   });
   recorder.frame(frame(5));
   const result = await recorder.end();
@@ -162,10 +159,14 @@ test('a readback that cannot inspect the archive preserves uncertainty', async (
   assert.equal(attempts, 1);
 });
 
-test('a matching confirmed frame with a newer durable tail does not overwrite that tail', async () => {
+test('a matching retry with a newer durable tail does not overwrite that tail', async () => {
+  let reopened = false;
   const recorder = initialRecorder({
-    async appendInitial() { throw new PlaytestWriteUnconfirmedError('Response lost'); },
-    async confirmInitial() { return { through: 5, committedThrough: 8 }; },
+    async appendInitial() {
+      if (reopened) return { through: 8 };
+      throw new PlaytestWriteUnconfirmedError('Response lost');
+    },
+    async reopen() { reopened = true; },
   });
   recorder.frame(frame(5));
   recorder.frame(frame(6));
@@ -176,23 +177,20 @@ test('a matching confirmed frame with a newer durable tail does not overwrite th
   assert.equal(result.firstMissing, 9);
 });
 
-test('an existing-path writer can independently reconcile a normal batch', async () => {
+test('an existing-path writer can retry a normal batch after reopening', async () => {
   const events = [];
   const recorder = new PlaytestRecording({
     async append(_path, frames) {
       events.push('append');
       assert.deepEqual(frames, [frame(1), frame(2)]);
+      if (events.length === 3) return { through: 2 };
       throw new PlaytestWriteUnconfirmedError('Response lost');
     },
-    async confirmAppend(_path, frames) {
-      events.push('confirm');
-      assert.deepEqual(frames, [frame(1), frame(2)]);
-      return { through: 2 };
-    },
+    async reopen() { events.push('reopen'); },
     async finish() { events.push('finish'); },
   }, 'original');
   recorder.frame(frame(1));
   recorder.frame(frame(2));
   assert.equal((await recorder.end()).committedThrough, 2);
-  assert.deepEqual(events, ['append', 'confirm', 'finish']);
+  assert.deepEqual(events, ['append', 'reopen', 'append', 'finish']);
 });

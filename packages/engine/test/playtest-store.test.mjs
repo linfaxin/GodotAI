@@ -1,76 +1,77 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController } from '../dist/playtest/game.js';
-import { createGameStore } from '../dist/playtest/store.js';
 
 test('scoped writes share one immutable snapshot and publish only the final changed branches', () => {
   const initial = { players: { hero: { hp: 3 }, ally: { hp: 4 } }, order: ['hero', 'ally'] };
-  const errors = [];
   const results = [];
-  const store = createGameStore(initial, { onObserverError: error => errors.push(error.message) });
-  const before = store.getSnapshot();
-  let leakedDraft, leakedScope;
-  store.subscribe(() => { throw Error('observer error'); });
-  store.subscribe(() => results.push(store.getSnapshot()));
-  store.transact(tx => {
-    leakedScope = tx.scope(['players', 'hero']);
-    leakedScope.update(hero => { leakedDraft = hero; hero.hp--; });
-    assert.equal(tx.read().players.hero.hp, 2);
-    tx.update(draft => {
-      assert.equal(draft.players.hero.hp, 2);
-      draft.players.hero.hp++;
-      draft.order.push('guest');
-      draft.order.pop();
-    });
-    tx.update(draft => { draft.players.hero = { hp: 3 }; });
+  const store = new ControlledPlaytestStore('scope-v1', initial);
+  const before = store.reader.getSnapshot();
+  let leakedDraft;
+  store.reader.subscribe(() => { throw Error('observer error'); });
+  store.reader.subscribe(() => results.push(store.reader.getSnapshot()));
+  store.begin(1);
+  const leakedScope = store.scope(['players', 'hero']);
+  leakedScope.update(hero => { leakedDraft = hero; hero.hp--; });
+  assert.equal(store.read().players.hero.hp, 2);
+  store.update(draft => {
+    assert.equal(draft.players.hero.hp, 2);
+    draft.players.hero.hp++;
+    draft.order.push('guest');
+    draft.order.pop();
   });
-  assert.equal(store.getSnapshot(), before);
-  assert.equal(store.getRevision(), 0);
+  store.finish();
+  assert.equal(store.reader.getSnapshot(), before);
   assert.throws(() => { leakedDraft.hp = 99; }, /revoked/);
-  assert.throws(() => leakedScope.update(hero => { hero.hp = 99; }), /ended/);
+  assert.throws(() => leakedScope.update(hero => { hero.hp = 99; }), /expired/);
   assert.deepEqual(results, []);
-  store.transact(tx => tx.scope(['players', 'hero']).update(hero => { hero.hp--; }));
-  const after = store.getSnapshot();
+  store.begin(2);
+  store.scope(['players', 'hero']).update(hero => { hero.hp--; });
+  store.finish();
+  const after = store.reader.getSnapshot();
   assert.equal(after.players.hero.hp, 2);
   assert.equal(after.players.ally, before.players.ally);
   assert.equal(after.order, before.order);
   assert(Object.isFrozen(after.players.hero));
   assert.deepEqual(results, [after]);
-  assert.deepEqual(errors, ['observer error']);
-  assert.equal(store.getRevision(), 1);
   assert.deepEqual(initial.players.hero, { hp: 3 });
 });
 
 test('a caught write failure poisons the transaction and async work cannot write a later snapshot', async () => {
-  const store = createGameStore({ nested: { n: 0 }, sequence: [1, 2, 3] });
-  const before = store.getSnapshot();
-  assert.throws(() => store.transact(tx => {
-    tx.update(value => { value.nested.n++; });
-    try {
-      tx.update(value => { delete value.sequence[1]; });
-    } catch { /* Even an intentionally swallowed write failure aborts. */ }
-  }), /dense/);
-  assert.equal(store.getSnapshot(), before);
-  assert.throws(() => store.transact(async tx => {
-    tx.update(value => { value.nested.n++; });
+  const store = new ControlledPlaytestStore('scope-v1', { nested: { n: 0 }, sequence: [1, 2, 3] });
+  const before = store.reader.getSnapshot();
+  store.begin(1);
+  store.update(value => { value.nested.n++; });
+  assert.throws(() => store.update(value => { delete value.sequence[1]; }), /dense/);
+  assert.throws(() => store.finish(), /dense/);
+  store.abort();
+  assert.equal(store.reader.getSnapshot(), before);
+
+  store.begin(1);
+  assert.throws(() => store.update(async draft => {
+    draft.nested.n++;
     await Promise.resolve();
-    tx.update(value => { value.nested.n++; });
+    draft.nested.n++;
   }), /synchronous/);
+  store.abort();
+  store.begin(1);
+  store.update(value => { [value.sequence[0], value.sequence[2]] = [value.sequence[2], value.sequence[0]]; });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(store.getSnapshot(), before);
-  assert.equal(store.getRevision(), 0);
-  store.transact(tx => tx.update(value => { [value.sequence[0], value.sequence[2]] = [value.sequence[2], value.sequence[0]]; }));
-  assert.deepEqual(store.getSnapshot().sequence, [3, 2, 1]);
+  assert.equal(store.reader.getSnapshot(), before);
+  store.finish();
+  assert.deepEqual(store.reader.getSnapshot(), { nested: { n: 0 }, sequence: [3, 2, 1] });
 });
 
 test('Store canonicalizes own data and rejects accessor side effects and cyclic drafts', () => {
   let accessed = 0;
-  assert.throws(() => createGameStore({ get invalid() { accessed++; return 1; } }), /data properties/);
+  assert.throws(() => new ControlledPlaytestStore('scope-v1', { get invalid() { accessed++; return 1; } }), /data properties/);
   assert.equal(accessed, 0);
-  const store = createGameStore({ z: { x: 1 }, a: 2 });
-  assert.deepEqual(Object.keys(store.getSnapshot()), ['a', 'z']);
-  assert.throws(() => store.transact(tx => tx.update(value => { value.z = value; })), /Invalid Store data/);
-  assert.equal(store.getRevision(), 0);
+  const store = new ControlledPlaytestStore('scope-v1', { z: { x: 1 }, a: 2 });
+  assert.deepEqual(Object.keys(store.reader.getSnapshot()), ['a', 'z']);
+  store.begin(1);
+  assert.throws(() => store.update(value => { value.z = value; }), /Invalid Store data/);
+  store.abort();
+  assert.equal(store.step, 0);
 });
 
 const clock = frame => ({ physicsFrame: frame, iteration: frame, rendersBeforeStep: 0 });
@@ -136,7 +137,7 @@ test('a qualified step publishes after native observation and records no-change 
   owner.record();
   owner.controller.advance(1 / 60);
   assert.equal(owner.store.value.count, 0);
-  assert.equal(owner.store.reader.getRevision(), 0);
+  assert.deepEqual(observed, []);
   owner.controller.postStep(clock(1));
   const first = owner.events.at(-1).frame;
   assert.deepEqual(first.store, { count: 1 });
@@ -148,7 +149,7 @@ test('a qualified step publishes after native observation and records no-change 
   const second = owner.events.at(-1).frame;
   assert.equal(second.step, 2);
   assert.equal(first.store, second.store);
-  assert.equal(owner.store.reader.getRevision(), 1);
+  assert.deepEqual(observed, [1]);
   assert.deepEqual(second.effects.map(effect => effect.name), ['first-timer', 'native-added', 'timer-random']);
 });
 
@@ -156,13 +157,15 @@ test('failed reduction, observation and clock abort the prepared step and keep t
   for (const fault of ['update', 'observe', 'clock']) {
     const owner = fixture({ failObserve: fault === 'observe', failUpdate: fault === 'update' });
     const before = owner.store.value;
+    const observed = [];
+    owner.store.reader.subscribe(() => observed.push(owner.store.reader.getSnapshot()));
     const checkpoint = owner.store.captureCheckpoint(new Set());
     owner.record();
     owner.controller.advance(1 / 60);
     owner.controller.postStep(clock(1), fault === 'clock' ? 30 : 60);
     assert.equal(owner.store.value, before, fault);
     assert.equal(owner.store.step, 0, fault);
-    assert.equal(owner.store.reader.getRevision(), 0, fault);
+    assert.deepEqual(observed, [], fault);
     assert.deepEqual(owner.store.captureCheckpoint(new Set()), checkpoint, fault);
     assert(owner.paused(), fault);
     assert.deepEqual(owner.events.at(-1), {
@@ -205,6 +208,8 @@ test('asynchronous read-only projections cannot add live effects or admit takeov
   assert.deepEqual(viewer.store.captureCheckpoint(new Set()).pending, []);
 
   const restored = fixture({ asynchronous: true });
+  const observed = [];
+  restored.store.reader.subscribe(() => observed.push(restored.store.reader.getSnapshot()));
   restored.controller.postStep(clock(0));
   restored.send('restore-checkpoint', { frame, steps: 2, request: 3 });
   assert.equal(restored.store.step, 0);
@@ -214,7 +219,7 @@ test('asynchronous read-only projections cannot add live effects or admit takeov
   assert.equal(restored.events.at(-1).request, 3);
   assert.equal(restored.events.at(-1).afterDraw, true);
   assert.equal(restored.store.step, 1);
-  assert.equal(restored.store.reader.getRevision(), 1);
+  assert.deepEqual(observed, [{ count: 1 }]);
   assert.equal(restored.lateEffect(), false);
   assert.deepEqual(restored.store.captureCheckpoint(new Set()).pending, frame.checkpoint.pending);
   restored.send('takeover');

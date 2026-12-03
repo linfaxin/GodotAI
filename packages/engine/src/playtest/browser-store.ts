@@ -1,12 +1,11 @@
-import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveOptions, type PlaytestArchiveVersion, type PlaytestAsset,
-  type PlaytestFirstFrameReceipt, type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection } from './archive.js';
+import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
+  type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection } from './archive.js';
 import type { PlaytestFrame } from './game.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
 
 export interface PlaytestArchiveSummary {
   id: string;
   schemaVersion: PlaytestArchiveVersion;
-  version2Writable: boolean;
   header: PlaytestHeader;
   paths: PlaytestPath[];
 }
@@ -22,7 +21,7 @@ export class BrowserPlaytestStore {
 
   get available() { return !this.closed; }
 
-  constructor(private readonly worker: Worker, private readonly options: PlaytestArchiveOptions = {}) {
+  constructor(private readonly worker: Worker) {
     worker.addEventListener('message', ({ data }: MessageEvent<Result<unknown> | { startupError: string }>) => {
       if ('startupError' in data) {
         this.close(data.startupError);
@@ -45,11 +44,13 @@ export class BrowserPlaytestStore {
   }
 
   private request<T>(op: string, fields: object = {}, signal?: AbortSignal, progress?: (completed: number, total: number) => void): Promise<T> {
-    if (this.closed || signal?.aborted) return Promise.reject(signal?.reason ?? Error('Playtest archive Worker closed'));
+    const durableReceipt = ['append', 'finish', 'fork-and-append-first'].includes(op);
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (this.closed) return Promise.reject(durableReceipt ? new PlaytestWriteUnconfirmedError('Playtest archive Worker closed')
+      : Error('Playtest archive Worker closed'));
     const id = ++this.sequence;
     return new Promise<T>((resolve, reject) => {
       const cancel = () => { if (!this.closed) this.worker.postMessage({ op: 'cancel', target: id }); };
-      const durableReceipt = ['append', 'finish', 'fork-and-append-first', 'confirm-branch-first', 'confirm-append'].includes(op);
       const timer = setTimeout(() => {
         // Do not keep accepting writes on a transport whose last commit is unknown.
         this.close('Playtest archive Worker timed out; reopen to recover the committed prefix');
@@ -70,7 +71,7 @@ export class BrowserPlaytestStore {
   }
 
   create(header: PlaytestHeader, source: string) {
-    return this.request<PlaytestArchiveSummary>('create', { header, source, options: this.options });
+    return this.request<PlaytestArchiveSummary>('create', { header, source });
   }
 
   completeBuild(signal?: AbortSignal) { return this.request<PlaytestArchiveSummary>('complete-build', {}, signal); }
@@ -81,38 +82,26 @@ export class BrowserPlaytestStore {
 
   remove(name: string) { return this.request<void>('remove', { name }); }
 
-  reopen(name: string) { return this.request<PlaytestArchiveSummary>('reopen', { name, options: this.options }); }
+  reopen(name: string) { return this.request<PlaytestArchiveSummary>('reopen', { name }); }
 
   open(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
-    return this.request<PlaytestArchiveSummary>('open', { file, options: this.options }, signal, progress);
+    return this.request<PlaytestArchiveSummary>('open', { file }, signal, progress);
   }
 
   summary() { return this.request<PlaytestArchiveSummary>('summary'); }
 
   project() { return this.request<string | null>('project'); }
 
-  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId?: string) {
+  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string) {
     return this.request<{ through: number }>('append', { path, frames, expectedArchiveId });
   }
 
-  finish(path: string, state: string, expectedArchiveId?: string) {
+  finish(path: string, state: string, expectedArchiveId: string) {
     return this.request<void>('finish', { path, state, expectedArchiveId });
   }
 
-  fork(id: string, parent: string, cut: number) {
-    return this.request<PlaytestArchiveSummary>('fork', { path: id, parent, cut });
-  }
-
   forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame) {
-    return this.request<PlaytestFirstFrameReceipt>('fork-and-append-first', { expectedArchiveId, path, parent, cut, frame });
-  }
-
-  confirmBranchFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame) {
-    return this.request<PlaytestFirstFrameReceipt | null>('confirm-branch-first', { expectedArchiveId, path, parent, cut, frame });
-  }
-
-  confirmAppend(expectedArchiveId: string, path: string, frames: readonly PlaytestFrame[]) {
-    return this.request<PlaytestFirstFrameReceipt | null>('confirm-append', { expectedArchiveId, path, frames });
+    return this.request<{ through: number }>('fork-and-append-first', { expectedArchiveId, path, parent, cut, frame });
   }
 
   timelineDigest(path: string, through: number) {

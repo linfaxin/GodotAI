@@ -33,7 +33,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 Playground 的「新建 React 项目」从受控 Store 计数示例起步。预览中按空格增加计数。修改 `src/Counter.ts` 可改变状态、输入和断言。React 订阅 Store 的场景投影，支持录制的发行构建可浏览和恢复计数检查点。
 
-外部 React 项目可从模板的 `src/Playtest.ts` 与 `src/store.ts` 起步。用 `root.bindPlaytest(store.reader, handler)` 绑定实际运行的 React root，在可见场景内调用 `usePlaytestPresentation(binding)`，并以 `useGameStore(store.reader, selector)` 订阅玩法状态。启动入口等待 `binding.ready` 后即可声明第 0 步。启动期间先让 React 完成首次提交，再通过试玩控制器管理玩法推进。
+外部 React 项目可从模板的 `src/Playtest.ts` 与 `src/store.ts` 起步。用 `root.bindPlaytest(store.reader, handler)` 绑定实际运行的 React root，在可见场景内调用 `usePlaytestPresentation(binding)`，并以 `useGameStore(store.reader, selector)` 订阅玩法状态。物理场景在固定步稳定后声明第 0 步。录制准入还会等待 React 的首次提交。
 
 项目声明状态版本、动作和断言目录。每个固定 60 Hz 逻辑步内，`store.update(draft => …)` 可以执行多次，同一步的作用域写入归入同一个事务。采用 `staged` 驱动时，原生求解前可投影暂存状态，求解后校验观测再发布一次。等值提交保留原快照引用，逻辑步照常产生。计时使用 `schedule`，同步信号与外部结果使用 `enqueue`。延迟回调在排队前捕获 `store.bindEffect('native')`（外部结果用 `'external'`），使回调保留来源阶段。恢复和只读浏览重建场景时产生的信号不进入玩法。重跑重新观测真实原生信号，外部结果使用原归档值。
 
@@ -86,11 +86,9 @@ node scripts/playtest-archive.mjs verify run.godotrecord \
 
 验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。结果包含源时间线摘要、两次运行和构建身份、首处差异及断言结果。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。录制输出需要使用新文件名。
 
-## 增量归档与回退
+## 归档格式与写入恢复
 
-读端支持 v1 和 v2。v2 以有界的全量锚点加路径变化存储 Store，查询、回放和核验仍使用完整帧。接管的首帧与新分支在同一事务落盘。没有收到新输入时结束接管，不会创建分支。失去写入回执时，先读取匹配的归档确认结果，再决定是否重投相同数据。
-
-Playground 构建时可设 `GODOTAI_PLAYTEST_ARCHIVE_VERSION=2` 试用 v2 写入。CLI 录制可传 `--archive-version 2`。回退新录制到 v1 使用 `GODOTAI_PLAYTEST_ARCHIVE_VERSION=1` 或 `--archive-version 1`。若需暂停 v2 帧写入与接管，Playground 另设 `GODOTAI_PLAYTEST_V2_WRITES=0`，CLI 录制使用 `--disable-v2-writes`。已有 v2 仍可读取与核验。
+Playground 和 CLI 录制采用 v1。已有 v2 实验归档支持查询、回放和核验，接管写入适用于 v1。分支从首个有效输入开始，分支和首帧在同一事务落盘。失去写入回执时，重开原归档并重投一次相同数据。事务核对已提交的内容，重复且一致的帧只保存一份。
 
 ## 验收
 

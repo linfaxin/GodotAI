@@ -107,7 +107,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     acceptsInput(generation:unknown) {
       return !draw&&!capture&&(inputGeneration===undefined||inputGeneration!==0&&generation===inputGeneration&&isCurrent(inputOwner));
     },
-    acceptsScriptedInput() { return !draw&&!capture&&inputGeneration===undefined; },
+    acceptsScriptedInput() { return !draw&&!capture&&!activeCapture&&inputGeneration!==0; },
     withdraw(owner:object) {
       if(capture?.owner===owner){reject(capture.command,capture.request,'react-playtest-closed');capture=undefined;}
       if(draw?.owner===owner){reject(draw.command,draw.request,'react-playtest-closed');draw=undefined;painted=undefined;}

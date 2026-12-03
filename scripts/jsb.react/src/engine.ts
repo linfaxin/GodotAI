@@ -459,21 +459,17 @@ export function getCurrentEngineRoot():EngineRoot|null {return React.useContext(
 
 /** Subscribes to a stable selection of an immutable game Store snapshot. */
 export function useGameStore<State,Selection>(reader:GameStoreReader<State>,selector:(state:State)=>Selection):Selection {
-  const previous=React.useRef<{selection:Selection}|undefined>(undefined);
   const subscribe=React.useCallback((listener:()=>void)=>reader.subscribe(listener),[reader]);
   const getSelection=React.useMemo(()=>{
     let cached:{snapshot:State;selection:Selection}|undefined;
     return ()=>{
       const snapshot=reader.getSnapshot();
       if(cached&&Object.is(cached.snapshot,snapshot))return cached.selection;
-      const selection=selector(snapshot), shared=cached??previous.current;
-      cached={snapshot,selection:shared&&Object.is(shared.selection,selection)?shared.selection:selection};
+      cached={snapshot,selection:selector(snapshot)};
       return cached.selection;
     };
   },[reader,selector]);
-  const selection=React.useSyncExternalStore(subscribe,getSelection);
-  React.useEffect(()=>{previous.current={selection};},[selection]);
-  return selection;
+  return React.useSyncExternalStore(subscribe,getSelection);
 }
 
 /** Place inside the visible projection managed by the bound engine root. */

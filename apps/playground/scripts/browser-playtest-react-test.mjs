@@ -32,7 +32,7 @@ try {
     const listen = Worker.prototype.addEventListener;
     globalThis.branchWriteRequests = [];
     Worker.prototype.postMessage = function (message, ...args) {
-      if (message?.op === 'fork-and-append-first' || message?.op === 'confirm-branch-first') {
+      if (message?.op === 'fork-and-append-first') {
         globalThis.branchWriteRequests.push(message.op);
         if (globalThis.branchWriteRequests.length === 1) receipts.set(this, message.id);
       }
@@ -115,6 +115,12 @@ try {
   await openPanel();
   await press('finish');
   await status('录制结束');
+  const scripted = await page.evaluate(async () => {
+    const api = globalThis.godotPlayground;
+    const { activeRunId: runId } = api.get_project_context().result;
+    return api.run_game_input_script({ runId, physical: true, keycode: 32, pressOffset: 0, releaseOffset: 3 });
+  });
+  assert.equal(scripted.result?.kind, 'completed', JSON.stringify(scripted));
   await download(original);
 
   let cut, second, through, source;
@@ -188,7 +194,7 @@ try {
   if (dropBranchReceipt) {
     assert.equal((await evidence()).reason, 'complete');
     assert.deepEqual(await page.evaluate(() => [globalThis.branchReceiptDropped, globalThis.branchWriteRequests]),
-      [true, ['fork-and-append-first', 'confirm-branch-first']]);
+      [true, ['fork-and-append-first', 'fork-and-append-first']]);
     console.log('Recovered the committed first branch frame after losing its archive Worker receipt');
   }
   await download(branched);
@@ -209,15 +215,15 @@ try {
   console.log('Verified the original from zero and queried the diverging branch', { branch, step: cut + 1 });
   const project = path.join(output, 'independent-project.json');
   const input = path.join(output, 'input.json');
-  const v2 = path.join(output, 'independent-v2.godotrecord');
+  const independent = path.join(output, 'independent.godotrecord');
   assert.equal(typeof source, 'string');
   await writeFile(project, source);
   await writeFile(input, JSON.stringify({ actions: [{ key: 'Space', holdSteps: 3, waitSteps: 5 }] }));
-  const captured = command('record', project, '--site', site, '--input', input, '--out', v2, '--archive-version', '2');
-  assert.equal(captured.schemaVersion, 2);
-  assert.equal(command('frame', 'query', v2, '--step', '1', '--field', '/count').value, 1);
-  assert.equal(command('verify', v2).sourceTimelineSha256, captured.sourceTimelineSha256);
-  console.log('Recorded and verified a v2 archive from an independent project', { through: captured.committedThrough });
+  const captured = command('record', project, '--site', site, '--input', input, '--out', independent);
+  assert.equal(captured.schemaVersion, 1);
+  assert.equal(command('frame', 'query', independent, '--step', '1', '--field', '/count').value, 1);
+  assert.equal(command('verify', independent).sourceTimelineSha256, captured.sourceTimelineSha256);
+  console.log('Recorded and verified a v1 archive from an independent project', { through: captured.committedThrough });
 } finally {
   await browser?.close();
   await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));

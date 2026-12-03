@@ -36,12 +36,7 @@ export async function buildFrontend(dist,mainSource,options={}){
  const [playtestSource,storeSource]=await Promise.all(['game.ts','store.ts'].map(name=>fs.readFile(path.join(playtestDirectory,name),'utf8')));
  const playtestFiles={'/src/Playtest.ts':playtestSource,'/src/store.ts':storeSource};
  const starters=await readStoreStarterFiles(playtestFiles);
- const archiveVersion=process.env.GODOTAI_PLAYTEST_ARCHIVE_VERSION??'1';
- const archiveWrites=process.env.GODOTAI_PLAYTEST_V2_WRITES??'1';
- if(!['1','2'].includes(archiveVersion)||!['0','1'].includes(archiveWrites)||archiveVersion==='2'&&archiveWrites==='0')
-  throw Error('Invalid GodotAI playtest archive write configuration');
- await build({...common,define:{...common.define,GODOTAI_STORE_STARTER_FILES:JSON.stringify(starters),
-  GODOTAI_PLAYTEST_ARCHIVE_OPTIONS:JSON.stringify({schemaVersion:Number(archiveVersion),allowVersion2Writes:archiveWrites==='1'})},
+ await build({...common,define:{...common.define,GODOTAI_STORE_STARTER_FILES:JSON.stringify(starters)},
   ...(mainSource?{stdin:{contents:mainSource,loader:'ts',resolveDir:path.join(app,'src')}}:{entryPoints:[path.join(app,'src/main.ts')]}),outfile:path.join(dist,'main.js'),loader:{'.ttf':'file'},assetNames:'assets/[name]-[hash]'});
  await fs.mkdir(path.join(dist,'playtest'),{recursive:true});
  const levelEntry=await fs.readFile(path.join(app,'playtest-starter/start-level.ts'),'utf8');

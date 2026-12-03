@@ -1,5 +1,5 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary } from '@godot-js/engine/playtest/browser-store';
-import { PLAYTEST_EXTENSION, playtestRuntimeAssets, type PlaytestArchiveOptions, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback } from '@godot-js/engine/playtest/archive';
+import { PLAYTEST_EXTENSION, PLAYTEST_SCHEMA_VERSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
@@ -34,7 +34,6 @@ interface PlaytestBindings {
 }
 
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-declare const GODOTAI_PLAYTEST_ARCHIVE_OPTIONS: PlaytestArchiveOptions;
 
 async function fetchBytes(url: URL, signal?: AbortSignal) {
   const response = await fetch(url, { cache: 'no-cache', redirect: 'error', signal });
@@ -127,7 +126,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const canContinue = !!parked && parked.archiveId === summary?.id && parked.path === pathControl.value && parked.step === stepControl.valueAsNumber;
     get<HTMLButtonElement>('playtest-resume').disabled = busy || !canContinue;
     get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue || !recordingEligible
-      || summary?.schemaVersion === 2 && summary.version2Writable === false;
+      || summary?.schemaVersion !== PLAYTEST_SCHEMA_VERSION;
     viewScrubber.hidden = !viewing;
     pathControl.disabled = stepControl.disabled = viewSlider.disabled = !!pending;
     beforeControl.disabled = afterControl.disabled = pending?.id.startsWith('playtest-replay-') ?? false;
@@ -150,7 +149,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   const archive = () => {
-    if (!store?.available) store = new BrowserPlaytestStore(new Worker(new URL('./playtest-archive.worker.js', location.href), { type: 'module' }), GODOTAI_PLAYTEST_ARCHIVE_OPTIONS);
+    if (!store?.available) store = new BrowserPlaytestStore(new Worker(new URL('./playtest-archive.worker.js', location.href), { type: 'module' }));
     return store;
   };
   const label = (text: string) => { status.textContent = text; };
@@ -245,40 +244,29 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
   function beginRecording(path: string, cut: number, owner: PlaytestSession, archiveId: string, parent?: string) {
     let storage = archive();
-    const boundStore = async () => {
-      if (storage.available) return storage;
-      if (summary?.id !== archiveId && recording !== current) throw new PlaytestWriteUnconfirmedError('归档已切换，提交结果待确认');
-      try {
-        const replacement = archive();
-        await replacement.reopen(archiveId);
-        storage = replacement;
-      } catch (error) { throw new PlaytestWriteUnconfirmedError(String(error)); }
-      return storage;
-    };
-    const publishBranch = async () => {
-      const updated = await (await boundStore()).summary();
-      if (summary?.id === archiveId && updated.id === archiveId && recording === current) update(updated, path);
-    };
-    const writer = {
-      append: async (id: string, frames: readonly PlaytestFrame[]) => (await boundStore()).append(id, frames, archiveId),
-      confirmAppend: async (id: string, frames: readonly PlaytestFrame[]) => (await boundStore()).confirmAppend(archiveId, id, frames),
-      finish: async (id: string, state: string) => (await boundStore()).finish(id, state, archiveId),
+    const current = new PlaytestRecording({
+      append: (id, frames) => storage.append(id, frames, archiveId),
+      finish: (id, state) => storage.finish(id, state, archiveId),
+      async reopen() {
+        if (recording !== current && summary?.id !== archiveId) throw new PlaytestWriteUnconfirmedError('归档已切换，提交结果待确认');
+        try {
+          const replacement = archive();
+          await replacement.reopen(archiveId);
+          storage = replacement;
+        } catch (error) { throw new PlaytestWriteUnconfirmedError('归档重开失败，提交结果待确认', { cause: error }); }
+      },
       ...(parent ? {
-        appendInitial: async (id: string, step: number, frame: PlaytestFrame) => {
-          const receipt = await (await boundStore()).forkAndAppendFirst(archiveId, id, parent, step, frame);
-          void publishBranch().catch(() => {});
-          return receipt;
-        },
-        confirmInitial: async (id: string, step: number, frame: PlaytestFrame) => {
-          const receipt = await (await boundStore()).confirmBranchFirst(archiveId, id, parent, step, frame);
-          if (receipt) void publishBranch().catch(() => {});
+        async appendInitial(id, step, frame) {
+          const receipt = await storage.forkAndAppendFirst(archiveId, id, parent, step, frame);
+          void storage.summary().then(updated => {
+            if (recording === current && summary?.id === archiveId && updated.id === archiveId) update(updated, path);
+          }).catch(() => {});
           return receipt;
         },
       } : {}),
-    };
-    const current = new PlaytestRecording(writer, path, cut, () => {
+    }, path, cut, () => {
       void owner.send('end-recording').catch(() => {});
-    }, parent ? { initial: 'first-frame' } : undefined);
+    });
     recording = current;
     recordingOwner = owner;
     captureId = undefined;
@@ -504,8 +492,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (published) {
         await stopPreview();
         const result = await capture?.end('recording-unconfirmed');
-        if (!result?.acceptedThrough || result.reason !== 'write-unconfirmed' && !result.committedThrough)
-          await published.storage.remove(published.id).catch(() => {});
+        if (!result?.acceptedThrough) await published.storage.remove(published.id).catch(() => {});
         if (previousId && published.storage.available) await published.storage.reopen(previousId).catch(() => {});
       }
       await closeRun();
