@@ -82,7 +82,7 @@ const playtestCLI = {
     void capture.result.then(unsubscribe);
     try {
       const receipt = await session.send('record');
-      if (!receipt.captureId) throw Error('React recording did not receive an input capture identity');
+      if (!receipt.captureId) throw Error('Recording did not receive an input capture identity');
     } catch (error) {
       await capture.end('recording-unconfirmed');
       throw error;

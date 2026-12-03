@@ -442,10 +442,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const response = await fetch('./playtest/' + name + '.json');
     if (!response.ok) throw Error('无法读取试玩模板');
     await bindings.newProject(await response.json());
-    label('模板已打开。先开始录制，再用方向键移动、空格键跳跃。');
+    label(name==='native-template'?'模板已打开。先开始录制，再按空格键计数。':'模板已打开。先开始录制，再用方向键移动、空格键跳跃。');
   }
   bind('playtest-template', () => openTemplate('template'));
   bind('playtest-store-template', () => openTemplate('store-template'));
+  bind('playtest-native-template', () => openTemplate('native-template'));
   bind('playtest-record', async signal => {
     label('构建并准备录制…');
     await closeRun();
@@ -456,7 +457,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     try {
       const run = await bindings.startCurrent(signal, 'capture');
       const next = listen(run);
-      label('正在确认 React Store 和第 0 步…');
+      label('正在确认玩法 Store 和第 0 步…');
       const declaration = await readPlaytestBaseline(next, signal, true);
       signal.throwIfAborted();
       const header: PlaytestHeader = {
@@ -807,7 +808,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const status = await owner.send('describe');
     signal.throwIfAborted();
     if (owner !== session || summary?.id !== source.id || status.mode !== 'parked' || status.step !== step || status.recording !== 'eligible')
-      throw Error('仅已绑定玩法 Store 的 React 运行支持接管录制');
+      throw Error('接管录制需要已就绪的玩法 Store');
     const id = 'branch-' + crypto.randomUUID();
     const current = beginRecording(id, step, owner, source.id, path);
     try {

@@ -56,7 +56,7 @@ export interface EngineEntryCapability {
   readonly host:EngineRuntimeHost;readonly lifetime:{readonly cancelled:boolean};
   assertActive(host?:EngineRuntimeHost):void;
   attachCleanup(participant:EntryCleanupParticipant):()=>void;
-  bindReactPlaytest?(store:object,participant:EntryCleanupParticipant,command:PlaytestCommand):EnginePlaytestChannel;
+  bindReactPlaytest?(participant:EntryCleanupParticipant,command:PlaytestCommand):EnginePlaytestChannel;
 }
 type PlaytestCommand=(data:Record<string,unknown>)=>void|PromiseLike<void>;
 interface EnginePlaytestChannel {
@@ -653,7 +653,7 @@ export class EngineRoot {
       throw error('E_ENGINE_PLAYTEST_ROOT','Playtest requires one live root and its Store');
     const entry=this.options.entry,host=this.options.runtimeHost;
     entry?.assertActive(host);
-    const channel=this.entryParticipant?entry?.bindReactPlaytest?.(store,this.entryParticipant,command):undefined;
+    const channel=this.entryParticipant?entry?.bindReactPlaytest?.(this.entryParticipant,command):undefined;
     const unbind=channel?undefined:host?.bindProjectCommand(async data=>{await command(data);});
     const listeners=new Set<()=>void>();
     let disposed=false,version=0,initial=false,detachShutdown=noop;

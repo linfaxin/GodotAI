@@ -1,5 +1,5 @@
 import {PLAYTEST_CHANNEL} from '../../playtest/game.js';
-import type {RuntimeReactPlaytestStatus} from '../../runtime-host.js';
+import type {RuntimePlaytestStatus} from '../../runtime-host.js';
 
 type Packet=Record<string,unknown>;
 type CaptureCommand='record'|'takeover';
@@ -9,7 +9,7 @@ const captureCommand=(value:unknown):value is CaptureCommand=>value==='record'||
 const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||value==='restore-checkpoint';
 
 export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,options:{
-  status():RuntimeReactPlaytestStatus|undefined;
+  status():RuntimePlaytestStatus|undefined;
   startupComplete():boolean;
   post(data:Packet,serialized?:string):boolean;
 }) {
@@ -42,7 +42,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       }
       if(captureCommand(command)){
         if(!status?.ready||(command==='record'&&purpose!=='capture')||purpose==='verify'){
-          reject(command,request,'react-recording-unavailable');return false;
+          reject(command,request,'playtest-recording-unavailable');return false;
         }
         if(activeCapture){reject(command,request,'playtest-capture-active');return false;}
         capture={command,request,owner};
@@ -113,10 +113,10 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     },
     acceptsScriptedInput() { return !draw&&!capture&&!activeCapture&&inputGeneration!==0; },
     withdraw(owner:object) {
-      if(capture?.owner===owner){reject(capture.command,capture.request,'react-playtest-closed');capture=undefined;}
-      if(draw?.owner===owner){reject(draw.command,draw.request,'react-playtest-closed');draw=undefined;painted=undefined;}
+      if(capture?.owner===owner){reject(capture.command,capture.request,'playtest-binding-closed');capture=undefined;}
+      if(draw?.owner===owner){reject(draw.command,draw.request,'playtest-binding-closed');draw=undefined;painted=undefined;}
       if(activeCapture?.owner===owner){
-        options.post({channel:PLAYTEST_CHANNEL,kind:'capture-ended',captureId:activeCapture.id,reason:'react-playtest-closed'});
+        options.post({channel:PLAYTEST_CHANNEL,kind:'capture-ended',captureId:activeCapture.id,reason:'playtest-binding-closed'});
         activeCapture=undefined;
       }
     },

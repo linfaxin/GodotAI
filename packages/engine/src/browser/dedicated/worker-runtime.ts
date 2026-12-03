@@ -346,7 +346,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
   let projectSequence = 0, pendingProjectBytes = 0, droppedProjectMessages = 0;
   const pendingProjects = new Map<number, number>();
   const playtest=createWorkerPlaytest(boot.configuration.playtestPurpose,{
-    status:()=>binding?.reactPlaytestStatus(),
+    status:()=>binding?.playtestStatus(),
     startupComplete:()=>nativeStarted&&!!binding&&binding.snapshotSummary().entries.every(entry=>entry.state!=='starting'),
     post:postProject,
   });
@@ -486,7 +486,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         let dispatched=false;
         playtest.command(m.data,owner=>{
           dispatched=true;
-          return owner?binding!.receiveReactPlaytestCommand(m.data,owner,receipt):binding!.receiveProjectCommand(m.data,receipt);
+          return owner?binding!.receivePlaytestCommand(m.data,owner,receipt):binding!.receiveProjectCommand(m.data,receipt);
         });
         if(!dispatched)receipt();
       }else receipt();
@@ -651,8 +651,8 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       },
       onLog:(level,message)=>{log(level,[message]);return true;},
       onProject:(value,serialized)=>lease.active&&playtest.event(value,serialized),
-      onReactPlaytest:(value,serialized,owner)=>lease.active&&playtest.event(value,serialized,owner),
-      onReactPlaytestClosed:owner=>playtest.withdraw(owner),
+      onPlaytest:(value,serialized,owner)=>lease.active&&playtest.event(value,serialized,owner),
+      onPlaytestClosed:owner=>playtest.withdraw(owner),
       onSummary:summary=>post({type:'runtime-summary',runtimeSummary:summary}),
     });
     uninstallHost=installRuntimeHost(binding,scope);

@@ -10,6 +10,14 @@ export const MAX_FRAME_BYTES = 32_768;
 
 export type PlaytestValue = null | boolean | number | string | PlaytestValue[] | { [field: string]: PlaytestValue };
 export type PlaytestObject = { [field: string]: PlaytestValue };
+/** Local capability supplied to native start() entries by a playtest host. */
+export interface PlaytestEntry {
+  bindPlaytest?(command: (value: PlaytestObject) => void): {
+    ready(): void;
+    emit(value: PlaytestObject): boolean;
+    dispose(): void;
+  };
+}
 export type PlaytestInput = { action: string; pressed: boolean; cause?: 'focus-lost' | 'takeover' };
 export type PlaytestClock = { physicsFrame: number; iteration: number; rendersBeforeStep: number; source?: 'worker' };
 export type PlaytestEffect = { kind: 'timer' | 'random' | 'native' | 'external'; name: string; value: PlaytestValue };
@@ -535,7 +543,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       assertions: this.game.staged ? clone(assertions) : assertions };
   }
 
-  /** A legacy presenter can complete synchronously. React presents at its safe checkpoint. */
+  /** Native presenters can complete synchronously. React waits for its commit. */
   private present(state: StoreSnapshot<State>, success: () => void, failure: () => void, projectState = false) {
     const endProjection = this.game.store.beginProjection();
     this.mode = 'presenting';

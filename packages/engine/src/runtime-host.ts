@@ -29,14 +29,16 @@ export interface RuntimeEntryCapability {
  readonly host:RuntimeHost;readonly lifetime:EntryLifetime;
  assertActive(host?:RuntimeHost):void;
  attachCleanup(participant:RuntimeCleanupParticipant):()=>void;
- bindReactPlaytest?(store:object,participant:RuntimeCleanupParticipant,command:ProjectCommandHandler):RuntimeReactPlaytestChannel;
+ /** Native scripts call ready after installing the initial Store projection. */
+ bindPlaytest?(command:ProjectCommandHandler):RuntimePlaytestChannel;
+ bindReactPlaytest?(participant:RuntimeCleanupParticipant,command:ProjectCommandHandler):RuntimePlaytestChannel;
 }
-export interface RuntimeReactPlaytestChannel {
+export interface RuntimePlaytestChannel {
  ready():void;
  emit(value:ProjectData):boolean;
  dispose():void;
 }
-export interface RuntimeReactPlaytestStatus { readonly identity:object; readonly ready:boolean }
+export interface RuntimePlaytestStatus { readonly identity:object; readonly ready:boolean }
 export interface RuntimeCloseProgress {
  status:'pending'|'complete'|'failed'|'unconfirmed';closing:boolean;accepting:boolean;canNativeCleanup:boolean;
  pendingStartup:number;pendingCleanups:number;entries:EntrySummary[];
@@ -53,8 +55,8 @@ export interface RuntimeBindingOptions {
  sessionId:string;role?:RuntimeRole;schedule?:(callback:()=>void)=>void;
  onDiagnostic?:(value:RuntimeDiagnostic)=>boolean|void;onProject?:(value:ProjectData,serialized:string)=>boolean|void;
  onRole?:(role:RuntimeRole)=>void;onProgress?:()=>void;
- onReactPlaytest?:(value:ProjectData,serialized:string,owner:object)=>boolean|void;
- onReactPlaytestClosed?:(owner:object)=>void;
+ onPlaytest?:(value:ProjectData,serialized:string,owner:object)=>boolean|void;
+ onPlaytestClosed?:(owner:object)=>void;
  onLog?:(level:'log'|'warn'|'error',text:string)=>boolean|void;onSummary?:(summary:RuntimeSummary)=>void;
  maxCommands?:number;maxCommandBytes?:number;maxMessageBytes?:number;maxEntries?:number;
 }
@@ -70,8 +72,8 @@ export interface RuntimeBinding extends RuntimeHost {
  attachEntryCleanup(host:RuntimeHost,participant:RuntimeCleanupParticipant):boolean;
  detachEntryCleanup(host:RuntimeHost,participant:RuntimeCleanupParticipant):boolean;
  isEntryCapability(value:unknown,host?:RuntimeHost):value is RuntimeEntryCapability;
- reactPlaytestStatus():RuntimeReactPlaytestStatus|undefined;
- receiveReactPlaytestCommand(value:unknown,owner:object,receipt?:()=>void):boolean;
+ playtestStatus():RuntimePlaytestStatus|undefined;
+ receivePlaytestCommand(value:unknown,owner:object,receipt?:()=>void):boolean;
 }
 
 /** pthread bootstrap serializes this exact function. All runtime helpers must
@@ -95,9 +97,9 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
  const hostEntries=new WeakMap<object,Entry>(),participantEntries=new WeakMap<object,Participant>(),capabilityEntries=new WeakMap<object,Entry>();
  let closing=false,closeScheduled=false,closePumping=false,closeRepeat=false;
  let binding:{handler:ProjectCommandHandler;entry?:Entry}|undefined,legacyDrop:(()=>void)|undefined,commandEntry:Entry|undefined;
- type ReactPlaytest={entry:Entry;participant:object;identity:object;ready:boolean;handler:ProjectCommandHandler};
- let reactPlaytest:ReactPlaytest|undefined;
- type QueuedCommand={data:ProjectData;bytes:number;receipt?:()=>void;entry?:Entry;playtest?:ReactPlaytest};
+ type BoundPlaytest={entry:Entry;participant?:object;identity:object;ready:boolean;handler:ProjectCommandHandler};
+ let playtestBinding:BoundPlaytest|undefined;
+ type QueuedCommand={data:ProjectData;bytes:number;receipt?:()=>void;entry?:Entry;playtest?:BoundPlaytest};
  const queue:QueuedCommand[]=[];
  let queuedBytes=0,scheduled=false,pumping=false;
  const ownRecord=(value:unknown):value is Record<string,unknown>=>{if(!value||typeof value!=='object'||Array.isArray(value))return false;const p=Object.getPrototypeOf(value);return p===Object.prototype||p===null;};
@@ -149,11 +151,28 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
  };
  const claimQueue=(entry:Entry)=>{for(const item of queue)if(!item.entry)item.entry=entry;};
  const active=(entry?:Entry)=>phase==='active'&&epochAlive&&(!entry||(!entry.closed&&entry.generation===generation));
- const activePlaytest=()=>reactPlaytest&&active(reactPlaytest.entry)&&participantEntries.has(reactPlaytest.participant)?reactPlaytest:undefined;
- const closePlaytest=(current:ReactPlaytest)=>{
-  if(reactPlaytest!==current)return;
-  reactPlaytest=undefined;dropQueue(item=>item.playtest===current);
-  try{options.onReactPlaytestClosed?.(current.identity);}catch{/* Closing never revives a removed owner. */}
+ const activePlaytest=()=>playtestBinding&&active(playtestBinding.entry)&&
+  (!playtestBinding.participant||participantEntries.has(playtestBinding.participant))?playtestBinding:undefined;
+ const closePlaytest=(current:BoundPlaytest)=>{
+  if(playtestBinding!==current)return;
+  playtestBinding=undefined;dropQueue(item=>item.playtest===current);
+  try{options.onPlaytestClosed?.(current.identity);}catch{/* Closing never revives a removed owner. */}
+ };
+ const registerPlaytest=(entry:Entry,handler:ProjectCommandHandler,participant?:RuntimeCleanupParticipant):RuntimePlaytestChannel=>{
+  if(role!=='engine'||!active(entry)||activePlaytest()||typeof handler!=='function')
+   return fail('E_RUNTIME_PLAYTEST');
+  const current:BoundPlaytest={entry,participant,identity:{},ready:false,handler};
+  playtestBinding=current;
+  return Object.freeze({
+   ready(){if(activePlaytest()===current)current.ready=true;},
+   emit(value:ProjectData){
+    if(activePlaytest()!==current)return false;
+    const owned=snapshot(value);
+    if(!owned||activePlaytest()!==current)return false;
+    try{return options.onPlaytest?.(owned.data,owned.serialized,current.identity)!==false;}catch{return false;}
+   },
+   dispose(){closePlaytest(current);},
+  });
  };
  const report=(value:unknown,entry?:Entry,teardown=false):boolean=>{
   if(phase==='settled'||!epochAlive||(entry&&(entry.generation!==generation))||(!teardown&&entry&&entry.closed))return false;
@@ -236,10 +255,11 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
  const closeEntry=(entry:Entry)=>{
   if(entry.closed||!entryAlive(entry))return;entry.closed=true;entry.summary.state='closed';
   if(binding?.entry===entry)binding=undefined;
-  if(reactPlaytest?.entry===entry)closePlaytest(reactPlaytest);
+  if(playtestBinding?.entry===entry)closePlaytest(playtestBinding);
   dropQueue(item=>item.entry===entry);refreshCleanup(entry);requestClose();
  };
  const sealEntries=()=>{
+  if(playtestBinding)closePlaytest(playtestBinding);
   for(const entry of entries.values()){
    if(entry.summary.cleanup!=='failed'&&(entry.startupPending||entry.legacyCleanup||entry.cleanups.some(item=>item.active&&!item.done)))entry.summary.cleanup='unconfirmed';
    entry.cancelCallbacks.clear();entry.tickCallbacks.clear();
@@ -278,8 +298,8 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
   projectEvent(value){try{return emit(typeof value==='string'?JSON.parse(value):value as ProjectData);}catch{return false;}},
   bindLegacyProjectCommand(callback){legacyDrop?.();legacyDrop=undefined;if(callback!==null){if(typeof callback!=='function')fail('E_RUNTIME_COMMAND_HANDLER');legacyDrop=bind(data=>callback(encode(data)));}},
   receiveProjectCommand(value,receipt){if(role!=='engine'||!active(commandEntry)){ack(receipt);return false;}const observedGeneration=generation,entry=commandEntry,owned=snapshot(value);if(!owned||generation!==observedGeneration||commandEntry!==entry||!active(entry)||queue.length>=maxCommands||queuedBytes+owned.bytes>maxBytes){ack(receipt);return false;}queue.push({...owned,receipt,entry});queuedBytes+=owned.bytes;requestPump();return true;},
-  reactPlaytestStatus(){const current=activePlaytest();return current&&{identity:current.identity,ready:current.ready};},
-  receiveReactPlaytestCommand(value,owner,receipt){
+  playtestStatus(){const current=activePlaytest();return current&&{identity:current.identity,ready:current.ready};},
+  receivePlaytestCommand(value,owner,receipt){
    const current=activePlaytest(),owned=snapshot(value);
    if(!current||current.identity!==owner||!owned||current!==activePlaytest()||queue.length>=maxCommands||queuedBytes+owned.bytes>maxBytes){
     ack(receipt);return false;
@@ -314,23 +334,15 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
      if(!runtime.attachEntryCleanup(scopedHost,participant))return fail('E_RUNTIME_ENTRY');
      let attached=true;return ()=>{if(attached){attached=false;runtime.detachEntryCleanup(scopedHost,participant);}};
     },
-    ...(options.onReactPlaytest?{
-     bindReactPlaytest(this:RuntimeEntryCapability,store:object,participant:RuntimeCleanupParticipant,handler:ProjectCommandHandler):RuntimeReactPlaytestChannel {
+    ...(options.onPlaytest?{
+     bindPlaytest(this:RuntimeEntryCapability,handler:ProjectCommandHandler):RuntimePlaytestChannel {
       capability.assertActive.call(this,scopedHost);
-      if(role!=='engine'||activePlaytest()||participantEntries.get(participant)?.entry!==entry||!store||typeof store!=='object'||typeof handler!=='function')
-       return fail('E_RUNTIME_REACT_PLAYTEST');
-      const current:ReactPlaytest={entry,participant,identity:{},ready:false,handler};
-      reactPlaytest=current;
-      return Object.freeze({
-       ready(){if(activePlaytest()===current)current.ready=true;},
-       emit(value:ProjectData){
-        if(activePlaytest()!==current)return false;
-        const owned=snapshot(value);
-        if(!owned||activePlaytest()!==current)return false;
-        try{return options.onReactPlaytest?.(owned.data,owned.serialized,current.identity)!==false;}catch{return false;}
-       },
-       dispose(){closePlaytest(current);},
-      });
+      return registerPlaytest(entry,handler);
+     },
+     bindReactPlaytest(this:RuntimeEntryCapability,participant:RuntimeCleanupParticipant,handler:ProjectCommandHandler):RuntimePlaytestChannel {
+      capability.assertActive.call(this,scopedHost);
+      if(participantEntries.get(participant)?.entry!==entry)return fail('E_RUNTIME_REACT_PLAYTEST');
+      return registerPlaytest(entry,handler,participant);
      },
     }:{}),
    });
@@ -351,7 +363,7 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
     summary(){return {...entry.summary};},
    };
   },
-   beginNativeEpoch(value){if(typeof value!=='string'||!value||value.length>256)fail('E_RUNTIME_EPOCH');if(epoch===value&&epochAlive)return;if(phase==='settled')return;if(epochAlive){if(epoch!=='untracked')runtime.endNativeEpoch(epoch);else if(entries.size){epochAlive=false;sealEntries();}}epoch=value;epochAlive=true;epochSealed=false;sealedSummary=undefined;generation++;entries=new Map();overflow=false;binding=undefined;commandEntry=undefined;dropQueue();},
+  beginNativeEpoch(value){if(typeof value!=='string'||!value||value.length>256)fail('E_RUNTIME_EPOCH');if(epoch===value&&epochAlive)return;if(phase==='settled')return;if(epochAlive){if(epoch!=='untracked')runtime.endNativeEpoch(epoch);else if(entries.size){epochAlive=false;sealEntries();}}epoch=value;epochAlive=true;epochSealed=false;sealedSummary=undefined;generation++;entries=new Map();overflow=false;binding=undefined;commandEntry=undefined;dropQueue();},
   endNativeEpoch(value){if(value!==epoch||!epochAlive)return;epochAlive=false;epochSealed=true;binding=undefined;dropQueue();sealEntries();for(const entry of entries.values())if(entry.summary.cleanup==='pending')entry.summary.cleanup='unconfirmed';sealedSummary=summary();try{options.onSummary?.(summary());}catch{/* Missing summary remains unconfirmed at owner. */}},
   snapshotSummary:summary,
   drain(){if(phase==='settled')return;phase='draining';binding=undefined;dropQueue();},
@@ -375,7 +387,7 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
    if(!active(entry)||entry.cleanups.length>=128)return false;
    const cleanup:Cleanup={callback:callbacks.close,active:true,done:false};
    const registration:Participant={entry,cleanup,retire:()=>{
-    if(reactPlaytest?.participant===participant)closePlaytest(reactPlaytest);
+    if(playtestBinding?.participant===participant)closePlaytest(playtestBinding);
     if(participantEntries.get(participant)===registration)participantEntries.delete(participant);
     entry.cancelCallbacks.delete(callbacks.beginClose);entry.tickCallbacks.delete(callbacks.tick);entry.sealCallbacks.delete(callbacks.seal);
    }};

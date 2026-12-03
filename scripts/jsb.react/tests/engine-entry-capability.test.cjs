@@ -14,14 +14,14 @@ function runtime(role='engine',options={}){
 }
 
 test('React playtest observes projection commits and revokes ownership on close',async()=>{
- const f=fixture(),events=[],binding=runtime('engine',{onReactPlaytest:(value)=>events.push(value)});
+ const f=fixture(),events=[],binding=runtime('engine',{onPlaytest:(value)=>events.push(value)});
  const entry=binding.openEntry(),root=f.setup({entry:entry.capability,...quiet});
  const listeners=new Set();
  let value={score:0,health:5},healthRenders=0;
  const reader={getSnapshot:()=>value,subscribe(listener){listeners.add(listener);return()=>listeners.delete(listener);}};
  const projection=root.bindPlaytest(reader,()=>{});
  assert.equal('purpose' in projection,false);
- assert.equal(binding.reactPlaytestStatus().ready,false);
+ assert.equal(binding.playtestStatus().ready,false);
  function Score(){
   const score=useGameStore(reader,state=>state.score);
   usePlaytestPresentation(projection);
@@ -34,7 +34,7 @@ test('React playtest observes projection commits and revokes ownership on close'
  root.render(React.createElement(React.Fragment,null,React.createElement(Score),React.createElement(Health)));
  entry.finishStartup();
  await projection.ready;
- assert.equal(binding.reactPlaytestStatus().ready,true);
+ assert.equal(binding.playtestStatus().ready,true);
  assert.equal(healthRenders,1);
  value={score:1,health:5};
  for(const listener of [...listeners])listener();
@@ -48,7 +48,7 @@ test('React playtest observes projection commits and revokes ownership on close'
  await assert.rejects(obsoletePresentation,/Store changed during presentation/);
  await projection.present();
  root.requestShutdown();
- assert.equal(binding.reactPlaytestStatus(),undefined);
+ assert.equal(binding.playtestStatus(),undefined);
  await f.flushDeletes();
  assert.equal((await root.close()).status,'complete');
 });
