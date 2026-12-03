@@ -114,12 +114,12 @@ export class PlaytestRecording {
     this.queue.length = 0;
   }
 
-  private async commit(append: () => Promise<{ through: number }>) {
-    try { return await append(); }
+  private async commit<T>(write: () => Promise<T>): Promise<T> {
+    try { return await write(); }
     catch (error) {
       if (!this.writer.reopen || !(error instanceof PlaytestWriteUnconfirmedError)) throw error;
       await this.writer.reopen();
-      return append();
+      return write();
     }
   }
 
@@ -130,7 +130,7 @@ export class PlaytestRecording {
     try {
       const emptyInitial = this.writer.appendInitial && this.committedThrough === this.cut;
       const writeFailed = ['write-failed', 'write-unconfirmed', 'write-conflict'].includes(terminal.reason);
-      if (!emptyInitial && !writeFailed) await this.writer.finish(this.path, terminal.reason);
+      if (!emptyInitial && !writeFailed) await this.commit(() => this.writer.finish(this.path, terminal.reason));
     } catch (error) {
       this.settle({ ...terminal, reason: 'finalize-failed', error: String(error),
         acceptedThrough: this.acceptedThrough, committedThrough: this.committedThrough });

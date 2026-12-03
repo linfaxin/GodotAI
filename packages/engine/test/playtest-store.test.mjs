@@ -2,6 +2,17 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController } from '../dist/playtest/game.js';
 
+test('preparing a full commit reuses its immutable snapshot', () => {
+  const store = new ControlledPlaytestStore('commit-v1', { count: 0 });
+  store.begin(1);
+  store.commit({ count: 1 });
+  const snapshot = store.read();
+  assert(Object.isFrozen(snapshot));
+  assert.equal(store.prepare(), snapshot);
+  store.finish();
+  assert.equal(store.reader.getSnapshot(), snapshot);
+});
+
 test('scoped writes share one immutable snapshot and publish only the final changed branches', () => {
   const initial = { players: { hero: { hp: 3 }, ally: { hp: 4 } }, order: ['hero', 'ally'] };
   const results = [];

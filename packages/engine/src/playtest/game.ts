@@ -366,7 +366,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     if (draft.failure) throw draft.failure.error;
     if (draft.events.length > 64) throw Error('Controlled effects exceed budget');
     if (!draft.prepared) {
-      draft.value = snapshotStore(draft.value as State, this.#value);
+      if (!draft.replacement) draft.value = snapshotStore(draft.value as State, this.#value);
       draft.prepared = true;
     }
     return draft.value;

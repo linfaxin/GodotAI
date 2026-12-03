@@ -194,3 +194,21 @@ test('an existing-path writer can retry a normal batch after reopening', async (
   assert.equal((await recorder.end()).committedThrough, 2);
   assert.deepEqual(events, ['append', 'reopen', 'append', 'finish']);
 });
+
+test('a lost finalization acknowledgement retries only the terminal state', async () => {
+  const events = [];
+  let reopened = false;
+  const recorder = new PlaytestRecording({
+    async append(_path, frames) { events.push('append'); return { through: frames.at(-1).step }; },
+    async reopen() { events.push('reopen'); reopened = true; },
+    async finish(path, state) {
+      events.push(['finish', path, state]);
+      if (!reopened) throw new PlaytestWriteUnconfirmedError('Response lost');
+    },
+  }, 'original');
+  recorder.frame(frame(1));
+  assert.deepEqual(await recorder.end(), {
+    reason: 'complete', acceptedThrough: 1, committedThrough: 1, firstMissing: null,
+  });
+  assert.deepEqual(events, ['append', ['finish', 'original', 'complete'], 'reopen', ['finish', 'original', 'complete']]);
+});
