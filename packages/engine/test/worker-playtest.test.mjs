@@ -67,6 +67,25 @@ test('ending capture restores scripted input while late physical packets still n
   assert.equal(runtime.acceptsInput(undefined),false);
 });
 
+test('an unsent capture acknowledgement leaves the input generation unchanged',()=>{
+  const owner={},outgoing=[];
+  let postAvailable=false;
+  const runtime=createWorkerPlaytest('capture',{
+    status:()=>({identity:owner,ready:true}),startupComplete:()=>true,
+    post:value=>{if(!postAvailable)return false;outgoing.push(value);return true;},
+  });
+  const begin=request=>runtime.command(packet({command:'record',request}),()=>true);
+  const acknowledge=request=>runtime.event(packet({kind:'ack',command:'record',request}),'',owner);
+  assert(begin(1));
+  assert.equal(acknowledge(1),false);
+  assert.equal(runtime.acceptsInput(1),false);
+  postAvailable=true;
+  assert(begin(2));
+  assert(acknowledge(2));
+  assert.equal(outgoing[0].captureId,1);
+  assert(runtime.acceptsInput(1));
+});
+
 test('recording discovery reports unsupported after startup without a React binding',()=>{
   const harness=playtest('capture');
   assert(harness.command('describe',1,owner=>owner===undefined));

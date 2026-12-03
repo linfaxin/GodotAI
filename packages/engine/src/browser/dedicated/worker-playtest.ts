@@ -14,7 +14,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
   post(data:Packet,serialized?:string):boolean;
 }) {
   let capture:Operation|undefined,draw:(Operation&{step:number})|undefined;
-  let captureId=0,activeCapture:{id:number;owner:object}|undefined;
+  let activeCapture:{id:number;owner:object}|undefined;
   let inputGeneration=purpose?0:undefined;
   let renderSerial=0,iteration=0;
   let presentationUnconfirmed=false;
@@ -67,7 +67,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         if(!owner||!matches(capture,value,owner))return false;
         capture=undefined;
         if(value.kind==='rejected')return options.post(value,serialized);
-        const generation=++captureId;
+        const generation=(inputGeneration??0)+1;
         if(!options.post({...value,captureId:generation}))return false;
         activeCapture={id:generation,owner};inputGeneration=generation;
         return true;
