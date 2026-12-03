@@ -17,12 +17,12 @@ function playtest(purpose){
     event:(fields,owner)=>runtime.event(packet(fields),JSON.stringify(packet(fields)),owner)};
 }
 
-test('only a mounted React capture admits input across Worker ports',()=>{
+test('only a ready Store binding admits capture input across Worker ports',()=>{
   const harness=playtest('capture'),{runtime,outgoing}=harness;
   const owner={},stale={};
   assert.equal(runtime.acceptsInput(undefined),false);
   assert.equal(harness.command('record',1),false);
-  assert.equal(outgoing.at(-1).reason,'react-recording-unavailable');
+  assert.equal(outgoing.at(-1).reason,'playtest-recording-unavailable');
   harness.setStatus({identity:owner,ready:false});
   harness.event({kind:'ack',command:'describe',request:2,controlled:true},owner);
   assert.equal(outgoing.at(-1).recording,'pending');
@@ -86,7 +86,7 @@ test('an unsent capture acknowledgement leaves the input generation unchanged',(
   assert(runtime.acceptsInput(1));
 });
 
-test('recording discovery reports unsupported after startup without a React binding',()=>{
+test('recording discovery reports unsupported after startup without a Store binding',()=>{
   const harness=playtest('capture');
   assert(harness.command('describe',1,owner=>owner===undefined));
   assert.deepEqual(harness.outgoing,[]);
@@ -142,7 +142,7 @@ test('legacy v1 read commands stay on the project channel and remain unable to w
   runtime.rendered(1,1,1);
   assert.equal(outgoing.at(-1).renderSerial,1);
   assert.equal(harness.command('takeover',3),false);
-  assert.equal(outgoing.at(-1).reason,'react-recording-unavailable');
+  assert.equal(outgoing.at(-1).reason,'playtest-recording-unavailable');
 });
 
 test('a wrong presentation step never releases takeover',()=>{
@@ -158,29 +158,73 @@ test('a wrong presentation step never releases takeover',()=>{
 test('runtime playtest command and event ownership ends with its entry',async()=>{
   const outgoing=[],commands=[],closed=[];
   const binding=createRuntimeBinding({sessionId:'capture',role:'engine',
-    onReactPlaytest:(value,_serialized,owner)=>outgoing.push({value,owner}),
-    onReactPlaytestClosed:owner=>closed.push(owner)});
+    onPlaytest:(value,_serialized,owner)=>outgoing.push({value,owner}),
+    onPlaytestClosed:owner=>closed.push(owner)});
   binding.beginNativeEpoch('one');
   const entry=binding.openEntry();
   const participant={beginClose(){},tick(){},seal(){},close(){}};
-  assert.throws(()=>entry.capability.bindReactPlaytest.call({...entry.capability},{},participant,()=>{}),/E_RUNTIME_ENTRY/);
-  assert.throws(()=>entry.capability.bindReactPlaytest({},participant,()=>{}),/E_RUNTIME_REACT_PLAYTEST/);
+  assert.throws(()=>entry.capability.bindReactPlaytest.call({...entry.capability},participant,()=>{}),/E_RUNTIME_ENTRY/);
+  assert.throws(()=>entry.capability.bindReactPlaytest(participant,()=>{}),/E_RUNTIME_REACT_PLAYTEST/);
   entry.capability.attachCleanup(participant);
-  const channel=entry.capability.bindReactPlaytest({},participant,value=>{commands.push(value);});
+  const channel=entry.capability.bindReactPlaytest(participant,value=>{commands.push(value);});
   assert.equal('purpose' in channel,false);
-  const current=binding.reactPlaytestStatus();
+  const current=binding.playtestStatus();
   assert.equal(current.ready,false);
-  assert.equal(binding.receiveReactPlaytestCommand({a:1},{},()=>{}),false);
+  assert.equal(binding.receivePlaytestCommand({a:1},{},()=>{}),false);
   assert(binding.receiveProjectCommand({ordinary:'queued before binding'}));
-  assert(binding.receiveReactPlaytestCommand({a:1},current.identity));
+  assert(binding.receivePlaytestCommand({a:1},current.identity));
   assert(channel.emit({a:2}));
   await Promise.resolve();
   assert.deepEqual(commands,[{a:1}]);
   assert.equal(outgoing[0].owner,current.identity);
   channel.ready();
-  assert.equal(binding.reactPlaytestStatus().ready,true);
+  assert.equal(binding.playtestStatus().ready,true);
   entry.close();
-  assert.equal(binding.reactPlaytestStatus(),undefined);
+  assert.equal(binding.playtestStatus(),undefined);
   assert.equal(channel.emit({a:3}),false);
   assert.deepEqual(closed,[current.identity]);
+});
+
+test('a Native Store shares Worker capture and restore ownership without a renderer participant',async()=>{
+  const outgoing=[],commands=[];
+  const capture=createWorkerPlaytest('capture',{
+    status:()=>binding.playtestStatus(),startupComplete:()=>true,
+    post:value=>{outgoing.push(value);return true;},
+  });
+  const binding=createRuntimeBinding({sessionId:'capture',role:'engine',
+    onPlaytest:(value,serialized,owner)=>capture.event(value,serialized,owner),
+    onPlaytestClosed:owner=>capture.withdraw(owner)});
+  binding.beginNativeEpoch('one');
+  const {capability}=binding.openEntry();
+  const send=(command,request,fields={})=>{
+    const value=packet({command,request,...fields});
+    return capture.command(value,owner=>binding.receivePlaytestCommand(value,owner));
+  };
+  const channel=capability.bindPlaytest(value=>{
+    commands.push(value.command);
+    const {command,request}=value;
+    const fields=command==='restore-checkpoint'?{step:value.frame.step,afterDraw:true}:{};
+    channel.emit(packet({kind:'ack',command,request,...fields}));
+  });
+  assert.throws(()=>capability.bindPlaytest(()=>{}),/E_RUNTIME_PLAYTEST/);
+  assert.equal(send('record',1),false);
+  assert.equal(capture.acceptsInput(1),false);
+  channel.ready();
+  assert(send('restore-checkpoint',2,{frame:{step:8}}));
+  await Promise.resolve();
+  assert.equal(send('takeover',3),false);
+  assert.equal(outgoing.at(-1).reason,'playtest-operation-pending');
+  capture.rendered(1,1,1);
+  assert.equal(outgoing.at(-1).step,8);
+  assert.equal(outgoing.at(-1).renderSerial,1);
+  assert(send('takeover',4));
+  await Promise.resolve();
+  assert.equal(outgoing.at(-1).captureId,1);
+  assert(capture.acceptsInput(1));
+  binding.endNativeEpoch('one');
+  assert.deepEqual(outgoing.at(-1),packet({kind:'capture-ended',captureId:1,reason:'playtest-binding-closed'}));
+  assert.equal(binding.playtestStatus(),undefined);
+  assert.equal(send('record',5),false);
+  assert(!channel.emit(packet({kind:'frame'})));
+  assert.deepEqual(commands,['restore-checkpoint','takeover']);
 });

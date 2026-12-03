@@ -23,7 +23,7 @@ export async function readPlaytestBaseline(session:PlaytestSession,signal?:Abort
   try{
    const status=await session.send('describe',{},300);
    signal?.throwIfAborted();
-   if(capture&&status.recording==='unsupported')throw Error('仅已绑定玩法 Store 的 React 项目支持新录制');
+   if(capture&&status.recording==='unsupported')throw Error('仅已绑定玩法 Store 的项目支持新录制');
    if(validPlaytestContract(status.contract)&&validPlaytestState(status.initial)){
     if(status.step!==0)throw Error('录制和重跑需要新启动的运行');
     if(status.controlled===true&&(!capture||status.recording==='eligible'))
@@ -35,7 +35,7 @@ export async function readPlaytestBaseline(session:PlaytestSession,signal?:Abort
   await new Promise(resolve=>setTimeout(resolve,50));
  }
  signal?.throwIfAborted();
- throw Error(capture?'等待 React 玩法 Store 就绪超时。仅已绑定玩法 Store 的 React 项目支持新录制。'
+ throw Error(capture?'等待玩法 Store 就绪超时。'
   :'此运行未声明受控试玩协议。请使用试玩模板和匹配的 Full/debug 预览。');
 }
 

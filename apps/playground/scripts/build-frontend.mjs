@@ -11,13 +11,6 @@ const app=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const readProjectFiles=async(directory,mapping)=>Object.fromEntries(await Promise.all(
  Object.entries(mapping).map(async ([name,file])=>[name,await fs.readFile(path.join(app,directory,file),'utf8')]),
 ));
-async function readStoreStarterFiles(playtestFiles) {
- return {...playtestFiles,...await readProjectFiles('playtest-starter',{
-  '/src/Counter.ts':'Counter.ts','/src/mount-counter.ts':'mount-counter.ts','/counter.tscn':'counter.tscn',
-  '/src/start.ts':'start-react.ts','/src/App.tsx':'App.tsx',
- })};
-}
-
 export async function buildFrontend(dist,mainSource,options={}){
  const runtimeProfile=options.runtimeProfile??'full-engine-v1';
  if(options.executionBackend!==undefined&&options.executionBackend!=='worker')throw Error('E_EXECUTION_BACKEND_RETIRED: build a Worker release');
@@ -35,11 +28,24 @@ export async function buildFrontend(dist,mainSource,options={}){
  const playtestDirectory=path.resolve(app,'../../packages/engine/src/playtest');
  const [playtestSource,storeSource]=await Promise.all(['game.ts','store.ts'].map(name=>fs.readFile(path.join(playtestDirectory,name),'utf8')));
  const playtestFiles={'/src/Playtest.ts':playtestSource,'/src/store.ts':storeSource};
- const starters=await readStoreStarterFiles(playtestFiles);
- await build({...common,define:{...common.define,GODOTAI_STORE_STARTER_FILES:JSON.stringify(starters)},
+ const counterFiles={...playtestFiles,...await readProjectFiles('playtest-starter',{
+  '/src/Counter.ts':'Counter.ts','/src/mount-counter.ts':'mount-counter.ts','/counter.tscn':'counter.tscn',
+ })};
+ const reactStarter={...counterFiles,...await readProjectFiles('playtest-starter',{
+  '/src/start.ts':'start-react.ts','/src/App.tsx':'App.tsx',
+ })};
+ await build({...common,define:{...common.define,GODOTAI_STORE_STARTER_FILES:JSON.stringify(reactStarter)},
   ...(mainSource?{stdin:{contents:mainSource,loader:'ts',resolveDir:path.join(app,'src')}}:{entryPoints:[path.join(app,'src/main.ts')]}),outfile:path.join(dist,'main.js'),loader:{'.ttf':'file'},assetNames:'assets/[name]-[hash]'});
  await fs.mkdir(path.join(dist,'playtest'),{recursive:true});
  const levelEntry=await fs.readFile(path.join(app,'playtest-starter/start-level.ts'),'utf8');
+ const nativeEntry=await fs.readFile(path.join(app,'playtest-starter/start-native.ts'),'utf8');
+ await fs.writeFile(path.join(dist,'playtest','native-template.json'),JSON.stringify({
+  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/Counter.ts',mode:'production'},
+  files:{...counterFiles,'/src/start.ts':nativeEntry,'/package.json':JSON.stringify({private:true}),
+   '/project.godot':'config_version=5\n\n[application]\nconfig/name="Godot Store playtest"\n\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n',
+   '/README.md':'# Godot Store playtest\n\nStart recording and press Space to increment the counter. Edit src/Counter.ts for gameplay and src/start.ts for the native scene projection.\n'},
+ }));
  for(const [directory,name] of [['playtest-template','template'],['playtest-template-store','store-template']]){
   const files=await readProjectFiles(directory,{
    '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/Player.ts':'Player.ts','/README.md':'README.md',

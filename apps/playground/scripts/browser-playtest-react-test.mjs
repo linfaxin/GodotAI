@@ -9,12 +9,14 @@ import { launchBrowser } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
+const native = process.argv.includes('--native');
+const renderer = native ? 'native' : 'react';
 const site = path.resolve(option('--site', fileURLToPath(new URL('../dist', import.meta.url))));
-const output = path.resolve(option('--out', '.artifacts/playtest-react'));
+const output = path.resolve(option('--out', '.artifacts/playtest-' + renderer));
 const dropBranchReceipt = process.argv.includes('--drop-branch-receipt');
 await mkdir(output, { recursive: true });
-const original = path.join(output, 'react.godotrecord');
-const branched = path.join(output, 'react-branched.godotrecord');
+const original = path.join(output, renderer + '.godotrecord');
+const branched = path.join(output, renderer + '-branched.godotrecord');
 const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
 const servers = [createStaticServer(site), createStaticServer(site)];
 const [editor, preview] = servers;
@@ -90,7 +92,7 @@ try {
     && globalThis.godotPlayground.get_project_context().result.capabilities.play === 'available', initialProject);
   await openPanel();
   await press('record');
-  const unsupported = '仅已绑定玩法 Store 的 React 项目支持新录制';
+  const unsupported = '仅已绑定玩法 Store 的项目支持新录制';
   await status(unsupported);
   assert.equal(await control('status').textContent(), unsupported);
   assert.equal(await control('path').locator('option').count(), 0);
@@ -99,12 +101,21 @@ try {
   await press('close');
 
   const previous = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
-  await page.locator('#project-menu summary').click();
-  await page.locator('#new-react-project').click();
-  await page.waitForFunction(id => {
+  if (native) {
+    await openPanel();
+    await press('native-template');
+    await status('模板已打开');
+  } else {
+    await page.locator('#project-menu summary').click();
+    await page.locator('#new-react-project').click();
+  }
+  await page.waitForFunction(({ id, native }) => {
     const workbench = globalThis.__playgroundWorkbench.inspect();
-    return workbench.projectId !== id && workbench.project.files['/src/App.tsx']?.includes('count');
-  }, previous);
+    const files = workbench.project.files;
+    return workbench.projectId !== id && (native
+      ? !files['/src/App.tsx'] && files['/src/start.ts']?.includes('entry?.bindPlaytest')
+      : files['/src/App.tsx']?.includes('count'));
+  }, { id: previous, native });
 
   await openPanel();
   await press('record');
@@ -144,7 +155,7 @@ try {
       assert(frames.every(frame => frame.assertions.validCount && frame.assertions.counted === (frame.store.count > 0)));
     } finally { close(); }
   }
-  console.log('Recorded a React starter without a seed', { cut, second, through });
+  console.log('Recorded a Store starter without a seed', { renderer, cut, second, through });
 
   await control('file').setInputFiles(original);
   await press('open');
@@ -172,7 +183,7 @@ try {
   await press('resume');
   await status('已核验第 ' + (cut + 1) + '–' + through + ' 步');
   assert.deepEqual((await evidence()).store, { count: 2 });
-  console.log('Viewed and restored actual React frames and verified the original suffix');
+  console.log('Viewed and restored the original frames and verified the input suffix', { renderer });
 
   await openPanel();
   await setStep(cut);
@@ -215,22 +226,34 @@ try {
   assert.deepEqual((await evidence()).store, { count: 2 });
   assert.deepEqual(errors, []);
   console.log('Verified the original from zero and queried the diverging branch', { branch, step: cut + 1 });
-  const project = path.join(output, 'independent-project.json');
+  const project = path.join(output, native ? 'independent-project' : 'independent-project.json');
   const input = path.join(output, 'input.json');
   const independent = path.join(output, 'independent.godotrecord');
   assert.equal(typeof source, 'string');
   const delayedProject = JSON.parse(source);
-  const bind = '  const binding = root.bindPlaytest(';
+  const bind = native ? '  const channel = entry?.bindPlaytest?.(' : '  const binding = root.bindPlaytest(';
   assert(delayedProject.files['/src/start.ts'].includes(bind));
   delayedProject.files['/src/start.ts'] = delayedProject.files['/src/start.ts'].replace(bind,
     '  await new Promise<void>(resolve => setTimeout(() => resolve(), 3500));\n' + bind);
-  await writeFile(project, JSON.stringify(delayedProject));
+  if (native) {
+    delayedProject.files['/src/start.ts'] = delayedProject.files['/src/start.ts'].replace('export function start', 'export async function start');
+    for (const [name, text] of Object.entries(delayedProject.files)) {
+      assert.equal(typeof text, 'string');
+      const filename = path.join(project, name);
+      await mkdir(path.dirname(filename), { recursive: true });
+      await writeFile(filename, text);
+    }
+  } else {
+    await writeFile(project, JSON.stringify(delayedProject));
+  }
   await writeFile(input, JSON.stringify({ actions: [{ key: 'Space', holdSteps: 3, waitSteps: 5 }] }));
-  const captured = command('record', project, '--site', site, '--input', input, '--out', independent);
+  const args = ['record', project, '--site', site, '--input', input, '--out', independent];
+  if (native) args.push('--entry', 'src/start.ts');
+  const captured = command(...args);
   assert.equal(captured.schemaVersion, 1);
   assert.equal(command('frame', 'query', independent, '--step', '1', '--field', '/count').value, 1);
   assert.equal(command('verify', independent).sourceTimelineSha256, captured.sourceTimelineSha256);
-  console.log('Recorded and verified a v1 archive after a delayed React mount', { through: captured.committedThrough });
+  console.log('Recorded and verified a v1 archive after delayed Store binding', { renderer, through: captured.committedThrough });
 } finally {
   await browser?.close();
   await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));

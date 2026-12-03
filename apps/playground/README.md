@@ -258,7 +258,7 @@ On a matching Full/debug site, set `PLAYGROUND_INPUT_SCRIPT_CASE=supported` and 
 
 ### Playtest archives
 
-Open **试玩归档** in the preview status bar on the Chromium Full/debug Direct path. New capture requires a React root bound to the gameplay Store. The included React 2D templates use native Godot scenes and exercise live recording, local SQLite export and import, exact seeking, input takeover, and candidate comparison. The reader supports both full-frame v1 and incremental v2 archives. See the [usage and independent consumer guide](../../docs/playtest.zh-CN.md).
+Open **试玩归档** in the preview status bar on the Chromium Full/debug Direct path. New capture requires a ready gameplay Store binding. The native Godot counter and React 2D templates cover recording, SQLite export and import, seeking, and taking over a timeline. The 2D level also supports candidate comparison. The reader supports both full-frame v1 and incremental v2 archives. See the [usage and independent consumer guide](../../docs/playtest.zh-CN.md).
 
 ### Game probe
 
