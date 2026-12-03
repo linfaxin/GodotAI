@@ -596,7 +596,8 @@ try {
   const startup = 'await binding.ready;';
   assert(movingProject.files['/src/start.ts'].includes(startup));
   movingProject.files['/src/start.ts'] = movingProject.files['/src/start.ts'].replace(startup, startup + '\n'
-    + "  if (binding.purpose === 'capture') await new Promise<void>(resolve => setTimeout(() => resolve(), 575));");
+    + "  if ((globalThis as unknown as { document: { baseURI: string } }).document.baseURI.includes('/preview.html')) {\n"
+    + '    await new Promise<void>(resolve => setTimeout(() => resolve(), 575));\n  }');
   const previousProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
   await page.locator('#import').setInputFiles({ name: 'moving-body.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(movingProject)) });
   await page.waitForFunction(id => globalThis.godotPlayground.get_project_context().result.projectId !== id && !document.querySelector('#run').disabled, previousProject);

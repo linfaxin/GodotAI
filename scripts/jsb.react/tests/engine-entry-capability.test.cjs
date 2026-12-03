@@ -14,13 +14,13 @@ function runtime(role='engine',options={}){
 }
 
 test('React playtest observes projection commits and revokes ownership on close',async()=>{
- const f=fixture(),events=[],binding=runtime('engine',{onReactPlaytest:(value)=>events.push(value),playtestPurpose:'capture'});
+ const f=fixture(),events=[],binding=runtime('engine',{onReactPlaytest:(value)=>events.push(value)});
  const entry=binding.openEntry(),root=f.setup({entry:entry.capability,...quiet});
  const listeners=new Set();
  let value={score:0,health:5},healthRenders=0;
  const reader={getSnapshot:()=>value,subscribe(listener){listeners.add(listener);return()=>listeners.delete(listener);}};
  const projection=root.bindPlaytest(reader,()=>{});
- assert.equal(projection.purpose,'capture');
+ assert.equal('purpose' in projection,false);
  assert.equal(binding.reactPlaytestStatus().ready,false);
  function Score(){
   const score=useGameStore(reader,state=>state.score);

@@ -648,7 +648,6 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         return true;
       },
       onLog:(level,message)=>{log(level,[message]);return true;},
-      playtestPurpose:boot.configuration.playtestPurpose,
       onProject:(value,serialized)=>lease.active&&playtest.event(value,serialized),
       onReactPlaytest:(value,serialized,owner)=>lease.active&&playtest.event(value,serialized,owner),
       onReactPlaytestClosed:owner=>playtest.withdraw(owner),

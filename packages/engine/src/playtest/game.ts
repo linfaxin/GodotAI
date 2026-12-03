@@ -745,63 +745,50 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       this.emit('capture-ended', { through: this.settled, reason: 'step-capacity' });
       this.mode = 'live';
     }
-    if (this.game.staged) {
-      this.advanceStaged(delta);
-      return;
-    }
-    const input = this.mode === 'replay' ? this.source[0].input : this.inputs.splice(0);
-    if (this.transfer) {
-      input.unshift(...Array.from(this.held, action => ({ action, pressed: false, cause: 'takeover' as const })));
-      this.transfer = false;
-    }
-    for (const edge of input) {
-      if (edge.pressed) this.held.add(edge.action);
-      else this.held.delete(edge.action);
-    }
-    this.applied = input;
-    this.step++;
-    try {
-      this.game.store.begin(this.step, this.mode === 'replay' ? this.source[0].effects : undefined);
-      this.game.advance(this.step, input, this.held, delta);
-      this.effects = this.game.store.finish();
-      this.stepped = true;
-    } catch {
-      this.game.store.abort();
-      if (this.mode === 'replay') this.fail('controlled-step-invalid');
-      else this.interruptCapture('controlled-step-invalid', true);
-    }
-  }
-
-  private advanceStaged(delta: number) {
     if (this.pendingStep) { this.failStep('controlled-step-unsettled'); return; }
-    const consumedInput = this.mode === 'replay' ? 0 : this.inputs.length;
-    const input = this.mode === 'replay' ? this.source[0].input.slice() : this.inputs.slice(0, consumedInput);
+    const staged = this.game.staged;
+    const source = this.mode === 'replay' ? this.source[0] : undefined;
+    const consumedInput = source ? 0 : this.inputs.length;
+    const input = source && !staged ? source.input : (source?.input ?? this.inputs).slice();
     if (this.transfer) input.unshift(...Array.from(this.held, action => ({ action, pressed: false, cause: 'takeover' as const })));
-    const held = new Set(this.held);
+    const held = staged ? new Set(this.held) : this.held;
     for (const edge of input) {
       if (edge.pressed) held.add(edge.action);
       else held.delete(edge.action);
     }
-    const pending = this.pendingStep = { step: this.step + 1, input, held, consumedInput };
+    const pending = { step: this.step + 1, input, held, consumedInput };
+    if (staged) this.pendingStep = pending;
+    else this.acceptStep(pending);
     try {
-      this.game.store.begin(pending.step, this.mode === 'replay' ? this.source[0].effects : undefined);
+      this.game.store.begin(pending.step, source?.effects);
+      if (!staged) {
+        this.game.advance(pending.step, input, held, delta);
+        this.effects = this.game.store.finish();
+        this.stepped = true;
+        return;
+      }
       requireSynchronous(this.game.advance(pending.step, input.map(edge => ({ ...edge })), new Set(held), delta), 'Gameplay step');
       const prepared = this.game.store.prepare(true);
-      requireSynchronous(this.game.staged?.apply?.(prepared), 'Native step application');
+      requireSynchronous(staged.apply?.(prepared), 'Native step application');
       // Ordinary previews can play without the debug post-solve hook.
       if (!this.configured) this.finishStep(pending);
     } catch { this.failStep('controlled-step-invalid'); }
+  }
+
+  private acceptStep(pending: PendingStep) {
+    this.inputs.splice(0, pending.consumedInput);
+    this.transfer = false;
+    this.step = pending.step;
+    this.held = pending.held;
+    this.applied = pending.input;
   }
 
   private finishStep(pending: PendingStep, native?: PlaytestObject) {
     this.settling = true;
     try {
       this.effects = this.game.store.finish(true, native, () => {
-        this.inputs.splice(0, pending.consumedInput);
-        this.transfer = false;
-        this.step = this.settled = pending.step;
-        this.held = pending.held;
-        this.applied = pending.input;
+        this.acceptStep(pending);
+        this.settled = pending.step;
         this.pendingStep = undefined;
       });
     } finally { this.settling = false; }
@@ -811,6 +798,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     this.pendingStep = undefined;
     this.game.store.abort();
     if (this.mode === 'replay' || this.mode === 'buffering') { this.fail(reason); return; }
+    if (!this.game.staged) { this.interruptCapture(reason, true); return; }
     this.mode = 'failed';
     this.streamFailed = true;
     try { this.game.pause(true); }

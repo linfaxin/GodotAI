@@ -31,9 +31,7 @@ export interface RuntimeEntryCapability {
  attachCleanup(participant:RuntimeCleanupParticipant):()=>void;
  bindReactPlaytest?(store:object,participant:RuntimeCleanupParticipant,command:ProjectCommandHandler):RuntimeReactPlaytestChannel;
 }
-export type RuntimePlaytestPurpose='preview'|'capture'|'verify';
 export interface RuntimeReactPlaytestChannel {
- readonly purpose:RuntimePlaytestPurpose;
  ready():void;
  emit(value:ProjectData):boolean;
  dispose():void;
@@ -57,7 +55,6 @@ export interface RuntimeBindingOptions {
  onRole?:(role:RuntimeRole)=>void;onProgress?:()=>void;
  onReactPlaytest?:(value:ProjectData,serialized:string,owner:object)=>boolean|void;
  onReactPlaytestClosed?:(owner:object)=>void;
- playtestPurpose?:RuntimePlaytestPurpose;
  onLog?:(level:'log'|'warn'|'error',text:string)=>boolean|void;onSummary?:(summary:RuntimeSummary)=>void;
  maxCommands?:number;maxCommandBytes?:number;maxMessageBytes?:number;maxEntries?:number;
 }
@@ -325,7 +322,6 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
       const current:ReactPlaytest={entry,participant,identity:{},ready:false,handler};
       reactPlaytest=current;
       return Object.freeze({
-       purpose:options.playtestPurpose??'preview',
        ready(){if(activePlaytest()===current)current.ready=true;},
        emit(value:ProjectData){
         if(activePlaytest()!==current)return false;

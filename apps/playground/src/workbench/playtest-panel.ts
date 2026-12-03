@@ -90,7 +90,6 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let recording: PlaytestRecording | undefined;
   let recordingOwner: PlaytestSession | undefined;
   let captureId: number | undefined;
-  let recordingEligible = false;
   let pending: { id: string; abort: AbortController; dismiss: boolean } | undefined;
   let parked: { archiveId: string; path: string; step: number; clock: PlaytestFrame['clock']; checkpoint?: number; renderSerial?: number } | undefined;
   type ViewTarget = { path: string; step: number };
@@ -125,7 +124,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     restore.disabled = busy || !hasCheckpoint || !(stepControl.valueAsNumber > 0);
     const canContinue = !!parked && parked.archiveId === summary?.id && parked.path === pathControl.value && parked.step === stepControl.valueAsNumber;
     get<HTMLButtonElement>('playtest-resume').disabled = busy || !canContinue;
-    get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue || !recordingEligible
+    get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue
       || summary?.schemaVersion !== PLAYTEST_SCHEMA_VERSION;
     viewScrubber.hidden = !viewing;
     pathControl.disabled = stepControl.disabled = viewSlider.disabled = !!pending;
@@ -205,7 +204,6 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   async function stopPreview() {
     session?.close();
     session = undefined;
-    recordingEligible = false;
     const previous = active;
     active = undefined;
     parked = undefined;
@@ -220,7 +218,6 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     session = next;
     next.subscribe(event => {
       if (session !== next) return;
-      if (event.kind === 'ack' && event.command === 'describe') recordingEligible = event.recording === 'eligible';
       if (recordingOwner === next) {
         if (event.kind === 'ack' && (event.command === 'record' || event.command === 'takeover')) captureId = event.captureId;
         if (captureId !== undefined && event.captureId === captureId) {
@@ -234,7 +231,6 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         viewing = undefined;
         dialog.classList.remove('playtest-show-frame');
         session = undefined;
-        recordingEligible = false;
         active = undefined;
         refreshReplayControls();
         if (recording) void recording.end('runtime-exited');

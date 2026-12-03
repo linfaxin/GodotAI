@@ -60,11 +60,9 @@ export interface EngineEntryCapability {
 }
 type PlaytestCommand=(data:Record<string,unknown>)=>void|PromiseLike<void>;
 interface EnginePlaytestChannel {
-  readonly purpose:'preview'|'capture'|'verify';
   ready():void; emit(value:Record<string,unknown>):boolean; dispose():void;
 }
 export interface EnginePlaytestBinding {
-  readonly purpose:EnginePlaytestChannel['purpose'];
   readonly ready:Promise<void>;
   emit(value:object):boolean;
   present():Promise<void>;
@@ -664,7 +662,7 @@ export class EngineRoot {
     const ready=new Promise<void>((resolve,reject)=>{resolveReady=resolve;rejectReady=reject;});
     void ready.catch(noop);
     const binding:EnginePlaytestBinding=Object.freeze({
-      purpose:channel?.purpose??'preview',ready,
+      ready,
       emit:(value:object)=>!disposed&&(channel?channel.emit(value as Record<string,unknown>):host?.emitProjectEvent(value as Record<string,unknown>)??false),
       present:()=>new Promise<void>((complete,reject)=>{
         if(disposed||pending){reject(error('E_ENGINE_PLAYTEST_PRESENTATION','Root has closed or is already presenting'));return;}

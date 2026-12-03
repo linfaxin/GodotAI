@@ -118,7 +118,7 @@ test('a wrong presentation step never releases takeover',()=>{
 
 test('runtime playtest command and event ownership ends with its entry',async()=>{
   const outgoing=[],commands=[],closed=[];
-  const binding=createRuntimeBinding({sessionId:'capture',role:'engine',playtestPurpose:'capture',
+  const binding=createRuntimeBinding({sessionId:'capture',role:'engine',
     onReactPlaytest:(value,_serialized,owner)=>outgoing.push({value,owner}),
     onReactPlaytestClosed:owner=>closed.push(owner)});
   binding.beginNativeEpoch('one');
@@ -128,7 +128,7 @@ test('runtime playtest command and event ownership ends with its entry',async()=
   assert.throws(()=>entry.capability.bindReactPlaytest({},participant,()=>{}),/E_RUNTIME_REACT_PLAYTEST/);
   entry.capability.attachCleanup(participant);
   const channel=entry.capability.bindReactPlaytest({},participant,value=>{commands.push(value);});
-  assert.equal(channel.purpose,'capture');
+  assert.equal('purpose' in channel,false);
   const current=binding.reactPlaytestStatus();
   assert.equal(current.ready,false);
   assert.equal(binding.receiveReactPlaytestCommand({a:1},{},()=>{}),false);
