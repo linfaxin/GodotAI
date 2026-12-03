@@ -346,7 +346,9 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
   let projectSequence = 0, pendingProjectBytes = 0, droppedProjectMessages = 0;
   const pendingProjects = new Map<number, number>();
   const playtest=createWorkerPlaytest(boot.configuration.playtestPurpose,{
-    status:()=>binding?.reactPlaytestStatus(),post:postProject,
+    status:()=>binding?.reactPlaytestStatus(),
+    startupComplete:()=>nativeStarted&&!!binding&&binding.snapshotSummary().entries.every(entry=>entry.state!=='starting'),
+    post:postProject,
   });
   function postProject(data: Record<string, unknown>, serialized = JSON.stringify(data)) {
     if (!lease.active) return false;

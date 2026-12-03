@@ -8,9 +8,11 @@ import {createRuntimeBinding} from '../dist/runtime-host.js';
 const packet=fields=>({channel:PLAYTEST_CHANNEL,...fields});
 function playtest(purpose){
   const outgoing=[];
-  let status;
-  const runtime=createWorkerPlaytest(purpose,{status:()=>status,post:value=>{outgoing.push(value);return true;}});
-  return {runtime,outgoing,setStatus:value=>{status=value;},
+  let status, startupComplete=false;
+  const runtime=createWorkerPlaytest(purpose,{
+    status:()=>status,startupComplete:()=>startupComplete,post:value=>{outgoing.push(value);return true;},
+  });
+  return {runtime,outgoing,setStatus:value=>{status=value;},finishStartup:()=>{startupComplete=true;},
     command:(command,request,deliver=()=>true,fields={})=>runtime.command(packet({command,request,...fields}),deliver),
     event:(fields,owner)=>runtime.event(packet(fields),JSON.stringify(packet(fields)),owner)};
 }
@@ -32,6 +34,9 @@ test('only a mounted React capture admits input across Worker ports',()=>{
   assert.equal(outgoing.at(-1).captureId,1);
   assert.equal(runtime.acceptsInput(1),true);
   assert.equal(runtime.acceptsInput(undefined),false);
+  harness.setStatus({identity:stale,ready:true});
+  assert.equal(runtime.acceptsInput(1),false);
+  harness.setStatus({identity:owner,ready:true});
   assert.equal(harness.command('record',4),false);
   assert.equal(runtime.acceptsInput(1),true);
   runtime.beginIteration(4);
@@ -41,8 +46,6 @@ test('only a mounted React capture admits input across Worker ports',()=>{
   assert.deepEqual(outgoing.at(-1).frame.clock,{physicsFrame:6,iteration:4,rendersBeforeStep:3,source:'worker'});
   assert(harness.event({kind:'capture-ended',reason:'step-capacity'},owner));
   assert.equal(outgoing.at(-1).captureId,1);
-  runtime.withdraw(owner);
-  assert.equal(runtime.acceptsInput(1),false);
 });
 
 test('ending capture restores scripted input while late physical packets still need the capture identity',()=>{
@@ -56,9 +59,24 @@ test('ending capture restores scripted input while late physical packets still n
   assert.equal(runtime.acceptsScriptedInput(),false);
   assert(harness.command('end-recording',2));
   assert(harness.event({kind:'ack',command:'end-recording',request:2},owner));
+  harness.setStatus(undefined);
+  runtime.withdraw(owner);
+  harness.setStatus({identity:{},ready:true});
   assert(runtime.acceptsScriptedInput());
   assert(runtime.acceptsInput(captureId));
   assert.equal(runtime.acceptsInput(undefined),false);
+});
+
+test('recording discovery reports unsupported after startup without a React binding',()=>{
+  const harness=playtest('capture');
+  assert(harness.command('describe',1,owner=>owner===undefined));
+  assert.deepEqual(harness.outgoing,[]);
+  harness.finishStartup();
+  assert(harness.command('describe',2,()=>assert.fail('unexpected project command')));
+  assert.deepEqual(harness.outgoing,[packet({kind:'ack',command:'describe',request:2,recording:'unsupported'})]);
+  const owner={};
+  harness.setStatus({identity:owner,ready:false});
+  assert(harness.command('describe',3,value=>value===owner));
 });
 
 test('opt-in run purposes affect identity while the legacy default keeps its wire shape',async()=>{
@@ -98,11 +116,13 @@ test('restore must be presented and drawn by the current root before takeover ca
 
 test('legacy v1 read commands stay on the project channel and remain unable to write',()=>{
   const harness=playtest(undefined),{runtime,outgoing}=harness;
-  assert(harness.command('view-frame',1,owner=>owner===undefined,{step:0}));
-  assert(harness.event({kind:'ack',command:'view-frame',request:1,step:0,afterDraw:true}));
+  harness.finishStartup();
+  assert(harness.command('describe',1,owner=>owner===undefined));
+  assert(harness.command('view-frame',2,owner=>owner===undefined,{step:0}));
+  assert(harness.event({kind:'ack',command:'view-frame',request:2,step:0,afterDraw:true}));
   runtime.rendered(1,1,1);
   assert.equal(outgoing.at(-1).renderSerial,1);
-  assert.equal(harness.command('takeover',2),false);
+  assert.equal(harness.command('takeover',3),false);
   assert.equal(outgoing.at(-1).reason,'react-recording-unavailable');
 });
 

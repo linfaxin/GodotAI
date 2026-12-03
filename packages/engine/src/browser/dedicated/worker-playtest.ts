@@ -10,11 +10,12 @@ const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||va
 
 export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,options:{
   status():RuntimeReactPlaytestStatus|undefined;
+  startupComplete():boolean;
   post(data:Packet,serialized?:string):boolean;
 }) {
   let capture:Operation|undefined,draw:(Operation&{step:number})|undefined;
   let captureId=0,activeCapture:{id:number;owner:object}|undefined;
-  let inputGeneration=purpose?0:undefined,inputOwner:object|undefined;
+  let inputGeneration=purpose?0:undefined;
   let renderSerial=0,iteration=0;
   let presentationUnconfirmed=false;
   let painted:{value:Packet;after:number;step:number}|undefined;
@@ -31,6 +32,8 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       const command=value.command,request=value.request;
       if(typeof request!=='number'||!Number.isSafeInteger(request)||request<1)return false;
       const status=options.status(),owner=status?.identity;
+      if(command==='describe'&&purpose==='capture'&&!status&&options.startupComplete())
+        return options.post({channel:PLAYTEST_CHANNEL,kind:'ack',command,request,recording:'unsupported'});
       if((draw||capture)&&(drawCommand(command)||captureCommand(command)||command==='resume'||command==='prepare'||command==='seek')){
         reject(command,request,'playtest-operation-pending');return false;
       }
@@ -66,7 +69,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         if(value.kind==='rejected')return options.post(value,serialized);
         const generation=++captureId;
         if(!options.post({...value,captureId:generation}))return false;
-        activeCapture={id:generation,owner};inputGeneration=generation;inputOwner=owner;
+        activeCapture={id:generation,owner};inputGeneration=generation;
         return true;
       }
       if(response&&drawCommand(value.command)){
@@ -105,7 +108,8 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       draw=undefined;painted=undefined;presentationUnconfirmed=false;
     },
     acceptsInput(generation:unknown) {
-      return !draw&&!capture&&(inputGeneration===undefined||inputGeneration!==0&&generation===inputGeneration&&isCurrent(inputOwner));
+      if(draw||capture||activeCapture&&!isCurrent(activeCapture.owner))return false;
+      return inputGeneration===undefined||inputGeneration!==0&&generation===inputGeneration;
     },
     acceptsScriptedInput() { return !draw&&!capture&&!activeCapture&&inputGeneration!==0; },
     withdraw(owner:object) {
@@ -115,7 +119,6 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         options.post({channel:PLAYTEST_CHANNEL,kind:'capture-ended',captureId:activeCapture.id,reason:'react-playtest-closed'});
         activeCapture=undefined;
       }
-      if(inputOwner===owner){inputGeneration=0;inputOwner=undefined;}
     },
   };
 }

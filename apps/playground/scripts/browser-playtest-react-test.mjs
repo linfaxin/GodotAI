@@ -90,7 +90,9 @@ try {
     && globalThis.godotPlayground.get_project_context().result.capabilities.play === 'available', initialProject);
   await openPanel();
   await press('record');
-  await status('React 项目支持新录制');
+  const unsupported = '仅已绑定玩法 Store 的 React 项目支持新录制';
+  await status(unsupported);
+  assert.equal(await control('status').textContent(), unsupported);
   assert.equal(await control('path').locator('option').count(), 0);
   await press('recover-list');
   assert.equal(await control('local').locator('option').count(), 0);
@@ -218,10 +220,10 @@ try {
   const independent = path.join(output, 'independent.godotrecord');
   assert.equal(typeof source, 'string');
   const delayedProject = JSON.parse(source);
-  const render = '  root.render(';
-  assert(delayedProject.files['/src/start.ts'].includes(render));
-  delayedProject.files['/src/start.ts'] = delayedProject.files['/src/start.ts'].replace(render,
-    '  await new Promise<void>(resolve => setTimeout(() => resolve(), 3500));\n' + render);
+  const bind = '  const binding = root.bindPlaytest(';
+  assert(delayedProject.files['/src/start.ts'].includes(bind));
+  delayedProject.files['/src/start.ts'] = delayedProject.files['/src/start.ts'].replace(bind,
+    '  await new Promise<void>(resolve => setTimeout(() => resolve(), 3500));\n' + bind);
   await writeFile(project, JSON.stringify(delayedProject));
   await writeFile(input, JSON.stringify({ actions: [{ key: 'Space', holdSteps: 3, waitSteps: 5 }] }));
   const captured = command('record', project, '--site', site, '--input', input, '--out', independent);
