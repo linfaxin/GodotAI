@@ -131,7 +131,13 @@ try {
       { source: pattern.source, flags: pattern.flags }, { timeout }).catch(async error => {
       const text = await page.locator('#playtest-status').textContent();
       const logs = await page.locator('#logs').textContent();
-      throw Error('Expected ' + pattern + ', status: ' + text + ', logs: ' + logs?.slice(-4500), { cause: error });
+      const run = await page.evaluate(() => {
+        const evidence = document.querySelector('#playtest-evidence').textContent;
+        const runId = evidence && JSON.parse(evidence)?.runId;
+        return runId ? globalThis.godotPlayground.get_run({ runId }) : null;
+      });
+      throw Error('Expected ' + pattern + ', status: ' + text + ', run: ' + JSON.stringify(run)
+        + ', logs: ' + logs?.slice(-4500), { cause: error });
     });
   }
   const canvas = page => page.locator('#preview iframe').contentFrame().locator('canvas');
@@ -198,7 +204,7 @@ try {
   await through(65, 1);
   await showPanel(page);
   await page.locator('#playtest-finish').click();
-  await status(page, /录制结束 · 已提交/);
+  await status(page, /录制结束 · 已写入 [1-9]\d* 步 · complete/);
   await page.locator('#playtest-step').fill('8');
   await page.locator('#playtest-feedback').fill('Second Space does not reach the marked height');
   await page.locator('#playtest-note').click();
@@ -369,7 +375,7 @@ try {
   await wait(210);
   await showPanel(page);
   await page.locator('#playtest-finish').click();
-  await status(page, /录制结束 · 已提交/);
+  await status(page, /录制结束 · 已写入 [1-9]\d* 步 · complete/);
   const firstBranchStep = target.step + 1;
   const branchFeedback = '接管后按左键';
   await note(page, firstBranchStep, branchFeedback);
@@ -484,7 +490,7 @@ try {
     await page.locator('#playtest-preserve-through').fill(String(secondJump.step - 1));
     await page.locator('#playtest-compare').click();
   }
-  assert.equal(typeof project.files['/src/Player.ts'], 'string');
+  assert(project.files['/src/Player.ts'].includes('allowDoubleJump = false'));
   project.files['/src/Player.ts'] = project.files['/src/Player.ts'].replace('allowDoubleJump = false', 'allowDoubleJump = true');
   await compare(project);
   await status(page, /候选验证通过/, 90_000);
@@ -504,9 +510,11 @@ try {
   const checkpointStep = originalFrames.find(frame => frame.assertions.checkpoint)?.step;
   assert(checkpointStep);
   const regressionStep = Math.max(checkpointStep, secondJump.step);
+  const checkpointAssertion = 'checkpoint: state.entered > 0';
+  assert(project.files['/src/Player.ts'].includes(checkpointAssertion));
+  // Observe runs before the staged step is published, so Store.step still names the prior step.
   project.files['/src/Player.ts'] = project.files['/src/Player.ts'].replace(
-    'checkpoint: this.store.value.entered > 0',
-    'checkpoint: this.store.value.entered > 0 && this.store.step !== ' + regressionStep);
+    checkpointAssertion, checkpointAssertion + ' && this.store.step + 1 !== ' + regressionStep);
   await compare(project);
   await status(page, /候选验证未通过/, 90_000);
   const regression = JSON.parse(await page.locator('#playtest-evidence').textContent());
@@ -585,6 +593,11 @@ try {
   const movingProject = await readFile(path.join(site, 'playtest/template.json'), 'utf8').then(JSON.parse);
   assert(movingProject.files['/main.tscn'].includes('freeze = true'));
   movingProject.files['/main.tscn'] = movingProject.files['/main.tscn'].replace('freeze = true', 'freeze = false');
+  const startup = 'await binding.ready;';
+  assert(movingProject.files['/src/start.ts'].includes(startup));
+  movingProject.files['/src/start.ts'] = movingProject.files['/src/start.ts'].replace(startup, startup + '\n'
+    + "  if ((globalThis as unknown as { document: { baseURI: string } }).document.baseURI.includes('/preview.html')) {\n"
+    + '    await new Promise<void>(resolve => setTimeout(() => resolve(), 575));\n  }');
   const previousProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
   await page.locator('#import').setInputFiles({ name: 'moving-body.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(movingProject)) });
   await page.waitForFunction(id => globalThis.godotPlayground.get_project_context().result.projectId !== id && !document.querySelector('#run').disabled, previousProject);
@@ -597,11 +610,11 @@ try {
   await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.some(event => event.kind === 'frame' && event.frame?.step >= 5));
   await showPanel(page);
   await page.locator('#playtest-finish').click();
-  await status(page, /录制结束 · 已提交/);
+  await status(page, /录制结束 · 已写入 [1-9]\d* 步 · complete/);
   await page.locator('#playtest-step').fill('5');
   await page.locator('#playtest-seek').click();
   await status(page, /已核验并停在第 5 步/, 85_000);
-  record('moving-body-keeps-the-baseline-until-first-input', { verifiedThrough: 5 });
+  record('moving-body-replays-with-different-react-startup-timing', { verifiedThrough: 5 });
   assert.deepEqual(report.errors, []);
 } catch (error) {
   report.failure = String(error.stack ?? error);

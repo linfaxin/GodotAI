@@ -15,11 +15,13 @@ type JumpState = {
 export default class Player extends CharacterBody2D {
   private readonly store = new ControlledPlaytestStore<JumpState>('jump-store-v2',
     { jumps: 0, rng: 27931, score: 0, due: 0, entered: 0, reachedTarget: false, jumpHeld: false }, 27931);
+  readonly reader = this.store.reader;
   private body!: RigidBody2D;
   private warm = 0;
   private warmY = -1;
   private baselineReady = false;
   publish: (message: object) => boolean = () => false;
+  presentReact: () => void | Promise<void> = () => {};
 
   readonly playtest = new PlaytestController({
     contract: {
@@ -32,8 +34,9 @@ export default class Player extends CharacterBody2D {
       ],
     },
     store: this.store,
+    staged: {},
     pause: paused => { const tree = this.get_tree(); if (tree) tree.paused = paused; },
-    observe: () => {
+    observe: state => {
       const transform = PhysicsServer2D.body_get_state(this.body.get_rid(), PhysicsServer2D.BodyState.BODY_STATE_TRANSFORM) as Transform2D;
       const velocity = PhysicsServer2D.body_get_state(this.body.get_rid(), PhysicsServer2D.BodyState.BODY_STATE_LINEAR_VELOCITY) as Vector2;
       return {
@@ -41,7 +44,7 @@ export default class Player extends CharacterBody2D {
           player: { x: this.position.x, y: this.position.y, vx: this.velocity.x, vy: this.velocity.y, grounded: this.is_on_floor() },
           fallingBody: { x: transform.origin.x, y: transform.origin.y, vx: velocity.x, vy: velocity.y },
         },
-        assertions: { reachedTarget: this.store.value.reachedTarget, checkpoint: this.store.value.entered > 0 },
+        assertions: { reachedTarget: state.reachedTarget, checkpoint: state.entered > 0 },
       };
     },
     advance: (step, input, held, delta) => this.advance(step, input, held, delta),

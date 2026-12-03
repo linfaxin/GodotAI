@@ -30,6 +30,7 @@ export default class Player extends CharacterBody2D {
     player: pose(64, 232, true), body: pose(350, 50, false), dropActive: false, zoneInside: false,
     entered: 0, jumps: 0, jumpHeld: false, score: 0, reachedTarget: false,
   }, 27931);
+  readonly reader = this.store.reader;
   private readonly motion = new PhysicsTestMotionParameters2D();
   private readonly contact = new PhysicsTestMotionResult2D();
   private readonly area = new PhysicsShapeQueryParameters2D();
@@ -37,6 +38,7 @@ export default class Player extends CharacterBody2D {
   private reward?: Label;
   private baselineReady = false;
   publish: (message: object) => boolean = () => false;
+  presentReact: () => void | Promise<void> = () => {};
 
   readonly playtest = new PlaytestController({
     contract: {
@@ -45,14 +47,15 @@ export default class Player extends CharacterBody2D {
       assertions: { reachedTarget: 'target', checkpoint: 'checkpoint' },
     },
     store: this.store,
+    staged: { apply: state => this.present(state) },
     pause: paused => { const tree = this.get_tree(); if (tree) tree.paused = paused; },
-    observe: () => ({
+    observe: state => ({
       native: { player: { x: this.position.x, y: this.position.y }, body: { x: this.body.position.x, y: this.body.position.y }, rewardExists: !!this.reward },
-      assertions: { reachedTarget: this.store.value.reachedTarget, checkpoint: this.store.value.entered > 0 },
+      assertions: { reachedTarget: state.reachedTarget, checkpoint: state.entered > 0 },
     }),
     advance: (step, input, held, delta) => this.advance(step, input, held, delta),
     publish: message => this.publish(message),
-    restore: { validate: validState, present: state => this.present(state as JumpState) },
+    restore: { validate: validState, present: state => { this.present(state as JumpState); return this.presentReact(); } },
   });
 
   _ready() {
@@ -81,9 +84,7 @@ export default class Player extends CharacterBody2D {
 
   _physics_process(delta: number) {
     if (!this.baselineReady || this.get_tree()?.paused) return;
-    const previous = this.store.value;
     this.playtest.advance(delta);
-    if (this.store.value !== previous) this.present(this.store.value);
   }
 
   _godotai_playtest_budget() { return this.playtest.budget(); }

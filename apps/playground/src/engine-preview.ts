@@ -84,7 +84,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  const supportsInputExample=release.runtimeAbi?.gameProbe===1&&supportsInputScript(release,configuration?.presentationBackend,globalThis.navigator?.userAgent??'');
  return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsScriptDiagnostics,
  get state(){return archivedRunner?.state??runner.state;},
- async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal){
+ async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal,playtestPurpose?:'capture'|'verify'){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
   if(signal?.aborted)throw new DOMException('Superseded','AbortError');
   const compiled=structuredClone(details) as {buildKey?:unknown;generation?:unknown;packSha256?:unknown;artifactId?:string;artifactReceipt?:{buildKey?:unknown;packSha256?:unknown}};
@@ -104,7 +104,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
      assertLaunch(operation,signal);
     }
     // The runner validates asynchronously before creating its first session event.
-    return await runner.run(artifact,{signal});
+    return await runner.run(artifact,{signal,playtestPurpose});
    }finally{releaseAssociation?.();}
   }
   if(artifactSet){

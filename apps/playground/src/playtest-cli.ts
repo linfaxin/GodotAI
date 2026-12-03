@@ -20,7 +20,7 @@ let session: PlaytestSession;
 let recorder: PlaytestRecording | undefined;
 
 const playtestCLI = {
-  async open(root: string, archived: boolean) {
+  async open(root: string, archived: boolean, capture = false) {
     const [descriptorBytes, siteManifestBytes, header] = await Promise.all([
       bytes(root + 'engine-release.json'),
       bytes(root + 'manifest.json'),
@@ -53,12 +53,13 @@ const playtestCLI = {
     });
     try {
       const manifest = artifact.manifest as Record<string, unknown>;
-      const run = await runner.run({ ...artifact, manifest: { ...manifest, releaseContext } });
+      const run = await runner.run({ ...artifact, manifest: { ...manifest, releaseContext } },
+        capture ? { playtestPurpose: 'capture' } : undefined);
       session = new PlaytestSession(runner, run.runId);
-      const { contract, initial, controlled } = await readPlaytestBaseline(session);
+      const { contract, initial, controlled, recording } = await readPlaytestBaseline(session, undefined, capture);
       if (!controlled) throw Error('Playtest requires a controlled 60 Hz project on a matching Full/debug Direct release');
       const { runId, workerId, runConfigurationHash } = run;
-      return { contract, initial, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
+      return { contract, initial, recording, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
     } catch (error) {
       if (!recent.length) throw error;
       throw Error(String(error) + '\n' + recent.join('\n'), { cause: error });
@@ -71,13 +72,21 @@ const playtestCLI = {
     }).commitPlaytestFrames;
     const capture = new PlaytestRecording({ append: (_, frames) => append(frames), finish: async () => {} }, 'original');
     recorder = capture;
+    let captureId: number | undefined;
     const unsubscribe = session.subscribe(event => {
-      if (event.kind === 'frame' && event.frame) capture.frame(event.frame);
-      if (event.kind === 'capture-ended' || event.kind === 'run-exited')
+      if (event.kind === 'ack' && event.command === 'record') captureId = event.captureId;
+      if (event.kind === 'frame' && event.frame && captureId !== undefined && event.captureId === captureId) capture.frame(event.frame);
+      if (event.kind === 'run-exited' || event.kind === 'capture-ended' && event.captureId === captureId)
         void capture.end(event.reason ?? event.kind);
     });
     void capture.result.then(unsubscribe);
-    await session.send('record');
+    try {
+      const receipt = await session.send('record');
+      if (!receipt.captureId) throw Error('React recording did not receive an input capture identity');
+    } catch (error) {
+      await capture.end('recording-unconfirmed');
+      throw error;
+    }
   },
 
   recordingThrough() { return recorder?.receivedThrough ?? 0; },

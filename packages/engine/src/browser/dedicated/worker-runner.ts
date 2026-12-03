@@ -240,7 +240,7 @@ export class WorkerPreviewRunner {
     return report;
   }
   /** Aborting launch preparation has no effect on an already created session. */
-  async run(artifact: BrowserArtifact, {signal}: {signal?: AbortSignal} = {}): Promise<WorkerRunResult> {
+  async run(artifact: BrowserArtifact, {signal,playtestPurpose}: {signal?: AbortSignal;playtestPurpose?:WorkerRunConfiguration['playtestPurpose']} = {}): Promise<WorkerRunResult> {
     if (this.disposed) throw Error('E_RUNNER_DISPOSED');
     if (signal?.aborted) throw new DOMException('Superseded', 'AbortError');
     if (!artifact.artifactSet&&(!(artifact.pack instanceof Uint8Array) || !artifact.pack.byteLength || artifact.pack.byteLength > 64 * 1024 * 1024)) throw Error('E_ARTIFACT_PACK');
@@ -250,7 +250,7 @@ export class WorkerPreviewRunner {
     if (manifest.engineProfile !== undefined && manifest.engineProfile !== this.release.profile) throw Error('E_ARTIFACT_ENGINE_PROFILE');
     const sequence = ++this.sequence;
     const snapshot = await captureBrowserArtifact(artifact,this.release,this.release.artifactReceiptVersion!==2);
-    const frozen = await prepareWorkerRunConfiguration(this.options.configuration ?? {});
+    const frozen = await prepareWorkerRunConfiguration({...this.options.configuration,...(playtestPurpose?{playtestPurpose}:{})});
     // A slower, superseded hash must never stop the newer active session.
     if (signal?.aborted || sequence !== this.sequence || this.disposed) throw new DOMException('Superseded', 'AbortError');
     await this.stopActive();

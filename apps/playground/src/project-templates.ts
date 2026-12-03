@@ -61,17 +61,13 @@ export default function App() {
  },editor:{selected:'/src/App.tsx',mode:'production',demoId:'engine-react'}});
 }
 
-export type StoreStarterFiles = {
-  shared: Record<string, string>;
-  native: Record<string, string>;
-  react: Record<string, string>;
-};
+export type StoreStarterFiles = Record<string, string>;
 
 export function newStoreProject(runtime: 'native' | 'react', engineProfile: string, starter: StoreStarterFiles): EditorProject {
- const createProject=runtime==='native'?newEngineProject:newEngineReactProject;
- return createProject(engineProfile,{
-  ...starter.shared,...starter[runtime],
-  '/README.md':`Press Space in the preview to increment the counter. Edit src/Counter.ts to change gameplay and ${runtime==='native'?'src/start.ts':'src/App.tsx'} to change its presentation.
+ if(runtime==='native')return newEngineProject(engineProfile);
+ return newEngineReactProject(engineProfile,{
+  ...starter,
+  '/README.md':`Press Space in the preview to increment the counter. Edit src/Counter.ts to change gameplay and src/App.tsx to change its presentation.
 
 In a matching Full/debug Direct preview, start recording from the playtest panel before pressing Space. The archive captures the counter and its assertions on each logical step.
 `,

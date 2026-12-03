@@ -56,6 +56,21 @@ export interface EngineEntryCapability {
   readonly host:EngineRuntimeHost;readonly lifetime:{readonly cancelled:boolean};
   assertActive(host?:EngineRuntimeHost):void;
   attachCleanup(participant:EntryCleanupParticipant):()=>void;
+  bindReactPlaytest?(store:object,participant:EntryCleanupParticipant,command:PlaytestCommand):EnginePlaytestChannel;
+}
+type PlaytestCommand=(data:Record<string,unknown>)=>void|PromiseLike<void>;
+interface EnginePlaytestChannel {
+  ready():void; emit(value:Record<string,unknown>):boolean; dispose():void;
+}
+export interface EnginePlaytestBinding {
+  readonly ready:Promise<void>;
+  emit(value:object):boolean;
+  present():Promise<void>;
+  dispose():void;
+}
+export interface GameStoreReader<State> {
+  getSnapshot():State;
+  subscribe(listener:()=>void):()=>void;
 }
 export interface EngineNativeChange {kind:'structure'|'native-retired';objectId:string;parentId:string;sequence:string}
 export interface EngineNativeReleaseDescriptor {node:object;parent:object|null;children:readonly object[];opaque:boolean}
@@ -144,6 +159,10 @@ const owners = new WeakMap<object, Instance>();
 const mounts = new WeakMap<object, Container>();
 const sessions = new WeakMap<object, EngineSession>();
 const nativeRuntimes = new WeakMap<object,EngineNativeRuntime>();
+const playtestViews = new WeakMap<EnginePlaytestBinding,{
+  root:EngineRoot; getVersion:()=>number; getSnapshot:()=>unknown;
+  subscribe:(listener:()=>void)=>()=>void; committed(version:number,snapshot:unknown):void;
+}>();
 const noop = ()=>{};
 const emptyContext = {};
 const error = (code:string,text:string)=>new Error(`${code}: ${text}`);
@@ -436,6 +455,29 @@ export function useRuntimeHost():EngineRuntimeHost|undefined {
 /** Internal hook shared with engine-native interface adapters. */
 export function getCurrentEngineRoot():EngineRoot|null {return React.useContext(Context);}
 
+/** Subscribes to a stable selection of an immutable game Store snapshot. */
+export function useGameStore<State,Selection>(reader:GameStoreReader<State>,selector:(state:State)=>Selection):Selection {
+  const subscribe=React.useCallback((listener:()=>void)=>reader.subscribe(listener),[reader]);
+  const getSelection=React.useMemo(()=>{
+    let cached:{snapshot:State;selection:Selection}|undefined;
+    return ()=>{
+      const snapshot=reader.getSnapshot();
+      if(cached&&Object.is(cached.snapshot,snapshot))return cached.selection;
+      cached={snapshot,selection:selector(snapshot)};
+      return cached.selection;
+    };
+  },[reader,selector]);
+  return React.useSyncExternalStore(subscribe,getSelection);
+}
+
+/** Place inside the visible projection managed by the bound engine root. */
+export function usePlaytestPresentation(binding:EnginePlaytestBinding):void {
+  const root=React.useContext(Context),view=playtestViews.get(binding);
+  if(!view||root!==view.root)throw error('E_ENGINE_PLAYTEST_ROOT','Presentation requires the bound engine root');
+  const version=React.useSyncExternalStore(view.subscribe,view.getVersion),snapshot=view.getSnapshot();
+  React.useLayoutEffect(()=>{view.committed(version,snapshot);},[view,version,snapshot]);
+}
+
 export class EngineRoot {
   private static sharedRenderer:any;
   readonly godot:any;
@@ -473,6 +515,8 @@ export class EngineRoot {
   private readonly automatic:Array<()=>void>=[];
   private readonly counters={prepared:0,created:0,adopted:0,freed:0,invalidations:0,releaseRequested:0,orphaned:0,commits:0,connections:0,disconnects:0,auditRecordsVisited:0,retirementRecordsVisited:0,releaseRecordsVisited:0,publicationRecordsVisited:0,portalRecordsVisited:0,observationBatches:0,observationChanges:0,fullAudits:0,batchReleaseRequests:0,releaseFrontiers:0};
   private readonly shutdownCallbacks=new Set<()=>void>();
+  private entryParticipant?:EntryCleanupParticipant;
+  private playtestBinding?:EnginePlaytestBinding;
   private readonly commitCallbacks=new Set<()=>void>();
   private readonly logicalDisposeCallbacks=new Set<()=>void>();
   private logicalDisposeNotified=false;
@@ -536,7 +580,7 @@ export class EngineRoot {
           beginClose:()=>this.requestShutdown(),tick:()=>this.session.drainClose(),seal:()=>{this.sealClose();},
           close:async()=>{const result=await this.close();if(result.status!=='complete')throw error('E_ENGINE_CLEANUP',`Native root cleanup ${result.status}`);},
         };
-        if(entry){this.detachEntryCleanup=entry.attachCleanup(participant);this.runtimeManagedCleanup=true;}
+        if(entry){this.detachEntryCleanup=entry.attachCleanup(participant);this.entryParticipant=participant;this.runtimeManagedCleanup=true;}
         else {
           this.runtimeManagedCleanup=binding!.attachEntryCleanup!(options.runtimeHost!,participant);
           this.detachEntryCleanup=()=>{binding!.detachEntryCleanup?.(options.runtimeHost!,participant);};
@@ -602,6 +646,56 @@ export class EngineRoot {
     if(typeof callback!=='function')throw error('E_ENGINE_CLEANUP','Shutdown callback must be a function');
     if(this.pendingShutdown||this.nativeSealed||this.state==='disposed'){callback();return noop;}
     this.shutdownCallbacks.add(callback);return ()=>{this.shutdownCallbacks.delete(callback);};
+  }
+  bindPlaytest(store:GameStoreReader<unknown>,command:PlaytestCommand):EnginePlaytestBinding {
+    if(this.state!=='running'||this.pendingShutdown||this.playtestBinding||typeof store?.getSnapshot!=='function'||
+      typeof store.subscribe!=='function'||typeof command!=='function')
+      throw error('E_ENGINE_PLAYTEST_ROOT','Playtest requires one live root and its Store');
+    const entry=this.options.entry,host=this.options.runtimeHost;
+    entry?.assertActive(host);
+    const channel=this.entryParticipant?entry?.bindReactPlaytest?.(store,this.entryParticipant,command):undefined;
+    const unbind=channel?undefined:host?.bindProjectCommand(async data=>{await command(data);});
+    const listeners=new Set<()=>void>();
+    let disposed=false,version=0,initial=false,detachShutdown=noop;
+    let pending:{version:number;snapshot:unknown;complete:()=>void;reject:(reason:Error)=>void}|undefined;
+    let resolveReady!:()=>void,rejectReady!:(reason:Error)=>void;
+    const ready=new Promise<void>((resolve,reject)=>{resolveReady=resolve;rejectReady=reject;});
+    void ready.catch(noop);
+    const binding:EnginePlaytestBinding=Object.freeze({
+      ready,
+      emit:(value:object)=>!disposed&&(channel?channel.emit(value as Record<string,unknown>):host?.emitProjectEvent(value as Record<string,unknown>)??false),
+      present:()=>new Promise<void>((complete,reject)=>{
+        if(disposed||pending){reject(error('E_ENGINE_PLAYTEST_PRESENTATION','Root has closed or is already presenting'));return;}
+        pending={version:++version,snapshot:store.getSnapshot(),complete,reject};
+        try{
+          for(const listener of [...listeners])listener();
+          this.session.requestPump();
+        }catch(cause){pending=undefined;reject(cause);}
+      }),
+      dispose:()=>{
+        if(disposed)return;
+        disposed=true;detachShutdown();channel?.dispose();unbind?.();listeners.clear();
+        const reason=error('E_ENGINE_PLAYTEST_ROOT','Playtest root has closed');
+        rejectReady(reason);pending?.reject(reason);pending=undefined;
+        this.playtestBinding=undefined;
+      },
+    });
+    this.playtestBinding=binding;
+    detachShutdown=this.onShutdown(binding.dispose);
+    playtestViews.set(binding,{
+      root:this,getVersion:()=>version,getSnapshot:()=>store.getSnapshot(),
+      subscribe:listener=>{listeners.add(listener);return ()=>{listeners.delete(listener);};},
+      committed:(committed,snapshot)=>{
+        if(disposed||committed!==version||this.state!=='running'||this.pendingShutdown)return;
+        if(!initial){initial=true;channel?.ready();resolveReady();}
+        if(pending?.version===committed){
+          const receipt=pending;pending=undefined;
+          if(Object.is(receipt.snapshot,snapshot)&&Object.is(snapshot,store.getSnapshot()))receipt.complete();
+          else receipt.reject(error('E_ENGINE_PLAYTEST_PRESENTATION','The Store changed during presentation'));
+        }
+      },
+    });
+    return binding;
   }
   /** Generated domain bindings run after all native structural commit writes. */
   onCommit(callback:()=>void):()=>void {if(typeof callback!=='function')throw error('E_ENGINE_COMMIT','Commit callback must be a function');if(this.pendingShutdown||this.nativeSealed||this.state!=='running')return noop;this.commitCallbacks.add(callback);return()=>{this.commitCallbacks.delete(callback);};}

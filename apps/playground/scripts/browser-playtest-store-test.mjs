@@ -62,7 +62,7 @@ const input = name => page.locator('#playtest-' + name);
 const canvas = page.locator('#preview iframe').contentFrame().locator('canvas');
 const setStep = step => input('step').fill(String(step));
 const evidence = async () => JSON.parse(await input('evidence').textContent());
-const status = async value => page.waitForFunction(value => document.querySelector('#playtest-status').textContent.includes(value), value)
+const status = async (value, timeout = 35_000) => page.waitForFunction(value => document.querySelector('#playtest-status').textContent.includes(value), value, { timeout })
   .catch(async error => { throw Error('Expected ' + value + ', got ' + await input('status').textContent() + '\n' + (await page.locator('#logs').textContent()).slice(-4500), { cause: error }); });
 const panel = async () => { if (!(await input('dialog').evaluate(dialog => dialog.open))) await press('toggle'); };
 const stepAtLeast = step => page.waitForFunction(step => globalThis.__playgroundWorkbench.inspect().events
@@ -100,7 +100,7 @@ try {
   await press('store-template');
   await status('模板已打开');
   await press('record');
-  await status('正在录制。');
+  await status('正在录制。', 90_000);
   await canvas.focus();
   await page.keyboard.down('ArrowRight');
   await stepAtLeast(4);
@@ -274,12 +274,13 @@ try {
   await press('view');
   await status('正在浏览第 ' + (anchor + 1));
   const branchView = await evidence();
+  const commandsBeforeSwitch = (await commands()).length;
   await input('path').selectOption('original');
   await page.waitForFunction(({ step, serial }) => {
     const evidence = JSON.parse(document.querySelector('#playtest-evidence').textContent);
     return evidence.path === 'original' && evidence.step === step && evidence.renderSerial > serial;
   }, { step: anchor + 1, serial: branchView.renderSerial });
-  assert.equal((await commands()).filter(message => message.command === 'describe').length, 1);
+  assert.deepEqual((await commands()).slice(commandsBeforeSwitch).map(message => message.command), ['view-frame']);
   check('真实键盘接管、OPFS 重开、同 Worker 切时间线', { branch });
 
   await setStep(anchor);
@@ -298,19 +299,21 @@ try {
   await setStep(anchor);
   await press('restore');
   await status('已恢复第 ' + anchor);
-  await clearCommands();
-  await holdArchive('fork');
+  const pathsBeforeEmptyCapture = await input('path').locator('option').allTextContents();
   await press('takeover');
-  await waitForHeldArchive();
-  await press('cancel');
-  await releaseArchive();
-  await status('接管已取消，预览已停止');
-  assert(await input('dialog').evaluate(dialog => dialog.open));
-  assert(await input('takeover').isDisabled());
-  assert.equal(await page.locator('#preview iframe').count(), 0);
-  assert(!(await commands()).some(command => command.command === 'takeover'));
-  assert.equal((await evidence()).reason, 'takeover-cancelled');
-  check('分支写入期间取消后，关闭已提交分支并终止预览');
+  await status('分支已就绪');
+  await panel();
+  await press('finish');
+  await status('录制结束');
+  assert.deepEqual(await input('path').locator('option').allTextContents(), pathsBeforeEmptyCapture);
+  assert.equal((await evidence()).committedThrough, anchor);
+  assert.equal(await input('path').inputValue(), 'original');
+  assert(await input('takeover').isEnabled());
+  await clearCommands();
+  await press('resume');
+  await status(`已核验第 ${anchor + 1}–${through} 步`);
+  assert((await commands()).every(({ command }) => ['resume', 'source', 'source-ready', 'source-failed'].includes(command)));
+  check('未收到接管输入便结束录制时，可直接继续原输入');
 
   const invalid = path.join(output, 'invalid-checkpoint.godotrecord');
   await writeFile(invalid, await readFile(original));

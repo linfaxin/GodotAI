@@ -9,6 +9,7 @@ export interface WorkerRunConfiguration {
  audioAbiVersion:number;
  presentationAbiVersion:number;
  budgets:Readonly<Record<string,number>>;
+ playtestPurpose?:'capture'|'verify';
 }
 export type WorkerRunConfigurationOptions=Partial<Omit<WorkerRunConfiguration,'budgets'>>&{budgets?:Readonly<Record<string,number>>};
 export const DEFAULT_WORKER_RUN_CONFIGURATION:Readonly<WorkerRunConfiguration>=Object.freeze({
@@ -56,7 +57,8 @@ export function isWorkerEnvelope(value:unknown):value is WorkerEnvelope {
 export function assertWorkerRunConfiguration(value:unknown):asserts value is WorkerRunConfiguration {
  if(!record(value))throw Error('E_WORKER_CONFIGURATION');
  const keys=['executionBackend','presentationBackend','runtimeProtocolVersion','hostAbiVersion','audioAbiVersion','presentationAbiVersion','budgets'];
- if(Object.keys(value).length!==keys.length||keys.some(key=>!Object.hasOwn(value,key)))throw Error('E_WORKER_CONFIGURATION_FIELDS');
+ if(Object.keys(value).some(key=>key!=='playtestPurpose'&&!keys.includes(key))||keys.some(key=>!Object.hasOwn(value,key))||
+    Object.hasOwn(value,'playtestPurpose')&&value.playtestPurpose!=='capture'&&value.playtestPurpose!=='verify')throw Error('E_WORKER_CONFIGURATION_FIELDS');
  if(value.executionBackend!=='worker'||!['direct','bitmap'].includes(value.presentationBackend as string)||value.runtimeProtocolVersion!==WORKER_PROTOCOL||!integer(value.hostAbiVersion,1)||!integer(value.audioAbiVersion,1)||!integer(value.presentationAbiVersion,1))throw Error('E_WORKER_CONFIGURATION_ABI');
  if(!record(value.budgets)||Object.keys(value.budgets).length>32)throw Error('E_WORKER_CONFIGURATION_BUDGETS');
  for(const [key,limit]of Object.entries(value.budgets))if(!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key)||!integer(limit))throw Error('E_WORKER_CONFIGURATION_BUDGETS');
@@ -76,7 +78,8 @@ export function freezeWorkerRunConfiguration(value:WorkerRunConfiguration):Reado
 }
 export function canonicalWorkerRunConfiguration(value:WorkerRunConfiguration):string {
  const config=freezeWorkerRunConfiguration(value),budgets=Object.fromEntries(Object.entries(config.budgets).sort(([a],[b])=>a<b?-1:a>b?1:0));
- return JSON.stringify({executionBackend:config.executionBackend,presentationBackend:config.presentationBackend,runtimeProtocolVersion:config.runtimeProtocolVersion,hostAbiVersion:config.hostAbiVersion,audioAbiVersion:config.audioAbiVersion,presentationAbiVersion:config.presentationAbiVersion,budgets});
+ return JSON.stringify({executionBackend:config.executionBackend,presentationBackend:config.presentationBackend,runtimeProtocolVersion:config.runtimeProtocolVersion,hostAbiVersion:config.hostAbiVersion,audioAbiVersion:config.audioAbiVersion,presentationAbiVersion:config.presentationAbiVersion,budgets,
+  ...(config.playtestPurpose?{playtestPurpose:config.playtestPurpose}:{})});
 }
 export async function hashWorkerRunConfiguration(value:WorkerRunConfiguration):Promise<string> {
  const bytes=new TextEncoder().encode(canonicalWorkerRunConfiguration(value));
@@ -84,7 +87,7 @@ export async function hashWorkerRunConfiguration(value:WorkerRunConfiguration):P
  return Array.from(new Uint8Array(hash),value=>value.toString(16).padStart(2,'0')).join('');
 }
 export async function prepareWorkerRunConfiguration(value:WorkerRunConfigurationOptions={}):Promise<{configuration:Readonly<WorkerRunConfiguration>;hash:string}> {
- if(!record(value)||Object.keys(value).some(key=>!Object.hasOwn(DEFAULT_WORKER_RUN_CONFIGURATION,key))||(value.budgets!==undefined&&!record(value.budgets)))throw Error('E_WORKER_CONFIGURATION_FIELDS');
+ if(!record(value)||Object.keys(value).some(key=>key!=='playtestPurpose'&&!Object.hasOwn(DEFAULT_WORKER_RUN_CONFIGURATION,key))||(value.budgets!==undefined&&!record(value.budgets)))throw Error('E_WORKER_CONFIGURATION_FIELDS');
  const configuration=freezeWorkerRunConfiguration({...DEFAULT_WORKER_RUN_CONFIGURATION,...value,budgets:{...DEFAULT_WORKER_RUN_CONFIGURATION.budgets,...value.budgets}});
  return {configuration,hash:await hashWorkerRunConfiguration(configuration)};
 }

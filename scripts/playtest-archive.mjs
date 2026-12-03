@@ -211,7 +211,7 @@ async function main([operation, filename, ...args]) {
     operation === 'materialize' ? { extractTo: timeline } : undefined);
   try {
     let result;
-    if (operation === 'inspect') result = { header: archive.header, paths: archive.paths(), assets: archive.assetEntries() };
+    if (operation === 'inspect') result = { schemaVersion: archive.schemaVersion, header: archive.header, paths: archive.paths(), assets: archive.assetEntries() };
     else if (operation === 'bundle-replay') {
       const { values } = parseArgs({ args, options: {
         out: { type: 'string' }, step: { type: 'string' }, timeline: { type: 'string', default: 'original' },

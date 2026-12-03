@@ -1,11 +1,11 @@
-# 试玩归档 v1
+# 试玩归档
 
-试玩归档入口位于 Playground 预览状态栏。当前执行能力面向 Chromium、Full/debug、Direct 和遵守试玩协议的 2D 项目。
+试玩归档入口位于 Playground 预览状态栏。新录制和接管分支支持在 Chromium Full/debug Direct 中运行的受控 React 项目。已有归档可以读取，并用匹配的历史运行时核验。普通 Native 项目可直接预览。
 
-1. 打开「试玩归档 → 打开试玩模板」，开始录制。准备期间关闭面板会取消这次录制。录制就绪后，预览停在初始状态，按下首个试玩键才开始推进。使用方向键移动，空格键跳跃。
+1. 打开「试玩归档 → 打开试玩模板」，开始录制。模板使用 React 呈现 Store 数据，场景和物理由 Godot 运行。准备期间关闭面板会取消这次录制。录制就绪后，预览停在初始状态，按下首个试玩键才开始推进。使用方向键移动，空格键跳跃。
 2. 离开预览并结束录制。按物理步查看输入、Store、原生观测、玩法断言和已保存的反馈。可对该步添加反馈并导出 `.godotrecord`。
-3. 在运行资产匹配的站点打开文件，选择时间线和目标步。由「打开 Store 试玩模板」创建的归档可直接「浏览原画面」，在同一预览中拖动进度或切换时间线。第 0 步显示起始场景。从第 1 步起，可以点「恢复到该步」，随后「继续原输入」或按新键「接管分支」。缺少有效检查点时，恢复会沿原输入从起点核验。原生试玩模板可直接使用「快进到该步」。
-4. 候选验证要求先用「快进到该步」从起点核验原路径至末尾。检查点续跑的结果记录实际核验的后缀。保留原归档，打开其中的项目副本并修改代码，再选「验证当前候选」。原生模板可开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。
+3. 在运行资产匹配的站点打开文件，选择时间线和目标步。由「打开 Store 试玩模板」创建的归档可直接「浏览原画面」，在同一预览中拖动进度或切换时间线。第 0 步显示起始场景。从第 1 步起，可以点「恢复到该步」，随后「继续原输入」或按新键「接管分支」。缺少有效检查点时，恢复会沿原输入从起点核验。连续物理试玩模板可直接使用「快进到该步」。
+4. 候选验证要求先用「快进到该步」从起点核验原路径至末尾。检查点续跑的结果记录实际核验的后缀。保留原归档，打开其中的项目副本并修改代码，再选「验证当前候选」。连续物理模板可开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。
 5. 浏览器中断后可从「列出本地录制」恢复。显示的末尾步取自 SQLite 已提交的数据。未正常结束的档仍可查询或重跑到最后确认步。可以删除列表中所选的浏览器本地副本。
 
 ## 导出独立回放页面
@@ -33,11 +33,13 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 Playground 的「新建 React 项目」从受控 Store 计数示例起步。预览中按空格增加计数。修改 `src/Counter.ts` 可改变状态、输入和断言。React 订阅 Store 的场景投影，支持录制的发行构建可浏览和恢复计数检查点。
 
-外部项目在自己的源码中接入与模板相同的 `ControlledPlaytestStore`。项目声明状态版本、动作和断言目录，在每个固定 60 Hz 逻辑步中原子提交一次玩法状态。计时使用 `schedule`，原生信号与外部结果通过 `enqueue` 进入实际消费步。重跑重新观测原生信号，外部结果使用原归档值。只读原生快照在 Godot 求解后写入 Store。影响玩法的渲染回调应迁入固定步。
+外部 React 项目可从模板的 `src/Playtest.ts` 与 `src/store.ts` 起步。用 `root.bindPlaytest(store.reader, handler)` 绑定实际运行的 React root，在可见场景内调用 `usePlaytestPresentation(binding)`，并以 `useGameStore(store.reader, selector)` 订阅玩法状态。物理场景在固定步稳定后声明第 0 步。录制准入还会等待 React 的首次提交。
+
+项目声明状态版本、动作和断言目录。每个固定 60 Hz 逻辑步内，`store.update(draft => …)` 可以执行多次，同一步的作用域写入归入同一个事务。采用 `staged` 驱动时，原生求解前可投影暂存状态，求解后校验观测再发布一次。等值提交保留原快照引用，逻辑步照常产生。计时使用 `schedule`，同步信号与外部结果使用 `enqueue`。延迟回调在排队前捕获 `store.bindEffect('native')`（外部结果用 `'external'`），使回调保留来源阶段。恢复和只读浏览重建场景时产生的信号不进入玩法。重跑重新观测真实原生信号，外部结果使用原归档值。
 
 历史浏览直接投影已提交的 Store，接管后的新结果随分支记录。需要精确重跑随机玩法时，在录制前向 Store 传入 seed，在协议中成对声明 `seed` 和 `randomAlgorithm: 'xorshift32-v1'`，在固定步内调用 `store.random(name)`。确定性玩法可省略这组字段，并照常核验原输入。
 
-新录制要求有效 Store、单一驱动节点、60 Hz 物理时钟和原速时间。声明 `checkpointVersion: 1` 的项目提供 `restore.validate(store)` 和 `restore.present(store)`。实时步、只读浏览与检查点恢复共用同一个场景投影。投影根据 Store 恢复节点及属性，且可重复调用。模板把位置、速度、接触、区域进入和奖励状态写入 Store，对静态碰撞体执行 Godot 形状查询。该契约覆盖由 Store 驱动的场景。
+新录制要求有效 React 绑定、单一驱动节点、60 Hz 物理时钟和原速时间。声明 `checkpointVersion: 1` 的项目提供 `restore.validate(store)` 和 `restore.present(store)`。实时步、只读浏览与检查点恢复共用同一个场景投影。恢复时先投影原生节点及属性，再从 `present` 返回 `binding.present()`，等对应的 React 提交完成。若无法区分重建产生的信号与真实玩法信号，请用匹配构建从起点重跑。Store 试玩模板把位置、速度、接触、区域进入和奖励状态写入 Store，对静态碰撞体执行 Godot 形状查询。
 
 提交步的检查点随 Store 帧一起保存计时器顺序、下步待消费事件和按键顺序。启用了确定性随机的项目还保存生成器的当前状态。恢复在新运行中加载检查点，回读 Store、原生属性与断言，收到 Worker 的新绘制回执后可接管。项目接入验收用同一输入分别单步和批量重跑，单步对照最多取前 60 步。候选可升级状态版本，同时声明兼容的动作和断言目录。指定目标断言必须在末帧通过，其余断言逐步与原路线比较。
 
@@ -64,7 +66,7 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 ### 从命令行录制和验证
 
-需要已构建的 SDK、Chromium 和一个本地 Full/debug Direct 站点。项目输入可以是 schema 4 JSON 或 Godot 工程目录。目录默认使用主场景，可用 `--entry` 指定负责绑定试玩协议的 `start` 脚本。
+需要已构建的 SDK、Chromium 和一个本地 Full/debug Direct 站点。项目输入可以是 schema 4 JSON 或 Godot 工程目录。录制目录项目时，用 `--entry` 指定绑定 React 试玩协议的 `start` 脚本。
 
 ```json
 {"actions":[{"key":"Space","holdSteps":3,"waitSteps":8}]}
@@ -84,6 +86,10 @@ node scripts/playtest-archive.mjs verify run.godotrecord \
 
 验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。结果包含源时间线摘要、两次运行和构建身份、首处差异及断言结果。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。录制输出需要使用新文件名。
 
+## 归档格式与写入恢复
+
+Playground 和 CLI 录制采用 v1。已有 v2 实验归档支持查询、回放和核验，接管写入适用于 v1。分支从首个有效输入开始，分支和首帧在同一事务落盘。失去写入回执时，重开原归档并重投一次相同数据。事务核对已提交的内容，重复且一致的帧只保存一份。
+
 ## 验收
 
 ```sh
@@ -91,6 +97,7 @@ pnpm --filter @godot-js/engine test
 node apps/playground/scripts/browser-playtest-test.mjs --site /path/to/full-debug-site --out /path/to/evidence
 node apps/playground/scripts/browser-playtest-store-test.mjs --site /path/to/full-debug-site --out /path/to/store-evidence
 node apps/playground/scripts/browser-playtest-react-test.mjs --site /path/to/full-debug-site --out /path/to/react-evidence
+node apps/playground/scripts/browser-playtest-react-test.mjs --site /path/to/full-debug-site --out /path/to/receipt-evidence --drop-branch-receipt
 node apps/playground/scripts/browser-playtest-replay-test.mjs
 node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/evidence/standalone-replay.html
 ```

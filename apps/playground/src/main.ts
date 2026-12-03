@@ -384,7 +384,7 @@ function restorePreviewStatus(state:RunnerState){
  showPreviewState(state);
  workbench.setPreviewCanStop(state!=='idle'&&state!=='exited');
 }
-function compile(focusPreview=false, playtest?: { signal:AbortSignal;resolve(run: PlaytestBuildRun): void; reject(error: unknown): void }){
+function compile(focusPreview=false, playtest?: { signal:AbortSignal;purpose:'capture'|'verify';resolve(run: PlaytestBuildRun): void; reject(error: unknown): void }){
  if(!ready||!current||!nativePreview)return;if(current.engineProfile!==siteEngineProfile){toast('项目与当前引擎配置不匹配，原文已保留');return;}
  if(pendingBuilds>=MAX_PENDING_OPERATIONS||cancelledLaunches.size>=MAX_PENDING_OPERATIONS)return;
  const playtestSource=playtest?JSON.stringify(exportProject(current)):undefined;
@@ -425,7 +425,7 @@ function compile(focusPreview=false, playtest?: { signal:AbortSignal;resolve(run
    assertCompiledRelease(sessionReleaseContext,response.manifest);
    if(applyCompiledImportReceipts(current,response.manifest)){storage.stage(selected.id,current);void save();}
    const result=await preview.run(response.pack,rev,response.manifest,response.artifactSet,configuration?generation=>
-    debugRecorder.registerPreview(attemptId,{generation,release:debugRelease(preview.context,preview.manifest),configuration}):undefined,intent.signal);
+    debugRecorder.registerPreview(attemptId,{generation,release:debugRelease(preview.context,preview.manifest),configuration}):undefined,intent.signal,playtest?.purpose);
    if(playtest&&key===runSerial&&!intent.signal.aborted){
     if(!preview.interaction||!preview.context.candidateId||!('runId' in result)||!result.runId||!('workerId' in result)||typeof result.workerId!=='string'
      ||!('runConfigurationHash' in result)||typeof result.runConfigurationHash!=='string')throw Error('试玩录制需要 Full/debug Worker');
@@ -579,7 +579,7 @@ createPlaytestPanel({
   if(project.engineProfile!==siteEngineProfile)throw Error(`项目需要 ${project.engineProfile}，本站使用 ${siteEngineProfile}`);
   await select(registerImportedProject(project),false);
  },
- async startCurrent(signal){
+ async startCurrent(signal,purpose){
   signal.throwIfAborted();
   const preview=nativePreview;
   if(!preview?.supportsInputExample)throw Error('当前预览未准备好，试玩归档需要 Chromium Full/debug Direct');
@@ -589,7 +589,7 @@ createPlaytestPanel({
   signal.throwIfAborted();
   if(preview!==nativePreview||revision!==previousRevision)throw Error('项目已变化，请重新开始试玩操作');
   return new Promise((resolve,reject)=>{
-   if(!compile(false,{signal,resolve,reject}))
+   if(!compile(false,{signal,purpose,resolve,reject}))
     reject(Error('当前预览未准备好，试玩归档需要 Chromium Full/debug Direct'));
   });
  },

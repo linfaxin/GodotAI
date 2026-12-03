@@ -29,7 +29,14 @@ export interface RuntimeEntryCapability {
  readonly host:RuntimeHost;readonly lifetime:EntryLifetime;
  assertActive(host?:RuntimeHost):void;
  attachCleanup(participant:RuntimeCleanupParticipant):()=>void;
+ bindReactPlaytest?(store:object,participant:RuntimeCleanupParticipant,command:ProjectCommandHandler):RuntimeReactPlaytestChannel;
 }
+export interface RuntimeReactPlaytestChannel {
+ ready():void;
+ emit(value:ProjectData):boolean;
+ dispose():void;
+}
+export interface RuntimeReactPlaytestStatus { readonly identity:object; readonly ready:boolean }
 export interface RuntimeCloseProgress {
  status:'pending'|'complete'|'failed'|'unconfirmed';closing:boolean;accepting:boolean;canNativeCleanup:boolean;
  pendingStartup:number;pendingCleanups:number;entries:EntrySummary[];
@@ -46,6 +53,8 @@ export interface RuntimeBindingOptions {
  sessionId:string;role?:RuntimeRole;schedule?:(callback:()=>void)=>void;
  onDiagnostic?:(value:RuntimeDiagnostic)=>boolean|void;onProject?:(value:ProjectData,serialized:string)=>boolean|void;
  onRole?:(role:RuntimeRole)=>void;onProgress?:()=>void;
+ onReactPlaytest?:(value:ProjectData,serialized:string,owner:object)=>boolean|void;
+ onReactPlaytestClosed?:(owner:object)=>void;
  onLog?:(level:'log'|'warn'|'error',text:string)=>boolean|void;onSummary?:(summary:RuntimeSummary)=>void;
  maxCommands?:number;maxCommandBytes?:number;maxMessageBytes?:number;maxEntries?:number;
 }
@@ -61,6 +70,8 @@ export interface RuntimeBinding extends RuntimeHost {
  attachEntryCleanup(host:RuntimeHost,participant:RuntimeCleanupParticipant):boolean;
  detachEntryCleanup(host:RuntimeHost,participant:RuntimeCleanupParticipant):boolean;
  isEntryCapability(value:unknown,host?:RuntimeHost):value is RuntimeEntryCapability;
+ reactPlaytestStatus():RuntimeReactPlaytestStatus|undefined;
+ receiveReactPlaytestCommand(value:unknown,owner:object,receipt?:()=>void):boolean;
 }
 
 /** pthread bootstrap serializes this exact function. All runtime helpers must
@@ -84,7 +95,9 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
  const hostEntries=new WeakMap<object,Entry>(),participantEntries=new WeakMap<object,Participant>(),capabilityEntries=new WeakMap<object,Entry>();
  let closing=false,closeScheduled=false,closePumping=false,closeRepeat=false;
  let binding:{handler:ProjectCommandHandler;entry?:Entry}|undefined,legacyDrop:(()=>void)|undefined,commandEntry:Entry|undefined;
- type QueuedCommand={data:ProjectData;bytes:number;receipt?:()=>void;entry?:Entry};
+ type ReactPlaytest={entry:Entry;participant:object;identity:object;ready:boolean;handler:ProjectCommandHandler};
+ let reactPlaytest:ReactPlaytest|undefined;
+ type QueuedCommand={data:ProjectData;bytes:number;receipt?:()=>void;entry?:Entry;playtest?:ReactPlaytest};
  const queue:QueuedCommand[]=[];
  let queuedBytes=0,scheduled=false,pumping=false;
  const ownRecord=(value:unknown):value is Record<string,unknown>=>{if(!value||typeof value!=='object'||Array.isArray(value))return false;const p=Object.getPrototypeOf(value);return p===Object.prototype||p===null;};
@@ -136,6 +149,12 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
  };
  const claimQueue=(entry:Entry)=>{for(const item of queue)if(!item.entry)item.entry=entry;};
  const active=(entry?:Entry)=>phase==='active'&&epochAlive&&(!entry||(!entry.closed&&entry.generation===generation));
+ const activePlaytest=()=>reactPlaytest&&active(reactPlaytest.entry)&&participantEntries.has(reactPlaytest.participant)?reactPlaytest:undefined;
+ const closePlaytest=(current:ReactPlaytest)=>{
+  if(reactPlaytest!==current)return;
+  reactPlaytest=undefined;dropQueue(item=>item.playtest===current);
+  try{options.onReactPlaytestClosed?.(current.identity);}catch{/* Closing never revives a removed owner. */}
+ };
  const report=(value:unknown,entry?:Entry,teardown=false):boolean=>{
   if(phase==='settled'||!epochAlive||(entry&&(entry.generation!==generation))||(!teardown&&entry&&entry.closed))return false;
   const observedGeneration=generation,item=diagnostic(value);if(!item||settled()||!epochAlive||generation!==observedGeneration||(entry&&(!epochAlive||entry.generation!==generation||(!teardown&&entry.closed))))return false;
@@ -216,7 +235,9 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
  };
  const closeEntry=(entry:Entry)=>{
   if(entry.closed||!entryAlive(entry))return;entry.closed=true;entry.summary.state='closed';
-  if(binding?.entry===entry)binding=undefined;dropQueue(item=>item.entry===entry);refreshCleanup(entry);requestClose();
+  if(binding?.entry===entry)binding=undefined;
+  if(reactPlaytest?.entry===entry)closePlaytest(reactPlaytest);
+  dropQueue(item=>item.entry===entry);refreshCleanup(entry);requestClose();
  };
  const sealEntries=()=>{
   for(const entry of entries.values()){
@@ -227,19 +248,22 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
  };
  const pump=()=>{
   scheduled=false;if(pumping)return;pumping=true;
-  try{let work=0;while(queue.length&&binding&&active(binding.entry)&&work++<64){
-   const current=binding,item=queue.shift()!;queuedBytes-=item.bytes;
-   if(item.entry!==current.entry){ack(item.receipt);continue;}
+  const next=()=>binding&&active(binding.entry)?0:queue.findIndex(item=>item.playtest!==undefined);
+  try{let work=0;while(queue.length&&work++<64){
+   const index=next();if(index<0)break;
+   const [item]=queue.splice(index,1);if(!item)break;queuedBytes-=item.bytes;
+   const current=item.playtest?activePlaytest():binding;
+   if(!current||item.entry!==current.entry||item.playtest&&item.playtest!==current){ack(item.receipt);continue;}
    try{const result=current.handler(item.data);if(result!==null&&(typeof result==='object'||typeof result==='function'))void Promise.resolve(result).catch(error=>failureFrom(error,current.entry));}
    catch(error){failureFrom(error,current.entry);}finally{ack(item.receipt);}
   }}finally{pumping=false;}
-  if(queue.length&&binding&&active(binding.entry))requestPump();
+  if(queue.length&&next()>=0)requestPump();
  };
  const requestPump=()=>{if(scheduled||pumping)return;scheduled=true;try{schedule(pump);}catch{scheduled=false;failureFrom('Runtime scheduling failed');}};
  const bind=(handler:ProjectCommandHandler,entry?:Entry)=>{
   if(role!=='engine')fail('E_RUNTIME_ROLE');if(!active(entry))fail('E_RUNTIME_CLOSING');if(typeof handler!=='function')fail('E_RUNTIME_COMMAND_HANDLER');
   const current={handler,entry};binding=current;commandEntry=entry;if(entry)claimQueue(entry);
-  dropQueue(item=>item.entry!==entry);requestPump();return ()=>{if(binding===current)binding=undefined;};
+  dropQueue(item=>!item.playtest&&item.entry!==entry);requestPump();return ()=>{if(binding===current)binding=undefined;};
  };
  const emit=(value:ProjectData,entry?:Entry)=>{if(role!=='engine'||!active(entry)||!options.onProject)return false;const observedGeneration=generation,owned=snapshot(value);if(!owned||generation!==observedGeneration||!active(entry))return false;try{return options.onProject(owned.data,owned.serialized)!==false;}catch{return false;}};
  const publicHost=(entry?:Entry):RuntimeHost=>{const value=Object.freeze({apiVersion:1 as const,sessionId:options.sessionId,get role(){return role;},reportDiagnostic:(v:RuntimeDiagnostic)=>report(v,entry),emitProjectEvent:(v:ProjectData)=>emit(v,entry),bindProjectCommand:(h:ProjectCommandHandler)=>bind(h,entry)});if(entry)hostEntries.set(value,entry);return value;};
@@ -254,6 +278,14 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
   projectEvent(value){try{return emit(typeof value==='string'?JSON.parse(value):value as ProjectData);}catch{return false;}},
   bindLegacyProjectCommand(callback){legacyDrop?.();legacyDrop=undefined;if(callback!==null){if(typeof callback!=='function')fail('E_RUNTIME_COMMAND_HANDLER');legacyDrop=bind(data=>callback(encode(data)));}},
   receiveProjectCommand(value,receipt){if(role!=='engine'||!active(commandEntry)){ack(receipt);return false;}const observedGeneration=generation,entry=commandEntry,owned=snapshot(value);if(!owned||generation!==observedGeneration||commandEntry!==entry||!active(entry)||queue.length>=maxCommands||queuedBytes+owned.bytes>maxBytes){ack(receipt);return false;}queue.push({...owned,receipt,entry});queuedBytes+=owned.bytes;requestPump();return true;},
+  reactPlaytestStatus(){const current=activePlaytest();return current&&{identity:current.identity,ready:current.ready};},
+  receiveReactPlaytestCommand(value,owner,receipt){
+   const current=activePlaytest(),owned=snapshot(value);
+   if(!current||current.identity!==owner||!owned||current!==activePlaytest()||queue.length>=maxCommands||queuedBytes+owned.bytes>maxBytes){
+    ack(receipt);return false;
+   }
+   queue.push({...owned,receipt,entry:current.entry,playtest:current});queuedBytes+=owned.bytes;requestPump();return true;
+  },
   openEntry(){
    if(role==='host')fail('E_RUNTIME_ROLE');if(!active())fail('E_RUNTIME_CLOSING');if(entries.size>=maxEntries){overflow=true;fail('E_RUNTIME_ENTRY_BUDGET');}
    const entry:Entry={summary:{entryId:String(++serial),state:'starting',cleanup:'pending'},generation,closed:false,startupPending:true,legacyCleanup:false,
@@ -282,6 +314,25 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
      if(!runtime.attachEntryCleanup(scopedHost,participant))return fail('E_RUNTIME_ENTRY');
      let attached=true;return ()=>{if(attached){attached=false;runtime.detachEntryCleanup(scopedHost,participant);}};
     },
+    ...(options.onReactPlaytest?{
+     bindReactPlaytest(this:RuntimeEntryCapability,store:object,participant:RuntimeCleanupParticipant,handler:ProjectCommandHandler):RuntimeReactPlaytestChannel {
+      capability.assertActive.call(this,scopedHost);
+      if(role!=='engine'||activePlaytest()||participantEntries.get(participant)?.entry!==entry||!store||typeof store!=='object'||typeof handler!=='function')
+       return fail('E_RUNTIME_REACT_PLAYTEST');
+      const current:ReactPlaytest={entry,participant,identity:{},ready:false,handler};
+      reactPlaytest=current;
+      return Object.freeze({
+       ready(){if(activePlaytest()===current)current.ready=true;},
+       emit(value:ProjectData){
+        if(activePlaytest()!==current)return false;
+        const owned=snapshot(value);
+        if(!owned||activePlaytest()!==current)return false;
+        try{return options.onReactPlaytest?.(owned.data,owned.serialized,current.identity)!==false;}catch{return false;}
+       },
+       dispose(){closePlaytest(current);},
+      });
+     },
+    }:{}),
    });
    capabilityEntries.set(capability,entry);
    return {
@@ -324,6 +375,7 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
    if(!active(entry)||entry.cleanups.length>=128)return false;
    const cleanup:Cleanup={callback:callbacks.close,active:true,done:false};
    const registration:Participant={entry,cleanup,retire:()=>{
+    if(reactPlaytest?.participant===participant)closePlaytest(reactPlaytest);
     if(participantEntries.get(participant)===registration)participantEntries.delete(participant);
     entry.cancelCallbacks.delete(callbacks.beginClose);entry.tickCallbacks.delete(callbacks.tick);entry.sealCallbacks.delete(callbacks.seal);
    }};

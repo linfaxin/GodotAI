@@ -1,5 +1,5 @@
 import {prepareWorkerRelease} from '@godot-js/engine/browser/release-adapter';
-import type {BrowserArtifact} from '@godot-js/engine/browser/protocol';
+import {DEFAULT_DEADLINES,type BrowserArtifact} from '@godot-js/engine/browser/protocol';
 import type {VerifiedRelease} from '@godot-js/engine/browser/verified-loader';
 import {assertArtifactReceipt,canonicalIdentityJson} from '@godot-js/engine/identities';
 import {samePlaytestRuntime,type PlaytestReleaseDocument,type PlaytestSiteDocument} from '@godot-js/engine/playtest/archive';
@@ -16,22 +16,27 @@ export interface PlaytestPreviewRelease extends VerifiedRelease {
  playtestReleaseInputs:PlaytestReleaseInputs;
 }
 
-export async function readPlaytestBaseline(session:PlaytestSession,signal?:AbortSignal){
- for(let attempt=0;attempt<24;attempt++){
+export async function readPlaytestBaseline(session:PlaytestSession,signal?:AbortSignal,capture=false){
+ const deadline=performance.now()+DEFAULT_DEADLINES.starting;
+ while(performance.now()<deadline){
   signal?.throwIfAborted();
   try{
    const status=await session.send('describe',{},300);
    signal?.throwIfAborted();
+   if(capture&&status.recording==='unsupported')throw Error('仅已绑定玩法 Store 的 React 项目支持新录制');
    if(validPlaytestContract(status.contract)&&validPlaytestState(status.initial)){
     if(status.step!==0)throw Error('录制和重跑需要新启动的运行');
-    return {contract:status.contract,initial:status.initial,controlled:status.controlled===true};
+    if(status.controlled===true&&(!capture||status.recording==='eligible'))
+     return {contract:status.contract,initial:status.initial,controlled:true,recording:status.recording};
    }
   }catch(error){
-   if(!(error instanceof Error)||!['baseline-unavailable','Playtest command unconfirmed'].includes(error.message))throw error;
+   if(!(error instanceof Error)||!['baseline-unavailable','playtest-command-unavailable','Playtest command unconfirmed'].includes(error.message))throw error;
   }
   await new Promise(resolve=>setTimeout(resolve,50));
  }
- throw Error('此运行未声明受控试玩协议。请使用试玩模板和匹配的 Full/debug 预览。');
+ signal?.throwIfAborted();
+ throw Error(capture?'等待 React 玩法 Store 就绪超时。仅已绑定玩法 Store 的 React 项目支持新录制。'
+  :'此运行未声明受控试玩协议。请使用试玩模板和匹配的 Full/debug 预览。');
 }
 
 /** Reuse this origin's runtime assets under the independently verified archived identity. */

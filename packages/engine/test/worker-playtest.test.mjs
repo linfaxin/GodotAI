@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {createWorkerPlaytest} from '../dist/browser/dedicated/worker-playtest.js';
+import {prepareWorkerRunConfiguration} from '../dist/browser/dedicated/worker-protocol.js';
+import {PLAYTEST_CHANNEL} from '../dist/playtest/game.js';
+import {createRuntimeBinding} from '../dist/runtime-host.js';
+
+const packet=fields=>({channel:PLAYTEST_CHANNEL,...fields});
+function playtest(purpose){
+  const outgoing=[];
+  let status, startupComplete=false;
+  const runtime=createWorkerPlaytest(purpose,{
+    status:()=>status,startupComplete:()=>startupComplete,post:value=>{outgoing.push(value);return true;},
+  });
+  return {runtime,outgoing,setStatus:value=>{status=value;},finishStartup:()=>{startupComplete=true;},
+    command:(command,request,deliver=()=>true,fields={})=>runtime.command(packet({command,request,...fields}),deliver),
+    event:(fields,owner)=>runtime.event(packet(fields),JSON.stringify(packet(fields)),owner)};
+}
+
+test('only a mounted React capture admits input across Worker ports',()=>{
+  const harness=playtest('capture'),{runtime,outgoing}=harness;
+  const owner={},stale={};
+  assert.equal(runtime.acceptsInput(undefined),false);
+  assert.equal(harness.command('record',1),false);
+  assert.equal(outgoing.at(-1).reason,'react-recording-unavailable');
+  harness.setStatus({identity:owner,ready:false});
+  harness.event({kind:'ack',command:'describe',request:2,controlled:true},owner);
+  assert.equal(outgoing.at(-1).recording,'pending');
+  harness.setStatus({identity:owner,ready:true});
+  assert(harness.command('record',3,value=>value===owner));
+  assert.equal(harness.event({kind:'ack',command:'record',request:3},stale),false);
+  assert.equal(runtime.acceptsInput(1),false);
+  assert(harness.event({kind:'ack',command:'record',request:3},owner));
+  assert.equal(outgoing.at(-1).captureId,1);
+  assert.equal(runtime.acceptsInput(1),true);
+  assert.equal(runtime.acceptsInput(undefined),false);
+  harness.setStatus({identity:stale,ready:true});
+  assert.equal(runtime.acceptsInput(1),false);
+  harness.setStatus({identity:owner,ready:true});
+  assert.equal(harness.command('record',4),false);
+  assert.equal(runtime.acceptsInput(1),true);
+  runtime.beginIteration(4);
+  runtime.rendered(3,4,1);
+  harness.event({kind:'frame',frame:{step:1,clock:{physicsFrame:6}}},owner);
+  assert.equal(outgoing.at(-1).captureId,1);
+  assert.deepEqual(outgoing.at(-1).frame.clock,{physicsFrame:6,iteration:4,rendersBeforeStep:3,source:'worker'});
+  assert(harness.event({kind:'capture-ended',reason:'step-capacity'},owner));
+  assert.equal(outgoing.at(-1).captureId,1);
+});
+
+test('ending capture restores scripted input while late physical packets still need the capture identity',()=>{
+  const harness=playtest('capture'),{runtime,outgoing}=harness;
+  const owner={};
+  harness.setStatus({identity:owner,ready:true});
+  assert.equal(runtime.acceptsScriptedInput(),false);
+  assert(harness.command('record',1));
+  assert(harness.event({kind:'ack',command:'record',request:1},owner));
+  const {captureId}=outgoing.at(-1);
+  assert.equal(runtime.acceptsScriptedInput(),false);
+  assert(harness.command('end-recording',2));
+  assert(harness.event({kind:'ack',command:'end-recording',request:2},owner));
+  harness.setStatus(undefined);
+  runtime.withdraw(owner);
+  harness.setStatus({identity:{},ready:true});
+  assert(runtime.acceptsScriptedInput());
+  assert(runtime.acceptsInput(captureId));
+  assert.equal(runtime.acceptsInput(undefined),false);
+});
+
+test('an unsent capture acknowledgement leaves the input generation unchanged',()=>{
+  const owner={},outgoing=[];
+  let postAvailable=false;
+  const runtime=createWorkerPlaytest('capture',{
+    status:()=>({identity:owner,ready:true}),startupComplete:()=>true,
+    post:value=>{if(!postAvailable)return false;outgoing.push(value);return true;},
+  });
+  const begin=request=>runtime.command(packet({command:'record',request}),()=>true);
+  const acknowledge=request=>runtime.event(packet({kind:'ack',command:'record',request}),'',owner);
+  assert(begin(1));
+  assert.equal(acknowledge(1),false);
+  assert.equal(runtime.acceptsInput(1),false);
+  postAvailable=true;
+  assert(begin(2));
+  assert(acknowledge(2));
+  assert.equal(outgoing[0].captureId,1);
+  assert(runtime.acceptsInput(1));
+});
+
+test('recording discovery reports unsupported after startup without a React binding',()=>{
+  const harness=playtest('capture');
+  assert(harness.command('describe',1,owner=>owner===undefined));
+  assert.deepEqual(harness.outgoing,[]);
+  harness.finishStartup();
+  assert(harness.command('describe',2,()=>assert.fail('unexpected project command')));
+  assert.deepEqual(harness.outgoing,[packet({kind:'ack',command:'describe',request:2,recording:'unsupported'})]);
+  const owner={};
+  harness.setStatus({identity:owner,ready:false});
+  assert(harness.command('describe',3,value=>value===owner));
+});
+
+test('opt-in run purposes affect identity while the legacy default keeps its wire shape',async()=>{
+  const ordinary=await prepareWorkerRunConfiguration(),capture=await prepareWorkerRunConfiguration({playtestPurpose:'capture'});
+  const verify=await prepareWorkerRunConfiguration({playtestPurpose:'verify'});
+  assert(!Object.hasOwn(ordinary.configuration,'playtestPurpose'));
+  assert.notEqual(capture.hash,ordinary.hash);
+  assert.notEqual(capture.hash,verify.hash);
+  await assert.rejects(()=>prepareWorkerRunConfiguration({playtestPurpose:'unknown'}),/E_WORKER_CONFIGURATION_FIELDS/);
+  const harness=playtest('verify'),owner={};
+  harness.setStatus({identity:owner,ready:true});
+  assert.equal(harness.runtime.acceptsInput(undefined),false);
+  assert.equal(harness.command('takeover',1),false);
+});
+
+test('restore must be presented and drawn by the current root before takeover can arm',()=>{
+  const harness=playtest(undefined),{runtime,outgoing}=harness;
+  const owner={};
+  harness.setStatus({identity:owner,ready:true});
+  assert.equal(harness.command('record',1),false);
+  runtime.rendered(80,19,1);
+  assert(harness.command('restore-checkpoint',2,undefined,{frame:{step:7}}));
+  assert.equal(harness.command('takeover',3),false);
+  assert.equal(outgoing.at(-1).reason,'playtest-operation-pending');
+  runtime.rendered(81,20,1);
+  assert.equal(harness.event({kind:'ack',command:'restore-checkpoint',request:2,step:7,afterDraw:true}),false);
+  assert(harness.event({kind:'ack',command:'restore-checkpoint',request:2,step:7,afterDraw:true},owner));
+  runtime.rendered(81,20,1);
+  assert.equal(harness.command('resume',4),false);
+  runtime.rendered(82,21,2);
+  assert.deepEqual(outgoing.at(-1),packet({kind:'ack',command:'restore-checkpoint',request:2,step:7,afterDraw:true,iteration:21,renderSerial:82,geometryEpoch:2}));
+  assert(harness.command('takeover',5));
+  assert.equal(runtime.acceptsInput(undefined),false);
+  assert(harness.event({kind:'ack',command:'takeover',request:5,step:7},owner));
+  assert.equal(runtime.acceptsInput(1),true);
+});
+
+test('legacy v1 read commands stay on the project channel and remain unable to write',()=>{
+  const harness=playtest(undefined),{runtime,outgoing}=harness;
+  harness.finishStartup();
+  assert(harness.command('describe',1,owner=>owner===undefined));
+  assert(harness.command('view-frame',2,owner=>owner===undefined,{step:0}));
+  assert(harness.event({kind:'ack',command:'view-frame',request:2,step:0,afterDraw:true}));
+  runtime.rendered(1,1,1);
+  assert.equal(outgoing.at(-1).renderSerial,1);
+  assert.equal(harness.command('takeover',3),false);
+  assert.equal(outgoing.at(-1).reason,'react-recording-unavailable');
+});
+
+test('a wrong presentation step never releases takeover',()=>{
+  const harness=playtest(undefined),{runtime,outgoing}=harness,owner={};
+  harness.setStatus({identity:owner,ready:true});
+  assert(harness.command('restore-checkpoint',1,undefined,{frame:{step:7}}));
+  assert.equal(harness.event({kind:'ack',command:'restore-checkpoint',request:1,step:8,afterDraw:true},owner),false);
+  runtime.rendered(1,1,1);
+  assert.equal(harness.command('takeover',2),false);
+  assert.equal(outgoing.at(-1).reason,'presentation-unconfirmed');
+});
+
+test('runtime playtest command and event ownership ends with its entry',async()=>{
+  const outgoing=[],commands=[],closed=[];
+  const binding=createRuntimeBinding({sessionId:'capture',role:'engine',
+    onReactPlaytest:(value,_serialized,owner)=>outgoing.push({value,owner}),
+    onReactPlaytestClosed:owner=>closed.push(owner)});
+  binding.beginNativeEpoch('one');
+  const entry=binding.openEntry();
+  const participant={beginClose(){},tick(){},seal(){},close(){}};
+  assert.throws(()=>entry.capability.bindReactPlaytest.call({...entry.capability},{},participant,()=>{}),/E_RUNTIME_ENTRY/);
+  assert.throws(()=>entry.capability.bindReactPlaytest({},participant,()=>{}),/E_RUNTIME_REACT_PLAYTEST/);
+  entry.capability.attachCleanup(participant);
+  const channel=entry.capability.bindReactPlaytest({},participant,value=>{commands.push(value);});
+  assert.equal('purpose' in channel,false);
+  const current=binding.reactPlaytestStatus();
+  assert.equal(current.ready,false);
+  assert.equal(binding.receiveReactPlaytestCommand({a:1},{},()=>{}),false);
+  assert(binding.receiveProjectCommand({ordinary:'queued before binding'}));
+  assert(binding.receiveReactPlaytestCommand({a:1},current.identity));
+  assert(channel.emit({a:2}));
+  await Promise.resolve();
+  assert.deepEqual(commands,[{a:1}]);
+  assert.equal(outgoing[0].owner,current.identity);
+  channel.ready();
+  assert.equal(binding.reactPlaytestStatus().ready,true);
+  entry.close();
+  assert.equal(binding.reactPlaytestStatus(),undefined);
+  assert.equal(channel.emit({a:3}),false);
+  assert.deepEqual(closed,[current.identity]);
+});

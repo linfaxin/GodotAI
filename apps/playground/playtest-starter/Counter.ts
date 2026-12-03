@@ -3,15 +3,9 @@ import { ControlledPlaytestStore, PLAYTEST_GROUP, PlaytestController } from './P
 
 export default class Counter extends Node {
   private readonly store = new ControlledPlaytestStore('counter-v1', { count: 0 });
-  private count = 0;
-  private readonly observers = new Set<() => void>();
+  readonly reader = this.store.reader;
   publish: (value: object) => boolean = () => false;
-
-  readonly getCount = () => this.count;
-  readonly subscribe = (observe: () => void) => {
-    this.observers.add(observe);
-    return () => { this.observers.delete(observe); };
-  };
+  present: () => void | Promise<void> = () => {};
 
   readonly playtest = new PlaytestController({
     contract: {
@@ -19,20 +13,20 @@ export default class Counter extends Node {
       actions: ['increment'], assertions: { counted: 'target', validCount: 'invariant' },
     },
     store: this.store,
+    staged: {},
     pause: paused => { this.get_tree()!.paused = paused; },
-    observe: () => ({
+    observe: state => ({
       native: {},
-      assertions: { counted: this.store.value.count >= 1, validCount: this.validCount(this.store.value.count) },
+      assertions: { counted: state.count >= 1, validCount: this.validCount(state.count) },
     }),
     advance: (_step, input) => {
-      const count = this.store.value.count + input.filter(edge => edge.action === 'increment' && edge.pressed).length;
-      this.store.commit({ count });
-      this.present(count);
+      const count = input.filter(edge => edge.action === 'increment' && edge.pressed).length;
+      this.store.update(draft => { draft.count += count; });
     },
     publish: value => this.publish(value),
     restore: {
       validate: state => this.validCount(state.count),
-      present: state => this.present(Number(state.count)),
+      present: () => this.present(),
     },
   });
 
@@ -53,7 +47,6 @@ export default class Counter extends Node {
 
   _physics_process(delta: number) {
     if (this.get_tree()?.paused) return;
-    this.playtest.ready({ pause: false });
     this.playtest.advance(delta);
   }
 
@@ -69,11 +62,5 @@ export default class Counter extends Node {
 
   private validCount(value: unknown) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-  }
-
-  private present(count: number) {
-    if (this.count === count) return;
-    this.count = count;
-    for (const observe of this.observers) observe();
   }
 }

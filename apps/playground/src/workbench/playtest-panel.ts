@@ -1,7 +1,7 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary } from '@godot-js/engine/playtest/browser-store';
-import { PLAYTEST_EXTENSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback } from '@godot-js/engine/playtest/archive';
-import { PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
-import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
+import { PLAYTEST_EXTENSION, PLAYTEST_SCHEMA_VERSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback } from '@godot-js/engine/playtest/archive';
+import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
+import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
@@ -28,7 +28,7 @@ export interface PlaytestBuildRun extends PlaytestRun {
 
 interface PlaytestBindings {
   newProject(project: unknown): Promise<unknown>;
-  startCurrent(signal: AbortSignal): Promise<PlaytestBuildRun>;
+  startCurrent(signal: AbortSignal, purpose: 'capture' | 'verify'): Promise<PlaytestBuildRun>;
   startArchive(header: PlaytestHeader, inputs: PlaytestReleaseInputs,
     loadPack: (sha256: string) => Promise<Uint8Array>, signal: AbortSignal): Promise<PlaytestRun>;
 }
@@ -88,6 +88,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let active: PlaytestRun | undefined;
   let session: PlaytestSession | undefined;
   let recording: PlaytestRecording | undefined;
+  let recordingOwner: PlaytestSession | undefined;
+  let captureId: number | undefined;
   let pending: { id: string; abort: AbortController; dismiss: boolean } | undefined;
   let parked: { archiveId: string; path: string; step: number; clock: PlaytestFrame['clock']; checkpoint?: number; renderSerial?: number } | undefined;
   type ViewTarget = { path: string; step: number };
@@ -122,7 +124,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     restore.disabled = busy || !hasCheckpoint || !(stepControl.valueAsNumber > 0);
     const canContinue = !!parked && parked.archiveId === summary?.id && parked.path === pathControl.value && parked.step === stepControl.valueAsNumber;
     get<HTMLButtonElement>('playtest-resume').disabled = busy || !canContinue;
-    get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue;
+    get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue
+      || summary?.schemaVersion !== PLAYTEST_SCHEMA_VERSION;
     viewScrubber.hidden = !viewing;
     pathControl.disabled = stepControl.disabled = viewSlider.disabled = !!pending;
     beforeControl.disabled = afterControl.disabled = pending?.id.startsWith('playtest-replay-') ?? false;
@@ -215,8 +218,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     session = next;
     next.subscribe(event => {
       if (session !== next) return;
-      if (event.kind === 'frame' && event.frame && recording) recording.frame(event.frame);
-      if (event.kind === 'capture-ended' && recording) void recording.end(event.reason ?? 'capture-ended');
+      if (recordingOwner === next) {
+        if (event.kind === 'ack' && (event.command === 'record' || event.command === 'takeover')) captureId = event.captureId;
+        if (captureId !== undefined && event.kind === 'started-branch') parked = undefined;
+        if (captureId !== undefined && event.captureId === captureId) {
+          if (event.kind === 'frame' && event.frame) recording?.frame(event.frame);
+          if (event.kind === 'capture-ended') void recording?.end(event.reason ?? 'capture-ended');
+        }
+      }
       if (event.kind === 'run-exited') {
         if (parked) label('预览已停止。请重新快进后再续跑或接管。');
         parked = undefined;
@@ -230,22 +239,52 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     });
     return next;
   }
-  function beginRecording(path: string, cut: number, owner: PlaytestSession) {
-    const storage = archive();
-    const current = new PlaytestRecording(storage, path, cut, () => {
+  function beginRecording(path: string, cut: number, owner: PlaytestSession, archiveId: string, parent?: string) {
+    let storage = archive();
+    const current = new PlaytestRecording({
+      append: (id, frames) => storage.append(id, frames, archiveId),
+      finish: (id, state) => storage.finish(id, state, archiveId),
+      async reopen() {
+        if (recording !== current && summary?.id !== archiveId) throw new PlaytestWriteUnconfirmedError('归档已切换，提交结果待确认');
+        try {
+          const replacement = archive();
+          await replacement.reopen(archiveId);
+          storage = replacement;
+        } catch (error) { throw new PlaytestWriteUnconfirmedError('归档重开失败，提交结果待确认', { cause: error }); }
+      },
+      ...(parent ? {
+        async appendInitial(id, step, frame) {
+          const receipt = await storage.forkAndAppendFirst(archiveId, id, parent, step, frame);
+          void storage.summary().then(updated => {
+            if (recording === current && summary?.id === archiveId && updated.id === archiveId) update(updated, path);
+          }).catch(() => {});
+          return receipt;
+        },
+      } : {}),
+    }, path, cut, () => {
       void owner.send('end-recording').catch(() => {});
     });
     recording = current;
+    recordingOwner = owner;
+    captureId = undefined;
     refreshReplayControls();
     void current.result.then(async result => {
       if (recording !== current) return;
       recording = undefined;
+      recordingOwner = undefined;
+      captureId = undefined;
+      if (result.reason !== 'complete' || result.acceptedThrough > cut) parked = undefined;
       let evidence: object = result;
       if (storage.available) {
-        try { update(await storage.summary(), path); }
+        try {
+          const updated = await storage.summary();
+          if (updated.id === archiveId && summary?.id === archiveId)
+            update(updated, updated.paths.some(item => item.id === path) ? path : parent);
+        }
         catch (error) { evidence = { ...result, archiveSummaryError: String(error) }; }
       }
-      const captureStatus = '录制结束 · 已提交 ' + result.committedThrough + ' 步 · ' + result.reason;
+      const recordedSteps = result.committedThrough - cut;
+      const captureStatus = '录制结束 · 已写入 ' + recordedSteps + ' 步 · ' + result.reason;
       label(result.reason === 'takeover-cancelled' ? '接管已取消，预览已停止'
         : result.reason === 'takeover-unconfirmed' ? '接管未确认，预览已停止' : captureStatus);
       show(evidence);
@@ -411,12 +450,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     label('构建并准备录制…');
     await closeRun();
     let staged: BrowserPlaytestStore | undefined;
+    let published: { storage: BrowserPlaytestStore; id: string } | undefined;
+    let capture: PlaytestRecording | undefined;
+    const previousId = summary?.id;
     try {
-      const run = await bindings.startCurrent(signal);
+      const run = await bindings.startCurrent(signal, 'capture');
       const next = listen(run);
-      const declaration = await readPlaytestBaseline(next, signal);
-      if (!declaration.controlled)
-        throw Error('开始录制需要受控 Store、断言契约与单一的 60 Hz 控制器');
+      label('正在确认 React Store 和第 0 步…');
+      const declaration = await readPlaytestBaseline(next, signal, true);
       signal.throwIfAborted();
       const header: PlaytestHeader = {
         ...run.context, contract: declaration.contract, initial: declaration.initial,
@@ -428,20 +469,31 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const storage = archive();
       await storage.create(header, run.project);
       staged = storage;
+      label('正在保存匹配的构建和运行资产…');
       await storeBuild(storage, run, signal);
-      signal.throwIfAborted();
-      await next.send('record');
       signal.throwIfAborted();
       const document = await storage.completeBuild(signal);
       staged = undefined;
+      published = { storage, id: document.id };
+      if (session !== next) throw Error('录制启动时预览已停止');
+      capture = beginRecording('original', 0, next, document.id);
+      const receipt = await next.send('record');
+      signal.throwIfAborted();
+      if (!receipt.captureId || session !== next) throw Error('录制启动未确认');
       update(document, 'original');
-      if (session !== next) {
-        await storage.finish('original', 'runtime-exited');
-        throw Error('录制启动时预览已停止');
-      }
-      beginRecording('original', 0, next);
     } catch (error) {
       if (staged) await staged.discardBuild().catch(() => {});
+      if (capture && recording === capture) {
+        recording = undefined;
+        recordingOwner = undefined;
+        captureId = undefined;
+      }
+      if (published) {
+        await stopPreview();
+        const result = await capture?.end('recording-unconfirmed');
+        if (!result?.acceptedThrough) await published.storage.remove(published.id).catch(() => {});
+        if (previousId && published.storage.available) await published.storage.reopen(previousId).catch(() => {});
+      }
       await closeRun();
       throw signal.aborted ? signal.reason : error;
     }
@@ -750,20 +802,24 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     dialog.close();
   });
   bind('playtest-takeover', async signal => {
-    const { path, step, owner, run } = pausedSelection();
-    const id = 'branch-' + crypto.randomUUID().slice(0, 8);
-    update(await archive().fork(id, path, step), id);
-    const current = beginRecording(id, step, owner);
+    const { path, step, owner, run, source } = pausedSelection();
+    if (step >= MAX_PLAYTEST_STEPS) throw Error('该时间线已达到录制步数上限');
+    const status = await owner.send('describe');
+    signal.throwIfAborted();
+    if (owner !== session || summary?.id !== source.id || status.mode !== 'parked' || status.step !== step || status.recording !== 'eligible')
+      throw Error('仅已绑定玩法 Store 的 React 运行支持接管录制');
+    const id = 'branch-' + crypto.randomUUID();
+    const current = beginRecording(id, step, owner, source.id, path);
     try {
       signal.throwIfAborted();
-      await owner.send('takeover');
+      const receipt = await owner.send('takeover');
+      if (!receipt.captureId) throw Error('接管未取得输入代次');
       signal.throwIfAborted();
     } catch {
       try { if (active === run) await stopPreview(); }
       finally { await current.end(signal.aborted ? 'takeover-cancelled' : 'takeover-unconfirmed'); }
       return;
     }
-    parked = undefined;
     label('分支已就绪。聚焦游戏，按新的方向键或空格键接管。');
     dialog.close();
   });
@@ -778,7 +834,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (!Number.isSafeInteger(preserveThrough) || preserveThrough < 0 || preserveThrough > item.through) throw Error('保持不变的步数超出源记录');
     await closeRun();
     label('正在构建和验证候选…');
-    const candidate = await bindings.startCurrent(signal);
+    const candidate = await bindings.startCurrent(signal, 'verify');
     const owner = listen(candidate);
     const comparison = new PlaytestCandidateComparison(assertion, preserveThrough);
     const unbind = owner.subscribe(event => {

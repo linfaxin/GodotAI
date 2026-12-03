@@ -1,4 +1,4 @@
-import { PLAYTEST_CHANNEL } from '../../playtest/game.js';
+import {createWorkerPlaytest} from './worker-playtest.js';
 import { createRuntimeBinding, installRuntimeHost, type RuntimeBinding } from '../../runtime-host.js';
 import { isProjectData, previewDiagnostic, type RunPhase } from '../protocol.js';
 import { WORKER_PROTOCOL, isWorkerEnvelope, prepareWorkerRunConfiguration, sameWorkerRun, type WorkerRunIdentity, type WorkerRunConfiguration } from './worker-protocol.js';
@@ -127,7 +127,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     lastInputScriptSequence = key.sequence;
     const request = readInputScriptRequest(message, key);
     const reason = !request ? 'invalid_input' : !lease.active || stopping || nativeExited || closed ? 'run_ended' :
-      !nativeStarted ? 'not_ready' : !inputScriptSupported || !nativeInputScript ? 'unsupported' :
+      !nativeStarted || !playtest.acceptsScriptedInput() ? 'not_ready' : !inputScriptSupported || !nativeInputScript ? 'unsupported' :
       !('actionName' in request.command) && !nativeInputScript.devices ? 'unsupported' :
       'requireUnscaled60Hz' in request.command && !nativeInputScript.holdMilliseconds ? 'unsupported' :
       request.deadline <= interactionNow() ? 'timeout' : inputScript ? 'busy' : undefined;
@@ -343,10 +343,13 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       acknowledgeData(sequence, true);
     }
   }
-  let playtestIteration = 0, playtestRenderSerial = 0;
   let projectSequence = 0, pendingProjectBytes = 0, droppedProjectMessages = 0;
   const pendingProjects = new Map<number, number>();
-  let playtestDraw: { data: Record<string, unknown>; after: number } | undefined;
+  const playtest=createWorkerPlaytest(boot.configuration.playtestPurpose,{
+    status:()=>binding?.reactPlaytestStatus(),
+    startupComplete:()=>nativeStarted&&!!binding&&binding.snapshotSummary().entries.every(entry=>entry.state!=='starting'),
+    post:postProject,
+  });
   function postProject(data: Record<string, unknown>, serialized = JSON.stringify(data)) {
     if (!lease.active) return false;
     const bytes = new TextEncoder().encode(serialized).byteLength;
@@ -479,7 +482,14 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       if(!Number.isSafeInteger(m.commandSequence)||m.commandSequence<=lastProjectCommand)return;
       lastProjectCommand=m.commandSequence;
       const receipt=()=>post({type:'project-command-receipt',commandSequence:m.commandSequence});
-      if(lease.active&&!stopping&&binding)binding.receiveProjectCommand(m.data,receipt);else receipt();
+      if(lease.active&&!stopping&&binding){
+        let dispatched=false;
+        playtest.command(m.data,owner=>{
+          dispatched=true;
+          return owner?binding!.receiveReactPlaytestCommand(m.data,owner,receipt):binding!.receiveProjectCommand(m.data,receipt);
+        });
+        if(!dispatched)receipt();
+      }else receipt();
     } else if (lease.active && m.type === 'resume' && Number.isSafeInteger(m.resumeEpoch) && Number(m.resumeEpoch) > resumeEpoch) {
       resumeEpoch = Number(m.resumeEpoch); beatSequence = 0;
       post({ type: 'worker-resume-ack', sequence: ++beatSequence, resumeEpoch });
@@ -537,7 +547,8 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       if (Number.isSafeInteger(m.dataSequence)) acknowledgeData(m.dataSequence);
       return;
     }
-    const rejection = m.type === 'capture-request' || m.type === 'input-request' ? interactionRejection() : undefined;
+    const rejection = m.type === 'input-request'&&!playtest.acceptsScriptedInput()?'not_ready'
+      :m.type === 'capture-request' || m.type === 'input-request' ? interactionRejection() : undefined;
     if (rejection) {
       if (m.type === 'capture-request' && validInteractionId(m.requestId)) postCapture(m.requestId, undefined, rejection);
       if (m.type === 'input-request' && validInteractionId(m.operationId)) post({type: 'input-result', operationId: m.operationId, evidence: undispatched(rejection)});
@@ -555,7 +566,9 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     try {
       if (m.type === 'host-command-receipt') { receiveHostCommandReceipt(m.commandSequence); }
       else if (m.type === 'present-ack') presentation?.ack(m as any);
-      else if (m.type === 'input') { benchmark?.inputReceived(m.packet);const accepted=dom?.dispatchInput(m.packet as any)??false;benchmark?.inputDispatched(m.packet.sequence,accepted); }
+      else if (m.type === 'input'&&playtest.acceptsInput(m.playtestInputGeneration)) {
+        benchmark?.inputReceived(m.packet);const accepted=dom?.dispatchInput(m.packet as any)??false;benchmark?.inputDispatched(m.packet.sequence,accepted);
+      }
       else if (m.type === 'geometry') {
         if (deferredGeometrySequence !== undefined) acknowledgeData(deferredGeometrySequence);
         deferredGeometrySequence = undefined;
@@ -637,22 +650,9 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         return true;
       },
       onLog:(level,message)=>{log(level,[message]);return true;},
-      onProject:(value,serialized)=>{
-        if(!lease.active)return false;
-        if (value.channel === PLAYTEST_CHANNEL && value.kind === 'ack' && value.afterDraw === true
-          && (value.command === 'view-frame' || value.command === 'restore-checkpoint')) {
-          if (playtestDraw) return false;
-          playtestDraw = { data: value, after: playtestRenderSerial };
-          return true;
-        }
-        const frame = value.channel === PLAYTEST_CHANNEL && value.frame && typeof value.frame === 'object' && !Array.isArray(value.frame)
-          ? value.frame : undefined;
-        const clock = frame && 'clock' in frame && frame.clock && typeof frame.clock === 'object' && !Array.isArray(frame.clock)
-          ? frame.clock : undefined;
-        const data = clock ? { ...value, frame: { ...frame, clock: { ...clock, iteration: playtestIteration,
-          rendersBeforeStep: playtestRenderSerial, source: 'worker' } } } : value;
-        return postProject(data, clock ? undefined : serialized);
-      },
+      onProject:(value,serialized)=>lease.active&&playtest.event(value,serialized),
+      onReactPlaytest:(value,serialized,owner)=>lease.active&&playtest.event(value,serialized,owner),
+      onReactPlaytestClosed:owner=>playtest.withdraw(owner),
       onSummary:summary=>post({type:'runtime-summary',runtimeSummary:summary}),
     });
     uninstallHost=installRuntimeHost(binding,scope);
@@ -736,15 +736,10 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       }
       const beginIteration = value.godotWorkerBeginIteration;
       const commitFrame = value.godotWorkerCommit;
-      value.godotWorkerBeginIteration = (iteration: number) => { playtestIteration = iteration; beginIteration?.(iteration); };
+      value.godotWorkerBeginIteration = (iteration: number) => { playtest.beginIteration(iteration); beginIteration?.(iteration); };
       value.godotWorkerCommit = (serial: number, iteration: number) => {
-        playtestRenderSerial = serial;
         commitFrame?.(serial, iteration);
-        if (playtestDraw && serial > playtestDraw.after && presentation) {
-          const { data } = playtestDraw;
-          playtestDraw = undefined;
-          postProject({ ...data, renderSerial: serial, geometryEpoch: presentation.geometry.epoch });
-        }
+        if(lease.active&&presentation)playtest.rendered(serial,iteration,presentation.geometry.epoch);
       };
       module = value; installPresentationHooks(value, presentation!, supportsInteraction ? capture.frame : undefined);
       if (declaresObservation) {

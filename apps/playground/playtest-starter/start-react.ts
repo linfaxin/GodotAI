@@ -1,21 +1,29 @@
 import React from 'react';
-import { createRoot, type EngineEntryCapability, type EngineRuntimeHost } from '@godot-js/react/engine';
+import { createRoot, useGameStore, usePlaytestPresentation, type EngineEntryCapability, type EngineRoot, type EngineRuntimeHost } from '@godot-js/react/engine';
 import type { Node } from 'godot';
 import App from './App';
 import { mountCounter } from './mount-counter';
 import type Counter from './Counter';
 
-function Screen({ counter }: { counter: Counter }) {
-  const count = React.useSyncExternalStore(counter.subscribe, counter.getCount);
+type PlaytestBinding = ReturnType<EngineRoot['bindPlaytest']>;
+
+function Screen({ counter, binding }: { counter: Counter; binding: PlaytestBinding }) {
+  const count = useGameStore(counter.reader, state => state.count);
+  usePlaytestPresentation(binding);
   return React.createElement(App, { count });
 }
 
-export function start(ctx: { mount: Node; host?: EngineRuntimeHost; entry?: EngineEntryCapability }) {
+export async function start(ctx: { mount: Node; host?: EngineRuntimeHost; entry?: EngineEntryCapability }) {
   const root = createRoot(ctx.mount, { entry: ctx.entry, runtimeHost: ctx.host });
-  const { counter, unbind } = mountCounter(ctx.mount, ctx.host);
-  root.render(React.createElement(Screen, { counter }));
+  const counter = mountCounter(ctx.mount);
+  const binding = root.bindPlaytest(counter.reader, value => { counter.playtest.command(value); });
+  counter.publish = value => binding.emit(value);
+  counter.present = () => binding.present();
+  root.render(React.createElement(Screen, { counter, binding }));
+  await binding.ready;
+  counter.playtest.ready({ pause: false });
   return async () => {
-    unbind?.();
+    binding.dispose();
     await root.shutdown();
   };
 }

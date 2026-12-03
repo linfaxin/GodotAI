@@ -1,4 +1,7 @@
 /** The project side of playtest v1. Also shipped as source in the Godot template. */
+import { applyStoreRecipe, createStorePublisher, readStoreScope, requireSynchronous, snapshotStore, updateStoreScope,
+  type GameStoreReader, type StoreObject, type StorePath, type StoreRecipe, type StoreScope, type StoreSnapshot } from './store.js';
+
 export const PLAYTEST_CHANNEL = 'godotai.playtest/1';
 export const PLAYTEST_GROUP = '__godotai_playtest_v1';
 export const PLAYTEST_TICK_RATE = 60;
@@ -42,16 +45,18 @@ export interface PlaytestContract {
   probes?: {path: string; property: 'position' | 'global_position' | 'linear_velocity' | 'sleeping'}[];
 }
 
-export interface PlaytestGame {
+export interface PlaytestGame<State extends PlaytestObject = PlaytestObject> {
   contract: PlaytestContract;
-  store: ControlledPlaytestStore<PlaytestObject>;
+  store: ControlledPlaytestStore<State>;
   pause(paused: boolean): void;
-  observe(): Omit<PlaytestState, 'store'>;
+  observe(state: StoreSnapshot<State>): Omit<PlaytestState, 'store'>;
   advance(step: number, input: PlaytestInput[], held: ReadonlySet<string>, delta: number): void;
   publish(message: object): boolean;
+  /** Apply the prepared snapshot before solve. Observations are captured after solve. */
+  staged?: { apply?(state: StoreSnapshot<State>): void };
   restore?: {
     validate(state: PlaytestObject): boolean;
-    present(state: Readonly<PlaytestObject>): void;
+    present(state: StoreSnapshot<State>): void | Promise<void>;
   };
 }
 
@@ -173,117 +178,266 @@ const clone = <T extends PlaytestValue>(value: T): T => freeze(JSON.parse(playte
 
 /** Gameplay changes commit once in the current step. The controller owns the step and its side effects. */
 export class ControlledPlaytestStore<State extends PlaytestObject> {
-  #value: State;
+  #value: StoreSnapshot<State>;
+  #presentation: ReturnType<typeof createStorePublisher<State>>;
   #native: Readonly<PlaytestObject> = Object.freeze({});
-  #next?: State;
+  #draft?: {
+    step: number;
+    value: StoreSnapshot<State>;
+    timers: Map<string, number>;
+    events: PlaytestEffect[];
+    pending: PlaytestEffect[];
+    rng?: number;
+    written: boolean;
+    replacement: boolean;
+    preparing: boolean;
+    prepared: boolean;
+    failure?: { error: unknown };
+  };
   #step = 0;
-  #active = false;
   #timers = new Map<string, number>();
-  #events: PlaytestEffect[] = [];
   #pending: PlaytestEffect[] = [];
   #rng?: number;
+  #publishing = false;
+  #projecting = false;
+  #observing = false;
+  #effectEpoch = 0;
   readonly seed?: number;
   readonly stateVersion: string;
+  readonly reader: GameStoreReader<State>;
 
   constructor(stateVersion: string, initial: State, seed?: number) {
     if (!idPattern.test(stateVersion) || seed !== undefined && !validRandomState(seed))
       throw Error('Invalid controlled store identity');
     this.stateVersion = stateVersion;
     this.seed = this.#rng = seed;
-    this.#value = clone(initial);
+    this.#value = snapshotStore(initial);
+    this.#presentation = createStorePublisher<State>(this.#value);
+    this.reader = this.#presentation.reader;
   }
 
-  get value(): Readonly<State> { return this.#value; }
+  get value(): StoreSnapshot<State> { return this.#value; }
   get step(): number { return this.#step; }
   get native(): Readonly<PlaytestObject> { return this.#native; }
 
   captureCheckpoint(held: ReadonlySet<string>): PlaytestCheckpoint {
-    if (this.#active) throw Error('Checkpoint requires a settled Store');
-    return { ...(this.#rng === undefined ? {} : { rng: this.#rng }),
-      timers: [...this.#timers], pending: this.#pending.slice(), heldOrder: [...held] };
+    if (this.#draft) throw Error('Checkpoint requires a settled Store');
+    return this.checkpoint(held);
+  }
+
+  checkpoint(held: ReadonlySet<string>): PlaytestCheckpoint {
+    const draft = this.#draft;
+    const rng = draft ? draft.rng : this.#rng;
+    return { ...(rng === undefined ? {} : { rng }),
+      timers: [...(draft?.timers ?? this.#timers)], pending: (draft?.pending ?? this.#pending).slice(), heldOrder: [...held] };
+  }
+
+  /** Read-only history presentation leaves the gameplay baseline unchanged. */
+  viewSnapshot(state: State) {
+    if (this.#draft) throw Error('History presentation requires a settled Store');
+    const next = snapshotStore(state, this.reader.getSnapshot());
+    this.publish(next);
+    return next;
+  }
+
+  /** Suppress projection feedback and invalidate ingress bound to a prior phase. */
+  beginProjection() {
+    if (this.#projecting || this.#draft) throw Error('Store projection cannot reenter');
+    this.#projecting = true;
+    this.#effectEpoch++;
+    let open = true;
+    return () => {
+      if (!open) return;
+      open = false;
+      this.#projecting = false;
+      this.#effectEpoch++;
+    };
+  }
+
+  /** Capture before scheduling deferred work so projection-origin work cannot revive later. */
+  bindEffect(origin: 'native' | 'external' = 'external') {
+    const epoch = this.#effectEpoch;
+    const admitted = !this.#projecting && !this.#publishing && !this.#observing;
+    return (name: string, value: PlaytestValue) => admitted && epoch === this.#effectEpoch && this.enqueue(name, value, origin);
+  }
+
+  observe<T>(read: () => T): T {
+    if (this.#observing) throw Error('Store observation cannot reenter');
+    this.#observing = true;
+    try { return read(); }
+    finally { this.#observing = false; }
   }
 
   /** Install a checkpoint already validated by the controller. */
-  restoreCheckpoint(step: number, state: State, checkpoint: PlaytestCheckpoint) {
-    if (this.#active || this.#step !== 0) throw Error('Checkpoint needs a fresh Store');
-    const value = clone(state);
-    this.restorePendingEvents(checkpoint.pending);
+  restoreCheckpoint(step: number, state: State, checkpoint: PlaytestCheckpoint, native?: PlaytestObject) {
+    if (this.#draft || this.#step !== 0) throw Error('Checkpoint needs a fresh Store');
+    const value = snapshotStore(state, this.reader.getSnapshot());
+    const pending = checkpoint.pending.map(effect => clone(effect));
+    const timers = new Map(checkpoint.timers);
+    const observation = native && clone(native);
+    const restored = { ...(checkpoint.rng === undefined ? {} : { rng: checkpoint.rng }),
+      pending, timers: [...timers], heldOrder: [...checkpoint.heldOrder] };
+    if (playtestJSON(restored) !== playtestJSON(checkpoint)) throw Error('Checkpoint readback differs');
+    this.#pending = pending;
     this.#value = value;
     this.#step = step;
     this.#rng = checkpoint.rng;
-    this.#timers = new Map(checkpoint.timers);
+    this.#timers = timers;
+    if (observation) this.#native = observation;
+    this.publish(value);
   }
 
   restorePendingEvents(pending: readonly PlaytestEffect[]) {
-    if (this.#active) throw Error('Pending events require a settled Store');
+    if (this.#draft) throw Error('Pending events require a settled Store');
     this.#pending = pending.map(effect => clone(effect));
   }
 
   attachNative(observation: PlaytestObject) {
-    if (this.#active) throw Error('Native observation must follow the controlled commit');
+    if (this.#draft) throw Error('Native observation must follow the controlled commit');
     this.#native = clone(observation);
     return this.#native;
   }
 
   begin(step: number, replay?: PlaytestEffect[]) {
-    if (this.#active || step !== this.#step + 1) throw Error('Invalid controlled store step');
-    this.#active = true;
-    this.#step = step;
-    this.#events = [];
-    for (const [name, due] of this.#timers) {
-      if (due === step) { this.#timers.delete(name); this.#events.push({ kind: 'timer', name, value: due }); }
+    if (this.#draft || this.#projecting || this.#publishing || step !== this.#step + 1) throw Error('Invalid controlled store step');
+    const timers = new Map(this.#timers);
+    const events: PlaytestEffect[] = [];
+    for (const [name, due] of timers) {
+      if (due === step) { timers.delete(name); events.push({ kind: 'timer', name, value: due }); }
     }
     // Give native signals and recorded host results the same ordering on both paths.
-    this.#events.push(...this.#pending.filter(effect => effect.kind === 'native'),
-      ...(replay ?? this.#pending).filter(effect => effect.kind === 'external'));
-    this.#pending = [];
+    const external = (replay ?? this.#pending).filter(effect => effect.kind === 'external');
+    events.push(...this.#pending.filter(effect => effect.kind === 'native'), ...(replay ? external.map(effect => clone(effect)) : external));
+    this.#draft = { step, value: this.#value, rng: this.#rng, timers, events, pending: [],
+      written: false, replacement: false, preparing: false, prepared: false };
   }
 
   commit(value: State) {
-    if (!this.#active || this.#next) throw Error('Controlled store requires one commit per step');
-    this.#next = clone(value);
+    const draft = this.#draft;
+    if (!draft || draft.prepared || draft.written || draft.preparing) throw Error('Controlled store requires one commit per step');
+    draft.value = snapshotStore(value, this.#value);
+    draft.replacement = draft.written = true;
   }
 
-  finish(): PlaytestEffect[] {
-    if (!this.#active || !this.#next) throw Error('Controlled store step did not commit');
-    if (this.#events.length > 64) throw Error('Controlled effects exceed budget');
-    this.#value = this.#next;
-    this.#next = undefined;
-    this.#active = false;
-    return this.#events;
+  /** Stage another synchronous write; uncommitted snapshots never reach subscribers. */
+  update(recipe: StoreRecipe<State>) {
+    this.edit(value => applyStoreRecipe(value, recipe));
+  }
+
+  scope<U extends object = StoreObject>(path: StorePath): StoreScope<U> {
+    const owner = this.#draft;
+    if (!owner || owner.prepared) throw Error('Store scopes require a writable step');
+    const keys = [...path];
+    const assertOwner = () => {
+      if (owner !== this.#draft || owner.prepared) throw Error('Store scope has expired');
+    };
+    return Object.freeze({
+      read: () => { assertOwner(); return readStoreScope<U>(owner.value, keys); },
+      update: (recipe: StoreRecipe<U>) => {
+        assertOwner();
+        this.edit(value => updateStoreScope(value, keys, recipe));
+      },
+    });
+  }
+
+  /** For reducers that need to read a prior write from the same step. */
+  read(): StoreSnapshot<State> { return this.#draft?.value ?? this.#value; }
+
+  private edit(change: (snapshot: StoreSnapshot<State>) => StoreSnapshot<State>) {
+    const draft = this.#draft;
+    if (!draft || draft.prepared) throw Error('Store writes require a writable step');
+    if (draft.failure) throw draft.failure.error;
+    try {
+      if (draft.preparing || draft.replacement) throw Error('Store recipes cannot reenter or join a full commit');
+      draft.preparing = true;
+      draft.value = change(draft.value);
+      draft.written = true;
+    } catch (error) {
+      draft.failure ??= { error };
+      throw error;
+    } finally {
+      draft.preparing = false;
+    }
+  }
+
+  prepare(allowNoop = false): StoreSnapshot<State> {
+    const draft = this.#draft;
+    if (!draft || !draft.written && !allowNoop) throw Error('Controlled store step did not commit');
+    if (draft.failure) throw draft.failure.error;
+    if (draft.events.length > 64) throw Error('Controlled effects exceed budget');
+    if (!draft.prepared) {
+      if (!draft.replacement) draft.value = snapshotStore(draft.value as State, this.#value);
+      draft.prepared = true;
+    }
+    return draft.value;
+  }
+
+  finish(allowNoop = false, native?: PlaytestObject, settle?: () => void): PlaytestEffect[] {
+    const value = this.prepare(allowNoop);
+    const draft = this.#draft!;
+    const observation = native && clone(native);
+    this.#value = value;
+    this.#step = draft.step;
+    this.#rng = draft.rng;
+    this.#timers = draft.timers;
+    this.#pending = draft.pending;
+    this.#draft = undefined;
+    if (observation) this.#native = observation;
+    settle?.();
+    this.publish(value);
+    return draft.events;
+  }
+
+  preparedEffects(): PlaytestEffect[] {
+    if (!this.#draft?.prepared) throw Error('Store step has not prepared');
+    return this.#draft.events.slice();
+  }
+
+  abort() { this.#draft = undefined; this.#effectEpoch++; }
+
+  private publish(value: StoreSnapshot<State>) {
+    this.#publishing = true;
+    try { this.#presentation.publish(value); }
+    finally { this.#publishing = false; }
   }
 
   schedule(name: string, due: number) {
-    if (!this.#active || !idPattern.test(name) || !Number.isSafeInteger(due) || due <= this.#step || this.#timers.size >= 64)
+    const draft = this.#draft;
+    if (!draft || draft.prepared || !idPattern.test(name) || !Number.isSafeInteger(due) || due <= draft.step
+        || draft.timers.size >= 64 && !draft.timers.has(name))
       throw Error('Invalid controlled timer');
-    this.#timers.set(name, due);
+    draft.timers.set(name, due);
   }
 
   timerDue(name: string) {
-    return this.#active && this.#events.some(effect => effect.kind === 'timer' && effect.name === name);
+    return !!this.#draft?.events.some(effect => effect.kind === 'timer' && effect.name === name);
   }
 
   random(name: string): number {
-    if (!this.#active || !idPattern.test(name)) throw Error('Invalid controlled random read');
-    let value = this.#rng;
+    const draft = this.#draft;
+    if (!draft || draft.prepared || !idPattern.test(name)) throw Error('Invalid controlled random read');
+    let value = draft.rng;
     if (value === undefined) throw Error('Controlled random requires a configured seed');
     value ^= value << 13;
     value ^= value >>> 17;
-    this.#rng = (value ^ (value << 5)) >>> 0;
-    this.#events.push({ kind: 'random', name, value: this.#rng });
-    return this.#rng;
+    draft.rng = (value ^ (value << 5)) >>> 0;
+    draft.events.push({ kind: 'random', name, value: draft.rng });
+    return draft.rng;
   }
 
   /** Queue native signals and host results for consumption at the next logical step. */
   enqueue(name: string, value: PlaytestValue, origin: 'native' | 'external' = 'external') {
-    if (!idPattern.test(name) || this.#pending.length >= 64) throw Error('Controlled external effects exceed budget');
-    this.#pending.push({ kind: origin, name, value: clone(value) });
+    if (this.#projecting || this.#publishing || this.#observing) return false;
+    const pending = this.#draft?.pending ?? this.#pending;
+    if (!idPattern.test(name) || pending.length >= 64) throw Error('Controlled external effects exceed budget');
+    pending.push(Object.freeze({ kind: origin, name, value: snapshotStore<unknown>(value) as PlaytestValue }));
+    return true;
   }
 
   external(name: string): readonly PlaytestValue[] {
-    if (!this.#active) throw Error('External results must be consumed in a controlled step');
+    if (!this.#draft) throw Error('External results must be consumed in a controlled step');
     // A signal emitted by Godot must be observed again. Only explicitly supplied host results are injected.
-    return this.#events.filter(effect => (effect.kind === 'external' || effect.kind === 'native') && effect.name === name).map(effect => effect.value);
+    return this.#draft.events.filter(effect => (effect.kind === 'external' || effect.kind === 'native') && effect.name === name).map(effect => effect.value);
   }
 }
 
@@ -292,9 +446,16 @@ export function playtestDifferences(expected: PlaytestFrame, actual: PlaytestFra
   return comparedFields.filter(field => playtestJSON(expected[field] ?? null) !== playtestJSON(actual[field] ?? null));
 }
 
-type Mode = 'idle' | 'viewing' | 'live' | 'record' | 'preparing' | 'replay' | 'buffering' | 'parked' | 'takeover' | 'branch' | 'failed';
+type Mode = 'idle' | 'presenting' | 'viewing' | 'live' | 'record' | 'preparing' | 'replay' | 'buffering' | 'parked' | 'takeover' | 'branch' | 'failed';
 
-export class PlaytestController {
+type PendingStep = {
+  step: number;
+  input: PlaytestInput[];
+  held: Set<string>;
+  consumedInput: number;
+};
+
+export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private mode: Mode = 'idle';
   private step = 0;
   private target = 0;
@@ -316,8 +477,10 @@ export class PlaytestController {
   private streamFailed = false;
   private transfer = false;
   private waitingForFirstInput = false;
+  private pendingStep?: PendingStep;
+  private settling = false;
 
-  constructor(private readonly game: PlaytestGame) {
+  constructor(private readonly game: PlaytestGame<State>) {
     if (!validPlaytestContract(game.contract) || !(game.store instanceof ControlledPlaytestStore)
       || game.store.stateVersion !== game.contract.stateVersion || game.store.seed !== game.contract.seed)
       throw Error('Invalid playtest project contract');
@@ -364,9 +527,34 @@ export class PlaytestController {
     for (const action of held) this.inputs.push({ action, pressed: false, cause: 'focus-lost' });
   }
 
-  private observe(): PlaytestState {
-    const { native, assertions } = this.game.observe();
-    return { store: this.game.store.value, native: this.game.store.attachNative(native), assertions };
+  private observe(value = this.game.store.value, attach = true): PlaytestState {
+    const read = () => this.game.observe(value);
+    const { native, assertions } = this.game.staged ? this.game.store.observe(read) : read();
+    return { store: value as PlaytestObject,
+      native: attach ? this.game.store.attachNative(native) : clone(native),
+      assertions: this.game.staged ? clone(assertions) : assertions };
+  }
+
+  /** A legacy presenter can complete synchronously. React presents at its safe checkpoint. */
+  private present(state: StoreSnapshot<State>, success: () => void, failure: () => void, projectState = false) {
+    const endProjection = this.game.store.beginProjection();
+    this.mode = 'presenting';
+    const failed = () => {
+      endProjection();
+      this.mode = 'failed';
+      failure();
+    };
+    const completed = () => {
+      try { success(); }
+      catch { failed(); }
+      finally { endProjection(); }
+    };
+    try {
+      if (projectState) this.game.store.viewSnapshot(state as State);
+      const result = this.game.restore!.present(state);
+      if (result === undefined) completed();
+      else void Promise.resolve(result).then(completed, failed);
+    } catch { failed(); }
   }
 
   command(message: unknown): boolean {
@@ -375,6 +563,8 @@ export class PlaytestController {
     const reject = (reason: string) => this.emit('rejected', { command, request: message.request ?? null, reason, step: this.step });
     const acknowledge = (fields: object = {}) => this.emit('ack', { command, request: message.request ?? null, ...fields });
     if (!this.initial) { reject('baseline-unavailable'); return true; }
+    if (this.mode === 'presenting' && command !== 'describe') { reject('presentation-pending'); return true; }
+    if ((this.pendingStep || this.settling) && command !== 'describe') { reject('step-settling'); return true; }
     if (this.mode === 'viewing' && command !== 'describe' && command !== 'view-frame') { reject('view-only'); return true; }
     switch (command) {
       case 'describe':
@@ -390,10 +580,11 @@ export class PlaytestController {
         try {
           const state = clone(store);
           if (!presenter.validate(state)) { reject('view-unavailable'); break; }
-          this.mode = 'viewing';
           this.game.pause(true);
-          presenter.present(state);
-          acknowledge({ step, afterDraw: true });
+          this.present(state as StoreSnapshot<State>, () => {
+            this.mode = 'viewing';
+            acknowledge({ step, afterDraw: true });
+          }, () => reject('view-failed'), !!this.game.staged);
         } catch {
           this.mode = 'failed';
           reject('view-failed');
@@ -413,17 +604,21 @@ export class PlaytestController {
         try {
           if (!presenter.validate(frame.store)) { reject('checkpoint-unavailable'); break; }
           this.game.pause(true);
-          this.game.store.restoreCheckpoint(frame.step, frame.store, frame.checkpoint!);
-          this.held = new Set(frame.checkpoint!.heldOrder);
-          presenter.present(this.game.store.value);
-          const observed = this.observe();
-          const expected = { store: frame.store, native: frame.native, assertions: frame.assertions };
-          if (playtestJSON(observed) !== playtestJSON(expected)
-            || playtestJSON(this.game.store.captureCheckpoint(this.held)) !== playtestJSON(frame.checkpoint)) throw Error('Checkpoint readback differs');
-          this.step = this.settled = this.sourceThrough = frame.step;
-          this.sourceEnd = steps;
-          this.mode = 'parked';
-          acknowledge({ step: this.step, afterDraw: true });
+          const state = snapshotStore(frame.store as State, this.game.store.value);
+          const held = new Set(frame.checkpoint!.heldOrder);
+          if (!this.game.staged) this.game.store.restoreCheckpoint(frame.step, frame.store as State, frame.checkpoint!);
+          this.present(state, () => {
+            const observed = this.observe(state, !this.game.staged);
+            const expected = { store: frame.store, native: frame.native, assertions: frame.assertions };
+            if (playtestJSON(observed) !== playtestJSON(expected)) throw Error('Checkpoint readback differs');
+            if (this.game.staged) this.game.store.restoreCheckpoint(frame.step, frame.store as State, frame.checkpoint!, observed.native);
+            if (playtestJSON(this.game.store.captureCheckpoint(held)) !== playtestJSON(frame.checkpoint)) throw Error('Checkpoint readback differs');
+            this.held = held;
+            this.step = this.settled = this.sourceThrough = frame.step;
+            this.sourceEnd = steps;
+            this.mode = 'parked';
+            acknowledge({ step: this.step, afterDraw: true });
+          }, () => reject('checkpoint-failed'), !!this.game.staged);
         } catch {
           this.mode = 'failed';
           reject('checkpoint-failed');
@@ -543,40 +738,80 @@ export class PlaytestController {
   }
 
   advance(delta: number) {
-    if (!this.initial || ['viewing', 'preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
+    if (this.settling || !this.initial || ['presenting', 'viewing', 'preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
     if (this.step === 0 && this.mode !== 'replay' && !this.inputs.some(input => input.pressed)) return;
     if (this.mode === 'idle') this.mode = 'live';
     if (this.step === MAX_PLAYTEST_STEPS && (this.mode === 'record' || this.mode === 'branch')) {
       this.emit('capture-ended', { through: this.settled, reason: 'step-capacity' });
       this.mode = 'live';
     }
-    const input = this.mode === 'replay' ? this.source[0].input : this.inputs.splice(0);
-    if (this.transfer) {
-      input.unshift(...Array.from(this.held, action => ({ action, pressed: false, cause: 'takeover' as const })));
-      this.transfer = false;
-    }
+    if (this.pendingStep) { this.failStep('controlled-step-unsettled'); return; }
+    const staged = this.game.staged;
+    const source = this.mode === 'replay' ? this.source[0] : undefined;
+    const consumedInput = source ? 0 : this.inputs.length;
+    const input = source && !staged ? source.input : (source?.input ?? this.inputs).slice();
+    if (this.transfer) input.unshift(...Array.from(this.held, action => ({ action, pressed: false, cause: 'takeover' as const })));
+    const held = staged ? new Set(this.held) : this.held;
     for (const edge of input) {
-      if (edge.pressed) this.held.add(edge.action);
-      else this.held.delete(edge.action);
+      if (edge.pressed) held.add(edge.action);
+      else held.delete(edge.action);
     }
-    this.applied = input;
-    this.step++;
+    const pending = { step: this.step + 1, input, held, consumedInput };
+    if (staged) this.pendingStep = pending;
+    else this.acceptStep(pending);
     try {
-      this.game.store.begin(this.step, this.mode === 'replay' ? this.source[0].effects : undefined);
-      this.game.advance(this.step, input, this.held, delta);
-      this.effects = this.game.store.finish();
-      this.stepped = true;
-    } catch {
-      if (this.mode === 'replay') this.fail('controlled-step-invalid');
-      else this.interruptCapture('controlled-step-invalid', true);
-    }
+      this.game.store.begin(pending.step, source?.effects);
+      if (!staged) {
+        this.game.advance(pending.step, input, held, delta);
+        this.effects = this.game.store.finish();
+        this.stepped = true;
+        return;
+      }
+      requireSynchronous(this.game.advance(pending.step, input.map(edge => ({ ...edge })), new Set(held), delta), 'Gameplay step');
+      const prepared = this.game.store.prepare(true);
+      requireSynchronous(staged.apply?.(prepared), 'Native step application');
+      // Ordinary previews can play without the debug post-solve hook.
+      if (!this.configured) this.finishStep(pending);
+    } catch { this.failStep('controlled-step-invalid'); }
+  }
+
+  private acceptStep(pending: PendingStep) {
+    this.inputs.splice(0, pending.consumedInput);
+    this.transfer = false;
+    this.step = pending.step;
+    this.held = pending.held;
+    this.applied = pending.input;
+  }
+
+  private finishStep(pending: PendingStep, native?: PlaytestObject) {
+    this.settling = true;
+    try {
+      this.effects = this.game.store.finish(true, native, () => {
+        this.acceptStep(pending);
+        this.settled = pending.step;
+        this.pendingStep = undefined;
+      });
+    } finally { this.settling = false; }
+  }
+
+  private failStep(reason: string) {
+    this.pendingStep = undefined;
+    this.game.store.abort();
+    if (this.mode === 'replay' || this.mode === 'buffering') { this.fail(reason); return; }
+    if (!this.game.staged) { this.interruptCapture(reason, true); return; }
+    this.mode = 'failed';
+    this.streamFailed = true;
+    try { this.game.pause(true); }
+    finally { this.emit('capture-ended', { through: this.settled, reason }); }
   }
 
   /** Called by Godot after each physics solve, including a paused iteration. */
   postStep(clock: PlaytestClock, tickRate = 60, driverCount = 1, timeScale = 1) {
+    if (this.settling) return;
     this.configured = validClock(clock) && tickRate === PLAYTEST_TICK_RATE && driverCount === 1 && timeScale === 1;
     if (!this.configured) {
-      if (this.mode === 'replay' || this.mode === 'buffering') this.fail('unqualified-clock');
+      if (this.pendingStep) this.failStep('unqualified-clock');
+      else if (this.mode === 'replay' || this.mode === 'buffering') this.fail('unqualified-clock');
       else if (this.mode === 'record' || this.mode === 'branch') this.interruptCapture('unqualified-clock', true);
       return;
     }
@@ -590,23 +825,45 @@ export class PlaytestController {
       this.waitingForFirstInput = false;
       this.game.pause(false);
     }
-    if (!this.stepped || this.step === this.settled) return;
-    this.stepped = false;
-    this.settled = this.step;
-    const state = this.observe();
+    let frame: PlaytestFrame;
+    const pending = this.pendingStep;
+    if (pending) {
+      try {
+        const state = this.observe(this.game.store.read(), false);
+        frame = {
+          step: pending.step, input: pending.input, held: [...pending.held].sort(), ...state,
+          clock, effects: this.game.store.preparedEffects(), nativeSource: 'project',
+          ...(this.game.contract.checkpointVersion === 1 ? { checkpoint: this.game.store.checkpoint(pending.held) } : {}),
+        };
+        if (this.mode !== 'live' && !validPlaytestFrame(frame, this.game.contract, pending.step))
+          throw Error('Invalid controlled observation');
+        this.finishStep(pending, state.native);
+      } catch { this.failStep('controlled-observation-invalid'); return; }
+    } else {
+      if (!this.stepped || this.step === this.settled) return;
+      this.stepped = false;
+      this.settled = this.step;
+      const state = this.observe();
+      frame = {
+        step: this.step, input: this.applied, held: [...this.held].sort(), ...state,
+        clock, effects: this.effects, nativeSource: 'project',
+        ...(this.game.contract.checkpointVersion === 1 ? { checkpoint: this.game.store.captureCheckpoint(this.held) } : {}),
+      };
+    }
     if (this.mode === 'live' || this.streamFailed && (this.mode === 'record' || this.mode === 'branch')) return;
-    const frame: PlaytestFrame = {
-      step: this.step, input: this.applied, held: [...this.held].sort(), ...state,
-      clock, effects: this.effects, nativeSource: 'project',
-      ...(this.game.contract.checkpointVersion === 1 ? { checkpoint: this.game.store.captureCheckpoint(this.held) } : {}),
-    };
-    if (!validPlaytestFrame(frame, this.game.contract, this.step) || playtestBytes(playtestJSON(frame)) > MAX_FRAME_BYTES) {
+    let frameFits = false;
+    try { frameFits = validPlaytestFrame(frame, this.game.contract, this.step) && playtestBytes(playtestJSON(frame)) <= MAX_FRAME_BYTES; }
+    catch { /* The live step remains committed when its evidence cannot be encoded. */ }
+    if (!frameFits) {
       if (this.mode === 'replay') this.fail('frame-capacity');
       else this.interruptCapture('frame-capacity');
       return;
     }
     if (this.mode === 'record' || this.mode === 'branch' || this.compareModel) {
-      if (!this.emit('frame', { frame })) {
+      let accepted = false;
+      try { accepted = this.emit('frame', { frame }); }
+      catch { /* Transport failure does not undo the live step. */ }
+      if (!accepted) {
         if (this.compareModel) this.fail('transport-capacity');
         else this.interruptCapture('transport-capacity');
         return;

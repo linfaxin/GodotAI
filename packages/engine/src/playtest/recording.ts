@@ -8,13 +8,22 @@ export interface PlaytestRecordingResult {
   error?: string;
 }
 
+/** The caller did not receive a response establishing whether the write committed. */
+export class PlaytestWriteUnconfirmedError extends Error {
+  override name = 'PlaytestWriteUnconfirmedError';
+}
+
 export interface PlaytestFrameWriter {
   append(path: string, frames: readonly PlaytestFrame[]): Promise<{ through: number }>;
   finish(path: string, state: string): Promise<void>;
+  /** Create a branch with its first frame in one transaction. */
+  appendInitial?(path: string, cut: number, frame: PlaytestFrame): Promise<{ through: number }>;
+  /** Reopen the same archive so a write with an unknown outcome can be retried once. */
+  reopen?(): Promise<void>;
 }
 
 export class PlaytestRecording {
-  private queue: { frame: PlaytestFrame; bytes: number }[] = [];
+  private queue: { step: number; json: string; bytes: number }[] = [];
   private bytes = 0;
   private queuedAt = 0;
   private active = 0;
@@ -24,11 +33,12 @@ export class PlaytestRecording {
   private settle!: (result: PlaytestRecordingResult) => void;
   private finalizing = false;
   readonly result = new Promise<PlaytestRecordingResult>(resolve => { this.settle = resolve; });
-  private readonly clock = setInterval(() => this.flush(), 20);
+  private readonly clock: ReturnType<typeof setInterval>;
 
-  constructor(private readonly writer: PlaytestFrameWriter, private readonly path: string, cut = 0,
+  constructor(private readonly writer: PlaytestFrameWriter, private readonly path: string, private readonly cut = 0,
     private readonly stopSource?: () => void) {
     this.acceptedThrough = this.committedThrough = cut;
+    this.clock = setInterval(() => this.flush(), 20);
   }
 
   get receivedThrough() { return this.acceptedThrough; }
@@ -36,15 +46,16 @@ export class PlaytestRecording {
   frame(frame: PlaytestFrame) {
     if (this.terminal) return;
     if (frame.step !== this.acceptedThrough + 1) { this.end('sequence-gap'); return; }
-    let bytes: number;
-    try { bytes = playtestBytes(playtestJSON(frame)); }
+    let json: string;
+    try { json = playtestJSON(frame); }
     catch { this.end('invalid-frame'); return; }
+    const bytes = playtestBytes(json);
     if (this.queue.length + this.active >= 96 || this.bytes + bytes > 512 * 1024) {
       this.end('queue-capacity');
       return;
     }
     if (!this.queue.length) this.queuedAt = performance.now();
-    this.queue.push({ frame, bytes });
+    this.queue.push({ step: frame.step, json, bytes });
     this.bytes += bytes;
     this.acceptedThrough = frame.step;
     this.flush();
@@ -65,26 +76,50 @@ export class PlaytestRecording {
       if (this.terminal) void this.complete();
       return;
     }
-    if (!this.terminal && this.queue.length < 8 && performance.now() - this.queuedAt < 50) return;
-    const batch = this.queue.splice(0, 8);
+    const initial = !!this.writer.appendInitial && this.committedThrough === this.cut;
+    if (!initial && !this.terminal && this.queue.length < 8 && performance.now() - this.queuedAt < 50) return;
+    const batch = this.queue.splice(0, initial ? 1 : 8);
     this.active = batch.length;
-    void this.write(batch);
+    void this.write(batch, initial);
   }
 
-  private async write(batch: typeof this.queue) {
+  private async write(batch: typeof this.queue, initial: boolean) {
+    const through = batch.at(-1)!.step;
+    // A retry sends the same admitted frames even if the first writer held on to them.
+    const frames = () => batch.map(item => JSON.parse(item.json) as PlaytestFrame);
+    const append = initial
+      ? () => this.writer.appendInitial!(this.path, this.cut, frames()[0])
+      : () => this.writer.append(this.path, frames());
     try {
-      const result = await this.writer.append(this.path, batch.map(item => item.frame));
-      if (result.through !== batch.at(-1)!.frame.step) throw Error('Unexpected playtest commit acknowledgement');
-      this.committedThrough = result.through;
+      const receipt = await this.commit(append);
+      if (!Number.isSafeInteger(receipt?.through) || receipt.through < through)
+        throw new PlaytestWriteUnconfirmedError('Unexpected playtest commit acknowledgement');
+      this.committedThrough = receipt.through;
+      if (receipt.through > through) throw Error('The durable playtest path advanced past the captured batch');
     } catch (error) {
-      this.end('write-failed');
-      this.terminal = { reason: 'write-failed', firstMissing: this.committedThrough + 1, error: String(error) };
-      this.queue.length = 0;
-      this.bytes = batch.reduce((sum, item) => sum + item.bytes, 0);
+      const reason = this.committedThrough > through ? 'write-conflict'
+        : error instanceof PlaytestWriteUnconfirmedError ? 'write-unconfirmed' : 'write-failed';
+      this.failWrite(reason, error);
     } finally {
       this.bytes -= batch.reduce((sum, item) => sum + item.bytes, 0);
       this.active = 0;
       this.flush();
+    }
+  }
+
+  private failWrite(reason: string, error: unknown) {
+    this.end(reason);
+    this.terminal = { reason, firstMissing: this.committedThrough + 1, error: String(error) };
+    for (const item of this.queue) this.bytes -= item.bytes;
+    this.queue.length = 0;
+  }
+
+  private async commit<T>(write: () => Promise<T>): Promise<T> {
+    try { return await write(); }
+    catch (error) {
+      if (!this.writer.reopen || !(error instanceof PlaytestWriteUnconfirmedError)) throw error;
+      await this.writer.reopen();
+      return write();
     }
   }
 
@@ -93,7 +128,9 @@ export class PlaytestRecording {
     clearInterval(this.clock);
     const terminal = this.terminal!;
     try {
-      if (terminal.reason !== 'write-failed') await this.writer.finish(this.path, terminal.reason);
+      const emptyInitial = this.writer.appendInitial && this.committedThrough === this.cut;
+      const writeFailed = ['write-failed', 'write-unconfirmed', 'write-conflict'].includes(terminal.reason);
+      if (!emptyInitial && !writeFailed) await this.commit(() => this.writer.finish(this.path, terminal.reason));
     } catch (error) {
       this.settle({ ...terminal, reason: 'finalize-failed', error: String(error),
         acceptedThrough: this.acceptedThrough, committedThrough: this.committedThrough });
