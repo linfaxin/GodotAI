@@ -307,7 +307,13 @@ try {
   await status('录制结束');
   assert.deepEqual(await input('path').locator('option').allTextContents(), pathsBeforeEmptyCapture);
   assert.equal((await evidence()).committedThrough, anchor);
-  check('未收到接管输入便结束录制时，不创建分支');
+  assert.equal(await input('path').inputValue(), 'original');
+  assert(await input('takeover').isEnabled());
+  await clearCommands();
+  await press('resume');
+  await status(`已核验第 ${anchor + 1}–${through} 步`);
+  assert((await commands()).every(({ command }) => ['resume', 'source', 'source-ready', 'source-failed'].includes(command)));
+  check('未收到接管输入便结束录制时，可直接继续原输入');
 
   const invalid = path.join(output, 'invalid-checkpoint.godotrecord');
   await writeFile(invalid, await readFile(original));

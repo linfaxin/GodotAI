@@ -217,13 +217,18 @@ try {
   const input = path.join(output, 'input.json');
   const independent = path.join(output, 'independent.godotrecord');
   assert.equal(typeof source, 'string');
-  await writeFile(project, source);
+  const delayedProject = JSON.parse(source);
+  const render = '  root.render(';
+  assert(delayedProject.files['/src/start.ts'].includes(render));
+  delayedProject.files['/src/start.ts'] = delayedProject.files['/src/start.ts'].replace(render,
+    '  await new Promise<void>(resolve => setTimeout(() => resolve(), 3500));\n' + render);
+  await writeFile(project, JSON.stringify(delayedProject));
   await writeFile(input, JSON.stringify({ actions: [{ key: 'Space', holdSteps: 3, waitSteps: 5 }] }));
   const captured = command('record', project, '--site', site, '--input', input, '--out', independent);
   assert.equal(captured.schemaVersion, 1);
   assert.equal(command('frame', 'query', independent, '--step', '1', '--field', '/count').value, 1);
   assert.equal(command('verify', independent).sourceTimelineSha256, captured.sourceTimelineSha256);
-  console.log('Recorded and verified a v1 archive from an independent project', { through: captured.committedThrough });
+  console.log('Recorded and verified a v1 archive after a delayed React mount', { through: captured.committedThrough });
 } finally {
   await browser?.close();
   await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));

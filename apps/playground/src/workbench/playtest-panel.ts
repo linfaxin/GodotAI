@@ -220,6 +220,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (session !== next) return;
       if (recordingOwner === next) {
         if (event.kind === 'ack' && (event.command === 'record' || event.command === 'takeover')) captureId = event.captureId;
+        if (captureId !== undefined && event.kind === 'started-branch') parked = undefined;
         if (captureId !== undefined && event.captureId === captureId) {
           if (event.kind === 'frame' && event.frame) recording?.frame(event.frame);
           if (event.kind === 'capture-ended') void recording?.end(event.reason ?? 'capture-ended');
@@ -272,11 +273,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       recording = undefined;
       recordingOwner = undefined;
       captureId = undefined;
+      if (result.reason !== 'complete' || result.acceptedThrough > cut) parked = undefined;
       let evidence: object = result;
       if (storage.available) {
         try {
           const updated = await storage.summary();
-          if (updated.id === archiveId && summary?.id === archiveId) update(updated, path);
+          if (updated.id === archiveId && summary?.id === archiveId)
+            update(updated, updated.paths.some(item => item.id === path) ? path : parent);
         }
         catch (error) { evidence = { ...result, archiveSummaryError: String(error) }; }
       }
@@ -817,7 +820,6 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       finally { await current.end(signal.aborted ? 'takeover-cancelled' : 'takeover-unconfirmed'); }
       return;
     }
-    parked = undefined;
     label('分支已就绪。聚焦游戏，按新的方向键或空格键接管。');
     dialog.close();
   });

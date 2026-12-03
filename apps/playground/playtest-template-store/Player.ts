@@ -137,10 +137,7 @@ export default class Player extends CharacterBody2D {
     next.zoneInside = !this.get_world_2d()!.direct_space_state!.intersect_shape(this.area, 1).is_empty();
     if (next.zoneInside && !previous.zoneInside) this.store.enqueue('checkpoint-entered', 1, 'native');
     next.reachedTarget ||= next.player.y < 160;
-    const { player, body, ...progress } = next;
-    this.store.scope<Pose>(['player']).update(draft => { Object.assign(draft, player); });
-    this.store.scope<Pose>(['body']).update(draft => { Object.assign(draft, body); });
-    this.store.update(draft => { Object.assign(draft, progress); });
+    this.store.commit(next);
   }
 
   private present({ player, body, score }: Readonly<JumpState>) {
