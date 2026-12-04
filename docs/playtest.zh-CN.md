@@ -64,7 +64,7 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 `frame query` 和 `frame diff` 从 SQLite 读取已提交的 Store，运行资产缺失时也可以查询。可用 `--step 0` 或 `--from 0` 引用初始状态。省略 `--field` 时读取整个 Store，指定字段时使用 JSON Pointer，例如 `/players/0/score`。`query` 的 `found` 区分缺失字段和显式的 `null`。`diff` 返回新增、删除和变更的路径，默认比较同一条时间线，跨分支比较时用 `--from-timeline` 指定起点的时间线，用 `--timeline` 指定终点的时间线。
 
-`frame plan` 在同一次读取中执行 1–32 项 Store 查询或比较，按输入顺序返回 `results`。每项回执有自己的 `ok`，字段、位置或帧有问题时返回该项错误，并继续处理其余任务。CLI 的退出状态表示计划能否执行，检查单项是否成功时读取对应的 `ok`。Playground Agent 可将同一数组作为 `read_playtest_store_plan({ archiveId, tasks })` 的 `tasks`，归档 ID 从 `get_playtest_archive` 获取。只读计划可以查询 v1 完整帧和 v2 实验归档，无需启动游戏。
+`frame plan` 在同一次读取中执行 1–32 项 Store 查询或比较，按输入顺序返回 `results`。每项回执有自己的 `ok`，字段、位置或帧有问题时返回该项错误，并继续处理其余任务。CLI 的退出状态表示计划能否执行，检查单项是否成功时读取对应的 `ok`。Playground Agent 可将同一数组作为 `read_playtest_store_plan({ archiveId, tasks })` 的 `tasks`，归档 ID 从 `get_playtest_archive` 获取。只读计划可以查询 v1 完整帧和 v2 增量归档，无需启动游戏。
 
 ```json
 [
@@ -80,6 +80,8 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 `materialize` 在新目录恢复归档中按摘要校验的预览资源、PCK 和项目快照。独立消费者在受信的匹配预览地址使用 `prepareWorkerRelease`，再用 `@godot-js/project-tools/browser` 的 `prepareArchivedPlaytest` 核验并装载归档 PCK。已启动的运行可以用 `@godot-js/engine/playtest/session` 按帧窗口投递归档数据。
 
 ### 从命令行录制和验证
+
+录制前在 Playground 勾选「增量保存 Store」，或在 CLI 的 `record` 命令追加 `--store-delta`，即可输出 v2 归档。缺省使用 v1。v2 支持查看状态、恢复检查点和接管新分支。旧归档打开时沿用文件记录的格式。
 
 需要已构建的 SDK、Chromium 和一个本地 Full/debug Direct 站点。项目输入可以是 schema 4 JSON 或 Godot 工程目录。录制目录项目时，用 `--entry` 指定绑定受控玩法 Store 的 `start` 脚本。
 
@@ -121,6 +123,7 @@ Playground 和 CLI 录制采用 v1。已有 v2 实验归档支持查询、回放
 pnpm --filter @godot-js/engine test
 node apps/playground/scripts/browser-playtest-test.mjs --site /path/to/full-debug-site --out /path/to/evidence
 node apps/playground/scripts/browser-playtest-store-test.mjs --site /path/to/full-debug-site --out /path/to/store-evidence
+node apps/playground/scripts/browser-playtest-store-test.mjs --store-delta --site /path/to/full-debug-site --out /path/to/store-delta-evidence
 node apps/playground/scripts/browser-playtest-react-test.mjs --site /path/to/full-debug-site --out /path/to/react-evidence
 node apps/playground/scripts/browser-playtest-react-test.mjs --native --site /path/to/full-debug-site --out /path/to/native-evidence
 node apps/playground/scripts/browser-playtest-react-test.mjs --site /path/to/full-debug-site --out /path/to/receipt-evidence --drop-branch-receipt

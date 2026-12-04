@@ -123,7 +123,7 @@ node scripts/playtest-archive.mjs frame query FILE --step N [--timeline original
 node scripts/playtest-archive.mjs frame evidence FILE --step N [--timeline original]
 node scripts/playtest-archive.mjs frame diff FILE --from N --to N [--timeline original] [--from-timeline PATH] [--field JSON_POINTER]
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json
-node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT]
+node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
@@ -133,12 +133,12 @@ async function executePlaytest(operation, filename, args) {
   if (operation === 'record') {
     const { values } = parseArgs({ args, options: {
       site: { type: 'string' }, entry: { type: 'string' }, input: { type: 'string' },
-      out: { type: 'string' }, feedback: { type: 'string' },
+      out: { type: 'string' }, feedback: { type: 'string' }, 'store-delta': { type: 'boolean' },
     } });
     if (!values.site || !values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('record requires --site, --input and --out FILE.godotrecord');
     const { recordPlaytest } = await import('./playtest-run.mjs');
-    return recordPlaytest(filename, values);
+    return recordPlaytest(filename, { ...values, storeDelta: values['store-delta'] });
   }
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string', default: 'original' }, step: { type: 'string' },

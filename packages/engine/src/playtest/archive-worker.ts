@@ -168,7 +168,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       let db: OpfsSAHPoolDatabase | undefined;
       try {
         db = openDatabase(pool, name);
-        const archive = PlaytestArchive.create(database(db), request.header);
+        const archive = PlaytestArchive.create(database(db), request.header, request.schemaVersion);
         archive.setProject(request.source);
         staged = { name, archive, db };
         return summary(staged);

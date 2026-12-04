@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStaticServer } from '../apps/playground/scripts/serve.mjs';
-import { playtestObservationJSON, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
+import { PLAYTEST_STORE_DELTA_VERSION, playtestObservationJSON, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
@@ -181,7 +181,7 @@ export async function runRecordingScript(page, script, tickRate, signal) {
   return 'complete';
 }
 
-export async function recordPlaytest(project, { site, entry, input, out, feedback }) {
+export async function recordPlaytest(project, { site, entry, input, out, feedback, storeDelta }) {
   const output = path.resolve(out);
   const feedbackNote = feedback ? { text: feedback } : undefined;
   if (feedbackNote) playtestObservationJSON(feedbackNote);
@@ -212,7 +212,7 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
           await writeRuntime(archive, site, target);
           const [sha256] = header.packs;
           await archive.addAsset({ path: 'packs/' + sha256 + '.pck', sha256, bytes: build.loadPack() });
-        }, signal);
+        }, signal, storeDelta ? PLAYTEST_STORE_DELTA_VERSION : undefined);
         try {
           signal.throwIfAborted();
           await interruptible(page.exposeBinding('commitPlaytestFrames', ({ frame }, frames) => {

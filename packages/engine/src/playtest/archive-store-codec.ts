@@ -1,8 +1,9 @@
-import type { PlaytestObject } from './game.js';
+import { playtestBytes, type PlaytestObject, type PlaytestValue } from './game.js';
 
 export const MAX_PLAYTEST_STORE_DELTA_CHAIN = 63;
 const maxOperations = 128;
 const maxPathDepth = 16;
+type StoreOperation = ['set', string[], PlaytestValue] | ['delete', string[]];
 
 function isObject(value: unknown): value is PlaytestObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -13,6 +14,35 @@ function followsPath(path: string[], previous: string[]): boolean {
     if (path[index] !== previous[index]) return path[index] > previous[index];
   }
   return false;
+}
+
+/** Encode canonical Store data with object paths. Arrays are replaced as values. */
+export function encodePlaytestStore(store: PlaytestObject, previous?: PlaytestObject) {
+  const full = JSON.stringify(store);
+  if (!previous) return { kind: 'full' as const, json: full };
+  const operations: StoreOperation[] = [];
+  function changes(before: PlaytestObject, after: PlaytestObject, parent: string[]): boolean {
+    for (const key of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {
+      const path = [...parent, key];
+      if (!Object.hasOwn(after, key)) operations.push(['delete', path]);
+      else if (!Object.hasOwn(before, key)) operations.push(['set', path, after[key]]);
+      else {
+        const left = before[key], right = after[key];
+        if (Object.is(left, right)) continue;
+        if (path.length < maxPathDepth && isObject(left) && isObject(right)) {
+          if (!changes(left, right, path)) return false;
+        } else if (!Array.isArray(left) || !Array.isArray(right) || JSON.stringify(left) !== JSON.stringify(right))
+          operations.push(['set', path, right]);
+      }
+      if (operations.length > maxOperations) return false;
+    }
+    return true;
+  }
+  if (changes(previous, store, [])) {
+    const json = JSON.stringify(operations);
+    if (playtestBytes(json) < playtestBytes(full)) return { kind: 'delta' as const, json };
+  }
+  return { kind: 'full' as const, json: full };
 }
 
 /** Apply an ordered, non-overlapping patch without mutating any previous frame. */

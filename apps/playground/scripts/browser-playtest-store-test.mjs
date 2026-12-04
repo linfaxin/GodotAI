@@ -10,6 +10,7 @@ import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', 'apps/playground/dist'));
 const output = path.resolve(option('--out', '.artifacts/playtest-store'));
+const storeDelta = process.argv.includes('--store-delta');
 await mkdir(output, { recursive: true });
 const bundle = path.join(output, 'bundle');
 const original = path.join(output, 'store.godotrecord');
@@ -99,6 +100,7 @@ try {
   await panel();
   await press('store-template');
   await status('模板已打开');
+  if (storeDelta) await input('store-delta').check();
   await press('record');
   await status('正在录制。', 90_000);
   await canvas.focus();
@@ -128,6 +130,7 @@ try {
     const { archive, close } = await readPlaytestArchive(original);
     try {
       through = archive.paths()[0].through;
+      assert.equal(archive.schemaVersion, storeDelta ? 2 : 1);
       assert(through >= 617);
       assert.equal(archive.header.contract.checkpointVersion, 1);
       const frames = [];
@@ -140,6 +143,15 @@ try {
     } finally { close(); }
   }
   check('真实按键录制和检查点', { through, recordingElapsedMs, archiveBytes: (await stat(original)).size });
+  if (storeDelta) {
+    const db = new DatabaseSync(original, { readOnly: true });
+    try {
+      const counts = Object.fromEntries(db.prepare('SELECT store_kind,COUNT(*) AS count FROM frames GROUP BY store_kind')
+        .all().map(({ store_kind, count }) => [store_kind, count]));
+      assert(counts.delta > 0 && counts.full > 0);
+      check('浏览器写入全量锚点和增量 Store', counts);
+    } finally { db.close(); }
+  }
 
   await setStep(8);
   await clearCommands();
@@ -247,6 +259,12 @@ try {
   await note(anchor, '较早的分支反馈');
   await note(anchor, text);
   await download(branched);
+  if (storeDelta) {
+    const db = new DatabaseSync(branched, { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT store_kind FROM frames WHERE path=? AND step=?').get(branch, anchor + 1).store_kind, 'full');
+    } finally { db.close(); }
+  }
   {
     const { archive, close } = await readPlaytestArchive(branched);
     try {

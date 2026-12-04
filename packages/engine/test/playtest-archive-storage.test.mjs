@@ -78,30 +78,34 @@ function writeExperimentalFrames(sqlite) {
   sqlite.exec('DROP TABLE v1_frames; PRAGMA user_version=2;');
 }
 
-test('first branch write rolls back on failure and can be retried after reopen', async () => {
+for (const version of [1, 2]) test(`v${version} branch and batch writes roll back and can be retried after reopen`, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'godotrecord-first-'));
   const filename = join(directory, 'capture.godotrecord');
   try {
     let sqlite = new DatabaseSync(filename);
     try {
-      const db = adapt(sqlite, (sql, [path]) => {
+      const db = adapt(sqlite, (sql, [path, step]) => {
         if (path === 'failed' && sql.startsWith('INSERT INTO frames')) throw Error('Injected frame write failure');
+        if (path === 'branch' && step === 5 && sql.startsWith('INSERT INTO frames')) throw Error('Injected batch write failure');
       });
-      const archive = PlaytestArchive.create(db, header);
-      assert.equal(archive.schemaVersion, 1);
+      const archive = PlaytestArchive.create(db, header, version);
+      assert.equal(archive.schemaVersion, version);
       archive.append('original', [frame(1), frame(2), frame(3)]);
       assert.throws(() => archive.forkAndAppendFirst('failed', 'original', 2, frame(3)), /Injected/);
       assert.equal(archive.paths().some(path => path.id === 'failed'), false);
       assert.deepEqual(archive.forkAndAppendFirst('branch', 'original', 2, frame(3)), { through: 3 });
-      archive.append('branch', [frame(4)]);
-      archive.finish('branch', 'complete');
+      assert.throws(() => archive.append('branch', [frame(4), frame(5)]), /Injected/);
+      assert.equal(archive.paths().find(path => path.id === 'branch').through, 3);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM frames WHERE path='branch'").get().count, 1);
     } finally { sqlite.close(); }
 
     sqlite = new DatabaseSync(filename);
     try {
       const reopened = PlaytestArchive.open(adapt(sqlite));
+      assert.deepEqual(reopened.append('branch', [frame(3), frame(4)]), { through: 4 });
       assert.deepEqual(reopened.forkAndAppendFirst('branch', 'original', 2, frame(3)), { through: 4 });
       assert.deepEqual(reopened.append('branch', [frame(3)]), { through: 4 });
+      reopened.finish('branch', 'complete');
       assert.throws(() => reopened.append('branch', [frame(4), frame(5)]), /closed/);
       assert.throws(() => reopened.append('branch', [frame(4, { count: 99 })]), /conflicts/);
       assert.throws(() => reopened.forkAndAppendFirst('branch', 'original', 2, frame(3, { count: 99 })), /conflicts/);
@@ -138,8 +142,6 @@ test('existing v2 full frames and branch-local deltas decode to the same frames 
       .all().map(row => row.store_kind), ['full', 'delta']);
     const reopened = PlaytestArchive.open(adapt(second));
     assert.equal(reopened.schemaVersion, 2);
-    assert.throws(() => reopened.append('original', [frame(65)]), /writes are disabled/);
-    assert.throws(() => reopened.forkAndAppendFirst('new', 'original', 35, frame(36)), /writes are disabled/);
     assert.deepEqual(reopened.frames('original', 28, 41), source.slice(27, 41));
     assert.deepEqual(reopened.frames('child', 32, 35), v1.frames('child', 32, 35));
     assert.deepEqual(reopened.feedbackAt('child', 34, null), v1.feedbackAt('child', 34, null));
@@ -158,7 +160,46 @@ test('existing v2 full frames and branch-local deltas decode to the same frames 
     ]);
     assert.equal(await reopened.timelineDigest('original', 64), await v1.timelineDigest('original', 64));
     assert.equal(await reopened.timelineDigest('child', 35), await v1.timelineDigest('child', 35));
+    for (const archive of [reopened, v1]) {
+      archive.append('original', [source[63], frame(65)]);
+      archive.forkAndAppendFirst('new', 'original', 35, frame(36));
+      archive.finish('new', 'complete');
+    }
+    assert.equal(second.prepare("SELECT store_kind FROM frames WHERE path='original' AND step=65").get().store_kind, 'full');
+    assert.equal(await reopened.timelineDigest('original', 65), await v1.timelineDigest('original', 65));
+    assert.equal(await reopened.timelineDigest('new', 36), await v1.timelineDigest('new', 36));
   } finally { first.close(); second.close(); }
+});
+
+test('v2 writer chooses bounded deltas and preserves object paths, array values, and frame ownership', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const archive = PlaytestArchive.create(adapt(sqlite), header, 2);
+    const first = JSON.parse('{"map":{"__proto__":null,"a/b~c":3},"list":[1,null]}');
+    first.text = '静'.repeat(200);
+    const next = { ...first, map: JSON.parse('{"__proto__":{"ok":true},"新":null}'), list: [null, 2] };
+    const frames = Array.from({ length: 9 }, (_, index) => frame(index + 1, index ? next : first));
+    archive.append('original', frames.slice(0, 4));
+    archive.append('original', frames.slice(3));
+    assert.deepEqual(archive.frames('original', 1, 9), frames);
+    const rows = sqlite.prepare("SELECT step,store_kind,store_json FROM frames WHERE path='original' ORDER BY step").all();
+    assert.deepEqual(rows.filter(row => row.store_kind === 'full').map(row => row.step), [1, 9]);
+    assert.deepEqual(JSON.parse(rows[1].store_json), [
+      ['set', ['list'], [null, 2]],
+      ['set', ['map', '__proto__'], { ok: true }],
+      ['delete', ['map', 'a/b~c']],
+      ['set', ['map', '新'], null],
+    ]);
+    assert.equal(rows[2].store_json, '[]');
+    assert.equal({}.ok, undefined);
+    const many = Object.fromEntries(Array.from({ length: 129 }, (_, index) => ['k' + index, index]));
+    archive.append('original', [frame(10, { ...next, ...many }), frame(11, { n: 1 }), frame(12, { n: 2 })]);
+    assert.deepEqual(sqlite.prepare("SELECT step FROM frames WHERE store_kind='full' ORDER BY step").all().map(row => row.step), [1, 9, 10, 11, 12]);
+    archive.forkAndAppendFirst('branch', 'original', 3, frame(4, next));
+    assert.equal(sqlite.prepare("SELECT store_kind FROM frames WHERE path='branch' AND step=4").get().store_kind, 'full');
+    sqlite.exec("UPDATE frames SET json=json_remove(json,'$.checkpoint') WHERE path='original' AND step=8");
+    assert.equal(archive.frames('original', 8, 8)[0].checkpoint, undefined);
+  } finally { sqlite.close(); }
 });
 
 test('v2 validates decoded frames and detects corruption before a later full anchor during portable audit', async () => {

@@ -1,5 +1,5 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary } from '@godot-js/engine/playtest/browser-store';
-import { PLAYTEST_EXTENSION, PLAYTEST_SCHEMA_VERSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
+import { PLAYTEST_EXTENSION, PLAYTEST_STORE_DELTA_VERSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
@@ -75,6 +75,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const comparePath = get<HTMLSelectElement>('playtest-diff-path');
   const compareStep = get<HTMLInputElement>('playtest-diff-step');
   const stateField = get<HTMLInputElement>('playtest-state-field');
+  const storeDelta = get<HTMLInputElement>('playtest-store-delta');
   const viewSlider = get<HTMLInputElement>('playtest-view-slider');
   const viewScrubber = get('playtest-view-scrubber');
   const feedbackControl = get<HTMLSelectElement>('playtest-replay-feedback');
@@ -138,8 +139,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     restore.disabled = busy || !hasCheckpoint || !(stepControl.valueAsNumber > 0);
     const canContinue = !!parked && parked.archiveId === summary?.id && parked.path === pathControl.value && parked.step === stepControl.valueAsNumber;
     get<HTMLButtonElement>('playtest-resume').disabled = busy || !canContinue;
-    get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue
-      || summary?.schemaVersion !== PLAYTEST_SCHEMA_VERSION;
+    get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue;
+    storeDelta.disabled = busy;
     get<HTMLButtonElement>('playtest-mark-current').disabled = !!pending || !recording;
     get<HTMLButtonElement>('playtest-observations-more').hidden = !observationPage?.next;
     get<HTMLButtonElement>('playtest-save-candidate').disabled = busy || !verifiedCandidate
@@ -487,6 +488,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-store-template', () => openTemplate('store-template'));
   bind('playtest-native-template', () => openTemplate('native-template'));
   bind('playtest-record', async signal => {
+    const schemaVersion = storeDelta.checked ? PLAYTEST_STORE_DELTA_VERSION : undefined;
     label('构建并准备录制…');
     await closeRun();
     let staged: BrowserPlaytestStore | undefined;
@@ -501,7 +503,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       signal.throwIfAborted();
       const header = captureHeader(run, declaration.initial, declaration.contract);
       const storage = archive();
-      await storage.create(header, run.project);
+      await storage.create(header, run.project, schemaVersion);
       staged = storage;
       label('正在保存匹配的构建和运行资产…');
       await storeBuild(storage, run, signal);

@@ -44,12 +44,12 @@ async function stageOutput(output, prepare, signal) {
   }
 }
 
-export async function publishPlaytestRecording(output, header, prepare, signal) {
+export async function publishPlaytestRecording(output, header, prepare, signal, schemaVersion) {
   await stageOutput(output, async temporary => {
     const db = new DatabaseSync(temporary);
     try {
       db.exec(configure);
-      const archive = PlaytestArchive.create(adaptDatabase(db), header);
+      const archive = PlaytestArchive.create(adaptDatabase(db), header, schemaVersion);
       await prepare(archive);
       await archive.validatePortable({ assetsAlreadyVerified: true, check: () => signal?.throwIfAborted() });
     } finally {

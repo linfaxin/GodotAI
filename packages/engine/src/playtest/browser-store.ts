@@ -72,8 +72,8 @@ export class BrowserPlaytestStore {
     });
   }
 
-  create(header: PlaytestHeader, source: string) {
-    return this.request<PlaytestArchiveSummary>('create', { header, source });
+  create(header: PlaytestHeader, source: string, schemaVersion?: PlaytestArchiveVersion) {
+    return this.request<PlaytestArchiveSummary>('create', { header, source, schemaVersion });
   }
 
   completeBuild(signal?: AbortSignal, candidateResult?: PlaytestValue) {
