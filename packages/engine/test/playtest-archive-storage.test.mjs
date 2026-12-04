@@ -143,6 +143,19 @@ test('existing v2 full frames and branch-local deltas decode to the same frames 
     assert.deepEqual(reopened.frames('original', 28, 41), source.slice(27, 41));
     assert.deepEqual(reopened.frames('child', 32, 35), v1.frames('child', 32, 35));
     assert.deepEqual(reopened.feedbackAt('child', 34, null), v1.feedbackAt('child', 34, null));
+    const at = { timeline: 'child', step: 34 };
+    const from = { timeline: 'original', step: 34 };
+    const tasks = [
+      { op: 'query', at, field: '/list/0' },
+      { op: 'diff', from, to: at, field: '/branch' },
+      { op: 'query', at, field: '/missing' },
+    ];
+    assert.deepEqual(reopened.storePlan(tasks), v1.storePlan(tasks));
+    assert.deepEqual(reopened.storePlan(tasks).results, [
+      { op: 'query', ok: true, ...at, field: '/list/0', found: true, value: null },
+      { op: 'diff', ok: true, from, to: at, field: '/branch', changes: [{ path: '/branch', kind: 'added', after: 'child' }] },
+      { op: 'query', ok: true, ...at, field: '/missing', found: false },
+    ]);
     assert.equal(await reopened.timelineDigest('original', 64), await v1.timelineDigest('original', 64));
     assert.equal(await reopened.timelineDigest('child', 35), await v1.timelineDigest('child', 35));
   } finally { first.close(); second.close(); }
@@ -189,6 +202,19 @@ test('v1 frame reads validate the requested window and portable validation check
     assert.equal(opened.frameEvidence('original', 3).frame.store.count, 3);
     assert.equal(opened.frameEvidence('inherits-error', 4).ownerPath, 'inherits-error');
     assert.throws(() => opened.queryFrame('inherits-error', 2, ''), /original:2/);
+    const plan = opened.storePlan([
+      { op: 'query', at: { timeline: 'inherits-error', step: 2 }, field: '/count' },
+      { op: 'query', at: { timeline: 'original', step: 0 }, field: '/bad~2' },
+      { op: 'query', at: { timeline: 'independent', step: 2 }, field: '/count' },
+      { op: 'query', at: { timeline: 'original', step: '3' } },
+    ]).results;
+    assert.equal(plan[0].error.code, 'read_failed');
+    assert.match(plan[0].error.message, /original:2/);
+    assert.equal(plan[1].error.code, 'invalid_task');
+    assert.equal(plan[2].value, 20);
+    assert.equal(plan[3].error.code, 'invalid_task');
+    assert.throws(() => opened.storePlan([]), /1–32/);
+    assert.throws(() => opened.storePlan(Array(33)), /1–32/);
     assert.throws(() => opened.frames('inherits-error', 1, 4), /original:2/);
     assert.throws(() => opened.frameEvidence('missing-own-frame', 3), /missing-own-frame:3/);
     assert.throws(() => opened.forkAndAppendFirst('unsafe', 'original', 2, frame(3)), /original:2/);

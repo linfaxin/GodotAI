@@ -56,12 +56,22 @@ node scripts/playtest-archive.mjs inspect sample.godotrecord
 node scripts/playtest-archive.mjs frames sample.godotrecord original 1 10
 node scripts/playtest-archive.mjs frame query sample.godotrecord --step 1 --field /count
 node scripts/playtest-archive.mjs frame diff sample.godotrecord --from 1 --to 2 --field /count
+node scripts/playtest-archive.mjs frame plan sample.godotrecord --plan-file tasks.json
 node scripts/playtest-archive.mjs frame evidence sample.godotrecord --step 1
 node scripts/playtest-archive.mjs observations sample.godotrecord original
 node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-directory
 ```
 
 `frame query` 和 `frame diff` 从 SQLite 读取已提交的 Store，运行资产缺失时也可以查询。可用 `--step 0` 或 `--from 0` 引用初始状态。省略 `--field` 时读取整个 Store，指定字段时使用 JSON Pointer，例如 `/players/0/score`。`query` 的 `found` 区分缺失字段和显式的 `null`。`diff` 返回新增、删除和变更的路径，默认比较同一条时间线，跨分支比较时用 `--from-timeline` 指定起点的时间线，用 `--timeline` 指定终点的时间线。
+
+`frame plan` 在同一次读取中执行 1–32 项 Store 查询或比较，按输入顺序返回 `results`。每项回执有自己的 `ok`，字段、位置或帧有问题时返回该项错误，并继续处理其余任务。CLI 的退出状态表示计划能否执行，检查单项是否成功时读取对应的 `ok`。Playground Agent 可将同一数组作为 `read_playtest_store_plan({ archiveId, tasks })` 的 `tasks`，归档 ID 从 `get_playtest_archive` 获取。只读计划可以查询 v1 完整帧和 v2 实验归档，无需启动游戏。
+
+```json
+[
+  {"op":"query","at":{"timeline":"original","step":0},"field":"/players/0/score"},
+  {"op":"diff","from":{"timeline":"original","step":12},"to":{"timeline":"branch-1","step":12},"field":"/players/0"}
+]
+```
 
 `frame evidence` 同时读取指定步的实际输入、Store、断言、原生观测与反馈，回执区分当前浏览的时间线、帧和每条反馈各自所属的时间线。`observations` 列出指定时间线自身的记录。Playground 可直接比较两个位置，也可由 Agent 调用 `get_playtest_archive` 获取归档坐标，再调用 `read_playtest_frame` 或 `diff_playtest_frames`。浏览器和 CLI 都能在缺失运行资产时读取数据。帧出错时，归档列出出错的所属时间线和步号，各条时间线仍能浏览各自的连续有效前缀。启动重跑时另行校验执行资产。
 

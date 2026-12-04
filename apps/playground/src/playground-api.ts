@@ -5,6 +5,7 @@ import type {
   createDebugRecorder, DebugBuild, DebugCheck, DebugRun, DebugContext, DebugExit, ReadRunEventsOptions,
 } from './debug-api';
 import type {WorkerRunIdentity} from '@godot-js/engine/browser/dedicated/worker-protocol';
+import {MAX_PLAYTEST_STORE_TASKS, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import type {createPlaytestPanel} from './workbench/playtest-panel';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -580,6 +581,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
         || input.field !== undefined && (typeof input.field !== 'string' || input.field.length > 512)
         ? fail('invalid_input', '需要归档及有效的起始和目标位置')
         : archivedEvidence(() => actions.playtestArchive?.()?.diff(input, signal), signal)),
+    read_playtest_store_plan: tool('read_playtest_store_plan', async (input: {archiveId: string; tasks: readonly PlaytestStoreTask[]}, signal?: AbortSignal) =>
+      !isId(input?.archiveId) || !Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > MAX_PLAYTEST_STORE_TASKS
+        ? fail('invalid_input', '需要归档 ID 及 1–' + MAX_PLAYTEST_STORE_TASKS + ' 项 Store 查询或比较任务')
+        : archivedEvidence(() => actions.playtestArchive?.()?.storePlan(input, signal), signal)),
     get_project_context: tool('get_project_context', getProjectContext),
     check: tool('check', async (input: ProjectInput) => {
       const rejected = admit(input, 'check');

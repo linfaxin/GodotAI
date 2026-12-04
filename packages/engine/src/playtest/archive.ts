@@ -17,6 +17,11 @@ export const MAX_PLAYTEST_FILE_BYTES = 320 * 1024 * 1024;
 export const PLAYTEST_ASSET_BYTES = 110 * 1024 * 1024;
 export const MAX_PLAYTEST_EXCERPT_POSITIONS = 600;
 export const MAX_PLAYTEST_EXCERPT_BYTES = 8 * 1024 * 1024;
+export const MAX_PLAYTEST_STORE_TASKS = 32;
+
+export type PlaytestStoreTask =
+  | { op: 'query'; at: PlaytestFramePosition; field?: string }
+  | { op: 'diff'; from: PlaytestFramePosition; to: PlaytestFramePosition; field?: string };
 
 export interface PlaytestFeedback {
   ownerPath: string;
@@ -109,6 +114,36 @@ const digestPattern = /^[0-9a-f]{64}$/;
 const pathPattern = /^[A-Za-z0-9_-]{1,80}$/;
 const metadataBytes = 16 * 1024 * 1024;
 const maxObservationBytes = 64 * 1024;
+
+function readStorePosition(value: unknown): PlaytestFramePosition {
+  const { timeline, step } = (value ?? {}) as Partial<PlaytestFramePosition>;
+  if (typeof timeline !== 'string' || !pathPattern.test(timeline)
+    || typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0 || step > MAX_PLAYTEST_STEPS)
+    throw Error('Expected a valid timeline and step');
+  return { timeline, step };
+}
+
+function parseStoreTask(input: unknown): PlaytestStoreTask {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('Expected a Store query or diff task');
+  const { op, at, from, to, field = '' } = input as Record<string, unknown>;
+  if (typeof field !== 'string' || field.length > 512) throw Error('Expected a Store field up to 512 characters');
+  selectStoreValue(null, field);
+  if (op === 'query') return { op, at: readStorePosition(at), field };
+  if (op === 'diff') return { op, from: readStorePosition(from), to: readStorePosition(to), field };
+  throw Error('Expected a Store query or diff task');
+}
+
+function queryStore(read: (at: PlaytestFramePosition) => PlaytestValue, at: PlaytestFramePosition, field: string) {
+  const value = selectStoreValue(read(at), field);
+  return { ok: true as const, timeline: at.timeline, step: at.step, field, found: value !== undefined,
+    ...(value !== undefined ? { value } : {}) };
+}
+
+function diffStore(read: (at: PlaytestFramePosition) => PlaytestValue, from: PlaytestFramePosition, to: PlaytestFramePosition, field: string) {
+  const before = selectStoreValue(read(from), field);
+  const after = selectStoreValue(read(to), field);
+  return { ok: true as const, from, to, field, changes: diffStoreValues(before, after, field) };
+}
 
 export function playtestObservationJSON(data: unknown): string {
   const json = playtestJSON(data);
@@ -477,14 +512,43 @@ export class PlaytestArchive {
   }
 
   queryFrame(timeline: string, step: number, field: string) {
-    const value = selectStoreValue<PlaytestValue>(this.frameAt(this.chain(timeline), step).frame.store, field);
-    return { ok: true as const, timeline, step, field, found: value !== undefined, ...(value !== undefined ? { value } : {}) };
+    return queryStore(at => this.storeAt(at), { timeline, step }, field);
   }
 
   diffFrames(from: PlaytestFramePosition, to: PlaytestFramePosition, field: string) {
-    const before = selectStoreValue<PlaytestValue>(this.frameAt(this.chain(from.timeline), from.step).frame.store, field);
-    const after = selectStoreValue<PlaytestValue>(this.frameAt(this.chain(to.timeline), to.step).frame.store, field);
-    return { ok: true as const, from, to, field, changes: diffStoreValues(before, after, field) };
+    return diffStore(at => this.storeAt(at), from, to, field);
+  }
+
+  /** Read one batch synchronously on the caller's archive connection. */
+  storePlan(tasks: unknown) {
+    if (!Array.isArray(tasks) || tasks.length < 1 || tasks.length > MAX_PLAYTEST_STORE_TASKS)
+      throw Error(`Expected a Store plan with 1–${MAX_PLAYTEST_STORE_TASKS} tasks`);
+    const stores = new Map<string, PlaytestValue>();
+    const read = (at: PlaytestFramePosition) => {
+      const key = `${at.timeline}:${at.step}`;
+      const cached = stores.get(key);
+      if (cached !== undefined) return cached;
+      const store = this.storeAt(at);
+      stores.set(key, store);
+      return store;
+    };
+    const invalid = (code: 'invalid_task' | 'read_failed', error: unknown) => ({ ok: false as const, error: {
+      code, message: error instanceof Error ? error.message : String(error),
+    } });
+    return { results: Array.from(tasks, input => {
+      let task: PlaytestStoreTask;
+      try { task = parseStoreTask(input); }
+      catch (error) { return invalid('invalid_task', error); }
+      const { op, field = '' } = task;
+      try {
+        return op === 'query' ? { op, ...queryStore(read, task.at, field) }
+          : { op, ...diffStore(read, task.from, task.to, field) };
+      } catch (error) { return invalid('read_failed', error); }
+    }) };
+  }
+
+  private storeAt({ timeline, step }: PlaytestFramePosition) {
+    return this.frameAt(this.chain(timeline), step).frame.store;
   }
 
   private prefixEnd(chain: PlaytestPath[], index: number) {

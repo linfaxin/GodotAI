@@ -1,5 +1,5 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary } from '@godot-js/engine/playtest/browser-store';
-import { PLAYTEST_EXTENSION, PLAYTEST_SCHEMA_VERSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback } from '@godot-js/engine/playtest/archive';
+import { PLAYTEST_EXTENSION, PLAYTEST_SCHEMA_VERSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
@@ -1034,6 +1034,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     async diff(input: { archiveId: string; from: { timeline: string; step: number }; to: { timeline: string; step: number }; field?: string }, signal?: AbortSignal) {
       if (summary?.id !== input.archiveId) return undefined;
       return archive().frameDiff(input.archiveId, input.from, input.to, input.field, signal);
+    },
+    async storePlan(input: { archiveId: string; tasks: readonly PlaytestStoreTask[] }, signal?: AbortSignal) {
+      const current = archiveContext();
+      if (!current || current.archiveId !== input.archiveId) return undefined;
+      return { archiveId: input.archiveId, build: current.build,
+        ...await archive().storePlan(input.archiveId, input.tasks, signal) };
     },
   };
 }

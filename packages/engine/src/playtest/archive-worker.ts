@@ -244,7 +244,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
-    if (['feedback-at', 'excerpt', 'frame-evidence', 'frame-diff', 'observations-at', 'require-execution'].includes(op)
+    if (['feedback-at', 'excerpt', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at', 'require-execution'].includes(op)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if ((op === 'fork-and-append-first' || op === 'append' || op === 'finish') && request.expectedArchiveId !== current.name)
       throw Error('Playtest archive changed during recording');
@@ -260,6 +260,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'frames': return archive.frames(request.path, request.first, request.last);
       case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step);
       case 'frame-diff': return archive.diffFrames(request.from, request.to, request.field);
+      case 'store-plan': return archive.storePlan(request.tasks);
       case 'observations': return archive.observations(request.path, 0, request.step);
       case 'observations-at': return archive.observationsAt(request.timeline, request.step, request.beforeId);
       case 'feedback-at': return archive.feedbackAt(request.path, request.step, request.beforeId);

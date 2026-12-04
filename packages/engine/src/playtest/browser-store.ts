@@ -1,6 +1,6 @@
 import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
   type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection,
-  type PlaytestBranchOrigin } from './archive.js';
+  type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
 import type { PlaytestFramePosition } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
@@ -122,6 +122,10 @@ export class BrowserPlaytestStore {
 
   frameDiff(expectedArchiveId: string, from: PlaytestFramePosition, to: PlaytestFramePosition, field = '', signal?: AbortSignal) {
     return this.request<ReturnType<PlaytestArchive['diffFrames']>>('frame-diff', { expectedArchiveId, from, to, field }, signal);
+  }
+
+  storePlan(expectedArchiveId: string, tasks: readonly PlaytestStoreTask[], signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['storePlan']>>('store-plan', { expectedArchiveId, tasks }, signal);
   }
 
   feedbackAt(expectedArchiveId: string, path: string, step: number, beforeId: number | null, signal?: AbortSignal) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { DatabaseSync } from 'node:sqlite';
 import { createRequire } from 'node:module';
-import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -122,6 +122,7 @@ const usage = `node scripts/playtest-archive.mjs inspect|frames|observations|mat
 node scripts/playtest-archive.mjs frame query FILE --step N [--timeline original] [--field JSON_POINTER]
 node scripts/playtest-archive.mjs frame evidence FILE --step N [--timeline original]
 node scripts/playtest-archive.mjs frame diff FILE --from N --to N [--timeline original] [--from-timeline PATH] [--field JSON_POINTER]
+node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT]
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS]
@@ -173,7 +174,15 @@ export async function verifyPlaytestArchive(filename, options = {}) {
 }
 
 async function readFrameCommand(operation, filename, args) {
-  if (!filename || !['query', 'diff', 'evidence'].includes(operation)) throw Error(usage);
+  if (!filename || !['query', 'diff', 'evidence', 'plan'].includes(operation)) throw Error(usage);
+  if (operation === 'plan') {
+    const { values } = parseArgs({ args, options: { 'plan-file': { type: 'string' } } });
+    if (!values['plan-file']) throw Error('frame plan requires --plan-file TASKS.json');
+    const tasks = JSON.parse(await readFile(values['plan-file'], 'utf8'));
+    const { archive, close } = await readPlaytestArchive(filename, { stateOnly: true });
+    try { return archive.storePlan(tasks); }
+    finally { close(); }
+  }
   const isDiff = operation === 'diff';
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string', default: 'original' },
