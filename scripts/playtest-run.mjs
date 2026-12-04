@@ -154,6 +154,7 @@ export async function runRecordingScript(page, script, tickRate, signal) {
     for (const step of script.steps) {
       signal.throwIfAborted();
       const outcome = await wait(page.evaluate(step => globalThis.godotPlaytestCLI.stepRecording(step), step));
+      if (!outcome) return 'capture-ended';
       if (step.until && !outcome.matched) return 'state-condition-not-met';
     }
   } else {
@@ -271,8 +272,9 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
     }
     try {
       outputSession.close();
+      report.standalone = true;
     } catch (error) {
-      if (report.ok) { report.ok = false; report.reason = 'export-failed'; }
+      report.standalone = false;
       report.exportError = String(error);
     } finally {
       outputSession = undefined;

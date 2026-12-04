@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
+import { PlaytestCandidateComparison } from '../dist/playtest/session.js';
 
 const hash = '1'.repeat(64);
 const contract = { version: 1, stateVersion: 'fixture-v1', tickRate: 60, actions: ['right'],
@@ -222,6 +223,7 @@ test('v1 frame evidence inherits and paginates observations and branch capture p
     for (let i = 1; i <= 65; i++) archive.addObservation('original', 2, 'feedback', { text: String(i) });
     archive.addObservation('original', 3, 'feedback', { text: 'outside branch' });
     archive.addObservation('branch', 2, 'feedback', { text: 'branch overlay' });
+    assert.deepEqual(archive.observations('branch').map(item => [item.step, item.kind]), [[3, 'branch-origin'], [2, 'feedback']]);
     const evidence = archive.frameEvidence('branch', 2);
     assert.equal(evidence.ownerPath, 'original');
     assert.equal(evidence.observations.length, 64);
@@ -229,4 +231,31 @@ test('v1 frame evidence inherits and paginates observations and branch capture p
     assert.deepEqual(archive.observationsAt('branch', 2, evidence.nextObservationId).items.map(item => item.data.text), ['2', '1']);
     assert.deepEqual(archive.observationsAt('branch', 3, null).items.map(item => item.kind), ['branch-origin']);
   } finally { sqlite.close(); }
+});
+
+test('candidate evidence fits in both archives when the first changed Store value is large', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  const saved = new DatabaseSync(':memory:');
+  try {
+    const archive = PlaytestArchive.create(adapt(sqlite), header);
+    const candidateArchive = PlaytestArchive.create(adapt(saved), header);
+    const original = frame(1, { text: 'a'.repeat(32_400) });
+    const candidate = { ...frame(1, { text: 'b'.repeat(32_400) }), assertions: { reached: true } };
+    archive.append('original', [original]);
+    candidateArchive.append('original', [candidate]);
+
+    const comparison = new PlaytestCandidateComparison('reached', 0, 'repair');
+    comparison.compareInitial(header.initial, header.initial);
+    comparison.expect([original]);
+    comparison.receive(candidate);
+    const report = comparison.report(1, 1);
+    assert.equal(report.outcome, 'verified');
+    assert.equal(report.firstDifference, 1);
+    assert.deepEqual(report.firstDifferenceDetail, {
+      path: '/store/text', beforeFound: true, afterFound: true, valuesOmitted: true,
+    });
+    archive.addObservation('original', 1, 'candidate-result', report);
+    candidateArchive.addObservation('original', 0, 'saved-candidate', report);
+    assert.deepEqual(candidateArchive.observations('original')[0].data, archive.observations('original')[0].data);
+  } finally { sqlite.close(); saved.close(); }
 });

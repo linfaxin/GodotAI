@@ -63,7 +63,7 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 `frame query` 和 `frame diff` 从 SQLite 读取已提交的 Store，运行资产缺失时也可以查询。可用 `--step 0` 或 `--from 0` 引用初始状态。省略 `--field` 时读取整个 Store，指定字段时使用 JSON Pointer，例如 `/players/0/score`。`query` 的 `found` 区分缺失字段和显式的 `null`。`diff` 返回新增、删除和变更的路径，默认比较同一条时间线，跨分支比较时用 `--from-timeline` 指定起点的时间线，用 `--timeline` 指定终点的时间线。
 
-`frame evidence` 同时读取指定步的实际输入、Store、断言、原生观测与反馈，回执区分当前浏览的时间线、帧和每条反馈各自所属的时间线。Playground 可直接比较两个位置，也可由 Agent 调用 `get_playtest_archive` 获取归档坐标，再调用 `read_playtest_frame` 或 `diff_playtest_frames`。浏览器和 CLI 都能在缺失运行资产时读取数据。帧出错时，归档列出出错的所属时间线和步号，各条时间线仍能浏览各自的连续有效前缀。启动重跑时另行校验执行资产。
+`frame evidence` 同时读取指定步的实际输入、Store、断言、原生观测与反馈，回执区分当前浏览的时间线、帧和每条反馈各自所属的时间线。`observations` 列出指定时间线自身的记录。Playground 可直接比较两个位置，也可由 Agent 调用 `get_playtest_archive` 获取归档坐标，再调用 `read_playtest_frame` 或 `diff_playtest_frames`。浏览器和 CLI 都能在缺失运行资产时读取数据。帧出错时，归档列出出错的所属时间线和步号，各条时间线仍能浏览各自的连续有效前缀。启动重跑时另行校验执行资产。
 
 候选通过后，用「保存候选归档」保存验证时的固定构建、工程快照及验证证据。如果原归档仍保存在本地，可以用「打开本次验证的原归档」回到验证使用的时间线。「试玩此归档版本」可运行已保存构建，「打开项目副本」可继续编辑。
 
@@ -95,11 +95,11 @@ node scripts/playtest-archive.mjs verify run.godotrecord \
   --assertion counted --preserve-through 0 --candidate-mode regression
 ```
 
-验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。`--candidate-mode` 默认使用 `regression`，使用 `repair` 时还要求原版在末步未满足目标。结果包含归档时间线摘要、两次运行和构建身份、目标断言在原版和候选的值，以及首处差异的 JSON Pointer、原值和候选值。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。录制输出需要使用新文件名。
+验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。`--candidate-mode` 默认使用 `regression`，使用 `repair` 时还要求原版在末步未满足目标。结果包含归档时间线摘要、两次运行和构建身份、目标断言在原版和候选的值，以及首处差异的位置。差异值过大时，报告保留位置并以 `valuesOmitted` 标明原值和候选值已省略。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。录制输出需要使用新文件名。
 
 ## 归档格式与写入恢复
 
-CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。录制开始后遇到容量限制、运行错误或 `SIGINT` / `SIGTERM` 时，命令尝试写完已接纳的连续帧，保留可读取的归档并报告 `reason`、`committedThrough` 和 `firstMissing`。`committedThrough` 以 SQLite 实际提交的末步为准。失败时命令以非零状态退出，仍可对已保存区间查询和核验。
+CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。录制开始后遇到容量限制、运行错误或 `SIGINT` / `SIGTERM` 时，命令尝试写完已接纳的连续帧，保留可读取的归档并报告 `reason`、`committedThrough` 和 `firstMissing`。`committedThrough` 以 SQLite 实际提交的末步为准。录制失败时命令以非零状态退出，仍可对已保存区间查询和核验。`standalone` 表示命令退出时归档是否已整理为独立文件。并发读取阻止整理时，已提交的录制仍可用，回执会报告 `exportError`，也可用 `recover` 生成独立文件。
 
 进程被强制结束时，将输出文件和同名的 `-wal` 文件保留在一起。CLI 可以读取其中已提交的前缀。使用 `node scripts/playtest-archive.mjs recover run.godotrecord --out recovered.godotrecord` 导出可从其他环境或浏览器打开的独立文件。恢复命令保留原文件，输出需要使用新文件名。若原记录未能写入结束原因，回执显示 `unfinalized-recording`。
 

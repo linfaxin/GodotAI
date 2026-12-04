@@ -735,12 +735,9 @@ export class PlaytestArchive {
   }
 
   observations(path: string, after = 0, step: number | null = null) {
-    const chain = this.chain(path);
-    if (step !== null) this.requireStep(chain, step);
-    const visible = chain.map((entry, index) => [entry.id, this.prefixEnd(chain, index)] as const);
-    return this.db.all(`SELECT id,path,step,kind,json FROM observations WHERE id>? AND (? IS NULL OR step=?)
-      AND (${visible.map(() => '(path=? AND step<=?)').join(' OR ')}) ORDER BY id LIMIT 64`, after, step, step, ...visible.flat())
-      .map(row => this.readObservation(row));
+    return this.db.all('SELECT id,step,kind,json FROM observations WHERE path=? AND id>? AND (? IS NULL OR step=?) ORDER BY id LIMIT 64',
+      path, after, step, step)
+      .map(row => ({ id: Number(row.id), step: Number(row.step), kind: String(row.kind), data: JSON.parse(String(row.json)) as unknown }));
   }
 
   private readObservation(row: Record<string, unknown>): PlaytestObservation {

@@ -89,7 +89,12 @@ const playtestCLI = {
     }
   },
 
-  stepRecording(advance: PlaytestStepRequest) { return session.captureStep(advance); },
+  async stepRecording(advance: PlaytestStepRequest) {
+    const capture = recorder;
+    if (!capture || capture.stopping) return;
+    const receipt = await session.captureStep(advance);
+    if (!capture.stopping) return receipt;
+  },
 
   recordingThrough() { return recorder?.receivedThrough ?? 0; },
 

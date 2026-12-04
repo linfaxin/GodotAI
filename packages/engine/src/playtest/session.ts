@@ -39,14 +39,16 @@ type SourceOptions = { signal?: AbortSignal; progress?: (step: number, target: n
 export type PlaytestCandidateMode = 'regression' | 'repair';
 
 const initialFields = ['store', 'native', 'assertions'] as const;
+const MAX_CANDIDATE_DIFFERENCE_BYTES = 16 * 1024;
 type ComparedState = PlaytestState & Partial<Pick<PlaytestFrame, 'input' | 'held' | 'effects'>>;
 
 interface CandidateDifference {
   path: string;
   beforeFound: boolean;
   afterFound: boolean;
-  before: PlaytestValue;
-  after: PlaytestValue;
+  before?: PlaytestValue;
+  after?: PlaytestValue;
+  valuesOmitted?: true;
 }
 
 export class PlaytestCandidateComparison {
@@ -93,11 +95,13 @@ export class PlaytestCandidateComparison {
       this.firstDifference = step;
       this.firstDifferenceFields = [...differences];
       const [change] = diffStoreValues(original[field], candidate[field], '/' + field, 1);
-      if (change) this.firstDifferenceDetail = {
-        path: change.path,
-        beforeFound: 'before' in change, afterFound: 'after' in change,
-        before: 'before' in change ? change.before : null, after: 'after' in change ? change.after : null,
-      };
+      if (change) {
+        const location = { path: change.path, beforeFound: 'before' in change, afterFound: 'after' in change };
+        const detail = { ...location, before: 'before' in change ? change.before : null, after: 'after' in change ? change.after : null };
+        if (playtestBytes(playtestJSON(detail)) <= MAX_CANDIDATE_DIFFERENCE_BYTES) this.firstDifferenceDetail = detail;
+        else if (playtestBytes(playtestJSON(location)) <= MAX_CANDIDATE_DIFFERENCE_BYTES)
+          this.firstDifferenceDetail = { ...location, valuesOmitted: true };
+      }
     }
     if (!this.firstAssertionMismatch) {
       const names = Object.keys(original.assertions)

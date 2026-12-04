@@ -85,13 +85,10 @@ export async function recoverPlaytestRecording(source, destination) {
   if (size < 512 || size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest file exceeds budget or is empty');
   let result;
   await stageOutput(output, async temporary => {
-    // The read transaction includes committed WAL frames and fixes a snapshot for validation and backup.
+    // Read schema metadata to pin the committed WAL snapshot before copying in batches.
     const input = new DatabaseSync(source, { readOnly: true });
     try {
-      input.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN;');
-      const archive = PlaytestArchive.open(adaptDatabase(input));
-      await archive.validatePortable();
-      result = { schemaVersion: archive.schemaVersion, paths: archive.paths() };
+      input.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;');
       await backup(input, temporary);
     } finally {
       input.close();
@@ -99,10 +96,12 @@ export async function recoverPlaytestRecording(source, destination) {
 
     const copy = new DatabaseSync(temporary);
     try {
+      copy.exec('PRAGMA trusted_schema=OFF;');
       if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete')
         throw Error('Could not make the recovered playtest archive standalone');
       const archive = PlaytestArchive.open(adaptDatabase(copy));
-      await archive.validatePortable({ assetsAlreadyVerified: true });
+      await archive.validatePortable();
+      result = { schemaVersion: archive.schemaVersion, paths: archive.paths() };
     } finally {
       copy.close();
     }
