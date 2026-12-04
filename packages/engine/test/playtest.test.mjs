@@ -49,6 +49,16 @@ test('candidate reports require a contiguous run and unchanged non-target assert
   assert.equal(comparison.report(3, undefined).outcome, 'insufficient-evidence');
 });
 
+test('candidate comparison still accepts callers that only supply settled frames', () => {
+  const comparison = new PlaytestCandidateComparison('reached', 0);
+  const settled = { ...frame(1), assertions: { reached: true } };
+  comparison.expect([settled]);
+  comparison.receive(structuredClone(settled));
+  const report = comparison.report(1, 1);
+  assert.equal(report.through, 1);
+  assert.equal(report.outcome, 'verified');
+});
+
 test('the preserved prefix includes step zero even if the first settled steps match', () => {
   const comparison = new PlaytestCandidateComparison('reached', 0);
   const original = { ...state(0), store: { 'scores/best~': [null] } };

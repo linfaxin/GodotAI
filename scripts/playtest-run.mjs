@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStaticServer } from '../apps/playground/scripts/serve.mjs';
-import { playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
+import { playtestObservationJSON, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
@@ -183,6 +183,8 @@ export async function runRecordingScript(page, script, tickRate, signal) {
 
 export async function recordPlaytest(project, { site, entry, input, out, feedback }) {
   const output = path.resolve(out);
+  const feedbackNote = feedback ? { text: feedback } : undefined;
+  if (feedbackNote) playtestObservationJSON(feedbackNote);
   const interruption = new AbortController();
   const { signal } = interruption;
   const stop = name => interruption.abort(Object.assign(Error('Playtest recording interrupted by ' + name), { signal: name }));
@@ -263,7 +265,7 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
     };
     try {
       archive.finish('original', reason);
-      if (feedback && committedThrough) archive.addObservation('original', committedThrough, 'feedback', { text: feedback });
+      if (feedbackNote && committedThrough) archive.addObservation('original', committedThrough, 'feedback', feedbackNote);
       if (!report.ok) archive.addObservation('original', committedThrough, 'recording-result', report);
       report.sourceTimelineSha256 = await archive.timelineDigest('original', committedThrough);
     } catch (error) {
@@ -314,8 +316,9 @@ export async function verifyPlaytest(archive, preview, { timeline = 'original', 
   const original = await execute(preview, { header, archived: true,
     loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')) });
   const verified = original.event.kind === 'parked' && original.event.step === through;
-  const sourceTimelineSha256 = await archive.timelineDigest(timeline, through);
-  const source = { schemaVersion: archive.schemaVersion, path: timeline, digestThrough: through, sha256: sourceTimelineSha256,
+  const digestThrough = Math.min(through, original.event.step ?? original.event.verifiedThrough ?? 0);
+  const sourceTimelineSha256 = await archive.timelineDigest(timeline, digestThrough);
+  const source = { schemaVersion: archive.schemaVersion, path: timeline, digestThrough, sha256: sourceTimelineSha256,
     buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, recordingRun: header.recordingRun };
   const report = { ok: verified, sourceTimelineSha256, timeline, through, source, original };
   if (!verified || !candidate) return report;

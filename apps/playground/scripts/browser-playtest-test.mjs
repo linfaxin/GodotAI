@@ -6,7 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PlaytestArchive } from '../../../packages/engine/dist/playtest/archive.js';
 import { playtestDifferences } from '../../../packages/engine/dist/playtest/game.js';
-import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { readPlaytestArchive, verifyPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { launchBrowser } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 import { verifyIndependentPlaytest } from './browser-playtest-independent.mjs';
@@ -652,6 +652,25 @@ try {
   assert.equal(verifyPrefix.status, 0, String(verifyPrefix.error ?? verifyPrefix.stderr));
   assert.equal(JSON.parse(verifyPrefix.stdout).through, target.step);
   record('opens-and-runs-safe-prefix-before-invalid-frame', { corruptStep });
+
+  const divergentArchive = path.join(out, 'divergence-before-invalid-suffix.godotrecord');
+  await cp(firstArchive, divergentArchive);
+  assert(originalPath.through > 32, 'The corrupt frame must be outside the first replay window');
+  const divergentDb = new DatabaseSync(divergentArchive);
+  try {
+    const first = originalFrames[0];
+    const update = divergentDb.prepare("UPDATE frames SET json=? WHERE path='original' AND step=?");
+    update.run(JSON.stringify({ ...first, store: { ...first.store, reviewDifference: true } }), first.step);
+    update.run('{}', originalPath.through);
+  } finally { divergentDb.close(); }
+  const diverged = await verifyPlaytestArchive(divergentArchive, { browser });
+  assert.equal(diverged.ok, false);
+  assert.equal(diverged.through, originalPath.through);
+  assert.equal(diverged.original.event.reason, 'diverged');
+  assert.equal(diverged.original.event.step, 1);
+  assert.deepEqual(diverged.original.event.differences, ['store']);
+  assert.equal(diverged.source.digestThrough, 1);
+  record('replay-keeps-first-divergence-before-invalid-suffix');
 
   const longArchive = path.join(out, 'large-source.godotrecord');
   await cp(firstArchive, longArchive);

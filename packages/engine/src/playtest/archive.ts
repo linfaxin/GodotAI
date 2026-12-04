@@ -110,6 +110,12 @@ const pathPattern = /^[A-Za-z0-9_-]{1,80}$/;
 const metadataBytes = 16 * 1024 * 1024;
 const maxObservationBytes = 64 * 1024;
 
+export function playtestObservationJSON(data: unknown): string {
+  const json = playtestJSON(data);
+  if (playtestBytes(json) > maxObservationBytes) throw Error('Playtest observation exceeds budget');
+  return json;
+}
+
 function validRunIdentity(value: PlaytestRunIdentity | undefined) {
   return value && typeof value.runId === 'string' && pathPattern.test(value.runId)
     && typeof value.workerId === 'string' && pathPattern.test(value.workerId)
@@ -729,8 +735,7 @@ export class PlaytestArchive {
   addObservation(path: string, step: number, kind: string, data: unknown) {
     if (!pathPattern.test(kind)) throw Error('Invalid playtest observation kind');
     this.requireStep(this.chain(path), step);
-    const json = playtestJSON(data);
-    if (playtestBytes(json) > maxObservationBytes) throw Error('Playtest observation exceeds budget');
+    const json = playtestObservationJSON(data);
     this.db.exec('INSERT INTO observations(path,step,kind,json) VALUES (?,?,?,?)', path, step, kind, json);
   }
 

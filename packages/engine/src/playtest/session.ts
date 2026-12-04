@@ -80,7 +80,7 @@ export class PlaytestCandidateComparison {
 
   receive(frame: PlaytestFrame) {
     const original = this.expected.get(frame.step);
-    if (!this.initialCompared || !original || frame.step !== this.through + 1) { this.gap = true; return; }
+    if (!original || frame.step !== this.through + 1) { this.gap = true; return; }
     this.compareState(frame.step, original, frame,
       this.firstDifference === null ? playtestDifferences(original, frame) : []);
     this.expected.delete(frame.step);
@@ -114,7 +114,7 @@ export class PlaytestCandidateComparison {
   }
 
   report(target: number, parked: number | undefined) {
-    const complete = this.initialCompared && !this.gap && this.through === target && parked === target && !!this.last;
+    const complete = !this.gap && this.through === target && parked === target && !!this.last;
     const original = this.lastOriginal?.assertions[this.assertion] ?? null;
     const candidate = this.last?.assertions[this.assertion] ?? null;
     let failure: 'original-target-already-met' | 'original-target-unavailable' | 'candidate-target-not-met'
