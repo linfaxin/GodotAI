@@ -148,7 +148,7 @@ async function writeRuntime(archive, site, target) {
   for (const asset of playtestRuntimeAssets(release, manifest)) await add(asset.path, asset.sha256);
 }
 
-async function runRecordingScript(page, script, tickRate, signal) {
+export async function runRecordingScript(page, script, tickRate, signal) {
   const wait = task => interruptible(task, signal);
   if (script.kind === 'manual') {
     for (const step of script.steps) {
@@ -172,7 +172,7 @@ async function runRecordingScript(page, script, tickRate, signal) {
       try { held = await reached(await through(), holdSteps); }
       finally {
         if (signal.aborted) void page.keyboard.up(key).catch(() => {});
-        else await page.keyboard.up(key).catch(() => {});
+        else await page.keyboard.up(key);
       }
       if (!held || !await reached(await through(), waitSteps)) return 'capture-ended';
     }

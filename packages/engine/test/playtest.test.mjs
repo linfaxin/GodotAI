@@ -283,16 +283,17 @@ test('an editable project snapshot can use the project document budget', () => {
 function project(readyOptions) {
   let step = 0, paused = false;
   const events = [];
+  const applied = [];
   const store = new ControlledPlaytestStore(contract.stateVersion, { step }, contract.seed);
   const controller = new PlaytestController({
     contract, store, pause(value) { paused = value; }, observe: () => state(step),
-    advance(value) { step = value; store.commit({ step }); },
+    advance(value, input, held) { step = value; applied.push({ input, held: [...held] }); store.commit({ step }); },
     publish(message) { events.push(message); return true; },
   });
   controller.ready(readyOptions);
   controller.postStep(clock(0));
   return {
-    controller, store, events, paused: () => paused,
+    controller, store, events, applied, paused: () => paused,
     pauseProject() { paused = true; },
     command(command, fields = {}) { controller.command({ channel: PLAYTEST_CHANNEL, command, ...fields }); },
     tick() { if (!paused) controller.advance(1 / 60); controller.postStep(clock(step)); },
@@ -345,6 +346,20 @@ test('settled native snapshots stay current during live play and after recording
   recording.tick();
   assert.deepEqual(recording.store.native, state(2).native);
   assert.equal(recording.events.filter(event => event.kind === 'frame').length, 1);
+});
+
+test('ending manual recording resumes live play and releases scripted actions', () => {
+  const owner = project();
+  owner.command('record', { manual: true });
+  owner.command('capture-step', { request: 1, advance: { steps: 1, input: [{ action: 'right', pressed: true }] } });
+  owner.tick();
+  assert(owner.paused());
+  assert.deepEqual(owner.events.find(event => event.kind === 'frame').frame.held, ['right']);
+  owner.command('end-recording');
+  assert.equal(owner.paused(), false);
+  owner.tick();
+  assert.deepEqual(owner.applied.at(-1), { input: [{ action: 'right', pressed: false }], held: [] });
+  assert.equal(owner.events.filter(event => event.kind === 'frame').length, 1);
 });
 
 test('controller parks at a prefix end, releases historical input on takeover and stops on divergence', () => {

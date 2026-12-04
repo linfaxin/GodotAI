@@ -535,17 +535,23 @@ try {
   record('candidate-cli-repair-agrees-with-playground');
 
   const archiveContext = () => page.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result);
-  await page.locator('#playtest-adopt').click();
-  await status(page, /已采纳候选并保存固定构建/, 90_000);
-  const accepted = await archiveContext();
-  assert.notEqual(accepted.archiveId, result.source.archiveId);
-  assert.equal(accepted.build.buildKey, result.buildKey);
-  assert.equal(accepted.build.artifactId, result.artifactId);
-  await page.locator('#playtest-previous-version').click();
-  await status(page, /已打开上一个版本/);
-  const previous = await archiveContext();
-  assert.equal(previous.archiveId, result.source.archiveId);
-  assert.equal(previous.build.buildKey, result.source.buildKey);
+  await page.locator('#playtest-save-candidate').click();
+  await status(page, /已保存候选归档/, 90_000);
+  const saved = await archiveContext();
+  assert.notEqual(saved.archiveId, result.source.archiveId);
+  assert.equal(saved.build.buildKey, result.buildKey);
+  assert.equal(saved.build.artifactId, result.artifactId);
+  const savedCandidate = await readPlaytestArchive(await download(page, 'saved-candidate.godotrecord'));
+  try {
+    const note = savedCandidate.archive.observations('original')[0];
+    assert.equal(note.kind, 'saved-candidate');
+    assert.deepEqual(note.data.source, result.source);
+  } finally { savedCandidate.close(); }
+  await page.locator('#playtest-open-source').click();
+  await status(page, /已打开本次验证的原归档/);
+  const sourceContext = await archiveContext();
+  assert.equal(sourceContext.archiveId, result.source.archiveId);
+  assert.equal(sourceContext.build.buildKey, result.source.buildKey);
   await page.locator('#playtest-open-version').click();
   await status(page, /正在试玩归档中的固定构建/, 90_000);
   await page.locator('#playtest-dialog').waitFor({ state: 'hidden' });
@@ -554,7 +560,7 @@ try {
   await page.locator('#playtest-step').fill(String(originalPath.through));
   await page.locator('#playtest-seek').click();
   await status(page, /原记录已核验到末尾/, 90_000);
-  record('adopted-candidate-keeps-previous-fixed-build-reopenable');
+  record('saved-candidate-links-to-the-verified-source-archive');
 
   const initialRegression = structuredClone(project);
   const starter = initialRegression.files['/src/Player.ts'];
@@ -569,7 +575,7 @@ try {
   assert.deepEqual(initialResult.firstDifferenceDetail, {
     path: '/store/score', beforeFound: true, afterFound: true, before: 0, after: 1,
   });
-  assert(await page.locator('#playtest-adopt').isDisabled());
+  assert(await page.locator('#playtest-save-candidate').isDisabled());
   record('candidate-rejects-baseline-regression-that-disappears-after-first-step');
 
   // A checkpoint can regress after the comparison prefix and recover before the terminal frame.
@@ -630,8 +636,11 @@ try {
   corruptDb.close();
   await page.locator('#playtest-file').setInputFiles(corruptFrame);
   await page.locator('#playtest-open').click();
-  await status(page, new RegExp('归档已打开.*original:' + corruptStep));
-  assert.equal(await page.locator('#playtest-step').getAttribute('max'), String(target.step));
+  await status(page, /归档已打开/);
+  assert.equal(await page.locator('#playtest-step').getAttribute('max'), String(originalPath.through));
+  await page.locator('#playtest-step').fill(String(corruptStep));
+  await page.locator('#playtest-read').click();
+  await status(page, new RegExp('Invalid playtest frame at original:' + corruptStep));
   await page.locator('#playtest-step').fill(String(target.step));
   await page.locator('#playtest-read').click();
   await status(page, /正在查看第.*步的记录/);

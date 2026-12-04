@@ -575,7 +575,6 @@ async function importDocument(document:unknown,{shared=false,convert=false}:{sha
  return demo.id;
 }
 const playtestPanel=createPlaytestPanel({
- isCurrentBuild(build){return revision===build.sourceRevision&&nativePreview?.context.engineReleaseId===build.context.releaseId;},
  async newProject(document){
   const project=parseProject(document);
   if(project.engineProfile!==siteEngineProfile)throw Error(`项目需要 ${project.engineProfile}，本站使用 ${siteEngineProfile}`);

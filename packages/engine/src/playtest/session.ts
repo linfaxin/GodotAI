@@ -265,7 +265,8 @@ export class PlaytestSession {
         return;
       }
       options.progress?.(sent, sent >= target ? steps : target);
-      void load(through!).then(() => this.send('source-ready')).catch(() => this.send('source-failed').catch(() => {}));
+      void load(through!).then(() => this.send('source-ready')).catch(error =>
+        this.send('source-failed', { reason: error instanceof Error ? error.message.slice(0, 256) : 'source-unavailable' }).catch(() => {}));
     });
     return load;
   }

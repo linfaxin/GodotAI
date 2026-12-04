@@ -1,6 +1,6 @@
 import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
   type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection,
-  type PlaytestBranchOrigin, type PlaytestFrameIssue } from './archive.js';
+  type PlaytestBranchOrigin } from './archive.js';
 import type { PlaytestFramePosition } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
@@ -9,8 +9,7 @@ export interface PlaytestArchiveSummary {
   id: string;
   schemaVersion: PlaytestArchiveVersion;
   header: PlaytestHeader;
-  paths: (PlaytestPath & { readableThrough: number })[];
-  invalidFrames: PlaytestFrameIssue[];
+  paths: PlaytestPath[];
 }
 type Result<T> = { id: number; value?: T; error?: string; unconfirmed?: boolean; code?: PlaytestArchiveError['code']; progress?: { completed: number; total: number } };
 
@@ -77,8 +76,8 @@ export class BrowserPlaytestStore {
     return this.request<PlaytestArchiveSummary>('create', { header, source });
   }
 
-  completeBuild(signal?: AbortSignal, acceptance?: PlaytestValue) {
-    return this.request<PlaytestArchiveSummary>('complete-build', { acceptance }, signal);
+  completeBuild(signal?: AbortSignal, candidateResult?: PlaytestValue) {
+    return this.request<PlaytestArchiveSummary>('complete-build', { candidateResult }, signal);
   }
 
   discardBuild() { return this.request<void>('discard-build'); }
@@ -119,10 +118,6 @@ export class BrowserPlaytestStore {
 
   frameEvidence(expectedArchiveId: string, timeline: string, step: number, signal?: AbortSignal) {
     return this.request<ReturnType<PlaytestArchive['frameEvidence']>>('frame-evidence', { expectedArchiveId, timeline, step }, signal);
-  }
-
-  frameQuery(expectedArchiveId: string, timeline: string, step: number, field = '', signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['queryFrame']>>('frame-query', { expectedArchiveId, timeline, step, field }, signal);
   }
 
   frameDiff(expectedArchiveId: string, from: PlaytestFramePosition, to: PlaytestFramePosition, field = '', signal?: AbortSignal) {

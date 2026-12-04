@@ -69,7 +69,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   const check = (id: number) => { if (cancelled.has(id)) throw Error('Playtest archive operation cancelled'); };
   const summary = ({ name, archive }: OpenArchive) => ({
     id: name, schemaVersion: archive.schemaVersion,
-    header: archive.header, ...archive.dataSummary(),
+    header: archive.header, paths: archive.paths(),
   });
   const makeName = () => '/' + crypto.randomUUID() + PLAYTEST_EXTENSION;
   function switchArchive(next: OpenArchive) {
@@ -206,7 +206,6 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         db = new pool.OpfsSAHPoolDb(name);
         db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096;');
         const archive = PlaytestArchive.open(database(db));
-        await archive.auditFrames({ check: () => check(id), yieldPage: yieldTask });
         db.exec('PRAGMA query_only=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;');
         db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(db.selectValue('PRAGMA page_size'))));
         if (op === 'open') await removeEntry(staging, name.slice(1));
@@ -235,8 +234,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     if (op === 'complete-build' && staged) {
       // Every asset in this staged database passed addAsset before publication.
       await staged.archive.validatePortable({ check: () => check(id), assetsAlreadyVerified: true });
-      if (request.acceptance !== undefined) {
-        staged.archive.addObservation('original', 0, 'accepted-version', request.acceptance);
+      if (request.candidateResult !== undefined) {
+        staged.archive.addObservation('original', 0, 'saved-candidate', request.candidateResult);
         staged.archive.finish('original', 'complete');
       }
       staged.executionVerified = true;
@@ -245,7 +244,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
-    if (['feedback-at', 'excerpt', 'frame-evidence', 'frame-diff', 'frame-query', 'observations-at', 'require-execution'].includes(op)
+    if (['feedback-at', 'excerpt', 'frame-evidence', 'frame-diff', 'observations-at', 'require-execution'].includes(op)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if ((op === 'fork-and-append-first' || op === 'append' || op === 'finish') && request.expectedArchiveId !== current.name)
       throw Error('Playtest archive changed during recording');
@@ -260,7 +259,6 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
       case 'frames': return archive.frames(request.path, request.first, request.last);
       case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step);
-      case 'frame-query': return archive.queryFrame(request.timeline, request.step, request.field);
       case 'frame-diff': return archive.diffFrames(request.from, request.to, request.field);
       case 'observations': return archive.observations(request.path, 0, request.step);
       case 'observations-at': return archive.observationsAt(request.timeline, request.step, request.beforeId);

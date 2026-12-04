@@ -685,12 +685,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       }
       case 'end-recording':
         if (this.mode === 'record' || this.mode === 'branch') {
-          if (this.manualCapture) {
-            this.rejectCaptureStep('recording-ended');
-            this.manualCapture = false;
-            this.inputs = [];
-            this.game.pause(true);
-          }
+          if (this.manualCapture) this.endManualCapture('recording-ended', false);
           this.mode = 'live';
           if (this.step === 0 && this.waitingForFirstInput) {
             this.waitingForFirstInput = false;
@@ -762,7 +757,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         acknowledge();
         break;
       case 'source-failed':
-        if (this.mode === 'buffering') this.fail('source-unavailable');
+        if (this.mode === 'buffering') this.fail(typeof message.reason === 'string' ? message.reason : 'source-unavailable');
         acknowledge();
         break;
       case 'takeover':
@@ -971,13 +966,17 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   private interruptCapture(reason: string, contractFailed = false) {
-    if (this.captureStep) {
-      this.rejectCaptureStep(reason);
-      this.game.pause(true);
-    }
+    if (this.manualCapture) this.endManualCapture(reason, contractFailed);
     this.mode = contractFailed ? 'failed' : 'live';
     this.streamFailed = true;
     this.emit('capture-ended', { through: this.step - 1, reason });
+  }
+
+  private endManualCapture(reason: string, paused: boolean) {
+    this.rejectCaptureStep(reason);
+    this.manualCapture = false;
+    this.inputs = Array.from(this.held, action => ({ action, pressed: false }));
+    this.game.pause(paused);
   }
 
   private rejectCaptureStep(reason: string) {

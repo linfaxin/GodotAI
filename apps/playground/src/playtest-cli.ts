@@ -131,7 +131,9 @@ const playtestCLI = {
     });
     try {
       await session.prepare(header, steps, target, async (first, last) => {
-        const frames = await (await request('/frames?first=' + first + '&last=' + last)).json() as PlaytestFrame[];
+        const response = await fetch('/frames?first=' + first + '&last=' + last);
+        if (!response.ok) throw Error(await response.text());
+        const frames = await response.json() as PlaytestFrame[];
         comparison?.expect(frames);
         return frames;
       }, { candidate: !!comparison, signal, single: options.single });

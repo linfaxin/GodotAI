@@ -177,7 +177,7 @@
     <button id="playtest-remove" data-playtest-operation type="button">删除本地副本</button>
     <button id="playtest-project" data-playtest-operation type="button">打开项目副本</button>
     <button id="playtest-open-version" data-playtest-operation type="button">试玩此归档版本</button>
-    <button id="playtest-previous-version" data-playtest-operation type="button">打开上一个版本</button>
+    <button id="playtest-open-source" data-playtest-operation type="button">打开本次验证的原归档</button>
   </div>
   <div class="playtest-controls">
     <label>时间线 <select id="playtest-path"></select></label>
@@ -207,7 +207,7 @@
     <label>验证方式 <select id="playtest-candidate-mode"><option value="regression">回归检查</option><option value="repair">验证修复</option></select></label>
     <label>从第 0 步保持不变到第 <input id="playtest-preserve-through" type="number" min="0" value="0"> 步</label>
     <button id="playtest-compare" data-playtest-operation type="button">验证当前候选</button>
-    <button id="playtest-adopt" data-playtest-operation type="button">采纳已验证候选</button>
+    <button id="playtest-save-candidate" data-playtest-operation type="button">保存候选归档</button>
   </div>
   <section id="playtest-replay" aria-label="回放导出" hidden>
     <div class="playtest-controls">

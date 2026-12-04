@@ -23,8 +23,7 @@ export async function readPlaytestArchive(filename, { extractTo, stateOnly = fal
       all(sql, ...bindings) { return db.prepare(sql).all(...bindings); },
     });
     if (extractTo === undefined) {
-      if (stateOnly) await archive.auditFrames();
-      else await archive.validatePortable();
+      if (!stateOnly) await archive.validatePortable();
       return { archive, close: () => db.close() };
     }
     const extracted = await materializePlaytest(archive, extractTo, executionOnly);
@@ -48,10 +47,8 @@ async function materializePlaytest(archive, destination, executionOnly) {
         assets++;
       },
     };
-    if (executionOnly) {
-      await archive.auditFrames();
-      await archive.validateExecution(extraction);
-    } else {
+    if (executionOnly) await archive.validateExecution(extraction);
+    else {
       await archive.validatePortable(extraction);
       await writeFile(path.join(directory, 'project.json'), archive.project(), { flag: 'wx' });
     }
@@ -168,13 +165,7 @@ export async function verifyPlaytestArchive(filename, options = {}) {
   try {
     const preview = path.join(scratch, 'preview');
     const { archive, close } = await readPlaytestArchive(filename, { extractTo: preview, executionOnly: true });
-    try {
-      const timeline = options.timeline ?? 'original';
-      const track = archive.dataSummary().paths.find(item => item.id === timeline);
-      const target = options.step ?? track?.through;
-      if (track && target > track.readableThrough) archive.frames(timeline, target, target);
-      return await verifyPlaytest(archive, preview, options);
-    }
+    try { return await verifyPlaytest(archive, preview, options); }
     finally { close(); }
   } finally {
     await rm(scratch, { recursive: true, force: true });
@@ -232,10 +223,10 @@ async function main([operation, filename, ...args]) {
     throw Error(usage);
   if (operation === 'materialize' && !timeline) throw Error('Choose a new destination directory');
   const { archive, close, extracted } = await readPlaytestArchive(filename,
-    operation === 'materialize' ? { extractTo: timeline } : { stateOnly: operation !== 'bundle-replay' });
+    operation === 'materialize' ? { extractTo: timeline } : { stateOnly: true });
   try {
     let result;
-    if (operation === 'inspect') result = { schemaVersion: archive.schemaVersion, header: archive.header, ...archive.dataSummary(), assets: archive.assetEntries() };
+    if (operation === 'inspect') result = { schemaVersion: archive.schemaVersion, header: archive.header, paths: archive.paths(), assets: archive.assetEntries() };
     else if (operation === 'bundle-replay') {
       const { values } = parseArgs({ args, options: {
         out: { type: 'string' }, step: { type: 'string' }, timeline: { type: 'string', default: 'original' },

@@ -28,7 +28,6 @@ export interface PlaytestBuildRun extends PlaytestRun {
 
 interface PlaytestBindings {
   newProject(project: unknown): Promise<unknown>;
-  isCurrentBuild(build: PlaytestBuildRun): boolean;
   startCurrent(signal: AbortSignal, purpose: 'capture' | 'verify'): Promise<PlaytestBuildRun>;
   startArchive(header: PlaytestHeader, inputs: PlaytestReleaseInputs,
     loadPack: (sha256: string) => Promise<Uint8Array>, signal: AbortSignal): Promise<PlaytestRun>;
@@ -108,7 +107,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let continuation: { abort: AbortController; done: Promise<void> } | undefined;
   let verified: { id: string; path: string; through: number } | undefined;
   let verifiedCandidate: { build: PlaytestBuildRun; baseline: PlaytestHeader['initial']; contract: PlaytestHeader['contract'];
-    sourceArchiveId: string; sourcePath: string; result: { outcome: string; [field: string]: unknown } } | undefined;
+    result: { source: { archiveId: string }; [field: string]: unknown } } | undefined;
   let observationPage: { archiveId: string; path: string; step: number; payload: Record<string, unknown>;
     items: unknown[]; next: number | null } | undefined;
   let feedbackPage: { archiveId: string; path: string; step: number; items: PlaytestFeedback[]; next: number | null } | undefined;
@@ -143,8 +142,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       || summary?.schemaVersion !== PLAYTEST_SCHEMA_VERSION;
     get<HTMLButtonElement>('playtest-mark-current').disabled = !!pending || !recording;
     get<HTMLButtonElement>('playtest-observations-more').hidden = !observationPage?.next;
-    get<HTMLButtonElement>('playtest-adopt').disabled = busy || !verifiedCandidate
-      || verifiedCandidate.sourceArchiveId !== summary?.id || !bindings.isCurrentBuild(verifiedCandidate.build);
+    get<HTMLButtonElement>('playtest-save-candidate').disabled = busy || !verifiedCandidate
+      || verifiedCandidate.result.source.archiveId !== summary?.id;
     viewScrubber.hidden = !viewing;
     pathControl.disabled = stepControl.disabled = viewSlider.disabled = !!pending;
     beforeControl.disabled = afterControl.disabled = pending?.id.startsWith('playtest-replay-') ?? false;
@@ -174,9 +173,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const show = (value: unknown) => { evidence.textContent = JSON.stringify(value, null, 2); };
   function archiveContext() {
     if (!summary) return undefined;
-    const { id: archiveId, paths, invalidFrames, schemaVersion, header } = summary;
+    const { id: archiveId, paths, schemaVersion, header } = summary;
     const { buildKey, artifactId, releaseId } = header;
-    return { archiveId, paths, invalidFrames, schemaVersion, build: { buildKey, artifactId, releaseId } };
+    return { archiveId, paths, schemaVersion, build: { buildKey, artifactId, releaseId } };
   }
   function selected() {
     const item = summary?.paths.find(path => path.id === pathControl.value);
@@ -187,8 +186,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const item = selected();
     const step = stepControl.valueAsNumber;
     const first = includeInitial ? 0 : 1;
-    if (!Number.isSafeInteger(step) || step < first || step > item.readableThrough)
-      throw Error('可读取范围为 ' + first + '–' + item.readableThrough);
+    if (!Number.isSafeInteger(step) || step < first || step > item.through)
+      throw Error('已记录范围为 ' + first + '–' + item.through);
     return step;
   }
   function pausedSelection() {
@@ -199,13 +198,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
   function update(next?: PlaytestArchiveSummary, selectedId = pathControl.value) {
     if (summary?.id !== next?.id) evidence.textContent = '';
-    if (verifiedCandidate?.sourceArchiveId !== next?.id) verifiedCandidate = undefined;
+    if (verifiedCandidate?.result.source.archiveId !== next?.id) verifiedCandidate = undefined;
     observationPage = undefined;
     summary = next;
     clearReplaySelection();
     const paths = next?.paths ?? [];
     const previousComparison = comparePath.value;
-    pathControl.replaceChildren(...paths.map(path => new Option(path.id + ' · ' + path.readableThrough + ' 步', path.id)));
+    pathControl.replaceChildren(...paths.map(path => new Option(path.id + ' · ' + path.through + ' 步', path.id)));
     comparePath.replaceChildren(...paths.map(path => new Option(path.id, path.id)));
     if (paths.some(path => path.id === previousComparison)) comparePath.value = previousComparison;
     if (!next) {
@@ -218,7 +217,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     refreshReplayControls();
   }
   function syncStepRange() {
-    const through = selected().readableThrough;
+    const through = selected().through;
     stepControl.max = String(through);
     if (!Number.isSafeInteger(stepControl.valueAsNumber) || stepControl.valueAsNumber > through) stepControl.value = String(through);
     viewSlider.max = String(through);
@@ -553,7 +552,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (!file) throw Error('请先选择试玩文件');
     await closeRun();
     update(await archive().open(file, signal, (done, total) => label('导入中 ' + Math.floor(done * 100 / total) + '%')), 'original');
-    label(summary!.invalidFrames.length ? '归档已打开 · 损坏帧 ' + summary!.invalidFrames.map(({ path, step }) => path + ':' + step).join('、') : '归档已打开');
+    label('归档已打开');
   });
   const local = get<HTMLSelectElement>('playtest-local');
   async function refreshLocalArchives() {
@@ -601,57 +600,43 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     label('正在试玩归档中的固定构建');
     dialog.close();
   });
-  bind('playtest-adopt', async signal => {
-    const candidate = verifiedCandidate, source = summary;
-    if (!candidate || !source || candidate.sourceArchiveId !== source.id || candidate.result.outcome !== 'verified'
-      || !bindings.isCurrentBuild(candidate.build)) throw Error('项目已变化，请重新验证候选');
+  bind('playtest-save-candidate', async signal => {
+    const candidate = verifiedCandidate;
+    if (!candidate || candidate.result.source.archiveId !== summary?.id) throw Error('请先验证候选');
+    await closeRun();
+    signal.throwIfAborted();
     const storage = archive();
-    let staging = false;
-    let published: string | undefined;
+    await storage.create(captureHeader(candidate.build, candidate.baseline, candidate.contract), candidate.build.project);
     try {
-      await storage.create(captureHeader(candidate.build, candidate.baseline, candidate.contract), candidate.build.project);
-      staging = true;
       await storeBuild(storage, candidate.build, signal);
-      if (!bindings.isCurrentBuild(candidate.build)) throw Error('项目已变化，请重新验证候选');
-      const accepted = await storage.completeBuild(signal, {
-        previousArchiveId: source.id, previousBuildKey: source.header.buildKey, previousPath: candidate.sourcePath,
-        report: JSON.parse(playtestJSON(candidate.result)),
-      });
-      staging = false;
-      published = accepted.id;
-      await closeRun();
-      signal.throwIfAborted();
-      if (!bindings.isCurrentBuild(candidate.build)) throw Error('项目已变化，请重新验证候选');
-      update(accepted, 'original');
-      verifiedCandidate = undefined;
-      label('已采纳候选并保存固定构建');
+      const saved = await storage.completeBuild(signal, JSON.parse(playtestJSON(candidate.result)));
+      update(saved, 'original');
+      label('已保存候选归档');
     } catch (error) {
-      if (staging) await storage.discardBuild().catch(() => {});
-      if (published) {
-        await storage.remove(published).catch(() => {});
-        await storage.reopen(source.id).catch(() => {});
-      }
+      await storage.discardBuild().catch(() => {});
       throw error;
     }
   });
-  bind('playtest-previous-version', async signal => {
-    const source = summary;
-    if (!source) throw Error('请先打开已采纳的候选归档');
+  bind('playtest-open-source', async signal => {
+    const candidate = summary;
+    if (!candidate) throw Error('请先打开已保存的候选归档');
     const storage = archive();
-    const { items } = await storage.observationsAt(source.id, 'original', 0, null, signal);
-    const version = items.find(item => item.kind === 'accepted-version')?.data as {
-      previousArchiveId?: string; previousBuildKey?: string; previousPath?: string;
-    } | undefined;
-    if (!version?.previousArchiveId) throw Error('此归档没有已保存的上一个版本');
+    const { items } = await storage.observationsAt(candidate.id, 'original', 0, null, signal);
+    const saved = items.find(item => item.kind === 'saved-candidate' || item.kind === 'accepted-version');
+    type Source = { archiveId: string; buildKey: string; path: string };
+    const result = saved?.kind === 'accepted-version' ? (saved.data as { report?: unknown })?.report : saved?.data;
+    const source = (result as { source?: Source } | undefined)?.source;
+    if (!source?.archiveId || source.archiveId === candidate.id) throw Error('此归档没有候选验证来源');
+    if (!(await storage.list()).includes(source.archiveId)) throw Error('本地没有保存本次验证的原归档');
     await closeRun();
     signal.throwIfAborted();
-    const previous = await storage.reopen(version.previousArchiveId);
-    if (previous.header.buildKey !== version.previousBuildKey) {
-      await storage.reopen(source.id);
-      throw Error('上一个版本的构建身份不匹配');
+    const original = await storage.reopen(source.archiveId);
+    if (original.header.buildKey !== source.buildKey) {
+      await storage.reopen(candidate.id);
+      throw Error('原归档的构建身份不匹配');
     }
-    update(previous, version.previousPath ?? 'original');
-    label('已打开上一个版本，可试玩固定构建或打开工程副本');
+    update(original, source.path);
+    label('已打开本次验证的原归档');
   });
   bind('playtest-read', async () => {
     const source = summary!, { id: path } = selected(), step = boundary(true);
@@ -699,12 +684,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (current.id !== source.id) throw Error('当前归档已切换');
     const item = current.paths.find(timeline => timeline.id === path);
     if (!item) throw Error('分支尚未提交，没有可绑定的录制步');
-    await archive().note(path, item.readableThrough, 'feedback', { text: field.value.trim() });
+    await archive().note(path, item.through, 'feedback', { text: field.value.trim() });
     field.value = '';
     update(current, path);
-    stepControl.value = String(item.readableThrough);
+    stepControl.value = String(item.through);
     syncStepRange();
-    label('已保存反馈到最后提交的第 ' + item.readableThrough + ' 步');
+    label('已保存反馈到最后提交的第 ' + item.through + ' 步');
   });
   replayPreview.addEventListener('toggle', () => {
     if (replayPreview.open && downloadUrl) replayPreviewFrame.src = downloadUrl;
@@ -1026,8 +1011,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       report.sourceTimelineSha256 = sourceIdentity.sha256;
       await storage.note(item.id, compared.through, 'candidate-result', report);
       if (!signal.aborted && compared.outcome === 'verified' && candidate && declaration) {
-        verifiedCandidate = { build: candidate, baseline: declaration.initial, contract: declaration.contract,
-          sourceArchiveId: source.id, sourcePath: item.id, result: report };
+        verifiedCandidate = { build: candidate, baseline: declaration.initial, contract: declaration.contract, result: report };
       }
     } catch (error) {
       evidenceSaveError = String(error);

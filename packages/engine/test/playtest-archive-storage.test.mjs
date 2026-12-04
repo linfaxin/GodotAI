@@ -165,7 +165,7 @@ test('v2 validates decoded frames and detects corruption before a later full anc
   } finally { sqlite.close(); }
 });
 
-test('v1 audit locates bad and missing frames without withholding another path or requiring runtime assets', async () => {
+test('v1 frame reads validate the requested window and portable validation checks every path', async () => {
   const sqlite = new DatabaseSync(':memory:');
   try {
     const db = adapt(sqlite);
@@ -180,20 +180,17 @@ test('v1 audit locates bad and missing frames without withholding another path o
     db.exec("UPDATE frames SET json='{}' WHERE path='original' AND step=2");
     db.exec("DELETE FROM frames WHERE path='missing-own-frame' AND step=3");
     const opened = PlaytestArchive.open(db);
-    const { invalidFrames, paths } = await opened.auditFrames();
-    assert.deepEqual(invalidFrames, [{ path: 'missing-own-frame', step: 3 }, { path: 'original', step: 2 }]);
-    assert.deepEqual(Object.fromEntries(paths.map(path => [path.id, path.readableThrough])), {
-      independent: 4, 'inherits-error': 1, 'missing-own-frame': 2, original: 1,
-    });
     assert.equal(opened.frameEvidence('independent', 1).observations[0].data.text, 'readable even without WASM');
     assert.equal(opened.frameEvidence('independent', 2).ownerPath, 'independent');
     assert.equal(opened.queryFrame('independent', 4, '/count').value, 40);
     assert.deepEqual(opened.diffFrames({ timeline: 'original', step: 0 }, { timeline: 'independent', step: 2 }, '/count').changes,
       [{ path: '/count', kind: 'changed', before: 0, after: 20 }]);
-    assert.throws(() => opened.queryFrame('inherits-error', 4, ''), /original:2/);
-    assert.throws(() => opened.frameEvidence('missing-own-frame', 4), /missing-own-frame:3/);
-    assert.throws(() => opened.forkAndAppendFirst('unsafe', 'inherits-error', 4, frame(5)), /original:2/);
-    assert.throws(() => opened.append('original', [frame(6)]), /original:2/);
+    assert.equal(opened.frameEvidence('original', 3).frame.store.count, 3);
+    assert.equal(opened.frameEvidence('inherits-error', 4).ownerPath, 'inherits-error');
+    assert.throws(() => opened.queryFrame('inherits-error', 2, ''), /original:2/);
+    assert.throws(() => opened.frames('inherits-error', 1, 4), /original:2/);
+    assert.throws(() => opened.frameEvidence('missing-own-frame', 3), /missing-own-frame:3/);
+    assert.throws(() => opened.forkAndAppendFirst('unsafe', 'original', 2, frame(3)), /original:2/);
     await opened.validateExecution();
     await assert.rejects(opened.validatePortable(), /missing-own-frame:3/);
     db.exec("DELETE FROM assets WHERE path='engine.wasm'");

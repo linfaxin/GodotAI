@@ -86,10 +86,6 @@ export interface PlaytestPath {
   state: string;
   through: number;
 }
-export interface PlaytestFrameIssue {
-  path: string;
-  step: number;
-}
 export interface PlaytestObservation {
   id: number;
   ownerPath: string;
@@ -126,8 +122,8 @@ export class PlaytestArchiveError extends Error {
   }
 }
 
-class InvalidPlaytestFrame extends PlaytestArchiveError implements PlaytestFrameIssue {
-  constructor(readonly path: string, readonly step: number) {
+class InvalidPlaytestFrame extends PlaytestArchiveError {
+  constructor(path: string, step: number) {
     super('invalid_archive', `Invalid playtest frame at ${path}:${step}`);
   }
 }
@@ -214,8 +210,6 @@ function transaction<T>(db: PlaytestDatabase, operation: () => T): T {
 }
 
 export class PlaytestArchive {
-  private frameIssues = new Map<string, number>();
-
   private constructor(private readonly db: PlaytestDatabase, readonly header: PlaytestHeader,
     readonly schemaVersion: PlaytestArchiveVersion) {}
 
@@ -279,32 +273,16 @@ export class PlaytestArchive {
     return archive;
   }
 
-  /** Check data in bounded batches and preserve the first usable prefix of each path. */
+  /** Validate every committed frame in bounded batches for a portable archive. */
   async auditFrames({ check = () => {}, yieldPage = () => {} }: { check?: () => void; yieldPage?: () => void | Promise<void> } = {}) {
-    const issues = new Map<string, number>();
     for (const entry of this.paths()) {
       for (let first = entry.cut + 1; first <= entry.through; first += 128) {
         check();
-        try { this.readOwnFrames(entry.id, first, Math.min(first + 127, entry.through)); }
-        catch (error) {
-          if (!(error instanceof InvalidPlaytestFrame)) throw error;
-          issues.set(error.path, error.step);
-          break;
-        }
+        this.readOwnFrames(entry.id, first, Math.min(first + 127, entry.through));
         await yieldPage();
       }
     }
     check();
-    this.frameIssues = issues;
-    return this.dataSummary();
-  }
-
-  dataSummary() {
-    const paths = this.paths();
-    return {
-      invalidFrames: [...this.frameIssues].map(([path, step]): PlaytestFrameIssue => ({ path, step })),
-      paths: paths.map(path => ({ ...path, readableThrough: this.readableThrough(this.chain(path.id, paths)) })),
-    };
   }
 
   /** Verify the source, all committed frames, and the assets included in a complete portable archive. */
@@ -318,8 +296,7 @@ export class PlaytestArchive {
     if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
     try { const parsed: unknown = JSON.parse(project); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error(); }
     catch { throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest project snapshot'); }
-    const { invalidFrames } = await this.auditFrames({ check, yieldPage });
-    if (invalidFrames.length) throw new InvalidPlaytestFrame(invalidFrames[0].path, invalidFrames[0].step);
+    await this.auditFrames({ check, yieldPage });
     await this.validateExecution({ check, assetsAlreadyVerified, onAsset, yieldPage });
   }
 
@@ -434,7 +411,7 @@ export class PlaytestArchive {
     if (!pathPattern.test(id) || id === 'original' || !Number.isSafeInteger(cut) || cut < 1)
       throw Error('Invalid playtest branch');
     transaction(this.db, () => {
-      this.requireReadableStep(this.chain(parent), cut);
+      this.frames(parent, cut, cut);
       if (this.paths().length >= 128) throw Error('Branch exceeds capacity');
       this.db.exec("INSERT INTO paths VALUES (?,?,?,'recording',?)", id, parent, cut, cut);
     });
@@ -452,10 +429,9 @@ export class PlaytestArchive {
     const originJSON = origin && playtestJSON({ run: { runId: origin.run.runId, workerId: origin.run.workerId,
       runConfigurationHash: origin.run.runConfigurationHash }, captureId: origin.captureId });
     return transaction(this.db, () => {
-      this.requireReadableStep(this.chain(parent), cut);
+      this.frames(parent, cut, cut);
       const entry = this.db.one('SELECT parent,cut,through FROM paths WHERE id=?', id);
       if (entry) {
-        this.requireReadableStep(this.chain(id), Number(entry.through));
         if (entry.parent !== parent || entry.cut !== cut || typeof entry.through !== 'number' || entry.through < first
           || playtestJSON(this.readOwnFrames(id, first, first)[0]) !== json)
           throw Error('Playtest branch first frame conflicts with committed data');
@@ -466,7 +442,6 @@ export class PlaytestArchive {
         return { through: entry.through };
       }
       if (this.paths().length >= 128) throw Error('Branch exceeds capacity');
-      this.frames(parent, cut, cut);
       this.db.exec("INSERT INTO paths VALUES (?,?,?,'recording',?)", id, parent, cut, first);
       this.db.exec('INSERT INTO frames VALUES (?,?,?)', id, first, json);
       if (originJSON) this.db.exec("INSERT INTO observations(path,step,kind,json) VALUES (?,?,'branch-origin',?)", id, first, originJSON);
@@ -478,12 +453,12 @@ export class PlaytestArchive {
     if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last - first >= 128)
       throw Error('Invalid playtest frame range');
     const chain = this.chain(path);
-    this.requireReadableStep(chain, last);
+    this.requireStep(chain, last);
     return this.ownedFrames(chain, first, last).map(({ frame }) => frame);
   }
 
   private frameAt(chain: PlaytestPath[], step: number) {
-    this.requireReadableStep(chain, step);
+    this.requireStep(chain, step);
     if (!step) return { ownerPath: 'original', frame: { ...this.header.initial, step: 0 as const } };
     return this.ownedFrames(chain, step, step)[0];
   }
@@ -510,24 +485,9 @@ export class PlaytestArchive {
     return Math.min(chain[index].through, ...chain.slice(index + 1).map(path => path.cut));
   }
 
-  private firstInvalidFrame(chain: PlaytestPath[]) {
-    for (const [index, entry] of chain.entries()) {
-      const step = this.frameIssues.get(entry.id);
-      if (step !== undefined && step <= this.prefixEnd(chain, index)) return { path: entry.id, step };
-    }
-    return undefined;
-  }
-
-  private readableThrough(chain: PlaytestPath[]) {
-    const invalid = this.firstInvalidFrame(chain);
-    return invalid ? invalid.step - 1 : chain.at(-1)!.through;
-  }
-
-  private requireReadableStep(chain: PlaytestPath[], step: number) {
+  private requireStep(chain: PlaytestPath[], step: number) {
     if (!Number.isSafeInteger(step) || step < 0 || step > chain.at(-1)!.through)
       throw Error('Playtest range exceeds the committed prefix');
-    const invalid = this.firstInvalidFrame(chain);
-    if (invalid && step >= invalid.step) throw new InvalidPlaytestFrame(invalid.path, invalid.step);
   }
 
   private ownedFrames(chain: PlaytestPath[], first: number, last: number) {
@@ -626,7 +586,7 @@ export class PlaytestArchive {
   }
 
   private observationRows(chain: PlaytestPath[], step: number, beforeId: number | null, kind: string | null) {
-    this.requireReadableStep(chain, step);
+    this.requireStep(chain, step);
     if (beforeId !== null && (!Number.isSafeInteger(beforeId) || beforeId < 1)) throw Error('Invalid playtest observation cursor');
     const paths = chain.filter((_, index) => step <= this.prefixEnd(chain, index)).map(item => item.id);
     return this.db.all(
@@ -650,10 +610,10 @@ export class PlaytestArchive {
       feedback.ownerPath, feedback.id, maxObservationBytes);
     if (rows.length !== 1) throw Error('所选反馈已失效或身份不唯一');
     const note = this.readFeedback(rows[0]);
-    this.requireReadableStep(chain, note.step);
+    this.requireStep(chain, note.step);
     if (note.step > this.prefixEnd(chain, owner)) throw Error('所选反馈位于分叉点之后');
     const first = note.step - Math.min(before, note.step);
-    const last = note.step + Math.min(after, this.readableThrough(chain) - note.step);
+    const last = note.step + Math.min(after, selected.through - note.step);
     if (last - first + 1 > MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('回放最多包含 600 个位置，请缩短区间');
     const { buildKey, artifactId, releaseId, recordingRun, contract, initial } = this.header;
     const excerpt: PlaytestExcerpt = {
@@ -701,9 +661,7 @@ export class PlaytestArchive {
     const last = first + frames.length - 1;
     if (!Number.isSafeInteger(first) || first < 1 || last > MAX_PLAYTEST_STEPS) throw Error('Invalid playtest batch frame');
     return transaction(this.db, () => {
-      const chain = this.chain(path);
-      const timeline = chain.at(-1)!;
-      this.requireReadableStep(chain, timeline.through);
+      const timeline = this.chain(path).at(-1)!;
       if (last > timeline.through && timeline.state !== 'recording') throw Error('Playtest path is closed');
       if (first <= timeline.cut) throw Error('Invalid playtest batch frame');
       if (first > timeline.through + 1) throw Error('Playtest frame gap');
@@ -725,8 +683,7 @@ export class PlaytestArchive {
   finish(path: string, state: string) {
     this.assertFrameWrites();
     if (!/^[a-z-]{1,40}$/.test(state) || state === 'recording') throw Error('Invalid playtest terminal state');
-    const chain = this.chain(path);
-    this.requireReadableStep(chain, chain.at(-1)!.through);
+    this.chain(path);
     this.db.exec("UPDATE paths SET state=? WHERE id=? AND state='recording'", state, path);
   }
 
@@ -758,7 +715,7 @@ export class PlaytestArchive {
   }
 
   async timelineDigest(path: string, through: number, check: () => void = () => {}) {
-    this.requireReadableStep(this.chain(path), through);
+    this.requireStep(this.chain(path), through);
     const digest = (value: unknown) => playtestDigest(new TextEncoder().encode(playtestJSON(value)));
     const chunks: string[] = [];
     for (let first = 1; first <= through; first += 32) {
@@ -771,7 +728,7 @@ export class PlaytestArchive {
 
   addObservation(path: string, step: number, kind: string, data: unknown) {
     if (!pathPattern.test(kind)) throw Error('Invalid playtest observation kind');
-    this.requireReadableStep(this.chain(path), step);
+    this.requireStep(this.chain(path), step);
     const json = playtestJSON(data);
     if (playtestBytes(json) > maxObservationBytes) throw Error('Playtest observation exceeds budget');
     this.db.exec('INSERT INTO observations(path,step,kind,json) VALUES (?,?,?,?)', path, step, kind, json);
@@ -779,9 +736,8 @@ export class PlaytestArchive {
 
   observations(path: string, after = 0, step: number | null = null) {
     const chain = this.chain(path);
-    if (step !== null) this.requireReadableStep(chain, step);
-    const readableThrough = this.readableThrough(chain);
-    const visible = chain.map((entry, index) => [entry.id, Math.min(readableThrough, this.prefixEnd(chain, index))] as const);
+    if (step !== null) this.requireStep(chain, step);
+    const visible = chain.map((entry, index) => [entry.id, this.prefixEnd(chain, index)] as const);
     return this.db.all(`SELECT id,path,step,kind,json FROM observations WHERE id>? AND (? IS NULL OR step=?)
       AND (${visible.map(() => '(path=? AND step<=?)').join(' OR ')}) ORDER BY id LIMIT 64`, after, step, step, ...visible.flat())
       .map(row => this.readObservation(row));
