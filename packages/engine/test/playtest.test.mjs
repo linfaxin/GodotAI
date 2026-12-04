@@ -36,6 +36,7 @@ test('a live starter without the native post-step hook accepts input and refuses
 
 test('candidate reports require a contiguous run and unchanged non-target assertions', () => {
   const comparison = new PlaytestCandidateComparison('reached', 1);
+  comparison.compareInitial(state(0), state(0));
   const original = [1, 2, 3].map(step => ({ ...frame(step), assertions: { reached: false, invariant: true } }));
   comparison.expect(original);
   comparison.receive(original[0]);
@@ -46,6 +47,58 @@ test('candidate reports require a contiguous run and unchanged non-target assert
   assert.equal(result.firstDifference, 2);
   assert.equal(result.firstAssertionMismatch.step, 2);
   assert.equal(comparison.report(3, undefined).outcome, 'insufficient-evidence');
+});
+
+test('candidate comparison still accepts callers that only supply settled frames', () => {
+  const comparison = new PlaytestCandidateComparison('reached', 0);
+  const settled = { ...frame(1), assertions: { reached: true } };
+  comparison.expect([settled]);
+  comparison.receive(structuredClone(settled));
+  const report = comparison.report(1, 1);
+  assert.equal(report.through, 1);
+  assert.equal(report.outcome, 'verified');
+});
+
+test('the preserved prefix includes step zero even if the first settled steps match', () => {
+  const comparison = new PlaytestCandidateComparison('reached', 0);
+  const original = { ...state(0), store: { 'scores/best~': [null] } };
+  const candidate = { ...original, store: { 'scores/best~': [5] } };
+  comparison.compareInitial(original, candidate);
+  const settled = { ...frame(1), assertions: { reached: true } };
+  comparison.expect([settled]);
+  comparison.receive(structuredClone(settled));
+  const report = comparison.report(1, 1);
+  assert.equal(report.outcome, 'mismatch');
+  assert.equal(report.failure, 'preserved-prefix-changed');
+  assert.equal(report.firstDifference, 0);
+  assert.deepEqual(report.firstDifferenceFields, ['store']);
+  assert.deepEqual(report.firstDifferenceDetail, {
+    path: '/store/scores~1best~0/0', beforeFound: true, afterFound: true, before: null, after: 5,
+  });
+});
+
+test('repair requires false before and true after while regression can confirm an existing target', () => {
+  const passed = { ...frame(1), assertions: { reached: true } };
+  const failed = { ...passed, assertions: { reached: false } };
+  const compare = (mode, original, candidate = passed) => {
+    const comparison = new PlaytestCandidateComparison('reached', 0, mode);
+    comparison.compareInitial(state(0), state(0));
+    comparison.expect([original]);
+    comparison.receive(candidate);
+    return comparison.report(1, 1);
+  };
+  assert.equal(compare(undefined, passed).outcome, 'verified');
+  const unchanged = compare('repair', passed);
+  assert.equal(unchanged.outcome, 'mismatch');
+  assert.equal(unchanged.failure, 'original-target-already-met');
+  assert.deepEqual(unchanged.assertionValues, { step: 1, original: true, candidate: true });
+  const repaired = compare('repair', failed);
+  assert.equal(repaired.outcome, 'verified');
+  assert.deepEqual(repaired.assertionValues, { step: 1, original: false, candidate: true });
+  assert.deepEqual(repaired.firstDifferenceDetail, {
+    path: '/assertions/reached', beforeFound: true, afterFound: true, before: false, after: true,
+  });
+  assert.equal(compare('repair', failed, failed).failure, 'candidate-target-not-met');
 });
 
 test('SQLite preserves committed contiguous frames, nested branch references and recovery state', async () => {
@@ -240,16 +293,17 @@ test('an editable project snapshot can use the project document budget', () => {
 function project(readyOptions) {
   let step = 0, paused = false;
   const events = [];
+  const applied = [];
   const store = new ControlledPlaytestStore(contract.stateVersion, { step }, contract.seed);
   const controller = new PlaytestController({
     contract, store, pause(value) { paused = value; }, observe: () => state(step),
-    advance(value) { step = value; store.commit({ step }); },
+    advance(value, input, held) { step = value; applied.push({ input, held: [...held] }); store.commit({ step }); },
     publish(message) { events.push(message); return true; },
   });
   controller.ready(readyOptions);
   controller.postStep(clock(0));
   return {
-    controller, store, events, paused: () => paused,
+    controller, store, events, applied, paused: () => paused,
     pauseProject() { paused = true; },
     command(command, fields = {}) { controller.command({ channel: PLAYTEST_CHANNEL, command, ...fields }); },
     tick() { if (!paused) controller.advance(1 / 60); controller.postStep(clock(step)); },
@@ -302,6 +356,20 @@ test('settled native snapshots stay current during live play and after recording
   recording.tick();
   assert.deepEqual(recording.store.native, state(2).native);
   assert.equal(recording.events.filter(event => event.kind === 'frame').length, 1);
+});
+
+test('ending manual recording resumes live play and releases scripted actions', () => {
+  const owner = project();
+  owner.command('record', { manual: true });
+  owner.command('capture-step', { request: 1, advance: { steps: 1, input: [{ action: 'right', pressed: true }] } });
+  owner.tick();
+  assert(owner.paused());
+  assert.deepEqual(owner.events.find(event => event.kind === 'frame').frame.held, ['right']);
+  owner.command('end-recording');
+  assert.equal(owner.paused(), false);
+  owner.tick();
+  assert.deepEqual(owner.applied.at(-1), { input: [{ action: 'right', pressed: false }], held: [] });
+  assert.equal(owner.events.filter(event => event.kind === 'frame').length, 1);
 });
 
 test('controller parks at a prefix end, releases historical input on takeover and stops on divergence', () => {

@@ -1,9 +1,9 @@
 import { prepareWorkerRelease } from '@godot-js/engine/browser/release-adapter';
 import { WorkerPreviewRunner } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { PlaytestHeader, PlaytestSiteDocument } from '@godot-js/engine/playtest/archive';
-import type { PlaytestFrame } from '@godot-js/engine/playtest/game';
+import type { PlaytestFrame, PlaytestState, PlaytestStepRequest } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
-import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
+import { PlaytestCandidateComparison, PlaytestSession, type PlaytestCandidateMode, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
 import { prepareArchivedPlaytest, prepareBrowserArtifact } from '@godot-js/project-tools/browser';
 import { readPlaytestBaseline } from './playtest-preview-context';
 
@@ -66,7 +66,7 @@ const playtestCLI = {
     } finally { unsubscribe(); }
   },
 
-  async beginRecording() {
+  async beginRecording(manual = false) {
     const append = (globalThis as typeof globalThis & {
       commitPlaytestFrames: (frames: readonly PlaytestFrame[]) => Promise<{ through: number }>;
     }).commitPlaytestFrames;
@@ -81,28 +81,47 @@ const playtestCLI = {
     });
     void capture.result.then(unsubscribe);
     try {
-      const receipt = await session.send('record');
-      if (!receipt.captureId) throw Error('Recording did not receive an input capture identity');
+      const receipt = await session.send('record', { manual });
+      if (!receipt.captureId || manual && receipt.manual !== true) throw Error('Recording did not receive the requested input capture identity');
     } catch (error) {
-      await capture.end('recording-unconfirmed');
+      await capture.end('recording-unconfirmed', String(error));
       throw error;
     }
   },
 
+  async stepRecording(advance: PlaytestStepRequest) {
+    const capture = recorder;
+    if (!capture || capture.stopping) return;
+    const receipt = await session.captureStep(advance);
+    if (!capture.stopping) return receipt;
+  },
+
   recordingThrough() { return recorder?.receivedThrough ?? 0; },
 
-  async endRecording() {
-    const receipt = await session.send('end-recording');
-    return { ...await recorder!.end(), observedThrough: receipt.step };
+  recordingProgress(target: number) {
+    return recorder?.stopping ? 'ended' : (recorder?.receivedThrough ?? 0) >= target ? 'reached' : false;
+  },
+
+  async endRecording(reason = 'complete', error?: string) {
+    const capture = recorder;
+    if (!capture) return undefined;
+    if (capture.stopping || reason !== 'complete') return capture.end(reason, error);
+    try {
+      const receipt = await session.send('end-recording');
+      return { ...await capture.end(), observedThrough: receipt.step };
+    } catch (error) {
+      return capture.end('recording-unconfirmed', String(error));
+    }
   },
 
   async replay(header: PlaytestHeader, steps: number, target: number, options: {
     timeout: number;
     single?: boolean;
-    candidate?: { assertion: string; preserveThrough: number };
+    candidate?: { assertion: string; preserveThrough: number; mode: PlaytestCandidateMode; initial: PlaytestState };
   }) {
-    const comparison = options.candidate &&
-      new PlaytestCandidateComparison(options.candidate.assertion, options.candidate.preserveThrough);
+    const plan = options.candidate;
+    const comparison = plan && new PlaytestCandidateComparison(plan.assertion, plan.preserveThrough, plan.mode);
+    if (plan && comparison) comparison.compareInitial(header.initial, plan.initial);
     const operation = new AbortController();
     const signal = AbortSignal.any([operation.signal, AbortSignal.timeout(options.timeout)]);
     let dispose = () => {};
@@ -117,7 +136,9 @@ const playtestCLI = {
     });
     try {
       await session.prepare(header, steps, target, async (first, last) => {
-        const frames = await (await request('/frames?first=' + first + '&last=' + last)).json() as PlaytestFrame[];
+        const response = await fetch('/frames?first=' + first + '&last=' + last);
+        if (!response.ok) throw Error(await response.text());
+        const frames = await response.json() as PlaytestFrame[];
         comparison?.expect(frames);
         return frames;
       }, { candidate: !!comparison, signal, single: options.single });

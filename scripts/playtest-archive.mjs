@@ -10,9 +10,8 @@ import {
   MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
-import { diffPlaytestFrames, queryPlaytestFrame } from './playtest-frame.mjs';
 
-export async function readPlaytestArchive(filename, { extractTo, stateOnly = false } = {}) {
+export async function readPlaytestArchive(filename, { extractTo, stateOnly = false, executionOnly = false } = {}) {
   const size = (await stat(filename)).size;
   if (size < 512 || size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest file exceeds budget or is empty');
   const db = new DatabaseSync(filename, { readOnly: true });
@@ -27,7 +26,7 @@ export async function readPlaytestArchive(filename, { extractTo, stateOnly = fal
       if (!stateOnly) await archive.validatePortable();
       return { archive, close: () => db.close() };
     }
-    const extracted = await materializePlaytest(archive, extractTo);
+    const extracted = await materializePlaytest(archive, extractTo, executionOnly);
     return { archive, extracted, close: () => db.close() };
   } catch (error) {
     db.close();
@@ -35,21 +34,25 @@ export async function readPlaytestArchive(filename, { extractTo, stateOnly = fal
   }
 }
 
-async function materializePlaytest(archive, destination) {
+async function materializePlaytest(archive, destination, executionOnly) {
   const directory = path.resolve(destination);
   await mkdir(directory);
   let assets = 0;
   try {
-    await archive.validatePortable({
+    const extraction = {
       async onAsset(asset) {
         const target = path.join(directory, asset.path);
         await mkdir(path.dirname(target), { recursive: true });
         await writeFile(target, asset.bytes, { flag: 'wx' });
         assets++;
       },
-    });
+    };
+    if (executionOnly) await archive.validateExecution(extraction);
+    else {
+      await archive.validatePortable(extraction);
+      await writeFile(path.join(directory, 'project.json'), archive.project(), { flag: 'wx' });
+    }
     await writeFile(path.join(directory, 'playtest-source.json'), JSON.stringify(archive.header, null, 2), { flag: 'wx' });
-    await writeFile(path.join(directory, 'project.json'), archive.project(), { flag: 'wx' });
     return { directory, assets };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
@@ -117,10 +120,12 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
 
 const usage = `node scripts/playtest-archive.mjs inspect|frames|observations|materialize FILE [path or destination] [first] [last]
 node scripts/playtest-archive.mjs frame query FILE --step N [--timeline original] [--field JSON_POINTER]
+node scripts/playtest-archive.mjs frame evidence FILE --step N [--timeline original]
 node scripts/playtest-archive.mjs frame diff FILE --from N --to N [--timeline original] [--from-timeline PATH] [--field JSON_POINTER]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT]
+node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS]
-node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N]
+node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR --step N --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime]`;
 
 async function executePlaytest(operation, filename, args) {
@@ -138,7 +143,7 @@ async function executePlaytest(operation, filename, args) {
     timeline: { type: 'string', default: 'original' }, step: { type: 'string' },
     single: { type: 'boolean' }, timeout: { type: 'string' },
     candidate: { type: 'string' }, site: { type: 'string' }, entry: { type: 'string' },
-    assertion: { type: 'string' }, 'preserve-through': { type: 'string' },
+    assertion: { type: 'string' }, 'preserve-through': { type: 'string' }, 'candidate-mode': { type: 'string' },
   } });
   const integer = key => {
     const value = values[key];
@@ -147,11 +152,11 @@ async function executePlaytest(operation, filename, args) {
     return Number(value);
   };
   if (values.candidate ? !values.site || !values.assertion :
-    values.site || values.entry || values.assertion || values['preserve-through'] !== undefined)
+    values.site || values.entry || values.assertion || values['preserve-through'] !== undefined || values['candidate-mode'] !== undefined)
     throw Error('Candidate options require --candidate, --site and --assertion');
   const step = integer('step'), timeout = integer('timeout'), preserveThrough = integer('preserve-through');
   if (timeout !== undefined && (timeout < 1 || timeout > 2147483647)) throw Error('Invalid --timeout');
-  return verifyPlaytestArchive(filename, { ...values, step, timeout, preserveThrough });
+  return verifyPlaytestArchive(filename, { ...values, step, timeout, preserveThrough, candidateMode: values['candidate-mode'] });
 }
 
 export async function verifyPlaytestArchive(filename, options = {}) {
@@ -159,7 +164,7 @@ export async function verifyPlaytestArchive(filename, options = {}) {
   const scratch = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-'));
   try {
     const preview = path.join(scratch, 'preview');
-    const { archive, close } = await readPlaytestArchive(filename, { extractTo: preview });
+    const { archive, close } = await readPlaytestArchive(filename, { extractTo: preview, executionOnly: true });
     try { return await verifyPlaytest(archive, preview, options); }
     finally { close(); }
   } finally {
@@ -168,11 +173,12 @@ export async function verifyPlaytestArchive(filename, options = {}) {
 }
 
 async function readFrameCommand(operation, filename, args) {
-  if (!filename || !['query', 'diff'].includes(operation)) throw Error(usage);
-  const query = operation === 'query';
+  if (!filename || !['query', 'diff', 'evidence'].includes(operation)) throw Error(usage);
+  const isDiff = operation === 'diff';
   const { values } = parseArgs({ args, options: {
-    timeline: { type: 'string', default: 'original' }, field: { type: 'string', default: '' },
-    ...(query ? { step: { type: 'string' } } : {
+    timeline: { type: 'string', default: 'original' },
+    ...(operation === 'evidence' ? {} : { field: { type: 'string', default: '' } }),
+    ...(!isDiff ? { step: { type: 'string' } } : {
       from: { type: 'string' }, to: { type: 'string' }, 'from-timeline': { type: 'string' },
     }),
   } });
@@ -182,17 +188,26 @@ async function readFrameCommand(operation, filename, args) {
       throw Error('Expected a playtest step for --' + key + ' (0–' + MAX_PLAYTEST_STEPS + ')');
     return Number(value);
   };
-  const to = { timeline: values.timeline, step: step(query ? 'step' : 'to') };
-  const from = query ? undefined : { timeline: values['from-timeline'] ?? values.timeline, step: step('from') };
+  const to = { timeline: values.timeline, step: step(isDiff ? 'to' : 'step') };
+  const from = isDiff ? { timeline: values['from-timeline'] ?? values.timeline, step: step('from') } : undefined;
   const { archive, close } = await readPlaytestArchive(filename, { stateOnly: true });
   try {
-    return query ? queryPlaytestFrame(archive, to.timeline, to.step, values.field)
-      : diffPlaytestFrames(archive, from, to, values.field);
+    if (operation === 'evidence') return archive.frameEvidence(to.timeline, to.step);
+    return isDiff ? archive.diffFrames(from, to, values.field)
+      : archive.queryFrame(to.timeline, to.step, values.field);
   } finally { close(); }
 }
 
 async function main([operation, filename, ...args]) {
   if (operation === 'help' || operation === '--help') { console.log(usage); return; }
+  if (operation === 'recover') {
+    const { values } = parseArgs({ args, options: { out: { type: 'string' } } });
+    if (!filename || !values.out?.endsWith('.godotrecord'))
+      throw Error('recover requires FILE.godotrecord --out NEW_FILE.godotrecord');
+    const { recoverPlaytestRecording } = await import('./playtest-record-output.mjs');
+    console.log(JSON.stringify(await recoverPlaytestRecording(filename, values.out)));
+    return;
+  }
   if (operation === 'frame') {
     console.log(JSON.stringify(await readFrameCommand(filename, args[0], args.slice(1)), null, 2));
     return;
@@ -208,7 +223,7 @@ async function main([operation, filename, ...args]) {
     throw Error(usage);
   if (operation === 'materialize' && !timeline) throw Error('Choose a new destination directory');
   const { archive, close, extracted } = await readPlaytestArchive(filename,
-    operation === 'materialize' ? { extractTo: timeline } : undefined);
+    operation === 'materialize' ? { extractTo: timeline } : { stateOnly: true });
   try {
     let result;
     if (operation === 'inspect') result = { schemaVersion: archive.schemaVersion, header: archive.header, paths: archive.paths(), assets: archive.assetEntries() };

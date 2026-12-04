@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { launchBrowser } from './browser-harness.mjs';
@@ -102,6 +102,7 @@ try {
   await press('record');
   await status('正在录制。', 90_000);
   await canvas.focus();
+  const recordingStartedAt = performance.now();
   await page.keyboard.down('ArrowRight');
   await stepAtLeast(4);
   await page.keyboard.press('Space', { delay: 70 });
@@ -119,6 +120,7 @@ try {
   await panel();
   await press('finish');
   await status('录制结束');
+  const recordingElapsedMs = Math.round(performance.now() - recordingStartedAt);
   await note(anchor, text);
   await download(original);
   let through;
@@ -137,7 +139,7 @@ try {
       assert.deepEqual(frames[anchor - 1].checkpoint.heldOrder, ['right', 'left']);
     } finally { close(); }
   }
-  check('真实按键录制和检查点', { through });
+  check('真实按键录制和检查点', { through, recordingElapsedMs, archiveBytes: (await stat(original)).size });
 
   await setStep(8);
   await clearCommands();
@@ -269,6 +271,17 @@ try {
   await press('recover');
   await status('已打开最后一次提交的数据');
   await input('path').selectOption(branch);
+  await setStep(anchor);
+  await press('read');
+  await page.waitForFunction(({ branch, anchor }) => {
+    const output = JSON.parse(document.querySelector('#playtest-evidence').textContent || '{}');
+    return output.timeline === branch && output.step === anchor && output.ownerPath === 'original';
+  }, { branch, anchor });
+  const branchEvidence = await evidence();
+  const feedback = branchEvidence.observations.filter(item => item.kind === 'feedback');
+  assert(feedback.some(item => item.ownerPath === 'original' && item.data.text === text));
+  assert(feedback.some(item => item.ownerPath === branch && item.data.text === '较早的分支反馈'));
+  check('分支审阅保留原始帧与两条时间线的反馈来源', { branch, step: anchor });
   await setStep(anchor + 1);
   await clearCommands();
   await press('view');
@@ -321,8 +334,13 @@ try {
   db.prepare("UPDATE frames SET json=json_remove(json,'$.checkpoint') WHERE path='original' AND step=?").run(anchor);
   db.close();
   await importFile(invalid);
-  await clearCommands();
   await setStep(anchor);
+  await press('read');
+  await page.waitForFunction(step => {
+    const output = JSON.parse(document.querySelector('#playtest-evidence').textContent || '{}');
+    return output.timeline === 'original' && output.step === step && output.store && !output.checkpoint;
+  }, anchor);
+  await clearCommands();
   await press('restore');
   await status('已核验并停在第 ' + anchor);
   assert((await commands()).some(command => command.command === 'prepare'));

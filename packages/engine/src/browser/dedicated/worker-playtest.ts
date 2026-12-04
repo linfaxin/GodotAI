@@ -14,7 +14,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
   post(data:Packet,serialized?:string):boolean;
 }) {
   let capture:Operation|undefined,draw:(Operation&{step:number})|undefined;
-  let activeCapture:{id:number;owner:object}|undefined;
+  let activeCapture:{id:number;owner:object;manual:boolean}|undefined;
   let inputGeneration=purpose?0:undefined;
   let renderSerial=0,iteration=0;
   let presentationUnconfirmed=false;
@@ -39,6 +39,9 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       }
       if(presentationUnconfirmed&&(command==='resume'||command==='takeover')){
         reject(command,request,'presentation-unconfirmed');return false;
+      }
+      if(command==='capture-step'&&(!activeCapture?.manual||activeCapture.owner!==owner)){
+        reject(command,request,'playtest-manual-capture-unavailable');return false;
       }
       if(captureCommand(command)){
         if(!status?.ready||(command==='record'&&purpose!=='capture')||purpose==='verify'){
@@ -69,7 +72,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         if(value.kind==='rejected')return options.post(value,serialized);
         const generation=(inputGeneration??0)+1;
         if(!options.post({...value,captureId:generation}))return false;
-        activeCapture={id:generation,owner};inputGeneration=generation;
+        activeCapture={id:generation,owner,manual:value.manual===true};inputGeneration=generation;
         return true;
       }
       if(response&&drawCommand(value.command)){
@@ -108,7 +111,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       draw=undefined;painted=undefined;presentationUnconfirmed=false;
     },
     acceptsInput(generation:unknown) {
-      if(draw||capture||activeCapture&&!isCurrent(activeCapture.owner))return false;
+      if(draw||capture||activeCapture&&(activeCapture.manual||!isCurrent(activeCapture.owner)))return false;
       return inputGeneration===undefined||inputGeneration!==0&&generation===inputGeneration;
     },
     acceptsScriptedInput() { return !draw&&!capture&&!activeCapture&&inputGeneration!==0; },

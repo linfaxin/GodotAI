@@ -3,9 +3,9 @@
 试玩归档入口位于 Playground 预览状态栏。Chromium Full/debug Direct 中，已绑定受控玩法 Store 的 Godot 原生项目与 React 项目均可新录制和接管分支。已有归档可以读取，并用匹配的历史运行时核验。
 
 1. 打开「试玩归档 → 打开试玩模板」，开始录制。使用方向键移动，空格键跳跃。也可打开「原生 Store 试玩模板」，按空格增加计数，观察原生 Godot Label 更新。准备期间关闭面板会取消本次录制。录制就绪后，首个试玩键开始推进。
-2. 离开预览并结束录制。按物理步查看输入、Store、原生观测、玩法断言和已保存的反馈。可对该步添加反馈并导出 `.godotrecord`。
+2. 离开预览并结束录制。按物理步查看输入、Store、原生观测、玩法断言和已保存的反馈。也可在录制时填写反馈，用「结束录制并标记最后提交步」把它绑定到归档的固定构建和时间线。可导出 `.godotrecord`，或只分享反馈选段。
 3. 在运行资产匹配的站点打开文件，选择时间线和目标步。原生 Store 计数和 Store 试玩模板创建的归档可直接「浏览原画面」，在同一预览中拖动进度或切换时间线。第 0 步显示起始场景。从第 1 步起，可以点「恢复到该步」，随后「继续原输入」或按新键「接管分支」。缺少有效检查点时，恢复会沿原输入从起点核验。连续物理试玩模板可直接使用「快进到该步」。
-4. 候选验证要求先用「快进到该步」从起点核验原路径至末尾。检查点续跑的结果记录实际核验的后缀。保留原归档，打开其中的项目副本并修改代码，再选「验证当前候选」。连续物理模板可开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。
+4. 候选验证要求先用「快进到该步」从起点核验原路径至末尾。检查点续跑的结果记录实际核验的后缀。保留原归档，打开项目副本并修改代码。选「验证修复」要求原版在末步的目标断言为 `false`，候选为 `true`。选「回归检查」可确认两个版本都保持的目标。连续物理模板可开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。保持范围总是包含第 0 步。
 5. 浏览器中断后可从「列出本地录制」恢复。显示的末尾步取自 SQLite 已提交的数据。未正常结束的档仍可查询或重跑到最后确认步。可以删除列表中所选的浏览器本地副本。
 
 ## 导出独立回放页面
@@ -45,7 +45,7 @@ Playground 的「新建 React 项目」从受控 Store 计数示例起步。预�
 
 精确重跑按需读取最多 32 步的窗口，到达目标就停。续跑按原节拍读取余下窗口。同一构建出现首处差异时记录已核验前缀和差异字段。解释画面时可用同帧 Probe，默认保存暂停后节点观测及其迭代身份。归档记录项目自报字段、Worker 时钟、原生 Probe 和人工反馈的来源。每次核验结果留在归档里，含运行身份、源区间摘要及验证、差异或证据不足的终态。候选全程逐步核对，归档仅保存首处差异、首处断言失败的值及最终结果。证据写入失败时，工作台仍按实际结果停驻或停止，并显示保存提示。
 
-归档上传后先核对 SQLite 结构、记录归属和完整的构建资产，再公布为已打开。跨站点或跨编辑器更新重跑时，使用归档的原始发行描述和 PCK，复用站点上摘要相同的引擎和预览资产。预览资产升级后，重跑旧档需要打开与其匹配的版本。运行配置摘要随记录留存，用于诊断。执行匹配依据发行资产、构建和受控 Store 试玩契约。
+打开归档时先核对 SQLite 结构和记录归属。查帧时校验所读的帧，重跑时先校验所需的构建资产，再逐段读取帧。缺失或损坏的帧会报告所属时间线和步号。跨站点或跨编辑器更新重跑时，使用归档的原始发行描述和 PCK，复用站点上摘要相同的引擎和预览资产。预览资产升级后，重跑旧档需要打开与其匹配的版本。运行配置摘要随记录留存，用于诊断。执行匹配依据发行资产、构建和受控 Store 试玩契约。
 
 ## 独立读取与运行
 
@@ -56,11 +56,16 @@ node scripts/playtest-archive.mjs inspect sample.godotrecord
 node scripts/playtest-archive.mjs frames sample.godotrecord original 1 10
 node scripts/playtest-archive.mjs frame query sample.godotrecord --step 1 --field /count
 node scripts/playtest-archive.mjs frame diff sample.godotrecord --from 1 --to 2 --field /count
+node scripts/playtest-archive.mjs frame evidence sample.godotrecord --step 1
 node scripts/playtest-archive.mjs observations sample.godotrecord original
 node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-directory
 ```
 
 `frame query` 和 `frame diff` 从 SQLite 读取已提交的 Store，运行资产缺失时也可以查询。可用 `--step 0` 或 `--from 0` 引用初始状态。省略 `--field` 时读取整个 Store，指定字段时使用 JSON Pointer，例如 `/players/0/score`。`query` 的 `found` 区分缺失字段和显式的 `null`。`diff` 返回新增、删除和变更的路径，默认比较同一条时间线，跨分支比较时用 `--from-timeline` 指定起点的时间线，用 `--timeline` 指定终点的时间线。
+
+`frame evidence` 同时读取指定步的实际输入、Store、断言、原生观测与反馈，回执区分当前浏览的时间线、帧和每条反馈各自所属的时间线。`observations` 列出指定时间线自身的记录。Playground 可直接比较两个位置，也可由 Agent 调用 `get_playtest_archive` 获取归档坐标，再调用 `read_playtest_frame` 或 `diff_playtest_frames`。浏览器和 CLI 都能在缺失运行资产时读取数据。帧出错时，归档列出出错的所属时间线和步号，各条时间线仍能浏览各自的连续有效前缀。启动重跑时另行校验执行资产。
+
+候选通过后，用「保存候选归档」保存验证时的固定构建、工程快照及验证证据。如果原归档仍保存在本地，可以用「打开本次验证的原归档」回到验证使用的时间线。「试玩此归档版本」可运行已保存构建，「打开项目副本」可继续编辑。
 
 `materialize` 在新目录恢复归档中按摘要校验的预览资源、PCK 和项目快照。独立消费者在受信的匹配预览地址使用 `prepareWorkerRelease`，再用 `@godot-js/project-tools/browser` 的 `prepareArchivedPlaytest` 核验并装载归档 PCK。已启动的运行可以用 `@godot-js/engine/playtest/session` 按帧窗口投递归档数据。
 
@@ -74,6 +79,12 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 把输入脚本存为 `input.json`。脚本通过 Chromium 发出真实按键，`holdSteps` 和 `waitSteps` 分别规定派发按下和释放后等待的最少结算步数。归档保存引擎实际消费的步号，后续验证按该归档重放。
 
+Agent 要精确控制玩法时，可以用 `steps` 脚本给同一受控 Store 投递项目声明的逻辑动作。每项最多推进 120 步，`until` 可选。谓词只在结算后检查，按 JSON Pointer 对比值。命中后停在相应步。达到预算仍未命中时退出非零，并保留已写入的连续前缀。
+
+```json
+{"steps":[{"steps":30,"input":[{"action":"increment","pressed":true}],"until":{"field":"/count","equals":1}},{"steps":1,"input":[{"action":"increment","pressed":false}]}]}
+```
+
 ```sh
 node scripts/playtest-archive.mjs record /path/to/project --entry src/start.ts \
   --site /path/to/full-debug-site --input input.json --out run.godotrecord --feedback "检查末尾状态"
@@ -81,12 +92,16 @@ node scripts/playtest-archive.mjs frames run.godotrecord original 1 3
 node scripts/playtest-archive.mjs verify run.godotrecord
 node scripts/playtest-archive.mjs verify run.godotrecord \
   --candidate /path/to/candidate --entry src/start.ts --site /path/to/full-debug-site \
-  --assertion counted --preserve-through 0
+  --assertion counted --preserve-through 0 --candidate-mode regression
 ```
 
-验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。结果包含源时间线摘要、两次运行和构建身份、首处差异及断言结果。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。录制输出需要使用新文件名。
+验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。`--candidate-mode` 默认使用 `regression`，使用 `repair` 时还要求原版在末步未满足目标。结果包含归档时间线摘要、两次运行和构建身份、目标断言在原版和候选的值，以及首处差异的位置。`source.digestThrough` 标明摘要覆盖的末步，重跑提前停止时取运行回执中的末步。差异值过大时，报告保留位置并以 `valuesOmitted` 标明原值和候选值已省略。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。命令在录制前检查反馈编码后的 64 KiB 上限。录制输出需要使用新文件名。
 
 ## 归档格式与写入恢复
+
+CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。录制开始后遇到容量限制、运行错误或 `SIGINT` / `SIGTERM` 时，命令尝试写完已接纳的连续帧，保留可读取的归档并报告 `reason`、`committedThrough` 和 `firstMissing`。`committedThrough` 以 SQLite 实际提交的末步为准。录制失败时命令以非零状态退出，仍可对已保存区间查询和核验。`standalone` 表示命令退出时归档是否已整理为独立文件。并发读取阻止整理时，已提交的录制仍可用，回执会报告 `exportError`，也可用 `recover` 生成独立文件。
+
+进程被强制结束时，将输出文件和同名的 `-wal` 文件保留在一起。CLI 可以读取其中已提交的前缀。使用 `node scripts/playtest-archive.mjs recover run.godotrecord --out recovered.godotrecord` 导出可从其他环境或浏览器打开的独立文件。恢复命令保留原文件，输出需要使用新文件名。若原记录未能写入结束原因，回执显示 `unfinalized-recording`。
 
 Playground 和 CLI 录制采用 v1。已有 v2 实验归档支持查询、回放和核验，接管写入适用于 v1。分支从首个有效输入开始，分支和首帧在同一事务落盘。失去写入回执时，重开原归档并重投一次相同数据。事务核对已提交的内容，重复且一致的帧只保存一份。
 

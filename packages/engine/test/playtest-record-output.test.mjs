@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { publishPlaytestRecording, recoverPlaytestRecording } from '../../../scripts/playtest-record-output.mjs';
+import { playtestDigest } from '../dist/playtest/archive.js';
+
+async function fixture() {
+  const identity = '1'.repeat(64);
+  const bytes = Buffer.from('fixture');
+  const sha256 = await playtestDigest(bytes);
+  const receipt = { sha256, bytes: bytes.byteLength };
+  const files = ['preview.html', 'demo-release.json', 'engine.js', 'engine.wasm'];
+  const descriptor = Buffer.from(JSON.stringify({ id: identity, engine: {
+    javascript: { path: 'engine.js', ...receipt }, wasm: { path: 'engine.wasm', ...receipt },
+  } }));
+  const manifest = Buffer.from(JSON.stringify({ engineReleaseId: identity,
+    payloads: Object.fromEntries(files.map(name => [name, receipt])) }));
+  const descriptorHash = await playtestDigest(descriptor), candidateId = await playtestDigest(manifest);
+  const initial = { store: { count: 0 }, native: {}, assertions: { counted: false } };
+  return {
+    header: { buildKey: identity, artifactId: identity, releaseId: identity, descriptorHash, candidateId,
+      recordingRun: { runId: 'record-test', workerId: 'record-worker', runConfigurationHash: identity },
+      sourceRevision: 0, compiled: { buildKey: identity, artifactId: identity, engineReleaseId: identity, packSha256: sha256 },
+      packs: [sha256], contract: { version: 1, stateVersion: 'fixture-v1', tickRate: 60, actions: ['press'],
+        assertions: { counted: 'target' } }, initial },
+    assets: [
+      { path: 'engine-release.json', sha256: descriptorHash, bytes: descriptor.toString('utf8') },
+      { path: 'manifest.json', sha256: candidateId, bytes: manifest.toString('utf8') },
+      ...[...files, `packs/${sha256}.pck`].map(path => ({ path, sha256, bytes: bytes.toString('utf8') })),
+    ],
+    frame: { step: 1, ...initial, input: [], held: [], effects: [], clock: { physicsFrame: 1, iteration: 1, rendersBeforeStep: 1 } },
+  };
+}
+
+async function storeFixture(archive, { assets }) {
+  archive.setProject('{}');
+  for (const asset of assets) await archive.addAsset({ ...asset, bytes: Buffer.from(asset.bytes) });
+}
+
+test('recording publication requires a portable archive and preserves an existing output', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-output-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const output = path.join(directory, 'capture.godotrecord');
+  const data = await fixture();
+  await assert.rejects(publishPlaytestRecording(output, data.header, archive => archive.setProject('{}')), /Missing required playtest asset/);
+  await assert.rejects(stat(output), { code: 'ENOENT' });
+  await writeFile(output + '-wal', 'existing journal');
+  await assert.rejects(publishPlaytestRecording(output, data.header, archive => storeFixture(archive, data)), { code: 'EEXIST' });
+  assert.equal(await readFile(output + '-wal', 'utf8'), 'existing journal');
+  await rm(output + '-wal');
+  const writer = await publishPlaytestRecording(output, data.header, archive => storeFixture(archive, data));
+  try {
+    const baseline = await readPlaytestArchive(output);
+    try { assert.equal(baseline.archive.paths()[0].through, 0); }
+    finally { baseline.close(); }
+    writer.archive.append('original', [data.frame]);
+    writer.archive.finish('original', 'signal-interrupted');
+  } finally {
+    writer.close();
+  }
+  await assert.rejects(stat(output + '-wal'), { code: 'ENOENT' });
+  await assert.rejects(publishPlaytestRecording(output, data.header, archive => storeFixture(archive, data)), { code: 'EEXIST' });
+  const saved = await readPlaytestArchive(output);
+  try {
+    assert.equal(saved.archive.paths()[0].state, 'signal-interrupted');
+    assert.deepEqual(saved.archive.frames('original', 1, 1), [data.frame]);
+  } finally { saved.close(); }
+});
+
+test('a hard-killed recording preserves only committed frames and exports them as one portable file', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-recovery-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const output = path.join(directory, 'hard-kill.godotrecord');
+  const destination = path.join(directory, 'saved-prefix.godotrecord');
+  const helper = new URL('../../../scripts/playtest-record-output.mjs', import.meta.url).href;
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', `
+    import { DatabaseSync } from 'node:sqlite';
+    import { publishPlaytestRecording } from ${JSON.stringify(helper)};
+    const [output, json] = process.argv.slice(1);
+    const { header, frame, assets } = JSON.parse(json);
+    const writer = await publishPlaytestRecording(output, header, async archive => {
+      archive.setProject('{}');
+      for (const asset of assets) await archive.addAsset({ ...asset, bytes: Buffer.from(asset.bytes) });
+    });
+    writer.archive.append('original', [frame]);
+    const db = new DatabaseSync(output);
+    db.exec("BEGIN IMMEDIATE; UPDATE paths SET through=2 WHERE id='original'");
+    process.stdout.write('ready');
+    setInterval(() => {}, 1000);
+  `, output, JSON.stringify(await fixture())], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = once(child, 'exit');
+  t.after(() => child.kill('SIGKILL'));
+  const [ready] = await once(child.stdout, 'data', { signal: AbortSignal.timeout(10_000) });
+  assert.match(String(ready), /ready/);
+  child.kill('SIGKILL');
+  assert.deepEqual(await exited, [null, 'SIGKILL']);
+  assert.ok((await stat(output + '-wal')).size > 0);
+  const interrupted = await readPlaytestArchive(output);
+  try { assert.equal(interrupted.archive.paths()[0].through, 1); }
+  finally { interrupted.close(); }
+  const recovered = await recoverPlaytestRecording(output, destination);
+  assert.equal(recovered.reason, 'unfinalized-recording');
+  assert.equal(recovered.committedThrough, 1);
+  assert.equal(recovered.firstMissing, 2);
+  await assert.rejects(stat(destination + '-wal'), { code: 'ENOENT' });
+  await assert.rejects(recoverPlaytestRecording(output, destination), { code: 'EEXIST' });
+  const saved = await readPlaytestArchive(destination);
+  try {
+    assert.equal(saved.archive.frames('original', 1, 1)[0].step, 1);
+    assert.throws(() => saved.archive.frames('original', 2, 2));
+  } finally { saved.close(); }
+});

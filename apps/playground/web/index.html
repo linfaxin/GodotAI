@@ -164,7 +164,7 @@
     <button id="playtest-template" data-playtest-operation type="button">打开试玩模板</button>
     <button id="playtest-store-template" data-playtest-operation type="button">打开 Store 试玩模板</button>
     <button id="playtest-native-template" data-playtest-operation type="button">打开原生 Store 试玩模板</button>
-    <button id="playtest-record" data-playtest-operation type="button">开始录制</button>
+    <button id="playtest-record" data-playtest-operation type="button">开始录制试玩</button>
     <button id="playtest-finish" data-playtest-operation type="button">结束录制</button>
     <button id="playtest-export" data-playtest-operation type="button">导出归档</button>
   </div>
@@ -176,6 +176,8 @@
     <button id="playtest-recover" data-playtest-operation type="button">恢复</button>
     <button id="playtest-remove" data-playtest-operation type="button">删除本地副本</button>
     <button id="playtest-project" data-playtest-operation type="button">打开项目副本</button>
+    <button id="playtest-open-version" data-playtest-operation type="button">试玩此归档版本</button>
+    <button id="playtest-open-source" data-playtest-operation type="button">打开本次验证的原归档</button>
   </div>
   <div class="playtest-controls">
     <label>时间线 <select id="playtest-path"></select></label>
@@ -190,12 +192,22 @@
   </div>
   <label id="playtest-view-scrubber" hidden>浏览进度 <input id="playtest-view-slider" type="range" min="0" value="0"></label>
   <div class="playtest-controls">
+    <label>Store 字段 <input id="playtest-state-field" placeholder="/player/position/x" maxlength="512"></label>
+    <label>比较来源 <select id="playtest-diff-path"></select></label>
+    <label>来源步 <input id="playtest-diff-step" type="number" value="0" min="0"></label>
+    <button id="playtest-diff" data-playtest-operation type="button">与选中步比较</button>
+    <button id="playtest-observations-more" data-playtest-operation type="button" hidden>加载更多记录</button>
+  </div>
+  <div class="playtest-controls">
     <label>帧反馈 <input id="playtest-feedback" type="text" maxlength="2048"></label>
     <button id="playtest-note" data-playtest-operation type="button">保存反馈</button>
+    <button id="playtest-mark-current" data-playtest-operation type="button">结束录制并标记最后提交步</button>
     <button id="playtest-replay-open" data-playtest-operation type="button">导出这条反馈</button>
     <label>候选断言 <input id="playtest-assertion" type="text" value="reachedTarget" maxlength="80"></label>
-    <label>保持不变到第 <input id="playtest-preserve-through" type="number" min="0" value="0"> 步</label>
+    <label>验证方式 <select id="playtest-candidate-mode"><option value="regression">回归检查</option><option value="repair">验证修复</option></select></label>
+    <label>从第 0 步保持不变到第 <input id="playtest-preserve-through" type="number" min="0" value="0"> 步</label>
     <button id="playtest-compare" data-playtest-operation type="button">验证当前候选</button>
+    <button id="playtest-save-candidate" data-playtest-operation type="button">保存候选归档</button>
   </div>
   <section id="playtest-replay" aria-label="回放导出" hidden>
     <div class="playtest-controls">

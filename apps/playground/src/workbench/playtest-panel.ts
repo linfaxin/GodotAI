@@ -1,6 +1,6 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary } from '@godot-js/engine/playtest/browser-store';
 import { PLAYTEST_EXTENSION, PLAYTEST_SCHEMA_VERSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback } from '@godot-js/engine/playtest/archive';
-import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
+import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
@@ -31,6 +31,12 @@ interface PlaytestBindings {
   startCurrent(signal: AbortSignal, purpose: 'capture' | 'verify'): Promise<PlaytestBuildRun>;
   startArchive(header: PlaytestHeader, inputs: PlaytestReleaseInputs,
     loadPack: (sha256: string) => Promise<Uint8Array>, signal: AbortSignal): Promise<PlaytestRun>;
+}
+
+function captureHeader(build: PlaytestBuildRun, baseline: PlaytestHeader['initial'], contract: PlaytestHeader['contract']): PlaytestHeader {
+  return { ...build.context, contract, initial: baseline, recordingRun: build.identity, sourceRevision: build.sourceRevision,
+    buildKey: String(build.compiled.buildKey), artifactId: String(build.compiled.artifactId), compiled: build.compiled,
+    packs: [...build.packs.keys()], ...(build.manifest ? { artifactSet: { ...build.manifest } } : {}) };
 }
 
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -66,6 +72,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const evidence = get('playtest-evidence');
   const pathControl = get<HTMLSelectElement>('playtest-path');
   const stepControl = get<HTMLInputElement>('playtest-step');
+  const comparePath = get<HTMLSelectElement>('playtest-diff-path');
+  const compareStep = get<HTMLInputElement>('playtest-diff-step');
+  const stateField = get<HTMLInputElement>('playtest-state-field');
   const viewSlider = get<HTMLInputElement>('playtest-view-slider');
   const viewScrubber = get('playtest-view-scrubber');
   const feedbackControl = get<HTMLSelectElement>('playtest-replay-feedback');
@@ -89,6 +98,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let session: PlaytestSession | undefined;
   let recording: PlaytestRecording | undefined;
   let recordingOwner: PlaytestSession | undefined;
+  let recordingPath: string | undefined;
   let captureId: number | undefined;
   let pending: { id: string; abort: AbortController; dismiss: boolean } | undefined;
   let parked: { archiveId: string; path: string; step: number; clock: PlaytestFrame['clock']; checkpoint?: number; renderSerial?: number } | undefined;
@@ -96,6 +106,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let viewing: { owner: PlaytestSession; initial: PlaytestHeader['initial']; target?: ViewTarget; drawing?: Promise<void> } | undefined;
   let continuation: { abort: AbortController; done: Promise<void> } | undefined;
   let verified: { id: string; path: string; through: number } | undefined;
+  let verifiedCandidate: { build: PlaytestBuildRun; baseline: PlaytestHeader['initial']; contract: PlaytestHeader['contract'];
+    result: { source: { archiveId: string }; [field: string]: unknown } } | undefined;
+  let observationPage: { archiveId: string; path: string; step: number; payload: Record<string, unknown>;
+    items: unknown[]; next: number | null } | undefined;
   let feedbackPage: { archiveId: string; path: string; step: number; items: PlaytestFeedback[]; next: number | null } | undefined;
   let preparedClip: PlaytestExcerpt | undefined;
   let downloadUrl: string | undefined;
@@ -126,6 +140,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     get<HTMLButtonElement>('playtest-resume').disabled = busy || !canContinue;
     get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue
       || summary?.schemaVersion !== PLAYTEST_SCHEMA_VERSION;
+    get<HTMLButtonElement>('playtest-mark-current').disabled = !!pending || !recording;
+    get<HTMLButtonElement>('playtest-observations-more').hidden = !observationPage?.next;
+    get<HTMLButtonElement>('playtest-save-candidate').disabled = busy || !verifiedCandidate
+      || verifiedCandidate.result.source.archiveId !== summary?.id;
     viewScrubber.hidden = !viewing;
     pathControl.disabled = stepControl.disabled = viewSlider.disabled = !!pending;
     beforeControl.disabled = afterControl.disabled = pending?.id.startsWith('playtest-replay-') ?? false;
@@ -153,6 +171,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   };
   const label = (text: string) => { status.textContent = text; };
   const show = (value: unknown) => { evidence.textContent = JSON.stringify(value, null, 2); };
+  function archiveContext() {
+    if (!summary) return undefined;
+    const { id: archiveId, paths, schemaVersion, header } = summary;
+    const { buildKey, artifactId, releaseId } = header;
+    return { archiveId, paths, schemaVersion, build: { buildKey, artifactId, releaseId } };
+  }
   function selected() {
     const item = summary?.paths.find(path => path.id === pathControl.value);
     if (!item) throw Error('请先打开或录制归档');
@@ -162,7 +186,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const item = selected();
     const step = stepControl.valueAsNumber;
     const first = includeInitial ? 0 : 1;
-    if (!Number.isSafeInteger(step) || step < first || step > item.through) throw Error('可用范围为 ' + first + '–' + item.through);
+    if (!Number.isSafeInteger(step) || step < first || step > item.through)
+      throw Error('已记录范围为 ' + first + '–' + item.through);
     return step;
   }
   function pausedSelection() {
@@ -173,9 +198,15 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
   function update(next?: PlaytestArchiveSummary, selectedId = pathControl.value) {
     if (summary?.id !== next?.id) evidence.textContent = '';
+    if (verifiedCandidate?.result.source.archiveId !== next?.id) verifiedCandidate = undefined;
+    observationPage = undefined;
     summary = next;
     clearReplaySelection();
-    pathControl.replaceChildren(...(next?.paths ?? []).map(path => new Option(path.id + ' · ' + path.through + ' 步', path.id)));
+    const paths = next?.paths ?? [];
+    const previousComparison = comparePath.value;
+    pathControl.replaceChildren(...paths.map(path => new Option(path.id + ' · ' + path.through + ' 步', path.id)));
+    comparePath.replaceChildren(...paths.map(path => new Option(path.id, path.id)));
+    if (paths.some(path => path.id === previousComparison)) comparePath.value = previousComparison;
     if (!next) {
       stepControl.value = '1';
       stepControl.removeAttribute('max');
@@ -241,6 +272,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
   function beginRecording(path: string, cut: number, owner: PlaytestSession, archiveId: string, parent?: string) {
     let storage = archive();
+    const recordingRun = active?.identity;
     const current = new PlaytestRecording({
       append: (id, frames) => storage.append(id, frames, archiveId),
       finish: (id, state) => storage.finish(id, state, archiveId),
@@ -254,7 +286,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       },
       ...(parent ? {
         async appendInitial(id, step, frame) {
-          const receipt = await storage.forkAndAppendFirst(archiveId, id, parent, step, frame);
+          if (!recordingRun || captureId === undefined) throw Error('分支录制运行未确认');
+          const receipt = await storage.forkAndAppendFirst(archiveId, id, parent, step, frame,
+            { run: recordingRun, captureId });
           void storage.summary().then(updated => {
             if (recording === current && summary?.id === archiveId && updated.id === archiveId) update(updated, path);
           }).catch(() => {});
@@ -266,12 +300,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     });
     recording = current;
     recordingOwner = owner;
+    recordingPath = path;
     captureId = undefined;
     refreshReplayControls();
     void current.result.then(async result => {
       if (recording !== current) return;
       recording = undefined;
       recordingOwner = undefined;
+      recordingPath = undefined;
       captureId = undefined;
       if (result.reason !== 'complete' || result.acceptedThrough > cut) parked = undefined;
       let evidence: object = result;
@@ -305,9 +341,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     await current.end(terminal);
   }
   async function runArchive(header: PlaytestHeader, signal: AbortSignal, showFrame = false) {
+    const source = summary!;
+    const storage = archive();
+    await storage.requireExecution(source.id, signal);
     await closeRun();
     signal.throwIfAborted();
-    const storage = archive();
+    if (summary?.id !== source.id || storage !== archive()) throw Error('当前归档已切换');
     const loadAsset = async (path: string) => (await storage.asset(path, signal)).bytes;
     const descriptorBytes = await loadAsset('engine-release.json');
     const siteManifestBytes = await loadAsset('manifest.json');
@@ -367,7 +406,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     };
     try {
       const storage = archive();
-      if (checkpoint === undefined) evidence.source.sha256 = await storage.timelineDigest(item.id, through);
+      evidence.source.sha256 = await storage.timelineDigest(item.id, through);
       await storage.note(item.id, through, 'replay-result', evidence);
       if (frame && run) await saveProbe(run, source, item.id, frame, signal);
       if (!frame) show(evidence);
@@ -460,13 +499,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       label('正在确认玩法 Store 和第 0 步…');
       const declaration = await readPlaytestBaseline(next, signal, true);
       signal.throwIfAborted();
-      const header: PlaytestHeader = {
-        ...run.context, contract: declaration.contract, initial: declaration.initial,
-        recordingRun: run.identity, sourceRevision: run.sourceRevision,
-        buildKey: String(run.compiled.buildKey), artifactId: String(run.compiled.artifactId),
-        compiled: run.compiled, packs: [...run.packs.keys()],
-        ...(run.manifest ? { artifactSet: { ...run.manifest } } : {}),
-      };
+      const header = captureHeader(run, declaration.initial, declaration.contract);
       const storage = archive();
       await storage.create(header, run.project);
       staged = storage;
@@ -487,6 +520,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (capture && recording === capture) {
         recording = undefined;
         recordingOwner = undefined;
+        recordingPath = undefined;
         captureId = undefined;
       }
       if (published) {
@@ -557,19 +591,105 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     await bindings.newProject(JSON.parse(source));
     label('已打开归档中的项目副本');
   });
+  bind('playtest-open-version', async signal => {
+    const source = summary;
+    if (!source) throw Error('请先打开归档');
+    const owner = await runArchive(source.header, signal);
+    try { await checkArchiveRun(source, owner, signal); }
+    catch (error) { if (session === owner) await stopPreview(); throw error; }
+    label('正在试玩归档中的固定构建');
+    dialog.close();
+  });
+  bind('playtest-save-candidate', async signal => {
+    const candidate = verifiedCandidate;
+    if (!candidate || candidate.result.source.archiveId !== summary?.id) throw Error('请先验证候选');
+    await closeRun();
+    signal.throwIfAborted();
+    const storage = archive();
+    await storage.create(captureHeader(candidate.build, candidate.baseline, candidate.contract), candidate.build.project);
+    try {
+      await storeBuild(storage, candidate.build, signal);
+      const saved = await storage.completeBuild(signal, JSON.parse(playtestJSON(candidate.result)));
+      update(saved, 'original');
+      label('已保存候选归档');
+    } catch (error) {
+      await storage.discardBuild().catch(() => {});
+      throw error;
+    }
+  });
+  bind('playtest-open-source', async signal => {
+    const candidate = summary;
+    if (!candidate) throw Error('请先打开已保存的候选归档');
+    const storage = archive();
+    const { items } = await storage.observationsAt(candidate.id, 'original', 0, null, signal);
+    const saved = items.find(item => item.kind === 'saved-candidate' || item.kind === 'accepted-version');
+    type Source = { archiveId: string; buildKey: string; path: string };
+    const result = saved?.kind === 'accepted-version' ? (saved.data as { report?: unknown })?.report : saved?.data;
+    const source = (result as { source?: Source } | undefined)?.source;
+    if (!source?.archiveId || source.archiveId === candidate.id) throw Error('此归档没有候选验证来源');
+    if (!(await storage.list()).includes(source.archiveId)) throw Error('本地没有保存本次验证的原归档');
+    await closeRun();
+    signal.throwIfAborted();
+    const original = await storage.reopen(source.archiveId);
+    if (original.header.buildKey !== source.buildKey) {
+      await storage.reopen(candidate.id);
+      throw Error('原归档的构建身份不匹配');
+    }
+    update(original, source.path);
+    label('已打开本次验证的原归档');
+  });
   bind('playtest-read', async () => {
-    const { id: path } = selected(), step = boundary(true), storage = archive();
-    if (!step) { show({ step, ...summary!.header.initial }); return; }
-    const [frame] = await storage.frames(path, step, step);
-    show({ ...frame, observations: await storage.observations(path, step) });
+    const source = summary!, { id: path } = selected(), step = boundary(true);
+    const { frame, timeline, ownerPath, observations, nextObservationId } = await archive().frameEvidence(source.id, path, step);
+    const { buildKey, artifactId, releaseId } = source.header;
+    const field = stateField.value.trim();
+    const value = field ? readPlaytestStoreField(frame.store, field) : undefined;
+    const payload = { ...frame, archiveId: source.id, build: { buildKey, artifactId, releaseId }, timeline, ownerPath,
+      ...(field && { projection: { field, found: value !== undefined, value } }) };
+    observationPage = { archiveId: source.id, path, step, payload, items: observations, next: nextObservationId };
+    show({ ...payload, observations, nextObservationId });
+    label('正在查看第 ' + step + ' 步的记录');
+  });
+  bind('playtest-observations-more', async signal => {
+    const page = observationPage;
+    if (!page?.next) return;
+    const { items, next } = await archive().observationsAt(page.archiveId, page.path, page.step, page.next, signal);
+    if (observationPage !== page) return;
+    page.items.push(...items);
+    page.next = next;
+    show({ ...page.payload, observations: page.items, nextObservationId: next });
+  });
+  bind('playtest-diff', async signal => {
+    const to = { timeline: selected().id, step: boundary(true) };
+    const from = { timeline: comparePath.value, step: compareStep.valueAsNumber };
+    observationPage = undefined;
+    show(await archive().frameDiff(summary!.id, from, to, stateField.value.trim(), signal));
+    label('已比较两处玩法状态');
   });
   bind('playtest-note', async () => {
     const field = get<HTMLInputElement>('playtest-feedback');
     if (!field.value.trim()) throw Error('请先填写反馈');
-    await archive().note(selected().id, boundary(), 'feedback', { text: field.value.trim() });
+    await archive().note(selected().id, boundary(true), 'feedback', { text: field.value.trim() });
     field.value = '';
     clearReplaySelection();
     label('已保存该帧反馈');
+  });
+  bind('playtest-mark-current', async () => {
+    const field = get<HTMLInputElement>('playtest-feedback');
+    if (!field.value.trim()) throw Error('请先填写反馈');
+    const source = summary, path = recordingPath;
+    if (!recording || !source || !path) throw Error('当前没有录制');
+    await finishRecording();
+    const current = await archive().summary();
+    if (current.id !== source.id) throw Error('当前归档已切换');
+    const item = current.paths.find(timeline => timeline.id === path);
+    if (!item) throw Error('分支尚未提交，没有可绑定的录制步');
+    await archive().note(path, item.through, 'feedback', { text: field.value.trim() });
+    field.value = '';
+    update(current, path);
+    stepControl.value = String(item.through);
+    syncStepRange();
+    label('已保存反馈到最后提交的第 ' + item.through + ' 步');
   });
   replayPreview.addEventListener('toggle', () => {
     if (replayPreview.open && downloadUrl) replayPreviewFrame.src = downloadUrl;
@@ -588,6 +708,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     changeStep();
   });
   function changeStep() {
+    observationPage = undefined;
     clearReplaySelection();
     if (!pending && viewing && stepControl.validity.valid && Number.isSafeInteger(stepControl.valueAsNumber))
       void queueView(viewing, { path: selected().id, step: boundary(true) }).catch(() => {});
@@ -634,7 +755,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
   bind('playtest-replay-open', async signal => {
     const source = replayReady();
-    const path = selected().id, step = boundary();
+    const path = selected().id, step = boundary(true);
     clearReplaySelection();
     const result = await archive().feedbackAt(source.id, path, step, null, signal);
     signal.throwIfAborted();
@@ -831,31 +952,39 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const assertion = get<HTMLInputElement>('playtest-assertion').value.trim();
     if (source.header.contract.assertions[assertion] !== 'target')
       throw Error('请输入已声明的候选目标断言');
-    const preserveThrough = Number(get<HTMLInputElement>('playtest-preserve-through').value);
+    const preserveThrough = get<HTMLInputElement>('playtest-preserve-through').valueAsNumber;
     if (!Number.isSafeInteger(preserveThrough) || preserveThrough < 0 || preserveThrough > item.through) throw Error('保持不变的步数超出源记录');
-    await closeRun();
-    label('正在构建和验证候选…');
-    const candidate = await bindings.startCurrent(signal, 'verify');
-    const owner = listen(candidate);
-    const comparison = new PlaytestCandidateComparison(assertion, preserveThrough);
-    const unbind = owner.subscribe(event => {
-      if (event.kind === 'frame' && event.frame) comparison.receive(event.frame);
-    });
+    verifiedCandidate = undefined;
+    const mode = get<HTMLSelectElement>('playtest-candidate-mode').value === 'repair' ? 'repair' : 'regression';
+    const comparison = new PlaytestCandidateComparison(assertion, preserveThrough, mode);
+    const storage = archive();
     const operation = new AbortController();
     const operationSignal = AbortSignal.any([signal, operation.signal]);
+    let candidate: PlaytestBuildRun | undefined;
+    let declaration: Awaited<ReturnType<typeof readPlaytestBaseline>> | undefined;
     let parked: number | undefined;
     let reason: string | undefined;
+    let unbind = () => {};
     try {
-      const declaration = await readPlaytestBaseline(owner, operationSignal);
+      await closeRun();
+      label('正在构建和验证候选…');
+      candidate = await bindings.startCurrent(operationSignal, 'verify');
+      const owner = listen(candidate);
+      unbind = owner.subscribe(event => {
+        if (event.kind === 'frame' && event.frame) comparison.receive(event.frame);
+      });
+      declaration = await readPlaytestBaseline(owner, operationSignal);
       if (!declaration.controlled || !compatiblePlaytestCandidate(source.header.contract, declaration.contract))
         throw Error('候选输入或断言契约不兼容');
+      comparison.compareInitial(source.header.initial, declaration.initial);
       const terminal = waitParked(owner, operationSignal);
       await owner.prepare(source.header, item.through, item.through, async (first, end) => {
-        const frames = await archive().frames(item.id, first, end);
+        const frames = await storage.frames(item.id, first, end);
         comparison.expect(frames);
         return frames;
       }, { candidate: true, signal: operationSignal, progress: (step, end) => label('正验证候选第 ' + step + ' / ' + end + ' 步') });
       const result = await terminal;
+      operationSignal.throwIfAborted();
       if (result.kind !== 'parked') throw terminalError(result);
       parked = result.step;
       if (comparison.report(item.through, parked).outcome === 'insufficient-evidence') throw Error('候选回执不连续');
@@ -864,23 +993,47 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     } finally { operation.abort(); unbind(); }
     const compared = comparison.report(item.through, parked);
     if (compared.outcome === 'insufficient-evidence') await closeRun();
+    const sourceIdentity = {
+      archiveId: source.id, schemaVersion: source.schemaVersion, path: item.id, digestThrough: item.through,
+      buildKey: source.header.buildKey, artifactId: source.header.artifactId, releaseId: source.header.releaseId,
+      recordingRun: source.header.recordingRun, sha256: null as string | null,
+    };
     const report = {
-      sourceTimelineSha256: null as string | null,
-      buildKey: candidate.compiled.buildKey, artifactId: candidate.compiled.artifactId,
-      releaseId: candidate.context.releaseId, runId: candidate.runId, run: candidate.identity,
+      sourceTimelineSha256: null as string | null, source: sourceIdentity,
+      buildKey: candidate?.compiled.buildKey ?? null, artifactId: candidate?.compiled.artifactId ?? null,
+      releaseId: candidate?.context.releaseId ?? null, runId: candidate?.runId ?? null, run: candidate?.identity ?? null,
       ...compared, ...(reason ? { reason } : {}),
     };
     let evidenceSaveError: string | undefined;
     try {
-      const storage = archive();
-      report.sourceTimelineSha256 = await storage.timelineDigest(item.id, item.through);
+      if (summary?.id !== source.id || (await storage.summary()).id !== source.id) throw Error('候选验证期间已切换归档');
+      sourceIdentity.sha256 = await storage.timelineDigest(item.id, item.through);
+      report.sourceTimelineSha256 = sourceIdentity.sha256;
       await storage.note(item.id, compared.through, 'candidate-result', report);
+      if (!signal.aborted && compared.outcome === 'verified' && candidate && declaration) {
+        verifiedCandidate = { build: candidate, baseline: declaration.initial, contract: declaration.contract, result: report };
+      }
     } catch (error) {
       evidenceSaveError = String(error);
     }
     show({ ...report, evidenceSaveError });
-    const outcomeLabel = compared.outcome === 'verified' ? '候选验证通过' : compared.outcome === 'mismatch' ? '候选验证未通过' : '候选证据不足 · ' + reason;
+    const outcomeLabel = compared.outcome === 'verified' ? '候选验证通过'
+      : compared.outcome === 'mismatch' ? '候选验证未通过' + (compared.failure === 'original-target-already-met' ? ' · 原版已经满足目标' : '')
+      : '候选证据不足 · ' + reason;
     label(outcomeLabel + (evidenceSaveError ? ' · 证据未保存' : ''));
   });
   refreshReplayControls();
+  return {
+    context: archiveContext,
+    async frame(input: { archiveId: string; timeline: string; step: number }, signal?: AbortSignal) {
+      const current = archiveContext();
+      if (!current || current.archiveId !== input.archiveId) return undefined;
+      return { archiveId: input.archiveId, build: current.build,
+        ...await archive().frameEvidence(input.archiveId, input.timeline, input.step, signal) };
+    },
+    async diff(input: { archiveId: string; from: { timeline: string; step: number }; to: { timeline: string; step: number }; field?: string }, signal?: AbortSignal) {
+      if (summary?.id !== input.archiveId) return undefined;
+      return archive().frameDiff(input.archiveId, input.from, input.to, input.field, signal);
+    },
+  };
 }
