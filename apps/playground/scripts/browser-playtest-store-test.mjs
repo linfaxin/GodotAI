@@ -277,7 +277,10 @@ try {
       assert.equal(archive.feedbackAt(branch, anchor, null).items[0].text, text);
       const observations = archive.observations('original', 0);
       assert(observations.some(entry => entry.kind === 'replay-result' && entry.data.outcome === 'suffix-verified'));
-      assert(!observations.some(entry => entry.kind === 'replay-result' && entry.data.outcome === 'verified'));
+      const preparation = observations.find(entry => entry.kind === 'replay-result' && entry.data.phase === 'takeover');
+      assert.equal(preparation?.data.outcome, 'verified');
+      assert.equal(preparation.data.verifiedThrough, anchor);
+      assert(!observations.some(entry => entry.kind === 'replay-result' && entry.data.outcome === 'verified' && entry.data.verifiedThrough === through));
     } finally { close(); }
   }
   await page.reload();
@@ -342,8 +345,9 @@ try {
   assert(await input('takeover').isEnabled());
   await clearCommands();
   await press('resume');
-  await status(`已核验第 ${anchor + 1}–${through} 步`);
+  await status('原记录已核验到末尾');
   assert((await commands()).every(({ command }) => ['resume', 'source', 'source-ready', 'source-failed'].includes(command)));
+  assert.equal((await commands()).find(command => command.command === 'source').first, anchor + 1);
   check('未收到接管输入便结束录制时，可直接继续原输入');
 
   const invalid = path.join(output, 'invalid-checkpoint.godotrecord');
@@ -428,8 +432,119 @@ try {
   await shared.locator('details summary').click();
   assert.equal(JSON.parse(await shared.locator('#state').textContent()).step, anchor + 10);
   assert.equal(await shared.locator('#viewport').isHidden(), true);
-  assert.deepEqual(errors, []);
   check('CLI 双源发布，原画面跳转、播放、身份校验失败后仍可播放状态', { range: clip.range });
+
+  // The public pose can be restored, but the next step of this native
+  // CharacterBody2D uses the floor contact cached by move_and_slide().
+  await shared.close();
+  if (await input('dialog').evaluate(dialog => dialog.open)) await press('close');
+  const nativeProject = JSON.parse(await readFile(path.join(site, 'playtest', 'store-template.json'), 'utf8'));
+  const filename = '/src/Player.ts';
+  const move = 'next.body = this.move(this.body, previous.body, 0, Math.min(720, previous.body.vy + 980 * delta), delta);';
+  assert(nativeProject.files[filename].includes(move));
+  nativeProject.files[filename] = nativeProject.files[filename].replace(move, `{
+      const onFloor = this.body.is_on_floor();
+      this.body.velocity = new Vector2(onFloor ? 70 : 0, onFloor ? 40 : Math.min(720, previous.body.vy + 980 * delta));
+      this.body.move_and_slide();
+      next.body = {
+        x: this.body.position.x, y: this.body.position.y,
+        vx: this.body.velocity.x, vy: this.body.velocity.y, grounded: this.body.is_on_floor(),
+      };
+    }`);
+  const previousProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
+  await page.locator('#import').setInputFiles({ name: 'native-floor-cache.json', mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(nativeProject)) });
+  await page.waitForFunction(previous => globalThis.godotPlayground.get_project_context().result.projectId !== previous
+    && !document.querySelector('#run').disabled, previousProject);
+  await panel();
+  await press('record');
+  await status('正在录制。', 90_000);
+  await canvas.focus();
+  await page.keyboard.press('Space', { delay: 70 });
+  await stepAtLeast(105);
+  await panel();
+  await press('finish');
+  await status('录制结束');
+  const nativeRecording = path.join(output, 'native-floor-cache.godotrecord');
+  await download(nativeRecording);
+  const native = await readPlaytestArchive(nativeRecording);
+  let nativeCut, nativeThrough, continuous;
+  try {
+    nativeThrough = native.archive.paths().find(timeline => timeline.id === 'original').through;
+    const settled = native.archive.frames('original', 1, Math.min(100, nativeThrough - 1))
+      .find(frame => frame.store.body.grounded && frame.store.body.vx > 0);
+    assert(settled, 'the continuous body must move using its settled floor contact');
+    nativeCut = settled.step;
+    [continuous] = native.archive.frames('original', nativeCut + 1, nativeCut + 1);
+    assert(continuous.store.body.x > settled.store.body.x);
+  } finally { native.close(); }
+  await setStep(nativeCut);
+  await press('restore');
+  await status('已恢复第 ' + nativeCut);
+  assert.equal((await evidence()).restoredFrom, nativeCut);
+  await clearCommands();
+  await press('resume');
+  await status('检查点续跑不一致 · 已从起点重新核验至第 ' + nativeThrough + ' 步', 90_000);
+  assert((await commands()).some(command => command.command === 'resume'));
+  assert((await commands()).some(command => command.command === 'source' && command.first === 1));
+  await panel();
+  await setStep(nativeCut);
+  await press('restore');
+  await status('已恢复第 ' + nativeCut);
+  await clearCommands();
+  await press('takeover');
+  await status('分支已就绪');
+  const rebuild = (await commands()).map(command => command.command);
+  assert(rebuild.indexOf('seek') >= 0 && rebuild.indexOf('seek') < rebuild.indexOf('takeover'));
+  await canvas.focus();
+  await page.keyboard.press('ArrowLeft', { delay: 100 });
+  await page.waitForFunction(cut => globalThis.__playgroundWorkbench.inspect().events.some(event =>
+    event.kind === 'started-branch' && event.step === cut), nativeCut);
+  await panel();
+  await press('finish');
+  await status('录制结束');
+  const recoveredBranch = path.join(output, 'native-floor-recovered-branch.godotrecord');
+  await download(recoveredBranch);
+  const reopened = await readPlaytestArchive(recoveredBranch);
+  try {
+    const recovered = reopened.archive.paths().find(timeline => timeline.parent === 'original');
+    assert.equal(recovered.cut, nativeCut);
+    const [branchedFirst] = reopened.archive.frames(recovered.id, nativeCut + 1, nativeCut + 1);
+    assert.deepEqual(branchedFirst.store.body, continuous.store.body);
+    assert.deepEqual(branchedFirst.native.body, continuous.native.body);
+    assert(branchedFirst.input.some(edge => edge.action === 'left' && edge.pressed));
+    const reports = reopened.archive.observations('original', 0).filter(entry => entry.kind === 'replay-result').map(entry => entry.data);
+    const failed = reports.find(entry => entry.phase === 'resume' && entry.outcome === 'mismatch');
+    const repaired = reports.find(entry => entry.phase === 'resume-recovery');
+    const prepared = reports.find(entry => entry.phase === 'takeover');
+    const origin = reopened.archive.observations(recovered.id, 0).find(entry => entry.kind === 'branch-origin');
+    assert.equal(failed.input.observedThrough, nativeCut + 1);
+    assert(failed.differences.includes('native'));
+    assert.equal(repaired.outcome, 'verified');
+    assert.equal(repaired.verifiedThrough, nativeThrough);
+    assert.notEqual(repaired.run.runId, failed.run.runId);
+    assert.equal(prepared.verifiedThrough, nativeCut);
+    assert.equal(origin.data.run.runId, prepared.run.runId);
+  } finally { reopened.close(); }
+  check('原生接地缓存导致首步不符时重建现场，并用核验后的实际轨迹接管', { cut: nativeCut, mismatch: nativeCut + 1, recoveredThrough: nativeThrough });
+
+  const damagedPrefix = path.join(output, 'native-floor-mismatching-prefix.godotrecord');
+  await writeFile(damagedPrefix, await readFile(nativeRecording));
+  const modified = new DatabaseSync(damagedPrefix);
+  try { modified.exec("UPDATE frames SET json=json_set(json,'$.native.body.x',-999) WHERE path='original' AND step=1"); }
+  finally { modified.close(); }
+  await importFile(damagedPrefix);
+  await setStep(nativeCut);
+  await press('restore');
+  await status('已恢复第 ' + nativeCut);
+  await clearCommands();
+  await press('takeover');
+  await status('重跑停止 · diverged');
+  assert.equal((await evidence()).input.observedThrough, 1);
+  assert(!(await commands()).some(command => command.command === 'takeover'));
+  assert.equal(await input('path').locator('option').count(), 1);
+  check('目标帧可以绘制但原生前缀不符时拒绝接管', { target: nativeCut, mismatch: 1 });
+  assert.deepEqual(errors, []);
 } finally {
   report.errors = errors;
   await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');

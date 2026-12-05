@@ -224,10 +224,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     viewSlider.max = String(through);
     viewSlider.value = stepControl.value;
   }
-  async function closeRun() {
-    if (continuation) {
-      continuation.abort.abort(Error('重跑已中断'));
-      await continuation.done.catch(() => {});
+  async function closeRun(restarting?: AbortSignal) {
+    const current = continuation;
+    if (current && current.abort.signal !== restarting) {
+      current.abort.abort(Error('重跑已中断'));
+      await current.done.catch(() => {});
     }
     if (recording) await finishRecording('interrupted');
     await stopPreview();
@@ -345,7 +346,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const source = summary!;
     const storage = archive();
     await storage.requireExecution(source.id, signal);
-    await closeRun();
+    // A continuation recovering in a fresh preview must not wait for its own completion.
+    await closeRun(signal);
     signal.throwIfAborted();
     if (summary?.id !== source.id || storage !== archive()) throw Error('当前归档已切换');
     const loadAsset = async (path: string) => (await storage.asset(path, signal)).bytes;
@@ -389,7 +391,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   async function finishReplay(source: PlaytestArchiveSummary, item: { id: string; through: number }, run: PlaytestRun | undefined,
-    first: number, target: number, phase: 'seek' | 'resume', terminal: PlaytestSessionEvent, signal?: AbortSignal, checkpoint?: number) {
+    first: number, target: number, phase: 'seek' | 'resume' | 'resume-recovery' | 'takeover', terminal: PlaytestSessionEvent,
+    signal?: AbortSignal, checkpoint?: number) {
     const frame = terminal.kind === 'parked' && terminal.step === target ? terminal.frame : undefined;
     if (frame && run) showParked(source, item, frame, !!terminal.sourceEnd, active === run, checkpoint);
     else await stopPreview();
@@ -846,7 +849,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       throw error;
     }
   });
-  async function seekArchive(source: PlaytestArchiveSummary, item: { id: string; through: number }, target: number, signal: AbortSignal) {
+  async function seekArchive(source: PlaytestArchiveSummary, item: { id: string; through: number }, target: number, signal: AbortSignal,
+    phase: 'seek' | 'resume-recovery' | 'takeover' = 'seek') {
     label('正在从起点核验至第 ' + target + ' 步…');
     let run: PlaytestRun | undefined;
     let result: PlaytestSessionEvent;
@@ -864,7 +868,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       result = { channel: PLAYTEST_CHANNEL, kind: 'unavailable',
         reason: signal.aborted ? 'cancelled' : error instanceof Error ? error.message : String(error) };
     } finally { operation.abort(); }
-    await finishReplay(source, item, run, 1, target, 'seek', result, signal);
+    await finishReplay(source, item, run, 1, target, phase, result, signal);
+    return result.kind === 'parked' && result.step === target && active === run && !!parked;
   }
   bind('playtest-seek', signal => seekArchive(summary!, selected(), boundary(), signal));
   bind('playtest-restore', async signal => {
@@ -905,7 +910,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const item = source.paths.find(timeline => timeline.id === path)!;
     if (step >= item.through) throw Error('已到录制末尾');
     const abort = new AbortController();
-    const terminal = waitParked(owner, abort.signal);
+    const attempt = new AbortController();
+    const terminal = waitParked(owner, AbortSignal.any([abort.signal, attempt.signal]));
     const done = (async () => {
       let result: PlaytestSessionEvent;
       try {
@@ -913,8 +919,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         result = await terminal;
       } catch (error) {
         result = { channel: PLAYTEST_CHANNEL, kind: 'unavailable', reason: String(error) };
-      } finally { abort.abort(); }
-      await finishReplay(source, item, run, step + 1, item.through, 'resume', result, undefined, checkpoint);
+      } finally { attempt.abort(); }
+      await finishReplay(source, item, run, step + 1, item.through, 'resume', result, abort.signal, checkpoint);
+      if (checkpoint !== undefined && result.kind === 'replay-ended' && result.reason === 'diverged'
+        && !abort.signal.aborted && summary?.id === source.id) {
+        if (await seekArchive(source, item, item.through, abort.signal, 'resume-recovery'))
+          label('检查点续跑不一致 · 已从起点重新核验至第 ' + item.through + ' 步');
+      }
     })();
     continuation = { abort, done };
     void done.catch(error => label(String(error))).finally(() => {
@@ -926,8 +937,15 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     dialog.close();
   });
   bind('playtest-takeover', async signal => {
-    const { path, step, owner, run, source } = pausedSelection();
+    const { path, step, source, checkpoint } = pausedSelection();
     if (step >= MAX_PLAYTEST_STEPS) throw Error('该时间线已达到录制步数上限');
+    if (checkpoint !== undefined) {
+      // The restored pose can match even when the physics solver's hidden state differs.
+      const item = source.paths.find(timeline => timeline.id === path)!;
+      if (!await seekArchive(source, item, step, signal, 'takeover')) return;
+    }
+    signal.throwIfAborted();
+    const { owner, run } = pausedSelection();
     const status = await owner.send('describe');
     signal.throwIfAborted();
     if (owner !== session || summary?.id !== source.id || status.mode !== 'parked' || status.step !== step || status.recording !== 'eligible')
