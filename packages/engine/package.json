@@ -173,6 +173,10 @@
       "types": "./dist/playtest/scroll.d.ts",
       "import": "./dist/playtest/scroll.js"
     },
+    "./playtest/rigid-body": {
+      "types": "./dist/playtest/rigid-body.d.ts",
+      "import": "./dist/playtest/rigid-body.js"
+    },
     "./playtest/archive": {
       "types": "./dist/playtest/archive.d.ts",
       "import": "./dist/playtest/archive.js"

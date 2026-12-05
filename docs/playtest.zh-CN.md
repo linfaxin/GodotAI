@@ -56,6 +56,10 @@ const hp = useGameStore(health.reader, stats => stats?.hp);
 
 项目可用 `bindPlaytestScroll` 绑定自己的原生视口。给每个视口分配独立的 `effect`，把绑定身份保存在 Store 中，用 `bindingKey` 区分同一视口每次重新绑定。原生滚动条变更时同步采样像素坐标。在切换切片后的受控步骤中调用 `advance()`，再从暂存或历史快照调用 `present(state)`。调用 `dispose()` 断开原生信号并丢弃该视口尚未消费的输入。回放用档案中的坐标重建状态。脚本化录制目前仍用已有的按键输入接口。
 
+「刚体 Store 模板」演示两个原生 `RigidBody2D` 碰撞。空格键准备，右方向键推动左刚体，下方向键切换右刚体的 Store 绑定。解绑时右刚体继续参与求解，其 Store 切片保留最后一次已提交的姿态。
+
+在支持受控求解时钟的宿主中，`staged.writeback` 在原生求解后执行，同一步的 `staged.apply` 仍在求解前执行。用 `createPlaytestRigidBody2DWriteback(store)` 注册要跟踪的刚体，并在 `staged.writeback` 调用它的 `writeback()`。采样函数返回世界坐标、旋转和速度，刚体已移除时返回 `undefined`。注册同名绑定会替换旧绑定。批量采样后校验绑定仍有效，通过各切片回执加入根事务。原生观测完成后发布整步；求解后阶段只开放作用域回写。冻结检查点可以直接恢复，活动刚体的求解器缓存仍由匹配构建按原输入重建。
+
 历史浏览直接投影已提交的 Store，接管后的新结果随分支记录。需要精确重跑随机玩法时，在录制前向 Store 传入 seed，在协议中成对声明 `seed` 和 `randomAlgorithm: 'xorshift32-v1'`，在固定步内调用 `store.random(name)`。确定性玩法可省略这组字段，并照常核验原输入。
 
 新录制要求已就绪的 Store 绑定、单一驱动节点、60 Hz 物理时钟和原速时间。声明 `checkpointVersion: 1` 的项目提供 `restore.validate(store)` 和 `restore.present(store)`。实时步、只读浏览与检查点恢复共用同一个场景投影。Native 项目在 `present` 中完成原生节点和属性投影。React 项目还应返回 `binding.present()`，等待对应的 React 提交。若无法区分重建产生的信号与真实玩法信号，请用匹配构建从起点重跑。Store 试玩模板把位置、速度、接触、区域进入和奖励状态写入 Store，对静态碰撞体执行 Godot 形状查询。

@@ -90,8 +90,12 @@ export interface PlaytestGame<State extends PlaytestObject = PlaytestObject> {
   observe(state: StoreSnapshot<State>): Omit<PlaytestState, 'store'>;
   advance(step: number, input: PlaytestInput[], held: ReadonlySet<string>, delta: number): void;
   publish(message: object): boolean;
-  /** Apply the prepared snapshot before solve. Observations are captured after solve. */
-  staged?: { apply?(state: StoreSnapshot<State>): void };
+  staged?: {
+    /** Apply the prepared snapshot before solve. */
+    apply?(state: StoreSnapshot<State>): void;
+    /** Stage scoped native samples after solve and before observation or publication. */
+    writeback?(step: number): void;
+  };
   restore?: {
     validate(state: PlaytestObject): boolean;
     present(state: StoreSnapshot<State>, native?: PlaytestNativeSnapshot): void | Promise<void>;
@@ -237,7 +241,9 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     written: boolean;
     replacement: boolean;
     preparing: boolean;
-    prepared: boolean;
+    prepared?: StoreSnapshot<State>;
+    writingBack?: boolean;
+    wroteBack?: boolean;
     failure?: { error: unknown };
     writebacks?: PendingStoreWriteback<State>[];
   };
@@ -304,7 +310,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   /** Capture before scheduling deferred work so projection-origin work cannot revive later. */
   bindEffect(origin: 'native' | 'external' = 'external') {
     const epoch = this.#effectEpoch;
-    const admitted = !this.#projecting && !this.#publishing && !this.#observing;
+    const admitted = !this.#projecting && !this.#publishing && !this.#observing && !this.#draft?.writingBack;
     return (name: string, value: PlaytestValue) => admitted && epoch === this.#effectEpoch && this.enqueue(name, value, origin);
   }
 
@@ -357,7 +363,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     events.push(...this.#pending.filter(effect => effect.kind === 'native'), ...(replay ? external.map(effect => clone(effect)) : external));
     if (!replay) events.push(...inputEffects);
     this.#draft = { step, value: this.#value, rng: this.#rng, timers, events, pending: [],
-      written: false, replacement: false, preparing: false, prepared: false };
+      written: false, replacement: false, preparing: false };
   }
 
   commit(value: State) {
@@ -395,14 +401,19 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   }
 
   /** For reducers that need to read a prior write from the same step. */
-  read(): StoreSnapshot<State> { return this.#draft?.value ?? this.#value; }
-
-  private edit(change: (snapshot: StoreSnapshot<State>) => StoreSnapshot<State> | undefined) {
+  read(): StoreSnapshot<State> {
     const draft = this.#draft;
-    if (!draft || draft.prepared) throw Error('Store writes require a writable step');
+    if (!draft) return this.#value;
+    return draft.writingBack ? draft.value : draft.prepared ?? draft.value;
+  }
+
+  private edit(change: (snapshot: StoreSnapshot<State>) => StoreSnapshot<State> | undefined, writeback = false) {
+    const draft = this.#draft;
+    if (!draft || draft.prepared && !(writeback && draft.writingBack)) throw Error('Store writes require a writable step');
     if (draft.failure) throw draft.failure.error;
     try {
-      if (draft.preparing || draft.replacement) throw Error('Store recipes cannot reenter or join a full commit');
+      if (draft.preparing || draft.replacement && !draft.writingBack)
+        throw Error('Store recipes cannot reenter or join a full commit');
       draft.preparing = true;
       const next = change(draft.value);
       if (next === undefined) return;
@@ -433,32 +444,47 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
       }
       (this.#draft!.writebacks ??= []).push({ check: staged.check, settle });
       return staged.value;
-    });
+    }, true);
     return Object.freeze({ get status() { return status; }, settled });
+  }
+
+  /** Called by the controller at the native settle boundary. Only scoped writebacks are writable here. */
+  writeAfterSolve(write: () => void) {
+    const draft = this.#draft;
+    if (!draft?.prepared || draft.preparing || draft.wroteBack || this.#observing)
+      throw Error('Post-solve writeback requires a prepared Store step');
+    const before = draft.value;
+    draft.wroteBack = draft.writingBack = true;
+    try {
+      requireSynchronous(write(), 'Post-solve Store writeback');
+      if (draft.failure) throw draft.failure.error;
+      if (draft.value !== before) draft.prepared = snapshotStore(draft.value as State, this.#value);
+    } catch (error) {
+      draft.failure ??= { error };
+      throw error;
+    } finally {
+      draft.writingBack = false;
+    }
   }
 
   prepare(allowNoop = false): StoreSnapshot<State> {
     const draft = this.#draft;
     if (!draft || !draft.written && !allowNoop) throw Error('Controlled store step did not commit');
+    if (draft.preparing || draft.writingBack) throw Error('Controlled Store step cannot prepare during a write');
     if (draft.failure) throw draft.failure.error;
     if (draft.events.length > 64) throw Error('Controlled effects exceed budget');
-    if (!draft.prepared) {
-      const staged = draft.value;
-      if (!draft.replacement) draft.value = snapshotStore(draft.value as State, this.#value);
-      draft.prepared = true;
-      // The final draft still carries target identity before equal branches reconcile.
-      for (const writeback of draft.writebacks ?? []) {
-        try { writeback.result = { status: writeback.check(staged, draft.value) ? 'confirmed' : 'superseded' }; }
-        catch (error) { writeback.result = { status: 'failed', error }; }
-      }
-    }
-    return draft.value;
+    // Keep draft identity for receipts while the native stage consumes a reconciled snapshot.
+    return draft.prepared ??= draft.replacement ? draft.value : snapshotStore(draft.value as State, this.#value);
   }
 
   finish(allowNoop = false, native?: PlaytestObject, settle?: () => void): PlaytestEffect[] {
     const value = this.prepare(allowNoop);
     const draft = this.#draft!;
     const observation = native && clone(native);
+    for (const writeback of draft.writebacks ?? []) {
+      try { writeback.result = { status: writeback.check(draft.value, value) ? 'confirmed' : 'superseded' }; }
+      catch (error) { writeback.result = { status: 'failed', error }; }
+    }
     this.#value = value;
     this.#step = draft.step;
     this.#rng = draft.rng;
@@ -518,7 +544,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
 
   /** Queue native signals and host results for consumption at the next logical step. */
   enqueue(name: string, value: PlaytestValue, origin: 'native' | 'external' = 'external') {
-    if (this.#projecting || this.#publishing || this.#observing) return false;
+    if (this.#projecting || this.#publishing || this.#observing || this.#draft?.writingBack) return false;
     const pending = this.#draft?.pending ?? this.#pending;
     if (!idPattern.test(name) || pending.length >= 64) throw Error('Controlled external effects exceed budget');
     pending.push(Object.freeze({ kind: origin, name, value: snapshotStore<unknown>(value) as PlaytestValue }));
@@ -984,6 +1010,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     const pending = this.pendingStep;
     if (pending) {
       try {
+        const staged = this.game.staged;
+        if (staged?.writeback) this.game.store.writeAfterSolve(() => staged.writeback?.(pending.step));
         const state = this.observe(this.game.store.read(), false);
         frame = {
           step: pending.step, input: pending.input, held: [...pending.held].sort(), ...state,
