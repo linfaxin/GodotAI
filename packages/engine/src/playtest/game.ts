@@ -794,7 +794,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         acknowledge(this.manualCapture ? { manual: true } : {});
         break;
       case 'capture-step': {
-        if (!this.manualCapture || this.mode !== 'record' || this.streamFailed || !this.configured
+        if (!this.manualCapture || !['record', 'branch'].includes(this.mode) || this.streamFailed || !this.configured
           || this.captureStep) { reject('capture-step-unavailable'); break; }
         const { advance, request } = message;
         if (typeof request !== 'number' || !Number.isSafeInteger(request) || request < 1 || !validPlaytestStep(advance)
@@ -803,6 +803,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         }
         this.inputs = (advance.input ?? []).map(edge => ({ action: edge.action, pressed: edge.pressed }));
         this.captureStep = { request, end: this.step + advance.steps, ...(advance.until && { until: clone(advance.until) }) };
+        if (this.transfer) this.emit('started-branch', { step: this.step });
         this.game.pause(false);
         break;
       }
@@ -887,9 +888,17 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         break;
       case 'takeover':
         if (this.mode !== 'parked' || this.compareModel) { reject('takeover-unavailable'); break; }
+        if (message.manual === true && !this.configured) { reject('unqualified-clock'); break; }
         this.inputs = [];
-        this.mode = 'takeover';
-        acknowledge();
+        if (message.manual === true) {
+          this.manualCapture = true;
+          this.transfer = true;
+          this.mode = 'branch';
+          acknowledge({ manual: true, step: this.step });
+        } else {
+          this.mode = 'takeover';
+          acknowledge();
+        }
         break;
       default:
         reject('unsupported-command');
@@ -1104,6 +1113,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private endManualCapture(reason: string, paused: boolean) {
     this.rejectCaptureStep(reason);
     this.manualCapture = false;
+    this.transfer = false;
     this.inputs = Array.from(this.held, action => ({ action, pressed: false }));
     this.game.pause(paused);
   }

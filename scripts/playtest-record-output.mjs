@@ -1,4 +1,4 @@
-import { link, lstat, mkdtemp, rm, stat } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { MAX_PLAYTEST_FILE_BYTES, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
@@ -79,7 +79,35 @@ export async function publishPlaytestRecording(output, header, prepare, signal, 
   }
 }
 
-export async function recoverPlaytestRecording(source, destination) {
+export async function materializePlaytest(archive, destination, executionOnly, signal) {
+  const directory = path.resolve(destination);
+  await mkdir(directory);
+  let assets = 0;
+  try {
+    const extraction = {
+      check: () => signal?.throwIfAborted(),
+      async onAsset(asset) {
+        const target = path.join(directory, asset.path);
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, asset.bytes, { flag: 'wx' });
+        assets++;
+      },
+    };
+    if (executionOnly) await archive.validateExecution(extraction);
+    else {
+      await archive.validatePortable(extraction);
+      await writeFile(path.join(directory, 'project.json'), archive.project(), { flag: 'wx' });
+    }
+    await writeFile(path.join(directory, 'playtest-source.json'), JSON.stringify(archive.header, null, 2), { flag: 'wx' });
+    return { directory, assets };
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+/** Publish a copy only after all its work has completed and SQLite has closed. */
+export async function publishPlaytestCopy(source, destination, update, signal) {
   const output = path.resolve(destination);
   const size = (await stat(source)).size;
   if (size < 512 || size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest file exceeds budget or is empty');
@@ -89,22 +117,31 @@ export async function recoverPlaytestRecording(source, destination) {
     const input = new DatabaseSync(source, { readOnly: true });
     try {
       input.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;');
-      await backup(input, temporary);
+      await backup(input, temporary, { progress: () => signal?.throwIfAborted() });
     } finally {
       input.close();
     }
 
     const copy = new DatabaseSync(temporary);
     try {
-      copy.exec('PRAGMA trusted_schema=OFF;');
+      signal?.throwIfAborted();
+      copy.exec(configure);
       if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete')
         throw Error('Could not make the recovered playtest archive standalone');
       const archive = PlaytestArchive.open(adaptDatabase(copy));
-      await archive.validatePortable();
-      result = { schemaVersion: archive.schemaVersion, paths: archive.paths() };
+      result = await update(archive);
     } finally {
       copy.close();
     }
+  }, signal);
+  return result;
+}
+
+export async function recoverPlaytestRecording(source, destination) {
+  const output = path.resolve(destination);
+  const result = await publishPlaytestCopy(source, output, async archive => {
+    await archive.validatePortable();
+    return { schemaVersion: archive.schemaVersion, paths: archive.paths() };
   });
   const original = result.paths.find(timeline => timeline.id === 'original');
   return { ok: true, out: output, ...result, reason: original.state === 'recording' ? 'unfinalized-recording' : original.state,

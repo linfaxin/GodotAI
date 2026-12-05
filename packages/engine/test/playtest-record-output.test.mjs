@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
-import { publishPlaytestRecording, recoverPlaytestRecording } from '../../../scripts/playtest-record-output.mjs';
+import { publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording } from '../../../scripts/playtest-record-output.mjs';
 import { playtestDigest } from '../dist/playtest/archive.js';
 
 async function fixture() {
@@ -114,4 +114,41 @@ test('a hard-killed recording preserves only committed frames and exports them a
     assert.equal(saved.archive.frames('original', 1, 1)[0].step, 1);
     assert.throws(() => saved.archive.frames('original', 2, 2));
   } finally { saved.close(); }
+});
+
+test('branch copy publication keeps the source and discards failed private writes', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-branch-copy-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const source = path.join(directory, 'source.godotrecord');
+  const destination = path.join(directory, 'branch.godotrecord');
+  const data = await fixture();
+  const writer = await publishPlaytestRecording(source, data.header, archive => storeFixture(archive, data), undefined, 2);
+  writer.archive.append('original', [data.frame, { ...data.frame, step: 2 }]);
+  writer.archive.finish('original', 'complete');
+  writer.close();
+
+  const original = await readFile(source);
+  const append = archive => archive.forkAndAppendFirst('branch', 'original', 1, {
+    ...data.frame, step: 2, store: { count: 9 },
+  });
+  await assert.rejects(publishPlaytestCopy(source, destination, archive => {
+    append(archive);
+    throw Error('capture failed');
+  }), /capture failed/);
+  await assert.rejects(stat(destination), { code: 'ENOENT' });
+  assert.deepEqual(await readdir(directory), ['source.godotrecord']);
+
+  await publishPlaytestCopy(source, destination, archive => {
+    append(archive);
+    archive.finish('branch', 'complete');
+  });
+  assert.deepEqual(await readFile(source), original);
+  const saved = await readPlaytestArchive(destination);
+  try {
+    assert.equal(saved.archive.schemaVersion, 2);
+    assert.deepEqual(saved.archive.frames('original', 1, 2), [data.frame, { ...data.frame, step: 2 }]);
+    assert.equal(saved.archive.frames('branch', 2, 2)[0].store.count, 9);
+  } finally { saved.close(); }
+
+  await assert.rejects(publishPlaytestCopy(source, destination, append), { code: 'EEXIST' });
 });

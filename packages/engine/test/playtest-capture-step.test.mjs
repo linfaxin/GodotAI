@@ -64,3 +64,51 @@ test('the worker admits capture-step only for a current manual capture owner', (
   assert.equal(worker.acceptsInput(output.at(-1).captureId), false);
   assert.equal(worker.command(packet('capture-step', 3), owner => owner === identity), true);
 });
+
+test('manual takeover preserves the parked prefix and releases inherited input on the first scripted step', () => {
+  const store = new ControlledPlaytestStore('test', { count: 0 });
+  const events = [];
+  let paused;
+  const controller = new PlaytestController({
+    contract, store, staged: {}, pause: value => { paused = value; },
+    observe: state => ({ native: {}, assertions: { reached: state.count >= 2 } }),
+    advance: (_step, _input, held) => store.update(draft => { if (held.has('increment')) draft.count++; }),
+    publish: event => { events.push(event); return true; },
+  });
+  const clock = { physicsFrame: 1, iteration: 1, rendersBeforeStep: 0 };
+  const tick = () => { controller.advance(1 / 60); controller.postStep(clock); };
+  const command = (name, request, fields = {}) => controller.command({ channel: PLAYTEST_CHANNEL, command: name, request, ...fields });
+  controller.ready();
+  controller.postStep(clock);
+  const { initial } = events[0];
+  const input = [{ action: 'increment', pressed: true }];
+  const held = ['increment'];
+  command('prepare', 1, { contract, initial, steps: 1 });
+  command('source', 2, { frames: [{
+    step: 1, store: { count: 1 }, native: {}, assertions: { reached: false }, input, held, effects: [], clock,
+  }] });
+  command('seek', 3, { step: 1 });
+  tick();
+  assert.equal(events.at(-1).kind, 'parked');
+  assert.equal(paused, true);
+
+  command('takeover', 4, { manual: true });
+  assert.equal(events.at(-1).manual, true);
+  assert.equal(events.at(-1).step, 1);
+  controller.input('increment', true);
+  tick();
+  assert.equal(store.step, 1);
+  command('capture-step', 5, { advance: { steps: 1 } });
+  assert.equal(events.at(-1).kind, 'started-branch');
+  tick();
+  assert.equal(paused, true);
+  const first = events.find(event => event.kind === 'frame').frame;
+  assert.deepEqual(first.input, [{ action: 'increment', pressed: false, cause: 'takeover' }]);
+  assert.equal(first.store.count, 1);
+  command('capture-step', 6, { advance: { steps: 1, input } });
+  tick();
+  assert.equal(store.value.count, 2);
+  assert.deepEqual(events.filter(event => event.kind === 'started-branch').map(event => event.step), [1]);
+  command('end-recording', 7);
+  assert.equal(events.at(-1).step, 3);
+});

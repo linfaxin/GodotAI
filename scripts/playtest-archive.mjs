@@ -10,6 +10,7 @@ import {
   MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
+import { materializePlaytest } from './playtest-record-output.mjs';
 
 export async function readPlaytestArchive(filename, { extractTo, stateOnly = false, executionOnly = false } = {}) {
   const size = (await stat(filename)).size;
@@ -30,32 +31,6 @@ export async function readPlaytestArchive(filename, { extractTo, stateOnly = fal
     return { archive, extracted, close: () => db.close() };
   } catch (error) {
     db.close();
-    throw error;
-  }
-}
-
-async function materializePlaytest(archive, destination, executionOnly) {
-  const directory = path.resolve(destination);
-  await mkdir(directory);
-  let assets = 0;
-  try {
-    const extraction = {
-      async onAsset(asset) {
-        const target = path.join(directory, asset.path);
-        await mkdir(path.dirname(target), { recursive: true });
-        await writeFile(target, asset.bytes, { flag: 'wx' });
-        assets++;
-      },
-    };
-    if (executionOnly) await archive.validateExecution(extraction);
-    else {
-      await archive.validatePortable(extraction);
-      await writeFile(path.join(directory, 'project.json'), archive.project(), { flag: 'wx' });
-    }
-    await writeFile(path.join(directory, 'playtest-source.json'), JSON.stringify(archive.header, null, 2), { flag: 'wx' });
-    return { directory, assets };
-  } catch (error) {
-    await rm(directory, { recursive: true, force: true });
     throw error;
   }
 }
@@ -124,10 +99,24 @@ node scripts/playtest-archive.mjs frame evidence FILE --step N [--timeline origi
 node scripts/playtest-archive.mjs frame diff FILE --from N --to N [--timeline original] [--from-timeline PATH] [--field JSON_POINTER]
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
+node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--name ID] [--timeout MS]
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR --step N --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime]`;
+
+function integerOption(values, key) {
+  const value = values[key];
+  if (value === undefined) return undefined;
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw Error('Expected a nonnegative integer for --' + key);
+  return Number(value);
+}
+
+function timeoutOption(values) {
+  const timeout = integerOption(values, 'timeout');
+  if (timeout !== undefined && (timeout < 1 || timeout > 2147483647)) throw Error('Invalid --timeout');
+  return timeout;
+}
 
 async function executePlaytest(operation, filename, args) {
   if (operation === 'record') {
@@ -140,24 +129,27 @@ async function executePlaytest(operation, filename, args) {
     const { recordPlaytest } = await import('./playtest-run.mjs');
     return recordPlaytest(filename, { ...values, storeDelta: values['store-delta'] });
   }
+  if (operation === 'branch') {
+    const { values } = parseArgs({ args, options: {
+      timeline: { type: 'string' }, step: { type: 'string' }, name: { type: 'string' },
+      input: { type: 'string' }, out: { type: 'string' }, timeout: { type: 'string' },
+    } });
+    if (!values.input || !values.out?.endsWith('.godotrecord'))
+      throw Error('branch requires FILE.godotrecord --input SCRIPT.json --out NEW_FILE.godotrecord');
+    const { branchPlaytest } = await import('./playtest-run.mjs');
+    return branchPlaytest(filename, { ...values, step: integerOption(values, 'step'), timeout: timeoutOption(values) });
+  }
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string', default: 'original' }, step: { type: 'string' },
     single: { type: 'boolean' }, timeout: { type: 'string' },
     candidate: { type: 'string' }, site: { type: 'string' }, entry: { type: 'string' },
     assertion: { type: 'string' }, 'preserve-through': { type: 'string' }, 'candidate-mode': { type: 'string' },
   } });
-  const integer = key => {
-    const value = values[key];
-    if (value === undefined) return undefined;
-    if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw Error('Expected a nonnegative integer for --' + key);
-    return Number(value);
-  };
   if (values.candidate ? !values.site || !values.assertion :
     values.site || values.entry || values.assertion || values['preserve-through'] !== undefined || values['candidate-mode'] !== undefined)
     throw Error('Candidate options require --candidate, --site and --assertion');
-  const step = integer('step'), timeout = integer('timeout'), preserveThrough = integer('preserve-through');
-  if (timeout !== undefined && (timeout < 1 || timeout > 2147483647)) throw Error('Invalid --timeout');
-  return verifyPlaytestArchive(filename, { ...values, step, timeout, preserveThrough, candidateMode: values['candidate-mode'] });
+  return verifyPlaytestArchive(filename, { ...values, step: integerOption(values, 'step'), timeout: timeoutOption(values),
+    preserveThrough: integerOption(values, 'preserve-through'), candidateMode: values['candidate-mode'] });
 }
 
 export async function verifyPlaytestArchive(filename, options = {}) {
@@ -221,7 +213,7 @@ async function main([operation, filename, ...args]) {
     console.log(JSON.stringify(await readFrameCommand(filename, args[0], args.slice(1)), null, 2));
     return;
   }
-  if (filename && ['record', 'verify'].includes(operation)) {
+  if (filename && ['record', 'branch', 'verify'].includes(operation)) {
     const result = await executePlaytest(operation, filename, args);
     console.log(JSON.stringify(result));
     if (!result.ok) process.exitCode = 1;

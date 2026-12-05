@@ -134,13 +134,23 @@ node scripts/playtest-archive.mjs verify run.godotrecord \
 
 验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。`--candidate-mode` 默认使用 `regression`，使用 `repair` 时还要求原版在末步未满足目标。结果包含归档时间线摘要、两次运行和构建身份、目标断言在原版和候选的值，以及首处差异的位置。`source.digestThrough` 标明摘要覆盖的末步，重跑提前停止时取运行回执中的末步。差异值过大时，报告保留位置并以 `valuesOmitted` 标明原值和候选值已省略。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。命令在录制前检查反馈编码后的 64 KiB 上限。录制输出需要使用新文件名。
 
+使用 `branch` 从现有归档续录。命令用归档内的运行资产，从起点逐步核验到指定分叉点，再在同一运行中接管。默认从 `original` 的最后已提交步分叉，也可用 `--timeline` 和 `--step` 指定父路径与步号。省略 `--name` 时生成分支 ID，结果中的 `timeline` 可传给 `verify`。
+
+```sh
+node scripts/playtest-archive.mjs branch run.godotrecord --timeline original --step 1 \
+  --name another-run --input input.json --out branched.godotrecord
+node scripts/playtest-archive.mjs verify branched.godotrecord --timeline another-run
+```
+
+分支续录支持按键 `actions` 脚本。逐步 `steps` 脚本要求归档中的驱动支持脚本化接管。命令从只读快照复制原有时间线、反馈和运行资产，并沿用 v1 或 v2 格式。只有前缀核验、续录和最终写入全部成功后才发布新文件。条件未满足等失败会返回非零状态。
+
 ## 归档格式与写入恢复
 
 CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。录制开始后遇到容量限制、运行错误或 `SIGINT` / `SIGTERM` 时，命令尝试写完已接纳的连续帧，保留可读取的归档并报告 `reason`、`committedThrough` 和 `firstMissing`。`committedThrough` 以 SQLite 实际提交的末步为准。录制失败时命令以非零状态退出，仍可对已保存区间查询和核验。`standalone` 表示命令退出时归档是否已整理为独立文件。并发读取阻止整理时，已提交的录制仍可用，回执会报告 `exportError`，也可用 `recover` 生成独立文件。
 
 进程被强制结束时，将输出文件和同名的 `-wal` 文件保留在一起。CLI 可以读取其中已提交的前缀。使用 `node scripts/playtest-archive.mjs recover run.godotrecord --out recovered.godotrecord` 导出可从其他环境或浏览器打开的独立文件。恢复命令保留原文件，输出需要使用新文件名。若原记录未能写入结束原因，回执显示 `unfinalized-recording`。
 
-Playground 和 CLI 录制采用 v1。已有 v2 实验归档支持查询、回放和核验，接管写入适用于 v1。分支从首个有效输入开始，分支和首帧在同一事务落盘。失去写入回执时，重开原归档并重投一次相同数据。事务核对已提交的内容，重复且一致的帧只保存一份。
+Playground 和 CLI 缺省录制 v1，可以选择 v2。分支和首帧在同一事务落盘。Playground 失去写入回执时，重开原归档并重投一次相同数据。事务核对已提交的内容，重复且一致的帧只保存一份。
 
 ## 验收
 

@@ -66,23 +66,32 @@ const playtestCLI = {
     } finally { unsubscribe(); }
   },
 
-  async beginRecording(manual = false) {
+  async beginRecording(manual = false, branch?: { timeline: string; cut: number }) {
     const append = (globalThis as typeof globalThis & {
-      commitPlaytestFrames: (frames: readonly PlaytestFrame[]) => Promise<{ through: number }>;
+      commitPlaytestFrames: (frames: readonly PlaytestFrame[], captureId?: number) => Promise<{ through: number }>;
     }).commitPlaytestFrames;
-    const capture = new PlaytestRecording({ append: (_, frames) => append(frames), finish: async () => {} }, 'original');
-    recorder = capture;
+    const command = branch ? 'takeover' : 'record';
     let captureId: number | undefined;
+    const commit = (frames: readonly PlaytestFrame[]) => append(frames, captureId);
+    const capture = new PlaytestRecording({
+      append: (_, frames) => commit(frames),
+      ...(branch && { appendInitial: (_timeline, _cut, frame) => commit([frame]) }),
+      finish: async () => {},
+    }, branch?.timeline ?? 'original', branch?.cut);
+    recorder = capture;
     const unsubscribe = session.subscribe(event => {
-      if (event.kind === 'ack' && event.command === 'record') captureId = event.captureId;
+      if (event.kind === 'ack' && event.command === command) captureId = event.captureId;
       if (event.kind === 'frame' && event.frame && captureId !== undefined && event.captureId === captureId) capture.frame(event.frame);
       if (event.kind === 'run-exited' || event.kind === 'capture-ended' && event.captureId === captureId)
         void capture.end(event.reason ?? event.kind);
     });
     void capture.result.then(unsubscribe);
     try {
-      const receipt = await session.send('record', { manual });
-      if (!receipt.captureId || manual && receipt.manual !== true) throw Error('Recording did not receive the requested input capture identity');
+      const receipt = await session.send(command, { manual });
+      if (branch && manual && receipt.manual !== true)
+        throw Error('This archived build supports keyboard actions for branch recording. Use an actions script.');
+      if (!receipt.captureId || manual && receipt.manual !== true || branch && manual && receipt.step !== branch.cut)
+        throw Error('Recording did not receive the requested input capture identity');
     } catch (error) {
       await capture.end('recording-unconfirmed', String(error));
       throw error;
