@@ -519,6 +519,56 @@ test('checkpoint restore keeps timers, pending events, RNG and held order across
   assert.equal(mismatch.events.at(-1).reason, 'takeover-unavailable');
 });
 
+test('only checkpoint restore can rebuild the simulation from immutable native observations', () => {
+  const checkpointContract = { ...contract, checkpointVersion: 1 };
+  const archived = { ...frame(1), checkpoint: { rng: contract.seed, timers: [], pending: [], heldOrder: [] } };
+  function start(accept) {
+    const calls = [], events = [];
+    let native = state(0).native;
+    const store = new ControlledPlaytestStore(contract.stateVersion, { step: 0 }, contract.seed);
+    const controller = new PlaytestController({
+      contract: checkpointContract, store, staged: {},
+      pause() {}, advance() {},
+      observe: () => ({ native, assertions: { reached: false } }),
+      publish: event => { events.push(event); return true; },
+      restore: {
+        validate: () => true,
+        present: (_, sample) => { calls.push(['present', sample]); },
+        rebuild: (_, sample) => {
+          assert(Object.isFrozen(sample) && Object.isFrozen(sample.player));
+          assert.equal(store.enqueue('projection-contact', 1, 'native'), false);
+          calls.push(['rebuild', sample]);
+          if (!accept) return false;
+          native = sample;
+        },
+      },
+    });
+    controller.ready();
+    controller.postStep(clock(0));
+    const send = (command, data) => controller.command({ channel: PLAYTEST_CHANNEL, command, ...data });
+    return { send, events, calls, store };
+  }
+  const view = start(true);
+  view.send('view-frame', { step: 1, store: archived.store, native: archived.native });
+  assert.deepEqual(view.calls, [['present', archived.native]]);
+  assert.equal(view.store.step, 0);
+  assert.equal(view.events.at(-1).afterDraw, true);
+
+  const accepted = start(true);
+  accepted.send('restore-checkpoint', { frame: archived, steps: 2 });
+  assert.deepEqual(accepted.calls, [['rebuild', archived.native], ['present', archived.native]]);
+  assert.equal(accepted.events.at(-1).afterDraw, true);
+  assert.equal(accepted.store.step, 1);
+  assert.deepEqual(accepted.store.captureCheckpoint(new Set()), archived.checkpoint);
+
+  const declined = start(false);
+  declined.send('restore-checkpoint', { frame: archived, steps: 2 });
+  assert.deepEqual(declined.calls, [['rebuild', archived.native]]);
+  assert.equal(declined.events.at(-1).reason, 'checkpoint-unavailable');
+  assert.equal(declined.store.step, 0);
+  assert.deepEqual(declined.store.reader.getSnapshot(), { step: 0 });
+});
+
 test('slow durable writer drains only the already accepted consecutive prefix', async () => {
   let unblock;
   const wait = new Promise(resolve => { unblock = resolve; });

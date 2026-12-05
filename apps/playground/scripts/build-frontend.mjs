@@ -46,6 +46,14 @@ export async function buildFrontend(dist,mainSource,options={}){
    '/project.godot':'config_version=5\n\n[application]\nconfig/name="Godot Store playtest"\n\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n',
    '/README.md':'# Godot Store playtest\n\nStart recording and press Space to increment the counter. Edit src/Counter.ts for gameplay and src/start.ts for the native scene projection.\n'},
  }));
+ const jointFiles={...playtestFiles,...await readProjectFiles('playtest-template-joints',{
+  '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/JointRig.ts':'JointRig.ts','/src/start.ts':'start.ts','/README.md':'README.md',
+ })};
+ await fs.writeFile(path.join(dist,'playtest','joint-template.json'),JSON.stringify({
+  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/JointRig.ts',mode:'production'},
+  files:{...jointFiles,'/package.json':JSON.stringify({private:true})},
+ }));
  for(const [directory,name] of [['playtest-template','template'],['playtest-template-store','store-template']]){
   const files=await readProjectFiles(directory,{
    '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/Player.ts':'Player.ts','/README.md':'README.md',

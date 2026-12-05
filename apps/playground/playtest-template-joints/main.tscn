@@ -1,0 +1,36 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://src/JointRig.ts" id="1"]
+
+[sub_resource type="CircleShape2D" id="body"]
+radius = 14.0
+
+[node name="JointRig" type="Node2D"]
+script = ExtResource("1")
+
+[node name="Hint" type="Label" parent="."]
+offset_left = 24
+offset_top = 24
+text = "Space · Connect the pin joint\nRight arrow · Release and push"
+
+[node name="Left" type="RigidBody2D" parent="."]
+position = Vector2(220, 180)
+collision_layer = 0
+collision_mask = 0
+gravity_scale = 0.0
+can_sleep = false
+freeze = true
+
+[node name="Shape" type="CollisionShape2D" parent="Left"]
+shape = SubResource("body")
+
+[node name="Right" type="RigidBody2D" parent="."]
+position = Vector2(300, 180)
+collision_layer = 0
+collision_mask = 0
+gravity_scale = 0.0
+can_sleep = false
+freeze = true
+
+[node name="Shape" type="CollisionShape2D" parent="Right"]
+shape = SubResource("body")

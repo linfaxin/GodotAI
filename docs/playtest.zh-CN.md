@@ -41,6 +41,8 @@ Playground 的「新建 React 项目」从受控 Store 计数示例起步。预�
 
 新录制要求已就绪的 Store 绑定、单一驱动节点、60 Hz 物理时钟和原速时间。声明 `checkpointVersion: 1` 的项目提供 `restore.validate(store)` 和 `restore.present(store)`。实时步、只读浏览与检查点恢复共用同一个场景投影。Native 项目在 `present` 中完成原生节点和属性投影。React 项目还应返回 `binding.present()`，等待对应的 React 提交。若无法区分重建产生的信号与真实玩法信号，请用匹配构建从起点重跑。Store 试玩模板把位置、速度、接触、区域进入和奖励状态写入 Store，对静态碰撞体执行 Godot 形状查询。
 
+项目可实现同步的 `restore.rebuild(store, native)`，在暂停的新运行中用归档原生观测重建检查点。回调返回 `false` 时，Playground 从起点核验到目标步。浏览原画面只调用 `restore.present(store, native)`，两个回调拿到的原生数据都是只读副本。关节 Store 模板通过空格键连接两个冻结的 `RigidBody2D`，再用右方向键释放并推动其中一个刚体。冻结阶段可以直接恢复姿态和 `PinJoint2D`，运动阶段的恢复走输入重跑。
+
 提交步的检查点随 Store 帧一起保存计时器顺序、下步待消费事件和按键顺序。启用了确定性随机的项目还保存生成器的当前状态。恢复在新运行中加载检查点，回读 Store、原生属性与断言，等待 Worker 的绘制回执。接管新输入前还须在同一次运行中核验从起点到分叉点的历史。项目接入验收用同一输入分别单步和批量重跑，单步对照最多取前 60 步。候选可升级状态版本，同时声明兼容的动作和断言目录。指定目标断言必须在末帧通过，其余断言逐步与原路线比较。
 
 精确重跑按需读取最多 32 步的窗口，到达目标就停。续跑按原节拍读取余下窗口。同一构建出现首处差异时记录已核验前缀和差异字段。解释画面时可用同帧 Probe，默认保存暂停后节点观测及其迭代身份。归档记录项目自报字段、Worker 时钟、原生 Probe 和人工反馈的来源。每次核验结果留在归档里，含运行身份、源区间摘要及验证、差异或证据不足的终态。候选全程逐步核对，归档仅保存首处差异、首处断言失败的值及最终结果。证据写入失败时，工作台仍按实际结果停驻或停止，并显示保存提示。
@@ -124,6 +126,7 @@ pnpm --filter @godot-js/engine test
 node apps/playground/scripts/browser-playtest-test.mjs --site /path/to/full-debug-site --out /path/to/evidence
 node apps/playground/scripts/browser-playtest-store-test.mjs --site /path/to/full-debug-site --out /path/to/store-evidence
 node apps/playground/scripts/browser-playtest-store-test.mjs --store-delta --site /path/to/full-debug-site --out /path/to/store-delta-evidence
+node apps/playground/scripts/browser-playtest-joints-test.mjs --site /path/to/full-debug-site --out /path/to/joint-evidence
 node apps/playground/scripts/browser-playtest-react-test.mjs --site /path/to/full-debug-site --out /path/to/react-evidence
 node apps/playground/scripts/browser-playtest-react-test.mjs --native --site /path/to/full-debug-site --out /path/to/native-evidence
 node apps/playground/scripts/browser-playtest-react-test.mjs --site /path/to/full-debug-site --out /path/to/receipt-evidence --drop-branch-receipt

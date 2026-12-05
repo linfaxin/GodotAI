@@ -480,16 +480,17 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     pending?.abort.abort(Error('操作已取消'));
     if (!pending?.id.startsWith('playtest-replay-')) continuation?.abort.abort(Error('操作已取消'));
   };
-  async function openTemplate(name: string) {
+  async function openTemplate(name: string, instructions = '再用方向键移动、空格键跳跃。') {
     await closeRun();
     const response = await fetch('./playtest/' + name + '.json');
     if (!response.ok) throw Error('无法读取试玩模板');
     await bindings.newProject(await response.json());
-    label(name==='native-template'?'模板已打开。先开始录制，再按空格键计数。':'模板已打开。先开始录制，再用方向键移动、空格键跳跃。');
+    label('模板已打开。先开始录制，' + instructions);
   }
   bind('playtest-template', () => openTemplate('template'));
   bind('playtest-store-template', () => openTemplate('store-template'));
-  bind('playtest-native-template', () => openTemplate('native-template'));
+  bind('playtest-native-template', () => openTemplate('native-template', '再按空格键计数。'));
+  bind('playtest-joint-template', () => openTemplate('joint-template', '按空格键连接关节，稍等片刻后用右方向键释放刚体。'));
   bind('playtest-record', async signal => {
     const schemaVersion = storeDelta.checked ? PLAYTEST_STORE_DELTA_VERSION : undefined;
     label('构建并准备录制…');
@@ -821,7 +822,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         if (viewing !== view || signal?.aborted) return;
         if (view.target) continue;
         if (!state) throw Error('所选画面缺失');
-        const receipt = await view.owner.view(position.step, state.store);
+        const receipt = await view.owner.view(position.step, state.store, state.native);
         if (viewing !== view || view.target) continue;
         if (position.path !== pathControl.value || position.step !== stepControl.valueAsNumber) continue;
         label('正在浏览第 ' + position.step + ' 步');

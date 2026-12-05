@@ -13,6 +13,8 @@ export const MAX_CAPTURE_STEP_BATCH = 120;
 
 export type PlaytestValue = null | boolean | number | string | PlaytestValue[] | { [field: string]: PlaytestValue };
 export type PlaytestObject = { [field: string]: PlaytestValue };
+type NativeSnapshotValue = null | boolean | number | string | readonly NativeSnapshotValue[] | PlaytestNativeSnapshot;
+export type PlaytestNativeSnapshot = { readonly [field: string]: NativeSnapshotValue };
 /** Local capability supplied to native start() entries by a playtest host. */
 export interface PlaytestEntry {
   bindPlaytest?(command: (value: PlaytestObject) => void): {
@@ -90,7 +92,9 @@ export interface PlaytestGame<State extends PlaytestObject = PlaytestObject> {
   staged?: { apply?(state: StoreSnapshot<State>): void };
   restore?: {
     validate(state: PlaytestObject): boolean;
-    present(state: StoreSnapshot<State>): void | Promise<void>;
+    present(state: StoreSnapshot<State>, native?: PlaytestNativeSnapshot): void | Promise<void>;
+    /** Rebuild the paused simulation from archived observations. Return false to require input replay. */
+    rebuild?(state: StoreSnapshot<State>, native: PlaytestNativeSnapshot): boolean | void;
   };
 }
 
@@ -572,7 +576,9 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   /** Native presenters can complete synchronously. React waits for its commit. */
-  private present(state: StoreSnapshot<State>, success: () => void, failure: () => void, projectState = false) {
+  private present(state: StoreSnapshot<State>, success: () => void, failure: () => void, options: {
+    native?: PlaytestNativeSnapshot; before?: () => void; projectState?: boolean;
+  }) {
     const endProjection = this.game.store.beginProjection();
     this.mode = 'presenting';
     const failed = () => {
@@ -586,8 +592,9 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       finally { endProjection(); }
     };
     try {
-      if (projectState) this.game.store.viewSnapshot(state as State);
-      const result = this.game.restore!.present(state);
+      options.before?.();
+      if (options.projectState) this.game.store.viewSnapshot(state as State);
+      const result = this.game.restore!.present(state, options.native);
       if (result === undefined) completed();
       else void Promise.resolve(result).then(completed, failed);
     } catch { failed(); }
@@ -608,11 +615,11 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         break;
       case 'view-frame': {
         const presenter = this.game.restore;
-        const { step, store } = message;
+        const { step, store, native } = message;
         if (this.game.contract.checkpointVersion !== 1 || !presenter || !this.configured
           || (this.mode !== 'idle' && this.mode !== 'viewing') || this.step || this.inputs.length
           || typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0 || step > MAX_PLAYTEST_STEPS
-          || !isObject(store)) { reject('view-unavailable'); break; }
+          || !isObject(store) || native !== undefined && !isObject(native)) { reject('view-unavailable'); break; }
         try {
           const state = clone(store);
           if (!presenter.validate(state)) { reject('view-unavailable'); break; }
@@ -620,7 +627,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
           this.present(state as StoreSnapshot<State>, () => {
             this.mode = 'viewing';
             acknowledge({ step, afterDraw: true });
-          }, () => reject('view-failed'), !!this.game.staged);
+          }, () => reject('view-failed'), { native: native === undefined ? undefined : clone(native), projectState: !!this.game.staged });
         } catch {
           this.mode = 'failed';
           reject('view-failed');
@@ -641,8 +648,9 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
           if (!presenter.validate(frame.store)) { reject('checkpoint-unavailable'); break; }
           this.game.pause(true);
           const state = snapshotStore(frame.store as State, this.game.store.value);
+          const native = clone(frame.native);
           const held = new Set(frame.checkpoint!.heldOrder);
-          if (!this.game.staged) this.game.store.restoreCheckpoint(frame.step, frame.store as State, frame.checkpoint!);
+          let declined = false;
           this.present(state, () => {
             const observed = this.observe(state, !this.game.staged);
             const expected = { store: frame.store, native: frame.native, assertions: frame.assertions };
@@ -654,7 +662,18 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
             this.sourceEnd = steps;
             this.mode = 'parked';
             acknowledge({ step: this.step, afterDraw: true });
-          }, () => reject('checkpoint-failed'), !!this.game.staged);
+          }, () => reject(declined ? 'checkpoint-unavailable' : 'checkpoint-failed'), {
+            native, projectState: !!this.game.staged,
+            before: () => {
+              const rebuilt = presenter.rebuild?.(state, native);
+              requireSynchronous(rebuilt, 'Playtest checkpoint rebuild');
+              if (rebuilt === false) {
+                declined = true;
+                throw Error('Project requires input replay at this step');
+              }
+              if (!this.game.staged) this.game.store.restoreCheckpoint(frame.step, frame.store as State, frame.checkpoint!);
+            },
+          });
         } catch {
           this.mode = 'failed';
           reject('checkpoint-failed');

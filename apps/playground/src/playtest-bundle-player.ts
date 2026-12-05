@@ -100,7 +100,7 @@ async function main() {
         requested = undefined;
         const frame = frameAt(step);
         if (!frame) throw Error('选段缺少该步');
-        const receipt = await viewer.session.view(step, frame.store);
+        const receipt = await viewer.session.view(step, frame.store, frame.native);
         if (requested === undefined) {
           play.disabled = first === last;
           status.textContent = '已绘制第 ' + step + ' 步';

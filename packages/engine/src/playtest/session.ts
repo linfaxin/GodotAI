@@ -218,8 +218,8 @@ export class PlaytestSession {
     return receipt;
   }
 
-  view(step: number, store: PlaytestState['store']) {
-    return this.show('view-frame', step, { step, store });
+  view(step: number, store: PlaytestState['store'], native?: PlaytestState['native']) {
+    return this.show('view-frame', step, { step, store, ...(native === undefined ? {} : { native }) });
   }
 
   async restore(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions = {}) {
