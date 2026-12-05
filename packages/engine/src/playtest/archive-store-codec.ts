@@ -1,4 +1,4 @@
-import { playtestBytes, type PlaytestObject, type PlaytestValue } from './game.js';
+import { MAX_PLAYTEST_DATA_DEPTH, playtestBytes, type PlaytestObject, type PlaytestValue } from './game.js';
 
 export const MAX_PLAYTEST_STORE_DELTA_CHAIN = 63;
 const maxOperations = 128;
@@ -7,6 +7,15 @@ type StoreOperation = ['set', string[], PlaytestValue] | ['delete', string[]];
 
 function isObject(value: unknown): value is PlaytestObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** JSON.parse admits numbers that overflow to infinity. Check those and the frame's depth limit. */
+export function validateParsedPlaytestData(value: unknown, depth = 0): void {
+  if (depth > MAX_PLAYTEST_DATA_DEPTH) throw Error('Playtest data nested too deeply');
+  if (typeof value === 'number' && !Number.isFinite(value)) throw Error('Invalid playtest data');
+  if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) validateParsedPlaytestData(child, depth + 1);
+  }
 }
 
 function followsPath(path: string[], previous: string[]): boolean {
@@ -45,14 +54,17 @@ export function encodePlaytestStore(store: PlaytestObject, previous?: PlaytestOb
   return { kind: 'full' as const, json: full };
 }
 
-/** Apply an ordered, non-overlapping patch without mutating any previous frame. */
-export function decodePlaytestStore(kind: unknown, json: string, previous?: PlaytestObject): PlaytestObject {
+/** Rebuild from the prior validated JSON, so each frame owns an independent Store. */
+export function decodePlaytestStore(kind: unknown, json: string, previousJSON?: string): PlaytestObject {
   const value: unknown = JSON.parse(json);
-  if (kind === 'full' && isObject(value)) return value;
-  if (kind !== 'delta' || !previous || !Array.isArray(value) || value.length > maxOperations)
+  if (kind === 'full' && isObject(value)) {
+    validateParsedPlaytestData(value, 1);
+    return value;
+  }
+  if (kind !== 'delta' || previousJSON === undefined || !Array.isArray(value) || value.length > maxOperations)
     throw Error('Invalid playtest Store encoding');
 
-  const store = JSON.parse(JSON.stringify(previous)) as PlaytestObject;
+  const store = JSON.parse(previousJSON) as PlaytestObject;
   let previousPath: string[] | undefined;
   for (const operation of value) {
     if (!Array.isArray(operation) || !(operation[0] === 'set' && operation.length === 3
@@ -69,6 +81,7 @@ export function decodePlaytestStore(kind: unknown, json: string, previous?: Play
     }
     const key = path.at(-1)!;
     if (operation[0] === 'set') {
+      validateParsedPlaytestData(operation[2], path.length + 1);
       Object.defineProperty(container, key, { value: operation[2], enumerable: true, writable: true, configurable: true });
     } else {
       if (!Object.hasOwn(container, key)) throw Error('Missing playtest Store value');

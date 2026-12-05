@@ -8,6 +8,7 @@ export const PLAYTEST_GROUP = '__godotai_playtest_v1';
 export const PLAYTEST_TICK_RATE = 60;
 export const MAX_PLAYTEST_STEPS = 36_000;
 export const MAX_FRAME_BYTES = 32_768;
+export const MAX_PLAYTEST_DATA_DEPTH = 16;
 export const MAX_CAPTURE_STEP_BATCH = 120;
 
 export type PlaytestValue = null | boolean | number | string | PlaytestValue[] | { [field: string]: PlaytestValue };
@@ -95,7 +96,7 @@ export interface PlaytestGame<State extends PlaytestObject = PlaytestObject> {
 
 export function playtestJSON(value: unknown): string {
   function sort(item: unknown, depth: number): unknown {
-    if (depth > 16) throw Error('Playtest data nested too deeply');
+    if (depth > MAX_PLAYTEST_DATA_DEPTH) throw Error('Playtest data nested too deeply');
     if (item === null || typeof item === 'boolean' || typeof item === 'string') return item;
     if (typeof item === 'number' && Number.isFinite(item)) return item;
     if (Array.isArray(item)) return item.map(child => sort(child, depth + 1));

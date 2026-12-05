@@ -220,6 +220,44 @@ test('v2 validates decoded frames and detects corruption before a later full anc
   } finally { sqlite.close(); }
 });
 
+test('v2 windows own their Store values and validate every row from the anchor', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    const archive = PlaytestArchive.create(db, header, 2);
+    const store = { ...playing(0).store, text: '静'.repeat(6000) };
+    const source = Array.from({ length: 9 }, (_, index) => frame(index + 1, store));
+    archive.append('original', source);
+    const [second, third] = archive.frames('original', 2, 3);
+    second.store.list[1].key = 'edited';
+    assert.equal(third.store.list[1].key, 'value');
+    assert.equal(archive.frames('original', 2, 2)[0].store.list[1].key, 'value');
+
+    const { json, store_json: delta } = db.one("SELECT json,store_json FROM frames WHERE path='original' AND step=3");
+    const invalidReceipt = json.slice(0, -1) + ',"overflow":1e999}';
+    db.exec("UPDATE frames SET json=? WHERE path='original' AND step=3", invalidReceipt);
+    assert.throws(() => archive.frames('original', 4, 4), /original:3/);
+    db.exec("UPDATE frames SET json=? WHERE path='original' AND step=3", json);
+
+    let deep = null;
+    for (let level = 0; level < 15; level++) deep = [deep];
+    for (const invalid of [
+      '[["set",["overflow"],1e999]]',
+      JSON.stringify([['set', ['deep'], deep]]),
+      JSON.stringify([['set', ['large'], 'a'.repeat(16_000)]]),
+    ]) {
+      db.exec("UPDATE frames SET store_json=? WHERE path='original' AND step=3", invalid);
+      assert.throws(() => archive.frames('original', 4, 4), /original:3/);
+      assert.deepEqual(archive.frames('original', 9, 9), [source[8]]);
+    }
+    db.exec("UPDATE frames SET store_json=? WHERE path='original' AND step=3", delta);
+    const { store_json: full } = db.one("SELECT store_json FROM frames WHERE path='original' AND step=1");
+    db.exec("UPDATE frames SET store_json=? WHERE path='original' AND step=1", ' '.repeat(33_000) + full);
+    assert.throws(() => archive.frames('original', 4, 4), /original:1/);
+    assert.deepEqual(archive.frames('original', 9, 9), [source[8]]);
+  } finally { sqlite.close(); }
+});
+
 test('v1 frame reads validate the requested window and portable validation checks every path', async () => {
   const sqlite = new DatabaseSync(':memory:');
   try {

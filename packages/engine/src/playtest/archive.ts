@@ -1,7 +1,7 @@
 import { createArtifactSetIdentity, type ArtifactSetManifest } from '../artifact-set.js';
 import { MAX_PROJECT_DOCUMENT_BYTES } from '../browser/protocol.js';
 import { canonicalIdentityJson } from '../identities.js';
-import { decodePlaytestStore, encodePlaytestStore, MAX_PLAYTEST_STORE_DELTA_CHAIN } from './archive-store-codec.js';
+import { decodePlaytestStore, encodePlaytestStore, MAX_PLAYTEST_STORE_DELTA_CHAIN, validateParsedPlaytestData } from './archive-store-codec.js';
 import { diffStoreValues, type PlaytestFramePosition } from './frame-selection.js';
 import { selectStoreValue } from './store.js';
 import {
@@ -611,11 +611,17 @@ export class PlaytestArchive {
       return result;
     }
 
-    const anchor = this.storeAnchor(path, first);
-    const rows = this.db.all(`SELECT step,json,store_kind,store_json FROM frames WHERE path=? AND step BETWEEN ? AND ?
-      AND length(CAST(json AS BLOB))+length(CAST(store_json AS BLOB))<=? ORDER BY step`, path, anchor, last, MAX_FRAME_BYTES);
+    const rows = this.db.all(`SELECT step, store_kind,
+      CASE WHEN length(CAST(json AS BLOB))<=? THEN json END AS json,
+      CASE WHEN length(CAST(json AS BLOB))+length(CAST(store_json AS BLOB))<=? THEN store_json END AS store_json
+      FROM frames WHERE path=? AND step BETWEEN (
+        SELECT max(step) FROM frames WHERE path=? AND step BETWEEN ? AND ? AND store_kind='full'
+      ) AND ? ORDER BY step LIMIT ?`, MAX_FRAME_BYTES, MAX_FRAME_BYTES, path, path,
+    first - MAX_PLAYTEST_STORE_DELTA_CHAIN, first, last, last - first + MAX_PLAYTEST_STORE_DELTA_CHAIN + 2);
+    const anchor = rows[0]?.step;
+    if (typeof anchor !== 'number') throw new InvalidPlaytestFrame(path, first);
     const result: PlaytestFrame[] = [];
-    let previous: PlaytestObject | undefined;
+    let previousJSON: string | undefined;
     let lastFull = anchor;
     for (const [index, row] of rows.entries()) {
       const step = anchor + index;
@@ -625,12 +631,17 @@ export class PlaytestArchive {
         else if (step - lastFull > MAX_PLAYTEST_STORE_DELTA_CHAIN) throw Error();
         const receipt: unknown = JSON.parse(row.json);
         if (typeof receipt !== 'object' || !receipt || Array.isArray(receipt) || Object.hasOwn(receipt, 'store')) throw Error();
-        const store = decodePlaytestStore(row.store_kind, row.store_json, previous);
+        const store = decodePlaytestStore(row.store_kind, row.store_json, previousJSON);
         const frame = { ...receipt, store };
         // A missing or unusable checkpoint can still be replayed from the start.
-        if (!validPlaytestFrame(frame, this.header.contract, step) || playtestBytes(playtestJSON(frame)) > MAX_FRAME_BYTES) throw Error();
-        previous = store;
-        if (step >= first) result.push(frame as PlaytestFrame);
+        if (!validPlaytestFrame(frame, this.header.contract, step)) throw Error();
+        validateParsedPlaytestData(receipt);
+        // Key ordering does not change byte length. The Store JSON also seeds the next delta.
+        const storeJSON = JSON.stringify(store);
+        const size = playtestBytes(JSON.stringify(receipt)) + playtestBytes(storeJSON) + ',"store":'.length;
+        if (size > MAX_FRAME_BYTES) throw Error();
+        previousJSON = storeJSON;
+        if (step >= first) result.push(frame);
       } catch {
         throw new InvalidPlaytestFrame(path, step);
       }
