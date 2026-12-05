@@ -1,6 +1,7 @@
 import { link, lstat, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { MAX_PLAYTEST_FILE_BYTES, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
 
 const pageSize = 4096;
@@ -106,35 +107,55 @@ export async function materializePlaytest(archive, destination, executionOnly, s
   }
 }
 
-/** Publish a copy only after all its work has completed and SQLite has closed. */
-export async function publishPlaytestCopy(source, destination, update, signal) {
-  const output = path.resolve(destination);
+export async function withPlaytestArchiveCopy(source, temporary, update, signal) {
   const size = (await stat(source)).size;
   if (size < 512 || size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest file exceeds budget or is empty');
-  let result;
-  await stageOutput(output, async temporary => {
-    // Read schema metadata to pin the committed WAL snapshot before copying in batches.
-    const input = new DatabaseSync(source, { readOnly: true });
-    try {
-      input.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;');
-      await backup(input, temporary, { progress: () => signal?.throwIfAborted() });
-    } finally {
-      input.close();
-    }
+  // Pin the committed snapshot and close the source before using the copy.
+  const input = new DatabaseSync(source, { readOnly: true });
+  try {
+    input.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;');
+    await backup(input, temporary, { progress: () => signal?.throwIfAborted() });
+  } finally {
+    input.close();
+  }
 
-    const copy = new DatabaseSync(temporary);
-    try {
-      signal?.throwIfAborted();
-      copy.exec(configure);
-      if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete')
-        throw Error('Could not make the recovered playtest archive standalone');
-      const archive = PlaytestArchive.open(adaptDatabase(copy));
-      result = await update(archive);
-    } finally {
-      copy.close();
-    }
+  const copy = new DatabaseSync(temporary);
+  try {
+    signal?.throwIfAborted();
+    copy.exec(configure);
+    if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete')
+      throw Error('Could not make the playtest archive copy standalone');
+    return await update(PlaytestArchive.open(adaptDatabase(copy)), copy);
+  } finally {
+    copy.close();
+  }
+}
+
+/** Publish a copy only after all its work has completed and SQLite has closed. */
+export async function publishPlaytestCopy(source, destination, update, signal) {
+  let result;
+  await stageOutput(path.resolve(destination), async temporary => {
+    result = await withPlaytestArchiveCopy(source, temporary, update, signal);
   }, signal);
   return result;
+}
+
+export async function writePlaytestArchive(filename, update) {
+  const url = pathToFileURL(filename);
+  url.searchParams.set('mode', 'rw');
+  const db = new DatabaseSync(url.href);
+  try {
+    db.exec(configure + ' PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
+    const actualPageSize = db.prepare('PRAGMA page_size').get().page_size;
+    db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / actualPageSize));
+    return await update(PlaytestArchive.open(adaptDatabase(db)));
+  } catch (error) {
+    if ([5, 6].includes(error?.errcode & 0xff))
+      throw Object.assign(Error('Playtest archive is busy', { cause: error }), { code: 'E_PLAYTEST_HEAD_BUSY' });
+    throw error;
+  } finally {
+    db.close();
+  }
 }
 
 export async function recoverPlaytestRecording(source, destination) {

@@ -4,9 +4,10 @@ import { once } from 'node:events';
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
-import { publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording } from '../../../scripts/playtest-record-output.mjs';
+import { publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
 import { playtestDigest } from '../dist/playtest/archive.js';
 
 async function fixture() {
@@ -151,4 +152,53 @@ test('branch copy publication keeps the source and discards failed private write
   } finally { saved.close(); }
 
   await assert.rejects(publishPlaytestCopy(source, destination, append), { code: 'EEXIST' });
+});
+
+test('HEAD append rolls back every batch on late failure and refuses a changed prefix at the same step', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-head-write-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, 'existing.godotrecord');
+  const missing = path.join(directory, 'missing.godotrecord');
+  await assert.rejects(writePlaytestArchive(missing, () => assert.fail('Unexpected archive')));
+  await assert.rejects(stat(missing), { code: 'ENOENT' });
+  const data = await fixture();
+  const writer = await publishPlaytestRecording(filename, data.header, archive => storeFixture(archive, data), undefined, 2);
+  writer.archive.append('original', [data.frame]);
+  writer.archive.finish('original', 'complete');
+  const branchFrame = step => ({ ...data.frame, step, store: { count: step } });
+  writer.archive.forkAndAppendFirst('branch', 'original', 1, branchFrame(2));
+  writer.archive.finish('branch', 'complete');
+  const head = writer.archive.paths().find(item => item.id === 'branch');
+  let prefixSha256 = await writer.archive.timelineDigest(head.id, head.through);
+  writer.close();
+  const origin = { run: data.header.recordingRun, captureId: 1 };
+  const read = (first, last) => Array.from({ length: last - first + 1 }, (_, index) => branchFrame(first + index));
+
+  await assert.rejects(writePlaytestArchive(filename, archive => archive.appendAtHead(head, prefixSha256, 35, (first, last) => {
+    if (first === 35) return [];
+    return read(first, last);
+  }, origin)), /Incomplete playtest HEAD append/);
+  const afterFailure = await readPlaytestArchive(filename);
+  try {
+    assert.deepEqual(afterFailure.archive.paths().find(item => item.id === head.id), head);
+    assert.equal(await afterFailure.archive.timelineDigest(head.id, head.through), prefixSha256);
+    assert.deepEqual(afterFailure.archive.observations(head.id), []);
+  } finally { afterFailure.close(); }
+
+  const writerAtSameHead = new DatabaseSync(filename);
+  try {
+    writerAtSameHead.prepare("UPDATE frames SET store_json=? WHERE path='branch' AND step=2").run('{"count":99}');
+  } finally { writerAtSameHead.close(); }
+  await assert.rejects(writePlaytestArchive(filename, archive => archive.appendAtHead(head, prefixSha256, 3, read, origin)),
+    { code: 'E_PLAYTEST_HEAD_CHANGED' });
+
+  await writePlaytestArchive(filename, async archive => {
+    prefixSha256 = await archive.timelineDigest(head.id, head.through);
+    assert.deepEqual(await archive.appendAtHead(head, prefixSha256, 4, read, origin), { through: 4 });
+    await assert.rejects(archive.appendAtHead(head, prefixSha256, 4, read, origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    assert.equal(archive.observations(head.id)[0].kind, 'head-append');
+    assert.deepEqual(archive.frames('original', 1, 1), [data.frame]);
+    assert.deepEqual(archive.frames(head.id, 2, 4).map(frame => frame.store.count), [99, 3, 4]);
+    assert.equal(archive.paths().find(item => item.id === 'branch').state, 'complete');
+  });
 });

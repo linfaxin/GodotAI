@@ -144,6 +144,16 @@ node scripts/playtest-archive.mjs verify branched.godotrecord --timeline another
 
 分支续录支持按键 `actions` 脚本。逐步 `steps` 脚本要求归档中的驱动支持脚本化接管。命令从只读快照复制原有时间线、反馈和运行资产，并沿用 v1 或 v2 格式。只有前缀核验、续录和最终写入全部成功后才发布新文件。条件未满足等失败会返回非零状态。
 
+使用 `step` 原地推进已经结束录制的时间线。默认选择 `original`，也可以指定分支。命令从该时间线的最后已提交步接管，释放上一轮留下的按键，再执行与 `branch` 格式相同的脚本。自动化可以传入 `--expect-head` 核对起点，省略时以命令读取的 HEAD 为准。
+
+```sh
+node scripts/playtest-archive.mjs step branched.godotrecord --timeline another-run \
+  --expect-head 5 --input input.json
+node scripts/playtest-archive.mjs verify branched.godotrecord --timeline another-run
+```
+
+录制先写入私有副本。提交时在同一 SQLite 事务内核对路径、HEAD 和前缀摘要，再追加全部帧。并发续写从同一个旧 HEAD 开始时，已经过期的命令返回 `E_PLAYTEST_HEAD_CHANGED`，可以重新查询 HEAD。成功回执包含 `previousHead` 和新的 `committedThrough`，首个新增帧记录本次输入捕获身份。脚本未完成或事务回滚时，原来已提交的帧仍可查询和重放。
+
 ## 归档格式与写入恢复
 
 CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。录制开始后遇到容量限制、运行错误或 `SIGINT` / `SIGTERM` 时，命令尝试写完已接纳的连续帧，保留可读取的归档并报告 `reason`、`committedThrough` 和 `firstMissing`。`committedThrough` 以 SQLite 实际提交的末步为准。录制失败时命令以非零状态退出，仍可对已保存区间查询和核验。`standalone` 表示命令退出时归档是否已整理为独立文件。并发读取阻止整理时，已提交的录制仍可用，回执会报告 `exportError`，也可用 `recover` 生成独立文件。

@@ -100,6 +100,7 @@ node scripts/playtest-archive.mjs frame diff FILE --from N --to N [--timeline or
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--name ID] [--timeout MS]
+node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--expect-head N] [--timeout MS]
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
@@ -138,6 +139,16 @@ async function executePlaytest(operation, filename, args) {
       throw Error('branch requires FILE.godotrecord --input SCRIPT.json --out NEW_FILE.godotrecord');
     const { branchPlaytest } = await import('./playtest-run.mjs');
     return branchPlaytest(filename, { ...values, step: integerOption(values, 'step'), timeout: timeoutOption(values) });
+  }
+  if (operation === 'step') {
+    const { values } = parseArgs({ args, options: {
+      timeline: { type: 'string' }, 'expect-head': { type: 'string' },
+      input: { type: 'string' }, timeout: { type: 'string' },
+    } });
+    if (!values.input) throw Error('step requires FILE.godotrecord --input SCRIPT.json');
+    const { stepPlaytest } = await import('./playtest-run.mjs');
+    return stepPlaytest(filename, { timeline: values.timeline, input: values.input,
+      expectHead: integerOption(values, 'expect-head'), timeout: timeoutOption(values) });
   }
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string', default: 'original' }, step: { type: 'string' },
@@ -213,7 +224,7 @@ async function main([operation, filename, ...args]) {
     console.log(JSON.stringify(await readFrameCommand(filename, args[0], args.slice(1)), null, 2));
     return;
   }
-  if (filename && ['record', 'branch', 'verify'].includes(operation)) {
+  if (filename && ['record', 'branch', 'step', 'verify'].includes(operation)) {
     const result = await executePlaytest(operation, filename, args);
     console.log(JSON.stringify(result));
     if (!result.ok) process.exitCode = 1;

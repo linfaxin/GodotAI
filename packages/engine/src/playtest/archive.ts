@@ -167,6 +167,10 @@ export class PlaytestArchiveError extends Error {
   }
 }
 
+export class PlaytestHeadChangedError extends Error {
+  readonly code = 'E_PLAYTEST_HEAD_CHANGED';
+}
+
 class InvalidPlaytestFrame extends PlaytestArchiveError {
   constructor(path: string, step: number) {
     super('invalid_archive', `Invalid playtest frame at ${path}:${step}`);
@@ -754,33 +758,73 @@ export class PlaytestArchive {
   }
 
   append(path: string, frames: readonly PlaytestFrame[]) {
+    return transaction(this.db, () => this.appendFrames(path, frames));
+  }
+
+  private appendFrames(path: string, frames: readonly PlaytestFrame[], closedHead = false) {
     if (!Array.isArray(frames) || !frames.length || frames.length > 64) throw Error('Invalid playtest batch');
     const first = frames[0]?.step;
     const last = first + frames.length - 1;
     if (!Number.isSafeInteger(first) || first < 1 || last > MAX_PLAYTEST_STEPS) throw Error('Invalid playtest batch frame');
-    return transaction(this.db, () => {
-      const timeline = this.chain(path).at(-1)!;
-      if (last > timeline.through && timeline.state !== 'recording') throw Error('Playtest path is closed');
-      if (first <= timeline.cut) throw Error('Invalid playtest batch frame');
-      if (first > timeline.through + 1) throw Error('Playtest frame gap');
-      const committed = first <= timeline.through ? this.readOwnFrames(path, first, Math.min(last, timeline.through)) : [];
-      let tail: StoreTail | undefined;
-      if (this.schemaVersion === PLAYTEST_STORE_DELTA_VERSION && last > timeline.through && timeline.through > timeline.cut) {
-        const base = committed.at(-1) ?? this.readOwnFrames(path, timeline.through, timeline.through)[0];
-        tail = { store: base.store, anchor: this.storeAnchor(path, timeline.through) };
+    const timeline = this.chain(path).at(-1)!;
+    if (!closedHead && last > timeline.through && timeline.state !== 'recording') throw Error('Playtest path is closed');
+    if (first <= timeline.cut) throw Error('Invalid playtest batch frame');
+    if (first > timeline.through + 1) throw Error('Playtest frame gap');
+    const committed = first <= timeline.through ? this.readOwnFrames(path, first, Math.min(last, timeline.through)) : [];
+    let tail: StoreTail | undefined;
+    if (this.schemaVersion === PLAYTEST_STORE_DELTA_VERSION && last > timeline.through && timeline.through > timeline.cut) {
+      const base = committed.at(-1) ?? this.readOwnFrames(path, timeline.through, timeline.through)[0];
+      tail = { store: base.store, anchor: this.storeAnchor(path, timeline.through) };
+    }
+    for (const [index, frame] of frames.entries()) {
+      const step = first + index;
+      const json = this.validatedFrameJSON(frame, step);
+      if (step <= timeline.through) {
+        if (playtestJSON(committed[index]) !== json) throw Error('Playtest frame conflicts with committed data');
+      } else {
+        tail = this.insertFrame(path, step, json, tail);
       }
-      for (const [index, frame] of frames.entries()) {
-        const step = first + index;
-        const json = this.validatedFrameJSON(frame, step);
-        if (step <= timeline.through) {
-          if (playtestJSON(committed[index]) !== json) throw Error('Playtest frame conflicts with committed data');
-        } else {
-          tail = this.insertFrame(path, step, json, tail);
-        }
+    }
+    if (last > timeline.through) this.db.exec('UPDATE paths SET through=? WHERE id=?', last, path);
+    return { through: Math.max(last, timeline.through) };
+  }
+
+  /** Use an exclusive connection. Verify the captured prefix under the same lock as the append. */
+  async appendAtHead(expected: PlaytestPath, prefixSha256: string, through: number,
+    read: (first: number, last: number) => readonly PlaytestFrame[], origin: PlaytestBranchOrigin, check = () => {}) {
+    const { id, parent, cut, state, through: head } = expected;
+    if (!Number.isSafeInteger(head) || head < 0 || state === 'recording' || !digestPattern.test(prefixSha256)
+      || !Number.isSafeInteger(through) || through <= head || through > MAX_PLAYTEST_STEPS
+      || !validRunIdentity(origin?.run) || !Number.isSafeInteger(origin.captureId) || origin.captureId < 1)
+      throw Error('Invalid playtest HEAD append');
+    check();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      check();
+      const current = this.paths().find(path => path.id === id);
+      if (!current || current.through !== head || current.parent !== parent || current.cut !== cut || current.state !== state)
+        throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id + ' (expected ' + head + ', found ' + (current?.through ?? 'missing') + ')');
+      if (await this.timelineDigest(id, head, check) !== prefixSha256)
+        throw new PlaytestHeadChangedError('Playtest prefix changed at ' + id + ':' + head);
+      for (let first = head + 1; first <= through; first += 32) {
+        check();
+        const last = Math.min(first + 31, through);
+        const batch = read(first, last);
+        if (!Array.isArray(batch) || batch.length !== last - first + 1 || batch[0]?.step !== first)
+          throw Error('Incomplete playtest HEAD append');
+        this.appendFrames(id, batch, true);
       }
-      if (last > timeline.through) this.db.exec('UPDATE paths SET through=? WHERE id=?', last, path);
-      return { through: Math.max(last, timeline.through) };
-    });
+      this.db.exec("UPDATE paths SET state='complete' WHERE id=?", id);
+      this.addObservation(id, head + 1, 'head-append', {
+        previousHead: head, prefixSha256, run: origin.run, captureId: origin.captureId,
+      });
+      check();
+      this.db.exec('COMMIT');
+      return { through };
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* SQLite may already have rolled back an I/O failure. */ }
+      throw error;
+    }
   }
 
   finish(path: string, state: string) {
