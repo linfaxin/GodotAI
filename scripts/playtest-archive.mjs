@@ -11,7 +11,8 @@ import {
 } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
 import { materializePlaytest } from './playtest-record-output.mjs';
-import { dryRunOutput, readPlaytestDryRun } from './playtest-dry-run.mjs';
+import { dryRunOutput, finishPlaytestDryRun, readPlaytestDryRun } from './playtest-dry-run.mjs';
+import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 
 const withDryRun = (result, trial) => trial ? { ...result, ...dryRunOutput(trial) } : result;
 
@@ -23,11 +24,7 @@ export async function readPlaytestArchive(filename, { extractTo, stateOnly = fal
   const db = new DatabaseSync(effectivePath, { readOnly: true });
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cache_size=-4096; BEGIN;');
-    const archive = PlaytestArchive.open({
-      exec(sql, ...bindings) { if (bindings.length) db.prepare(sql).run(...bindings); else db.exec(sql); },
-      one(sql, ...bindings) { return db.prepare(sql).get(...bindings); },
-      all(sql, ...bindings) { return db.prepare(sql).all(...bindings); },
-    });
+    const archive = PlaytestArchive.open(adaptPlaytestDatabase(db));
     if (extractTo === undefined) {
       if (!stateOnly) await archive.validatePortable();
       return { archive, ...(trial && { trial }), close: () => db.close() };
@@ -107,6 +104,7 @@ node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--name ID] [--timeout MS]
 node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--expect-head N] [--timeout MS] [--dry-run]
+node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS] [--dry-run]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
@@ -228,6 +226,11 @@ async function main([operation, filename, ...args]) {
   }
   if (operation === 'frame') {
     console.log(JSON.stringify(await readFrameCommand(filename, args[0], args.slice(1)), null, 2));
+    return;
+  }
+  if (operation === 'dry-run') {
+    if (!['adopt', 'discard'].includes(filename) || args.length !== 1) throw Error(usage);
+    console.log(JSON.stringify(await finishPlaytestDryRun(args[0], filename)));
     return;
   }
   if (filename && ['record', 'branch', 'step', 'verify'].includes(operation)) {

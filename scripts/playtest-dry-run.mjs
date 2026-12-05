@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MAX_PLAYTEST_FILE_BYTES } from '../packages/engine/dist/playtest/archive.js';
+import { MAX_PLAYTEST_FILE_BYTES, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
+import { adaptPlaytestDatabase, openExistingPlaytestDatabase } from './playtest-sqlite.mjs';
 
 const tables = [
   ['header', 'id'], ['initial_project', 'id'], ['assets', 'path'], ['paths', 'id'],
@@ -32,6 +33,7 @@ function entry(filename) {
 }
 
 const trialError = (code, message) => Object.assign(Error(message), { code });
+const sameFile = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino;
 
 export function hasPlaytestSwap(filename) {
   return entry(playtestSwapPath(filename)) !== undefined;
@@ -47,14 +49,22 @@ function readDatabase(filename, read) {
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN;');
     return read(db);
+  } catch (error) {
+    if ([5, 6].includes(error.errcode & 0xff))
+      throw trialError('E_PLAYTEST_HEAD_BUSY', 'Playtest archive is busy: ' + filename);
+    throw error;
   } finally { db.close(); }
 }
 
-/** Hash logical rows rather than SQLite pages so checkpointing does not expire a trial. */
-function archiveDigest(db, check) {
+function checkArchiveBudget(db) {
   const pageCount = db.prepare('PRAGMA page_count').get().page_count;
   const pageSize = db.prepare('PRAGMA page_size').get().page_size;
   if (pageCount * pageSize > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest archive exceeds its byte budget');
+}
+
+/** Hash logical rows rather than SQLite pages so checkpointing does not expire a trial. */
+function archiveDigest(db, check = () => {}) {
+  checkArchiveBudget(db);
   const hash = createHash('sha256');
   const include = value => hash.update(JSON.stringify(value)).update('\n');
   include([db.prepare('PRAGMA application_id').get().application_id, db.prepare('PRAGMA user_version').get().user_version]);
@@ -78,20 +88,28 @@ export function markPlaytestDryRun(db, check) {
   db.prepare('INSERT OR REPLACE INTO ' + baseTable + ' VALUES (1,?,?)').run(digest, randomUUID());
 }
 
+function swapEntry(filename, source) {
+  const swap = entry(filename);
+  if (!swap) throw trialError('E_PLAYTEST_SWAP_MISSING', 'Dry-run archive does not exist: ' + filename);
+  if (!swap.isFile() || sameFile(source, swap))
+    throw trialError('E_PLAYTEST_SWAP_INVALID', 'Expected a separate regular dry-run archive: ' + filename);
+  return swap;
+}
+
+function readBase(db, filename) {
+  const base = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(baseTable)
+    && db.prepare('SELECT sha256,session FROM ' + baseTable + ' WHERE id=1').get();
+  if (typeof base?.sha256 !== 'string' || !digestPattern.test(base.sha256) || typeof base.session !== 'string' || !base.session)
+    throw trialError('E_PLAYTEST_SWAP_INVALID', 'Dry-run archive is missing its source identity: ' + filename);
+  return base;
+}
+
 export function readPlaytestDryRun(filename, check = () => {}) {
   const archivePath = canonicalPlaytestPath(filename);
   const effectivePath = playtestSwapPath(archivePath);
-  const swap = entry(effectivePath);
-  if (!swap) throw trialError('E_PLAYTEST_SWAP_MISSING', 'Dry-run archive does not exist: ' + effectivePath);
   const source = entry(archivePath);
-  if (!swap.isFile() || source && source.dev === swap.dev && source.ino === swap.ino)
-    throw trialError('E_PLAYTEST_SWAP_INVALID', 'Expected a separate regular dry-run archive: ' + effectivePath);
-  const base = readDatabase(effectivePath, db => {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(baseTable)) return;
-    return db.prepare('SELECT sha256,session FROM ' + baseTable + ' WHERE id=1').get();
-  });
-  if (typeof base?.sha256 !== 'string' || !digestPattern.test(base.sha256) || typeof base.session !== 'string' || !base.session)
-    throw trialError('E_PLAYTEST_SWAP_INVALID', 'Dry-run archive is missing its source identity: ' + effectivePath);
+  swapEntry(effectivePath, source);
+  const base = readDatabase(effectivePath, db => readBase(db, effectivePath));
   return { archivePath, effectivePath, session: base.session,
     stale: !source || readDatabase(archivePath, db => archiveDigest(db, check)) !== base.sha256 };
 }
@@ -104,6 +122,72 @@ export function dryRunOutput(trial) {
   return { dryRun: true, archivePath: trial.archivePath, effectivePath: trial.effectivePath, stale: trial.stale };
 }
 
+/** Switch off WAL and hold SQLite's exclusive lock until both files are ready to move. */
+function openPlaytestForMove(filename) {
+  const busy = () => trialError('E_PLAYTEST_HEAD_BUSY', 'Close other SQLite connections before moving ' + filename);
+  const db = openExistingPlaytestDatabase(filename);
+  try {
+    db.exec('PRAGMA trusted_schema=OFF');
+    if (db.prepare('PRAGMA journal_mode').get().journal_mode === 'wal'
+      && db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get().busy !== 0) throw busy();
+    if (db.prepare('PRAGMA journal_mode=DELETE').get().journal_mode !== 'delete') throw busy();
+    db.exec('BEGIN EXCLUSIVE');
+    return db;
+  } catch (error) {
+    db.close();
+    if ([5, 6].includes(error.errcode & 0xff)) throw busy();
+    throw error;
+  }
+}
+
+function requireClosedPlaytest(filename, before) {
+  if (!sameFile(before, entry(filename)))
+    throw trialError('E_PLAYTEST_HEAD_CHANGED', 'Playtest archive path changed: ' + filename);
+  if (['-wal', '-shm', '-journal'].some(suffix => entry(filename + suffix)))
+    throw trialError('E_PLAYTEST_HEAD_BUSY', 'SQLite journal files remain next to ' + filename);
+}
+
+export async function finishPlaytestDryRun(filename, operation) {
+  if (!['adopt', 'discard'].includes(operation)) throw Error('Expected dry-run adopt or discard');
+  const archivePath = canonicalPlaytestPath(filename);
+  if (filename.endsWith('.swp') || archivePath.endsWith('.swp'))
+    throw trialError('E_PLAYTEST_SWAP_INVALID', 'Pass the main archive path to dry-run ' + operation);
+  const swapPath = playtestSwapPath(archivePath);
+  return withPlaytestTargetLock(archivePath, async () => {
+    const mainEntry = entry(archivePath);
+    const trialEntry = swapEntry(swapPath, mainEntry);
+    const result = { ok: true, archivePath, swapPath };
+    if (operation === 'adopt') requireFreshPlaytestDryRun(readPlaytestDryRun(archivePath));
+    else readDatabase(swapPath, db => readBase(db, swapPath));
+    const trial = openPlaytestForMove(swapPath);
+    let main;
+    try {
+      const base = readBase(trial, swapPath);
+      if (operation === 'adopt') {
+        checkArchiveBudget(trial);
+        const archive = PlaytestArchive.open(adaptPlaytestDatabase(trial));
+        await archive.validatePortable();
+        Object.assign(result, { adopted: true, schemaVersion: archive.schemaVersion, paths: archive.paths() });
+        main = openPlaytestForMove(archivePath);
+        requireFreshPlaytestDryRun({ archivePath, stale: archiveDigest(main) !== base.sha256 });
+      }
+    } finally {
+      try { main?.close(); }
+      finally { trial.close(); }
+    }
+
+    requireClosedPlaytest(swapPath, trialEntry);
+    if (operation === 'discard') {
+      unlinkSync(swapPath);
+      return { ...result, discarded: true };
+    }
+    requireClosedPlaytest(archivePath, mainEntry);
+    // A single rename publishes the validated archive and consumes the sidecar together.
+    renameSync(swapPath, archivePath);
+    return result;
+  });
+}
+
 /** Keep the companion file in place so every process locks the same SQLite inode. */
 export async function withPlaytestTargetLock(filename, update, signal) {
   const lockPath = filename + '.write-lock';
@@ -112,7 +196,7 @@ export async function withPlaytestTargetLock(filename, update, signal) {
     signal?.throwIfAborted();
     const existing = entry(lockPath);
     const source = entry(filename);
-    if (existing && (!existing.isFile() || source && source.ino === existing.ino && source.dev === existing.dev))
+    if (existing && (!existing.isFile() || sameFile(source, existing)))
       throw trialError('E_PLAYTEST_HEAD_BUSY', 'Invalid playtest target lock: ' + lockPath);
     const lock = new DatabaseSync(lockPath);
     try {

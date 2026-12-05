@@ -166,6 +166,17 @@ node scripts/playtest-archive.mjs verify branched.godotrecord --dry-run --timeli
 
 `inspect`、`frame query`、`frame diff`、`frame evidence`、`frame plan` 和 `verify` 可以用 `--dry-run` 查看既有旁档。回执给出 `effectivePath` 和 `stale`。主档被其他工具修改后，旁档仍可查询和核验，继续试跑会返回 `E_PLAYTEST_SWAP_STALE`。首次脚本失败时保留旁档起点，后续失败时保留上一笔已提交的旁档。
 
+用主档路径采纳或丢弃当前试跑。
+
+```sh
+node scripts/playtest-archive.mjs dry-run adopt branched.godotrecord
+node scripts/playtest-archive.mjs dry-run discard branched.godotrecord
+```
+
+`adopt` 校验旁档的帧和执行资产，确认主档仍匹配试跑基线，收束两档的 SQLite 日志并关闭连接后原子替换主档。成功回执含 `adopted`、`archivePath`、`swapPath`、`schemaVersion` 和 `paths`，随后可在主档直接运行 `verify`。旁档过期会返回 `E_PLAYTEST_SWAP_STALE`。`discard` 删除当前旁档，支持丢弃过期试跑，回执含 `discarded`、`archivePath` 和 `swapPath`。两条命令共用 `step` 的跨进程写入锁，并处理锁内读到的已提交版本。旁档被采纳或丢弃后，已选中该旁档的在途试跑无法提交。
+
+运行前请停止用外部 SQLite 工具读写相关归档并关闭连接。遇到占用或未收束的 SQLite 日志会返回 `E_PLAYTEST_HEAD_BUSY`，释放后可重试。旁档已被采纳、丢弃或尚未创建时返回 `E_PLAYTEST_SWAP_MISSING`。
+
 ## 归档格式与写入恢复
 
 CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。录制开始后遇到容量限制、运行错误或 `SIGINT` / `SIGTERM` 时，命令尝试写完已接纳的连续帧，保留可读取的归档并报告 `reason`、`committedThrough` 和 `firstMissing`。`committedThrough` 以 SQLite 实际提交的末步为准。录制失败时命令以非零状态退出，仍可对已保存区间查询和核验。`standalone` 表示命令退出时归档是否已整理为独立文件。并发读取阻止整理时，已提交的录制仍可用，回执会报告 `exportError`，也可用 `recover` 生成独立文件。

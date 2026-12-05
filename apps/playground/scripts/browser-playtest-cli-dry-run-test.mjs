@@ -63,6 +63,18 @@ assert.equal(failed.status, 1);
 assert.match(failed.stderr, /state-condition-not-met/);
 assert.equal(await hash(swap), beforeFailure);
 
+const accepted = path.join(output, 'adopted.godotrecord');
+await copyFile(main, accepted);
+await copyFile(swap, accepted + '.swp');
+const adoption = check('dry-run', 'adopt', accepted);
+assert.equal(adoption.adopted, true);
+assert.equal(adoption.paths[0].through, 6);
+await assert.rejects(stat(accepted + '.swp'), { code: 'ENOENT' });
+assert.equal(check('frame', 'query', accepted, '--step', '6', '--field', '/count').value, 3);
+const adoptedVerification = check('verify', accepted);
+assert.equal(adoptedVerification.sourceTimelineSha256, second.timelineSha256);
+assert.equal(adoptedVerification.through, 6);
+
 const raced = path.join(output, 'raced.godotrecord');
 await copyFile(main, raced);
 const compete = promisify(execFile);
@@ -81,6 +93,20 @@ if (normal.status === 'fulfilled') {
   assert.equal(check('inspect', raced, '--dry-run').paths[0].through, 4);
 }
 assert.equal(check('inspect', raced, '--dry-run').stale, false);
+const raceMainHash = await hash(raced);
+const raceSwapHash = await hash(raced + '.swp');
+const settlement = await Promise.allSettled(['adopt', 'discard'].map(operation =>
+  compete(process.execPath, [cli, 'dry-run', operation, raced], { timeout: 120_000 })));
+const [adopt, discard] = settlement;
+assert.equal(settlement.filter(result => result.status === 'fulfilled').length, 1, JSON.stringify(settlement));
+if (adopt.status === 'fulfilled') {
+  assert.match(discard.reason.stderr, /E_PLAYTEST_SWAP_MISSING/);
+  assert.equal(await hash(raced), raceSwapHash);
+} else {
+  assert.match(adopt.reason.stderr, /E_PLAYTEST_SWAP_MISSING/);
+  assert.equal(await hash(raced), raceMainHash);
+}
+await assert.rejects(stat(raced + '.swp'), { code: 'ENOENT' });
 
 // Simulate a writer outside this CLI editing the main archive behind an existing trial.
 const outsider = new DatabaseSync(main);
@@ -97,9 +123,20 @@ const verification = check('verify', main, '--dry-run');
 assert.equal(verification.ok, true);
 assert.equal(verification.stale, true);
 assert.equal(verification.sourceTimelineSha256, second.timelineSha256);
+const editedMainHash = await hash(main);
+reject('E_PLAYTEST_SWAP_STALE', 'dry-run', 'adopt', main);
+assert.equal(await hash(main), editedMainHash);
+assert.equal(await hash(swap), beforeFailure);
+assert.equal(check('dry-run', 'discard', main).discarded, true);
+assert.equal(await hash(main), editedMainHash);
+assert.equal(check('inspect', main).paths[0].through, 2);
+reject('E_PLAYTEST_SWAP_MISSING', 'inspect', main, '--dry-run');
+assert.equal(check('step', main, '--expect-head', '2', '--input', input).committedThrough, 4);
 
-const report = { heads: [2, 4, 6], main, swap, mainUnchangedBeforeExternalWrite: true, failedTrialUnchanged: true,
+const report = { heads: [2, 4, 6], main, mainUnchangedBeforeExternalWrite: true, failedTrialUnchanged: true,
   conflictingWritersAccepted: 1, raceWinner: normal.status === 'fulfilled' ? 'main' : 'dry-run',
-  stale: true, staleVerifiedThrough: verification.through };
+  stale: true, staleVerifiedThrough: verification.through, accepted, adoptedVerifiedThrough: adoptedVerification.through,
+  staleAdoptionUnchanged: true, discardUnchanged: true, mainWritableAfterDiscard: true,
+  settlementWinner: adopt.status === 'fulfilled' ? 'adopt' : 'discard' };
 await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
 console.log(JSON.stringify(report));

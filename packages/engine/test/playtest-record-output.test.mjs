@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
-import { markPlaytestDryRun, readPlaytestDryRun } from '../../../scripts/playtest-dry-run.mjs';
+import { finishPlaytestDryRun, markPlaytestDryRun, readPlaytestDryRun } from '../../../scripts/playtest-dry-run.mjs';
 import { playtestDigest } from '../dist/playtest/archive.js';
 
 async function fixture() {
@@ -234,4 +234,81 @@ test('dry-run identity follows committed WAL data and survives a checkpoint', as
   const trial = await readPlaytestArchive(swap);
   try { assert.equal(trial.archive.frames('original', 1, 1)[0].step, 1); }
   finally { trial.close(); }
+});
+
+test('dry-run adoption requires exclusive SQLite access and keeps committed WAL data', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-dry-run-adopt-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const main = path.join(directory, 'source.godotrecord');
+  const swap = main + '.swp';
+  const data = await fixture();
+  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data), undefined, 2);
+  writer.archive.append('original', [data.frame]);
+  writer.archive.finish('original', 'complete');
+  writer.close();
+  await publishPlaytestCopy(main, swap, (_archive, db) => markPlaytestDryRun(db));
+  const baseline = await readFile(main);
+  const sourceReader = await readPlaytestArchive(main, { stateOnly: true });
+  try {
+    await assert.rejects(finishPlaytestDryRun(main, 'adopt'), { code: 'E_PLAYTEST_HEAD_BUSY' });
+    assert.deepEqual(await readFile(main), baseline);
+    assert.equal(readPlaytestDryRun(main).stale, false);
+  } finally { sourceReader.close(); }
+
+  // A killed writer leaves feedback only in the WAL. The next adopter must carry it forward.
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+    db.prepare("INSERT INTO observations(path,step,kind,json) VALUES ('original',1,'feedback',?)").run('{"text":"From the WAL"}');
+    process.kill(process.pid, 'SIGKILL');
+  `, swap]);
+  assert.deepEqual(await once(child, 'exit'), [null, 'SIGKILL']);
+  assert.ok((await stat(swap + '-wal')).size > 0);
+  assert.equal((await finishPlaytestDryRun(main, 'adopt')).adopted, true);
+  await assert.rejects(stat(swap), { code: 'ENOENT' });
+  for (const archivePath of [main, swap])
+    for (const suffix of ['-wal', '-shm', '-journal']) await assert.rejects(stat(archivePath + suffix), { code: 'ENOENT' });
+  const adopted = await readPlaytestArchive(main);
+  try {
+    assert.equal(adopted.archive.paths()[0].through, 1);
+    assert.equal(adopted.archive.feedbackAt('original', 1, null).items[0].text, 'From the WAL');
+  } finally { adopted.close(); }
+});
+
+test('dry-run settlement protects the main archive from a damaged or stale trial', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-dry-run-discard-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const main = path.join(directory, 'source.godotrecord');
+  const swap = main + '.swp';
+  const data = await fixture();
+  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data));
+  writer.archive.append('original', [data.frame]);
+  writer.archive.finish('original', 'complete');
+  writer.close();
+  await publishPlaytestCopy(main, swap, (_archive, db) => markPlaytestDryRun(db));
+  const before = await readFile(main);
+  const damage = new DatabaseSync(swap);
+  try { damage.exec("DELETE FROM assets WHERE path='manifest.json'"); }
+  finally { damage.close(); }
+  const damagedTrial = await readFile(swap);
+  await assert.rejects(finishPlaytestDryRun(main, 'adopt'), { code: 'missing_asset' });
+  assert.deepEqual(await readFile(main), before);
+  assert.deepEqual(await readFile(swap), damagedTrial);
+
+  await writePlaytestArchive(main, archive => archive.addObservation('original', 1, 'feedback', { text: 'New main content' }));
+  const edited = await readFile(main);
+  await assert.rejects(finishPlaytestDryRun(main, 'adopt'), { code: 'E_PLAYTEST_SWAP_STALE' });
+  await assert.rejects(finishPlaytestDryRun(swap, 'discard'), { code: 'E_PLAYTEST_SWAP_INVALID' });
+  const trialReader = await readPlaytestArchive(swap, { stateOnly: true });
+  try { await assert.rejects(finishPlaytestDryRun(main, 'discard'), { code: 'E_PLAYTEST_HEAD_BUSY' }); }
+  finally { trialReader.close(); }
+  const trialWriter = new DatabaseSync(swap);
+  try {
+    trialWriter.exec('BEGIN EXCLUSIVE');
+    await assert.rejects(finishPlaytestDryRun(main, 'discard'), { code: 'E_PLAYTEST_HEAD_BUSY' });
+  } finally { trialWriter.close(); }
+  assert.equal((await finishPlaytestDryRun(main, 'discard')).discarded, true);
+  assert.deepEqual(await readFile(main), edited);
+  await assert.rejects(finishPlaytestDryRun(main, 'discard'), { code: 'E_PLAYTEST_SWAP_MISSING' });
 });

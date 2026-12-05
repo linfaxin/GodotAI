@@ -1,19 +1,13 @@
 import { link, lstat, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
 import { MAX_PLAYTEST_FILE_BYTES, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
 import { assertNoPlaytestSwap } from './playtest-dry-run.mjs';
+import { adaptPlaytestDatabase, openExistingPlaytestDatabase } from './playtest-sqlite.mjs';
 
 const pageSize = 4096;
 const configure = `PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
   PRAGMA page_size=${pageSize}; PRAGMA max_page_count=${MAX_PLAYTEST_FILE_BYTES / pageSize};`;
-
-const adaptDatabase = db => ({
-  exec(sql, ...bindings) { if (bindings.length) db.prepare(sql).run(...bindings); else db.exec(sql); },
-  one(sql, ...bindings) { return db.prepare(sql).get(...bindings); },
-  all(sql, ...bindings) { return db.prepare(sql).all(...bindings); },
-});
 
 export async function requireNewPlaytestOutput(output) {
   assertNoPlaytestSwap(output);
@@ -52,7 +46,7 @@ export async function publishPlaytestRecording(output, header, prepare, signal, 
     const db = new DatabaseSync(temporary);
     try {
       db.exec(configure);
-      const archive = PlaytestArchive.create(adaptDatabase(db), header, schemaVersion);
+      const archive = PlaytestArchive.create(adaptPlaytestDatabase(db), header, schemaVersion);
       await prepare(archive);
       await archive.validatePortable({ assetsAlreadyVerified: true, check: () => signal?.throwIfAborted() });
     } finally {
@@ -66,7 +60,7 @@ export async function publishPlaytestRecording(output, header, prepare, signal, 
     db.exec(configure);
     if (db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode !== 'wal') throw Error('Could not enable the playtest recovery journal');
     db.exec('PRAGMA synchronous=FULL;');
-    const archive = PlaytestArchive.open(adaptDatabase(db));
+    const archive = PlaytestArchive.open(adaptPlaytestDatabase(db));
     return { archive, close() {
       try {
         if (db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()?.busy !== 0
@@ -127,7 +121,7 @@ export async function withPlaytestArchiveCopy(source, temporary, update, signal)
     copy.exec(configure);
     if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete')
       throw Error('Could not make the playtest archive copy standalone');
-    return await update(PlaytestArchive.open(adaptDatabase(copy)), copy);
+    return await update(PlaytestArchive.open(adaptPlaytestDatabase(copy)), copy);
   } finally {
     copy.close();
   }
@@ -143,14 +137,12 @@ export async function publishPlaytestCopy(source, destination, update, signal) {
 }
 
 export async function writePlaytestArchive(filename, update) {
-  const url = pathToFileURL(filename);
-  url.searchParams.set('mode', 'rw');
-  const db = new DatabaseSync(url.href);
+  const db = openExistingPlaytestDatabase(filename);
   try {
     db.exec(configure + ' PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
     const actualPageSize = db.prepare('PRAGMA page_size').get().page_size;
     db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / actualPageSize));
-    return await update(PlaytestArchive.open(adaptDatabase(db)));
+    return await update(PlaytestArchive.open(adaptPlaytestDatabase(db)));
   } catch (error) {
     if ([5, 6].includes(error?.errcode & 0xff))
       throw Object.assign(Error('Playtest archive is busy', { cause: error }), { code: 'E_PLAYTEST_HEAD_BUSY' });
