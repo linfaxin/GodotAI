@@ -154,6 +154,18 @@ node scripts/playtest-archive.mjs verify branched.godotrecord --timeline another
 
 录制先写入私有副本。提交时在同一 SQLite 事务内核对路径、HEAD 和前缀摘要，再追加全部帧。并发续写从同一个旧 HEAD 开始时，已经过期的命令返回 `E_PLAYTEST_HEAD_CHANGED`，可以重新查询 HEAD。成功回执包含 `previousHead` 和新的 `committedThrough`，首个新增帧记录本次输入捕获身份。脚本未完成或事务回滚时，原来已提交的帧仍可查询和重放。
 
+使用 `step --dry-run` 在旁档试跑。首次调用把主档的已提交内容复制到同目录的 `文件名.godotrecord.swp`。后续调用从旁档的 HEAD 推进。旁档存在时，主档的 `step` 写入返回 `E_PLAYTEST_SWAP_EXISTS`。两种写入在选择目标和提交时共用 SQLite 锁。
+
+```sh
+node scripts/playtest-archive.mjs step branched.godotrecord --dry-run \
+  --timeline another-run --input input.json
+node scripts/playtest-archive.mjs frame query branched.godotrecord --dry-run \
+  --timeline another-run --step 7 --field /count
+node scripts/playtest-archive.mjs verify branched.godotrecord --dry-run --timeline another-run
+```
+
+`inspect`、`frame query`、`frame diff`、`frame evidence`、`frame plan` 和 `verify` 可以用 `--dry-run` 查看既有旁档。回执给出 `effectivePath` 和 `stale`。主档被其他工具修改后，旁档仍可查询和核验，继续试跑会返回 `E_PLAYTEST_SWAP_STALE`。首次脚本失败时保留旁档起点，后续失败时保留上一笔已提交的旁档。
+
 ## 归档格式与写入恢复
 
 CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。录制开始后遇到容量限制、运行错误或 `SIGINT` / `SIGTERM` 时，命令尝试写完已接纳的连续帧，保留可读取的归档并报告 `reason`、`committedThrough` 和 `firstMissing`。`committedThrough` 以 SQLite 实际提交的末步为准。录制失败时命令以非零状态退出，仍可对已保存区间查询和核验。`standalone` 表示命令退出时归档是否已整理为独立文件。并发读取阻止整理时，已提交的录制仍可用，回执会报告 `exportError`，也可用 `recover` 生成独立文件。

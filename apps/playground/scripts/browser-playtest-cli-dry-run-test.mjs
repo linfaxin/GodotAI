@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { execFile, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { defaultTestDirectory } from './browser-harness.mjs';
+
+const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
+const site = path.resolve(option('--site', defaultTestDirectory()));
+const output = path.resolve(option('--out', '.artifacts/playtest-cli-dry-run'));
+const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+await mkdir(output, { recursive: true });
+const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 120_000 });
+const check = (...args) => {
+  const result = run(...args);
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  return JSON.parse(result.stdout);
+};
+const reject = (code, ...args) => {
+  const result = run(...args);
+  assert.equal(result.status, 1, result.error?.message ?? result.stdout);
+  assert.equal(JSON.parse(result.stderr).code, code);
+};
+const hash = async filename => createHash('sha256').update(await readFile(filename)).digest('hex');
+const main = path.join(output, 'source.godotrecord');
+const swap = main + '.swp';
+const input = path.join(output, 'input.json');
+const unmet = path.join(output, 'unmet.json');
+await writeFile(input, JSON.stringify({
+  steps: [true, false].map(pressed => ({ steps: 1, input: [{ action: 'increment', pressed }] })),
+}));
+await writeFile(unmet, JSON.stringify({ steps: [{ steps: 2, until: { field: '/count', equals: 99 } }] }));
+assert.equal(check('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', main,
+  '--store-delta').committedThrough, 2);
+const mainHash = await hash(main);
+
+reject('E_PLAYTEST_SWAP_MISSING', 'inspect', main, '--dry-run');
+await assert.rejects(stat(swap), { code: 'ENOENT' });
+reject('E_PLAYTEST_HEAD_CHANGED', 'step', main, '--dry-run', '--expect-head', '1', '--input', input);
+assert.equal(check('inspect', main, '--dry-run').paths[0].through, 2);
+const first = check('step', main, '--dry-run', '--expect-head', '2', '--input', input);
+const second = check('step', main, '--dry-run', '--expect-head', '4', '--input', input);
+assert.equal(first.swapCreated, false);
+assert.equal(first.committedThrough, 4);
+assert.equal(second.committedThrough, 6);
+assert.equal(second.sourceTimelineSha256, first.timelineSha256);
+assert.equal(second.effectivePath, swap);
+assert.equal(check('frame', 'query', main, '--dry-run', '--step', '6', '--field', '/count').value, 3);
+const diff = check('frame', 'diff', main, '--dry-run', '--from', '2', '--to', '6', '--field', '/count');
+assert.equal(diff.dryRun, true);
+assert.equal(diff.changes[0].after, 3);
+assert.equal(check('verify', main, '--dry-run').sourceTimelineSha256, second.timelineSha256);
+assert.equal(check('inspect', main).paths[0].through, 2);
+reject('E_PLAYTEST_SWAP_EXISTS', 'step', main, '--input', input);
+assert.equal(await hash(main), mainHash);
+
+const beforeFailure = await hash(swap);
+const failed = run('step', main, '--dry-run', '--expect-head', '6', '--input', unmet);
+assert.equal(failed.status, 1);
+assert.match(failed.stderr, /state-condition-not-met/);
+assert.equal(await hash(swap), beforeFailure);
+
+const raced = path.join(output, 'raced.godotrecord');
+await copyFile(main, raced);
+const compete = promisify(execFile);
+const race = await Promise.allSettled([[], ['--dry-run']].map(flags =>
+  compete(process.execPath, [cli, 'step', raced, ...flags, '--expect-head', '2', '--input', input], { timeout: 120_000 })));
+const [normal, trial] = race;
+assert.equal(race.filter(result => result.status === 'fulfilled').length, 1, JSON.stringify(race));
+if (normal.status === 'fulfilled') {
+  assert.match(trial.reason.stderr, /E_PLAYTEST_HEAD_CHANGED/);
+  assert.equal(check('inspect', raced).paths[0].through, 4);
+  assert.equal(check('inspect', raced, '--dry-run').paths[0].through, 4);
+} else {
+  assert.match(normal.reason.stderr, /E_PLAYTEST_SWAP_EXISTS/);
+  assert.equal(check('inspect', raced).paths[0].through, 2);
+  assert.equal(JSON.parse(trial.value.stdout).swapCreated, true);
+  assert.equal(check('inspect', raced, '--dry-run').paths[0].through, 4);
+}
+assert.equal(check('inspect', raced, '--dry-run').stale, false);
+
+// Simulate a writer outside this CLI editing the main archive behind an existing trial.
+const outsider = new DatabaseSync(main);
+try {
+  outsider.prepare("INSERT INTO observations(path,step,kind,json) VALUES ('original',2,'feedback',?)")
+    .run('{"text":"Main archive changed outside this CLI"}');
+} finally { outsider.close(); }
+const stale = check('frame', 'query', main, '--dry-run', '--step', '6', '--field', '/count');
+assert.equal(stale.value, 3);
+assert.equal(stale.stale, true);
+reject('E_PLAYTEST_SWAP_STALE', 'step', main, '--dry-run', '--expect-head', '6', '--input', input);
+assert.equal(await hash(swap), beforeFailure);
+const verification = check('verify', main, '--dry-run');
+assert.equal(verification.ok, true);
+assert.equal(verification.stale, true);
+assert.equal(verification.sourceTimelineSha256, second.timelineSha256);
+
+const report = { heads: [2, 4, 6], main, swap, mainUnchangedBeforeExternalWrite: true, failedTrialUnchanged: true,
+  conflictingWritersAccepted: 1, raceWinner: normal.status === 'fulfilled' ? 'main' : 'dry-run',
+  stale: true, staleVerifiedThrough: verification.through };
+await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
+console.log(JSON.stringify(report));

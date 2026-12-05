@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
+import { markPlaytestDryRun, readPlaytestDryRun } from '../../../scripts/playtest-dry-run.mjs';
 import { playtestDigest } from '../dist/playtest/archive.js';
 
 async function fixture() {
@@ -201,4 +202,36 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
     assert.deepEqual(archive.frames(head.id, 2, 4).map(frame => frame.store.count), [99, 3, 4]);
     assert.equal(archive.paths().find(item => item.id === 'branch').state, 'complete');
   });
+});
+
+test('dry-run identity follows committed WAL data and survives a checkpoint', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-dry-run-source-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const main = path.join(directory, 'source.godotrecord');
+  const swap = main + '.swp';
+  const data = await fixture();
+  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data), undefined, 2);
+  try {
+    writer.archive.append('original', [data.frame]);
+    writer.archive.finish('original', 'complete');
+    await publishPlaytestCopy(main, swap, (archive, db) => {
+      assert.equal(archive.paths()[0].through, 1);
+      markPlaytestDryRun(db, () => {});
+    });
+    assert.equal(readPlaytestDryRun(main).stale, false);
+  } finally { writer.close(); }
+  assert.equal(readPlaytestDryRun(main).stale, false);
+
+  const update = new DatabaseSync(main);
+  try {
+    update.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+    const bytes = await readFile(main);
+    update.prepare("INSERT INTO observations(path,step,kind,json) VALUES ('original',1,'feedback',?)").run('{"text":"external write"}');
+    assert.deepEqual(await readFile(main), bytes);
+    assert.equal(readPlaytestDryRun(main).stale, true);
+  } finally { update.close(); }
+  assert.equal(readPlaytestDryRun(main).stale, true);
+  const trial = await readPlaytestArchive(swap);
+  try { assert.equal(trial.archive.frames('original', 1, 1)[0].step, 1); }
+  finally { trial.close(); }
 });

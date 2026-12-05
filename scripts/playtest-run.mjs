@@ -13,6 +13,10 @@ import { compileProject, compileResultMetadata } from '../packages/project-tools
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
 import { resolveBrowserExecutable } from './test/browser-launch.mjs';
 import { readPlaytestActions } from './playtest-action-script.mjs';
+import {
+  assertNoPlaytestSwap, canonicalPlaytestPath, dryRunOutput, hasPlaytestSwap, markPlaytestDryRun, playtestSwapPath, readPlaytestDryRun,
+  requireFreshPlaytestDryRun, withPlaytestTargetLock,
+} from './playtest-dry-run.mjs';
 import { materializePlaytest, publishPlaytestCopy, publishPlaytestRecording, requireNewPlaytestOutput,
   withPlaytestArchiveCopy, writePlaytestArchive } from './playtest-record-output.mjs';
 
@@ -394,10 +398,33 @@ export async function branchPlaytest(source, { timeline = 'original', step, name
     }, signal));
 }
 
-export async function stepPlaytest(source, { timeline = 'original', expectHead, input, timeout = 90_000 }) {
-  const filename = await realpath(source);
+export async function stepPlaytest(source, { timeline = 'original', expectHead, input, timeout = 90_000, dryRun = false }) {
+  const resolved = await realpath(source);
+  const directSwap = resolved.endsWith('.swp');
+  const main = directSwap ? canonicalPlaytestPath(resolved.slice(0, -4)) : resolved;
+  if (directSwap && playtestSwapPath(main) !== resolved)
+    throw Object.assign(Error('Dry-run archive is not next to the canonical main archive: ' + resolved), { code: 'E_PLAYTEST_SWAP_INVALID' });
+  const trialRequested = dryRun || directSwap;
   const script = await readPlaytestActions(input);
   return withContinuationSignal('step', timeout, async signal => {
+    const check = () => signal.throwIfAborted();
+    let trial;
+    let swapCreated = false;
+    if (trialRequested) {
+      trial = await withPlaytestTargetLock(main, async () => {
+        if (!hasPlaytestSwap(main)) {
+          await publishPlaytestCopy(main, playtestSwapPath(main), async (archive, db) => {
+            await archive.validatePortable({ check });
+            markPlaytestDryRun(db, check);
+          }, signal);
+          swapCreated = true;
+        }
+        const current = readPlaytestDryRun(main, check);
+        requireFreshPlaytestDryRun(current);
+        return current;
+      }, signal);
+    } else assertNoPlaytestSwap(main);
+    const filename = trial?.effectivePath ?? main;
     const scratch = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-step-'));
     try {
       return await withPlaytestArchiveCopy(filename, path.join(scratch, 'capture.sqlite'), async (archive, copy) => {
@@ -411,13 +438,20 @@ export async function stepPlaytest(source, { timeline = 'original', expectHead, 
         copy.prepare("UPDATE paths SET state='recording' WHERE id=?").run(timeline);
         const capture = await captureContinuation(archive, head, head.through, timeline, script, { timeout, signal });
         const { run, captureId, sourceTimelineSha256, committedThrough } = capture;
-        await writePlaytestArchive(filename, live => {
-          if (live.schemaVersion !== archive.schemaVersion) throw new PlaytestHeadChangedError('Playtest archive format changed');
-          return live.appendAtHead(head, sourceTimelineSha256, committedThrough, (first, last) => archive.frames(timeline, first, last),
-            { run, captureId }, () => signal.throwIfAborted());
-        });
+        await withPlaytestTargetLock(main, async () => {
+          if (trial) {
+            const current = readPlaytestDryRun(main, check);
+            requireFreshPlaytestDryRun(current);
+            if (current.session !== trial.session) throw new PlaytestHeadChangedError('Dry-run archive changed');
+          } else assertNoPlaytestSwap(main);
+          await writePlaytestArchive(filename, live => {
+            if (live.schemaVersion !== archive.schemaVersion) throw new PlaytestHeadChangedError('Playtest archive format changed');
+            return live.appendAtHead(head, sourceTimelineSha256, committedThrough, (first, last) => archive.frames(timeline, first, last),
+              { run, captureId }, check);
+          });
+        }, signal);
         return { ok: true, out: filename, schemaVersion: archive.schemaVersion, timeline, previousHead: head.through,
-          reason: 'complete', firstMissing: null, ...capture };
+          reason: 'complete', firstMissing: null, ...capture, ...(trial && { ...dryRunOutput(trial), swapCreated }) };
       }, signal);
     } finally { await rm(scratch, { recursive: true, force: true }); }
   });

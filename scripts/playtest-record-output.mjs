@@ -3,6 +3,7 @@ import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { MAX_PLAYTEST_FILE_BYTES, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
+import { assertNoPlaytestSwap } from './playtest-dry-run.mjs';
 
 const pageSize = 4096;
 const configure = `PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
@@ -15,6 +16,7 @@ const adaptDatabase = db => ({
 });
 
 export async function requireNewPlaytestOutput(output) {
+  assertNoPlaytestSwap(output);
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
     const filename = output + suffix;
     try {
