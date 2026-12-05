@@ -345,7 +345,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     return this.#native;
   }
 
-  begin(step: number, replay?: PlaytestEffect[]) {
+  begin(step: number, replay?: PlaytestEffect[], inputEffects: readonly PlaytestEffect[] = []) {
     if (this.#draft || this.#projecting || this.#publishing || step !== this.#step + 1) throw Error('Invalid controlled store step');
     const timers = new Map(this.#timers);
     const events: PlaytestEffect[] = [];
@@ -355,6 +355,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     // Give native signals and recorded host results the same ordering on both paths.
     const external = (replay ?? this.#pending).filter(effect => effect.kind === 'external');
     events.push(...this.#pending.filter(effect => effect.kind === 'native'), ...(replay ? external.map(effect => clone(effect)) : external));
+    if (!replay) events.push(...inputEffects);
     this.#draft = { step, value: this.#value, rng: this.#rng, timers, events, pending: [],
       written: false, replacement: false, preparing: false, prepared: false };
   }
@@ -552,6 +553,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private settled = 0;
   private held = new Set<string>();
   private inputs: PlaytestInput[] = [];
+  private inputEffects = new Map<string, PlaytestEffect>();
   private applied: PlaytestInput[] = [];
   private source: PlaytestFrame[] = [];
   private sourceThrough = 0;
@@ -608,6 +610,22 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     this.inputs.push({ action, pressed });
   }
 
+  /** Admit the latest resolved intent for this name. Replay supplies the recorded value. */
+  inputEffect(name: string, value: PlaytestValue): boolean {
+    if (!this.initial || this.manualCapture || this.settling
+        || !['idle', 'live', 'record', 'takeover', 'branch'].includes(this.mode)) return false;
+    if (!idPattern.test(name)) throw Error('Invalid controlled input effect name');
+    if (this.inputEffects.size >= 64 && !this.inputEffects.has(name)) return false;
+    this.inputEffects.set(name, Object.freeze({
+      kind: 'external', name, value: snapshotStore<unknown>(value) as PlaytestValue,
+    }));
+    return true;
+  }
+
+  cancelInputEffect(name: string) { this.inputEffects.delete(name); }
+
+  private hasInput() { return this.inputEffects.size > 0 || this.inputs.some(input => input.pressed); }
+
   releaseInput() {
     if (this.manualCapture || !['idle', 'live', 'record', 'branch', 'takeover'].includes(this.mode)) return;
     const held = new Set(this.held);
@@ -615,7 +633,11 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       if (edge.pressed) held.add(edge.action);
       else held.delete(edge.action);
     }
-    if (this.mode === 'takeover') { this.inputs = []; return; }
+    if (this.mode === 'takeover') {
+      this.inputs = [];
+      this.inputEffects.clear();
+      return;
+    }
     for (const action of held) this.inputs.push({ action, pressed: false, cause: 'focus-lost' });
   }
 
@@ -669,7 +691,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         const presenter = this.game.restore;
         const { step, store, native } = message;
         if (this.game.contract.checkpointVersion !== 1 || !presenter || !this.configured
-          || (this.mode !== 'idle' && this.mode !== 'viewing') || this.step || this.inputs.length
+          || (this.mode !== 'idle' && this.mode !== 'viewing') || this.step || this.inputs.length || this.inputEffects.size
           || typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0 || step > MAX_PLAYTEST_STEPS
           || !isObject(store) || native !== undefined && !isObject(native)) { reject('view-unavailable'); break; }
         try {
@@ -690,7 +712,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         const presenter = this.game.restore;
         const { frame, steps } = message;
         if (this.game.contract.checkpointVersion !== 1 || !presenter || !this.configured
-          || this.mode !== 'idle' || this.step || this.inputs.length
+          || this.mode !== 'idle' || this.step || this.inputs.length || this.inputEffects.size
           || !isObject(frame) || typeof frame.step !== 'number' || typeof steps !== 'number'
           || !Number.isSafeInteger(steps) || steps < frame.step || steps > MAX_PLAYTEST_STEPS
           || !validPlaytestFrame(frame, this.game.contract, frame.step) || !validPlaytestCheckpoint(frame, this.game.contract)) {
@@ -738,7 +760,10 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         this.mode = 'record';
         this.manualCapture = message.manual === true;
         this.waitingForFirstInput = !this.manualCapture;
-        if (this.manualCapture) this.inputs = [];
+        if (this.manualCapture) {
+          this.inputs = [];
+          this.inputEffects.clear();
+        }
         this.game.pause(true);
         acknowledge(this.manualCapture ? { manual: true } : {});
         break;
@@ -766,6 +791,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         }
         if (this.mode === 'takeover') {
           this.inputs = [];
+          this.inputEffects.clear();
           this.mode = 'parked';
         }
         acknowledge({ step: this.settled });
@@ -783,6 +809,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
           || message.steps < 1 || message.steps > MAX_PLAYTEST_STEPS) { reject('source-range'); break; }
         this.sourceEnd = message.steps;
         this.inputs = [];
+        this.inputEffects.clear();
         this.mode = 'preparing';
         this.game.pause(true);
         this.compareModel = message.mode === 'candidate';
@@ -864,7 +891,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   advance(delta: number) {
     if (this.settling || !this.initial || ['presenting', 'viewing', 'preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
     if (this.manualCapture && !this.captureStep) return;
-    if (this.step === 0 && this.mode !== 'replay' && !this.captureStep && !this.inputs.some(input => input.pressed)) return;
+    if (this.step === 0 && this.mode !== 'replay' && !this.captureStep && !this.hasInput()) return;
     if (this.mode === 'idle') this.mode = 'live';
     if (this.step === MAX_PLAYTEST_STEPS && (this.mode === 'record' || this.mode === 'branch')) {
       this.emit('capture-ended', { through: this.settled, reason: 'step-capacity' });
@@ -885,7 +912,9 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     if (staged) this.pendingStep = pending;
     else this.acceptStep(pending);
     try {
-      this.game.store.begin(pending.step, source?.effects);
+      const effects = Array.from(this.inputEffects.values());
+      this.inputEffects.clear();
+      this.game.store.begin(pending.step, source?.effects, effects);
       if (!staged) {
         this.game.advance(pending.step, input, held, delta);
         this.effects = this.game.store.finish();
@@ -941,13 +970,13 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       else if (this.mode === 'record' || this.mode === 'branch') this.interruptCapture('unqualified-clock', true);
       return;
     }
-    if (this.mode === 'takeover' && this.inputs.some(input => input.pressed)) {
+    if (this.mode === 'takeover' && this.hasInput()) {
       this.transfer = true;
       this.mode = 'branch';
       this.game.pause(false);
       this.emit('started-branch', { step: this.step });
     } else if (this.waitingForFirstInput && this.step === 0
-      && ['idle', 'record', 'live'].includes(this.mode) && this.inputs.some(input => input.pressed)) {
+      && ['idle', 'record', 'live'].includes(this.mode) && this.hasInput()) {
       this.waitingForFirstInput = false;
       this.game.pause(false);
     }

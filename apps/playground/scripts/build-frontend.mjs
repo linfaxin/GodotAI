@@ -54,6 +54,15 @@ export async function buildFrontend(dist,mainSource,options={}){
   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/JointRig.ts',mode:'production'},
   files:{...jointFiles,'/package.json':JSON.stringify({private:true})},
  }));
+ const scrollSource=(await fs.readFile(path.join(playtestDirectory,'scroll.ts'),'utf8')).replace("'./game.js'","'./Playtest.js'");
+ const scrollFiles=await readProjectFiles('playtest-template-scroll',{
+  '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/ScrollDemo.ts':'ScrollDemo.ts','/src/start.ts':'start.ts','/README.md':'README.md',
+ });
+ await fs.writeFile(path.join(dist,'playtest','scroll-template.json'),JSON.stringify({
+  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/ScrollDemo.ts',mode:'production'},
+  files:{...playtestFiles,...scrollFiles,'/src/scroll.ts':scrollSource,'/package.json':JSON.stringify({private:true})},
+ }));
  for(const [directory,name] of [['playtest-template','template'],['playtest-template-store','store-template']]){
   const files=await readProjectFiles(directory,{
    '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/Player.ts':'Player.ts','/README.md':'README.md',

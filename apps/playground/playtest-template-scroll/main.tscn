@@ -1,0 +1,72 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/ScrollDemo.ts" id="1"]
+
+[node name="ScrollDemo" type="Control"]
+layout_mode = 0
+offset_right = 640.0
+offset_bottom = 360.0
+script = ExtResource("1")
+
+[node name="ActivePane" type="Label" parent="."]
+offset_left = 24.0
+offset_top = 12.0
+text = "Pane A"
+
+[node name="Instructions" type="Label" parent="."]
+offset_left = 24.0
+offset_top = 36.0
+text = "Scroll the map with the wheel or scroll bars. Space switches panes."
+
+[node name="Viewport" type="ScrollContainer" parent="."]
+layout_mode = 0
+offset_left = 24.0
+offset_top = 76.0
+offset_right = 616.0
+offset_bottom = 336.0
+horizontal_scroll_mode = 2
+vertical_scroll_mode = 2
+
+[node name="Map" type="Control" parent="Viewport"]
+custom_minimum_size = Vector2(1000, 1200)
+mouse_filter = 2
+
+[node name="Shore" type="ColorRect" parent="Viewport/Map"]
+offset_right = 1000.0
+offset_bottom = 320.0
+mouse_filter = 2
+color = Color(0.12, 0.32, 0.45, 1)
+
+[node name="ShoreLabel" type="Label" parent="Viewport/Map/Shore"]
+offset_left = 24.0
+offset_top = 24.0
+text = "Harbor"
+
+[node name="Garden" type="ColorRect" parent="Viewport/Map"]
+offset_top = 320.0
+offset_right = 1000.0
+offset_bottom = 720.0
+mouse_filter = 2
+color = Color(0.17, 0.35, 0.24, 1)
+
+[node name="GardenLabel" type="Label" parent="Viewport/Map/Garden"]
+offset_left = 24.0
+offset_top = 24.0
+text = "Garden"
+
+[node name="Ridge" type="ColorRect" parent="Viewport/Map"]
+offset_top = 720.0
+offset_right = 1000.0
+offset_bottom = 1200.0
+mouse_filter = 2
+color = Color(0.43, 0.29, 0.2, 1)
+
+[node name="RidgeLabel" type="Label" parent="Viewport/Map/Ridge"]
+offset_left = 24.0
+offset_top = 24.0
+text = "Ridge"
+
+[node name="East" type="Label" parent="Viewport/Map"]
+offset_left = 666.0
+offset_top = 24.0
+text = "East pier"
