@@ -139,7 +139,7 @@ export default class Player extends CharacterBody2D {
     if (next.zoneInside && !previous.zoneInside) this.store.enqueue('checkpoint-entered', 1, 'native');
     next.reachedTarget ||= next.player.y < 160;
     const { body, ...gameplay } = next;
-    if (body !== previous.body) this.bodyScope.update(draft => { Object.assign(draft, body); });
+    if (body !== previous.body) this.bodyScope.writeback(body, { expectedTarget: previous.body });
     this.store.update(draft => { Object.assign(draft, gameplay); });
   }
 

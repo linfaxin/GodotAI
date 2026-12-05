@@ -50,6 +50,8 @@ health.update(draft => { draft.hp -= 1; });
 const hp = useGameStore(health.reader, stats => stats?.hp);
 ```
 
+玩法系统在受控步骤内可用 `scope.writeback(patch, { expectedTarget })` 暂存原生组件采样。传入采样时从 `scope.read()` 捕获的对象，可以拒绝已过期的采样。回执初始为 `pending`，根 Store 发布后，仍在同一目标上的字段才确认为 `confirmed`。其他字段可以在同一步继续写入。目标缺失、重新选中其他实体，或已写字段被覆盖时，回执为 `superseded`。根事务中止时回执为 `failed`，并保留错误。可在提交后读 `receipt.status`，或在步骤之外等待 `receipt.settled`。原生或外部异步事件仍通过 `bindEffect` 进入受控步骤。
+
 历史浏览直接投影已提交的 Store，接管后的新结果随分支记录。需要精确重跑随机玩法时，在录制前向 Store 传入 seed，在协议中成对声明 `seed` 和 `randomAlgorithm: 'xorshift32-v1'`，在固定步内调用 `store.random(name)`。确定性玩法可省略这组字段，并照常核验原输入。
 
 新录制要求已就绪的 Store 绑定、单一驱动节点、60 Hz 物理时钟和原速时间。声明 `checkpointVersion: 1` 的项目提供 `restore.validate(store)` 和 `restore.present(store)`。实时步、只读浏览与检查点恢复共用同一个场景投影。Native 项目在 `present` 中完成原生节点和属性投影。React 项目还应返回 `binding.present()`，等待对应的 React 提交。若无法区分重建产生的信号与真实玩法信号，请用匹配构建从起点重跑。Store 试玩模板把位置、速度、接触、区域进入和奖励状态写入 Store，对静态碰撞体执行 Godot 形状查询。

@@ -1,9 +1,9 @@
 /** The project side of playtest v1. Also shipped as source in the Godot template. */
 import { applyStoreRecipe, createGameStoreScope, createStorePublisher, readStoreScope, requireSynchronous, selectStoreValue, snapshotStore, updateStoreScope,
-  type GameStoreReader, type GameStoreScope, type StoreObject, type StorePath, type StoreRecipe, type StoreScope, type StoreSelector,
-  type StoreSnapshot } from './store.js';
+  type GameStoreReader, type GameStoreScope, type StageStoreWriteback, type StoreObject, type StorePath, type StoreRecipe,
+  type StoreScope, type StoreSelector, type StoreSnapshot, type StoreWritebackReceipt, type StoreWritebackResult } from './store.js';
 export { selectStoreValue as readPlaytestStoreField } from './store.js';
-export type { GameStoreScope, StoreSelector } from './store.js';
+export type { GameStoreScope, StoreSelector, StoreWritebackOptions, StoreWritebackReceipt, StoreWritebackResult } from './store.js';
 
 export const PLAYTEST_CHANNEL = 'godotai.playtest/1';
 export const PLAYTEST_GROUP = '__godotai_playtest_v1';
@@ -216,6 +216,12 @@ function freeze<T extends PlaytestValue>(value: T): T {
 
 const clone = <T extends PlaytestValue>(value: T): T => freeze(JSON.parse(playtestJSON(value)) as T);
 
+type PendingStoreWriteback<State> = {
+  check(staged: StoreSnapshot<State>, published: StoreSnapshot<State>): boolean;
+  settle(result: StoreWritebackResult): void;
+  result?: StoreWritebackResult;
+};
+
 /** Gameplay changes commit once in the current step. The controller owns the step and its side effects. */
 export class ControlledPlaytestStore<State extends PlaytestObject> {
   #value: StoreSnapshot<State>;
@@ -233,6 +239,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     preparing: boolean;
     prepared: boolean;
     failure?: { error: unknown };
+    writebacks?: PendingStoreWriteback<State>[];
   };
   #step = 0;
   #timers = new Map<string, number>();
@@ -366,7 +373,8 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
 
   /** Keep a slice across steps and resolve each write in the current root transaction. */
   createScope<Slice extends object>(select: StoreSelector<State, Slice>): GameStoreScope<Slice> {
-    return createGameStoreScope<State, Slice>(this.reader, () => this.read(), change => this.edit(change), select);
+    return createGameStoreScope<State, Slice>(this.reader, () => this.read(), change => this.edit(change),
+      stage => this.writeback(stage), select);
   }
 
   scope<U extends object = StoreObject>(path: StorePath): StoreScope<U> {
@@ -388,14 +396,16 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   /** For reducers that need to read a prior write from the same step. */
   read(): StoreSnapshot<State> { return this.#draft?.value ?? this.#value; }
 
-  private edit(change: (snapshot: StoreSnapshot<State>) => StoreSnapshot<State>) {
+  private edit(change: (snapshot: StoreSnapshot<State>) => StoreSnapshot<State> | undefined) {
     const draft = this.#draft;
     if (!draft || draft.prepared) throw Error('Store writes require a writable step');
     if (draft.failure) throw draft.failure.error;
     try {
       if (draft.preparing || draft.replacement) throw Error('Store recipes cannot reenter or join a full commit');
       draft.preparing = true;
-      draft.value = change(draft.value);
+      const next = change(draft.value);
+      if (next === undefined) return;
+      draft.value = next;
       draft.written = true;
     } catch (error) {
       draft.failure ??= { error };
@@ -405,14 +415,41 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     }
   }
 
+  private writeback(stage: StageStoreWriteback<State>): StoreWritebackReceipt {
+    let status: StoreWritebackReceipt['status'] = 'pending';
+    let settle!: (result: StoreWritebackResult) => void;
+    const settled = new Promise<StoreWritebackResult>(resolve => {
+      settle = result => {
+        status = result.status;
+        resolve(Object.freeze(result));
+      };
+    });
+    this.edit(snapshot => {
+      const staged = stage(snapshot);
+      if (!staged) {
+        settle({ status: 'superseded' });
+        return;
+      }
+      (this.#draft!.writebacks ??= []).push({ check: staged.check, settle });
+      return staged.value;
+    });
+    return Object.freeze({ get status() { return status; }, settled });
+  }
+
   prepare(allowNoop = false): StoreSnapshot<State> {
     const draft = this.#draft;
     if (!draft || !draft.written && !allowNoop) throw Error('Controlled store step did not commit');
     if (draft.failure) throw draft.failure.error;
     if (draft.events.length > 64) throw Error('Controlled effects exceed budget');
     if (!draft.prepared) {
+      const staged = draft.value;
       if (!draft.replacement) draft.value = snapshotStore(draft.value as State, this.#value);
       draft.prepared = true;
+      // The final draft still carries target identity before equal branches reconcile.
+      for (const writeback of draft.writebacks ?? []) {
+        try { writeback.result = { status: writeback.check(staged, draft.value) ? 'confirmed' : 'superseded' }; }
+        catch (error) { writeback.result = { status: 'failed', error }; }
+      }
     }
     return draft.value;
   }
@@ -428,8 +465,11 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     this.#pending = draft.pending;
     this.#draft = undefined;
     if (observation) this.#native = observation;
-    settle?.();
-    this.publish(value);
+    try { settle?.(); }
+    finally {
+      this.publish(value);
+      for (const writeback of draft.writebacks ?? []) writeback.settle(writeback.result!);
+    }
     return draft.events;
   }
 
@@ -438,7 +478,12 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     return this.#draft.events.slice();
   }
 
-  abort() { this.#draft = undefined; this.#effectEpoch++; }
+  abort(error: unknown = Error('Controlled Store step aborted')) {
+    const draft = this.#draft;
+    this.#draft = undefined;
+    this.#effectEpoch++;
+    for (const writeback of draft?.writebacks ?? []) writeback.settle({ status: 'failed', error });
+  }
 
   private publish(value: StoreSnapshot<State>) {
     this.#publishing = true;
@@ -852,7 +897,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       requireSynchronous(staged.apply?.(prepared), 'Native step application');
       // Ordinary previews can play without the debug post-solve hook.
       if (!this.configured) this.finishStep(pending);
-    } catch { this.failStep('controlled-step-invalid'); }
+    } catch (error) { this.failStep('controlled-step-invalid', error); }
   }
 
   private acceptStep(pending: PendingStep) {
@@ -874,9 +919,9 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     } finally { this.settling = false; }
   }
 
-  private failStep(reason: string) {
+  private failStep(reason: string, error?: unknown) {
     this.pendingStep = undefined;
-    this.game.store.abort();
+    this.game.store.abort(error ?? Error(reason));
     if (this.mode === 'replay' || this.mode === 'buffering') { this.fail(reason); return; }
     if (!this.game.staged) { this.interruptCapture(reason, true); return; }
     this.mode = 'failed';
@@ -919,7 +964,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         if (this.mode !== 'live' && !validPlaytestFrame(frame, this.game.contract, pending.step))
           throw Error('Invalid controlled observation');
         this.finishStep(pending, state.native);
-      } catch { this.failStep('controlled-observation-invalid'); return; }
+      } catch (error) { this.failStep('controlled-observation-invalid', error); return; }
     } else {
       if (!this.stepped || this.step === this.settled) return;
       this.stepped = false;

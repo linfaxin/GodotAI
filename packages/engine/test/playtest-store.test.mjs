@@ -137,6 +137,79 @@ test('a scope reader follows archive presentation independently of gameplay stat
   assert.deepEqual(published, [7]);
 });
 
+test('writeback confirms only committed fields and preserves disjoint writes on one target', async () => {
+  const store = new ControlledPlaytestStore('writeback-v1', {
+    body: { pose: { x: 0 }, dx: 0, grounded: false }, counter: 0,
+  });
+  const body = store.createScope(state => state.body);
+  const patch = { pose: { x: 4 } };
+  assert.throws(() => body.writeback(patch), /writable step/);
+
+  store.begin(1);
+  const original = body.read();
+  const first = body.writeback(patch, { expectedTarget: original });
+  patch.pose.x = 99;
+  const overwritten = body.writeback({ dx: 5 });
+  const latest = body.writeback({ dx: 6, grounded: true });
+  const stale = body.writeback({ dx: 99 }, { expectedTarget: original });
+  store.update(draft => { draft.counter++; });
+  assert.equal(body.reader.getSnapshot(), original);
+  assert.deepEqual(await stale.settled, { status: 'superseded' });
+  const notified = [];
+  body.reader.subscribe(() => notified.push([first.status, body.reader.getSnapshot().dx, store.step]));
+  store.prepare();
+  assert.equal(first.status, 'pending');
+  assert.equal(latest.status, 'pending');
+  store.finish();
+  assert.deepEqual(notified, [['pending', 6, 1]]);
+  assert.deepEqual(await first.settled, { status: 'confirmed' });
+  assert.deepEqual(await overwritten.settled, { status: 'superseded' });
+  assert.deepEqual(await latest.settled, { status: 'confirmed' });
+  assert.deepEqual(body.read(), { pose: { x: 4 }, dx: 6, grounded: true });
+});
+
+test('writeback refuses missing targets and detects selector rebinding and replacements', async () => {
+  const store = new ControlledPlaytestStore('writeback-v1', {
+    selected: 'a', objects: { a: { x: 0, tag: 'original' }, b: { x: 0, tag: 'original' } },
+  });
+  const objects = store.createScope(state => state.objects);
+  const selected = store.createScope(state => state.objects[state.selected]);
+  const a = objects.createScope(objects => objects.a);
+
+  store.begin(1);
+  const before = selected.writeback({ x: 5 });
+  store.update(draft => { draft.selected = 'b'; draft.objects.b.x = 5; });
+  const replaced = a.writeback({ x: 9 });
+  objects.update(draft => { draft.a = { x: 9, tag: 'replacement' }; });
+  store.finish();
+  assert.deepEqual(await before.settled, { status: 'superseded' });
+  assert.deepEqual(await replaced.settled, { status: 'superseded' });
+
+  store.begin(2);
+  store.update(draft => { delete draft.objects.b; });
+  const missing = selected.writeback({ x: 7 });
+  store.finish();
+  assert.deepEqual(await missing.settled, { status: 'superseded' });
+  assert.equal(selected.read(), undefined);
+  assert.equal(a.read().x, 9);
+});
+
+test('writeback checks the selector against the published snapshot after reconciliation', async () => {
+  const store = new ControlledPlaytestStore('writeback-v1', {
+    a: { x: 0, y: 3 }, b: { x: 0, y: 3 },
+  });
+  const initial = store.value.a;
+  const scope = store.createScope(state => state.a === initial ? state.b : state.a);
+  store.begin(1);
+  store.update(state => { state.a.x = 1; });
+  const receipt = scope.writeback({ y: 3 });
+  store.update(state => { state.a.x = 0; });
+  assert.equal(scope.read(), store.read().a);
+  store.finish();
+  assert.equal(scope.reader.getSnapshot(), store.value.b);
+  assert.deepEqual(await receipt.settled, { status: 'superseded' });
+});
+
 test('a caught write failure poisons the transaction and async work cannot write a later snapshot', async () => {
   const store = new ControlledPlaytestStore('scope-v1', { nested: { n: 0 }, sequence: [1, 2, 3] });
   const before = store.reader.getSnapshot();
@@ -179,6 +252,8 @@ const clock = frame => ({ physicsFrame: frame, iteration: frame, rendersBeforeSt
 function fixture({ failObserve = false, failUpdate = false, asynchronous = false } = {}) {
   const events = [];
   const store = new ControlledPlaytestStore('stage-v1', { count: 0 }, 19);
+  const scope = store.createScope(state => state);
+  const writebacks = [];
   let shown = 0, paused = false, finishPresentation, deferredEffect;
   const received = [];
   const contract = {
@@ -199,10 +274,9 @@ function fixture({ failObserve = false, failUpdate = false, asynchronous = false
       received.push({ step, values: store.external('native-added') });
       if (step === 1) store.schedule('first-timer', 2);
       if (store.timerDue('first-timer')) store.random('timer-random');
-      store.update(draft => { draft.count += input.filter(edge => edge.pressed).length; });
-      const scope = store.scope([]);
+      writebacks.push(scope.writeback({ count: store.read().count + input.filter(edge => edge.pressed).length }));
       if (failUpdate) {
-        try { scope.update(() => { throw Error('late write'); }); } catch { /* Test poisoned transaction. */ }
+        try { store.scope([]).update(() => { throw Error('late write'); }); } catch { /* Test poisoned transaction. */ }
       }
     },
     pause: value => { paused = value; },
@@ -217,7 +291,7 @@ function fixture({ failObserve = false, failUpdate = false, asynchronous = false
   const send = (command, data = {}) => controller.command({ channel: PLAYTEST_CHANNEL, command, ...data });
   controller.ready({ pause: false });
   return {
-    events, store, contract, controller, send, received,
+    events, store, contract, controller, send, received, writebacks,
     paused: () => paused,
     finishPresentation: () => finishPresentation(),
     lateEffect: () => deferredEffect('native-added', 7),
@@ -236,9 +310,11 @@ test('a qualified step publishes after native observation and records no-change 
   owner.store.reader.subscribe(() => observed.push(owner.store.value.count));
   owner.record();
   owner.controller.advance(1 / 60);
+  assert.equal(owner.writebacks[0].status, 'pending');
   assert.equal(owner.store.value.count, 0);
   assert.deepEqual(observed, []);
   owner.controller.postStep(clock(1));
+  assert.equal(owner.writebacks[0].status, 'confirmed');
   const first = owner.events.at(-1).frame;
   assert.deepEqual(first.store, { count: 1 });
   assert.deepEqual(first.checkpoint.pending, [{ kind: 'native', name: 'native-added', value: 7 }]);
@@ -253,7 +329,7 @@ test('a qualified step publishes after native observation and records no-change 
   assert.deepEqual(second.effects.map(effect => effect.name), ['first-timer', 'native-added', 'timer-random']);
 });
 
-test('failed reduction, observation and clock abort the prepared step and keep the published prefix', () => {
+test('failed reduction, observation and clock abort the prepared step and keep the published prefix', async () => {
   for (const fault of ['update', 'observe', 'clock']) {
     const owner = fixture({ failObserve: fault === 'observe', failUpdate: fault === 'update' });
     const before = owner.store.value;
@@ -263,6 +339,11 @@ test('failed reduction, observation and clock abort the prepared step and keep t
     owner.record();
     owner.controller.advance(1 / 60);
     owner.controller.postStep(clock(1), fault === 'clock' ? 30 : 60);
+    const result = await owner.writebacks[0].settled;
+    assert.equal(result.status, 'failed', fault);
+    assert.match(result.error.message, {
+      update: /late write/, observe: /broken sample/, clock: /unqualified-clock/,
+    }[fault]);
     assert.equal(owner.store.value, before, fault);
     assert.equal(owner.store.step, 0, fault);
     assert.deepEqual(observed, [], fault);
