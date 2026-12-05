@@ -37,6 +37,19 @@ Playground 的「新建 React 项目」从受控 Store 计数示例起步。预�
 
 项目声明状态版本、动作和断言目录。每个固定 60 Hz 逻辑步内，`store.update(draft => …)` 可以执行多次，同一步的作用域写入归入同一个事务。采用 `staged` 驱动时，原生求解前可投影暂存状态，求解后校验观测再发布一次。等值提交保留原快照引用，逻辑步照常产生。计时使用 `schedule`，同步信号与外部结果使用 `enqueue`。延迟回调在排队前捕获 `store.bindEffect('native')`（外部结果用 `'external'`），使回调保留来源阶段。恢复和只读浏览重建场景时产生的信号不进入玩法。重跑重新观测真实原生信号，外部结果使用原归档值。
 
+在组件或玩法系统初始化时调用 `store.createScope(selector)`，同一个作用域可以跨物理步复用，也可以继续嵌套 `scope.createScope(selector)`。选择器应是纯函数，返回当前快照中已有的对象或数组，例如按 ID 查找实体。目标缺失时返回 `undefined`，这时对该作用域调用 `update()` 会拒绝并使本步写入失败。作用域的 `read()` 能看到本步已暂存的变更，`reader` 只跟随已发布快照，也可在 React 中传给 `useGameStore`。原有 `store.scope(path)` 适用于单步的临时路径作用域。
+
+```ts
+const hero = store.createScope(state => state.players.find(player => player.id === 'hero'));
+const health = hero.createScope(player => player.stats);
+
+// 在受控物理步内执行。
+health.update(draft => { draft.hp -= 1; });
+
+// 在 React 组件中读取已发布的切片。
+const hp = useGameStore(health.reader, stats => stats?.hp);
+```
+
 历史浏览直接投影已提交的 Store，接管后的新结果随分支记录。需要精确重跑随机玩法时，在录制前向 Store 传入 seed，在协议中成对声明 `seed` 和 `randomAlgorithm: 'xorshift32-v1'`，在固定步内调用 `store.random(name)`。确定性玩法可省略这组字段，并照常核验原输入。
 
 新录制要求已就绪的 Store 绑定、单一驱动节点、60 Hz 物理时钟和原速时间。声明 `checkpointVersion: 1` 的项目提供 `restore.validate(store)` 和 `restore.present(store)`。实时步、只读浏览与检查点恢复共用同一个场景投影。Native 项目在 `present` 中完成原生节点和属性投影。React 项目还应返回 `binding.present()`，等待对应的 React 提交。若无法区分重建产生的信号与真实玩法信号，请用匹配构建从起点重跑。Store 试玩模板把位置、速度、接触、区域进入和奖励状态写入 Store，对静态碰撞体执行 Godot 形状查询。

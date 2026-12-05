@@ -29,6 +29,17 @@ export interface StoreScope<T> {
   update(recipe: StoreRecipe<T>): void;
 }
 
+type StoreDraft<T> = { -readonly [K in keyof T]: StoreDraft<T[K]> };
+export type StoreSelector<T, Slice extends object> = (state: StoreSnapshot<T>) => Slice | undefined;
+
+/** A reusable scope on one root Store. Its Reader follows published presentation snapshots. */
+export interface GameStoreScope<T extends object> {
+  readonly reader: GameStoreReader<T | undefined>;
+  read(): StoreSnapshot<T> | undefined;
+  update(recipe: StoreRecipe<StoreDraft<T>>): void;
+  createScope<U extends object>(select: StoreSelector<T, U>): GameStoreScope<U>;
+}
+
 type Container = Record<string, unknown> | unknown[];
 
 function isContainer(value: unknown): value is Container {
@@ -192,6 +203,87 @@ function scopeAt(value: unknown, path: StorePath): Container {
   }
   if (!isContainer(value)) throw Error('Store scope must select an object or array');
   return value;
+}
+
+// Snapshots own a tree, including when input properties share one source object.
+// Index each immutable tree once for all scopes resolving against it.
+const scopePaths = new WeakMap<object, WeakMap<object, StorePath>>();
+function findScopePath(root: object, target: object): StorePath | undefined {
+  if (root === target) return [];
+  let index = scopePaths.get(root);
+  if (!index) {
+    index = new WeakMap();
+    function visit(container: object, path: StorePath) {
+      index!.set(container, path);
+      for (const [key, value] of Object.entries(container)) {
+        if (isContainer(value)) visit(value, [...path, key]);
+      }
+    }
+    visit(root, []);
+    scopePaths.set(root, index);
+  }
+  return index.get(target);
+}
+
+type ScopeLocation<T> = { value: StoreSnapshot<T>; path: StorePath };
+function locateScope<T extends object, U extends object>(root: StoreSnapshot<T>, select: StoreSelector<T, U>): ScopeLocation<U> | undefined {
+  const value = select(root);
+  if (value === undefined) return;
+  const path = isContainer(value) ? findScopePath(root, value) : undefined;
+  if (!path) throw Error('Store selector must select an object or array from its current snapshot');
+  return { value: value as StoreSnapshot<U>, path };
+}
+
+export function createGameStoreScope<State extends object, Slice extends object>(
+  root: GameStoreReader<State>, readRoot: () => StoreSnapshot<State>,
+  editRoot: (change: (value: StoreSnapshot<State>) => StoreSnapshot<State>) => void,
+  select: StoreSelector<State, Slice>,
+): GameStoreScope<Slice> {
+  function scope<T extends object>(locate: (snapshot: StoreSnapshot<State>) => ScopeLocation<T> | undefined): GameStoreScope<T> {
+    let observed: StoreSnapshot<State> | undefined;
+    let selected: StoreSnapshot<T> | undefined;
+    const getSnapshot = () => {
+      const snapshot = root.getSnapshot();
+      if (snapshot !== observed) {
+        selected = locate(snapshot)?.value;
+        observed = snapshot;
+      }
+      return selected;
+    };
+    getSnapshot();
+    const reader: GameStoreReader<T | undefined> = Object.freeze({
+      getSnapshot,
+      subscribe(listener: () => void) {
+        let previous = getSnapshot();
+        return root.subscribe(() => {
+          const next = getSnapshot();
+          if (Object.is(previous, next)) return;
+          previous = next;
+          listener();
+        });
+      },
+    });
+    return Object.freeze({
+      reader,
+      read: () => locate(readRoot())?.value,
+      update(recipe: StoreRecipe<StoreDraft<T>>) {
+        editRoot(snapshot => {
+          const location = locate(snapshot);
+          if (!location) throw Error('Store scope is unavailable');
+          return updateStoreScope<State, StoreDraft<T>>(snapshot, location.path, recipe);
+        });
+      },
+      createScope<U extends object>(select: StoreSelector<T, U>) {
+        return scope<U>(snapshot => {
+          const parent = locate(snapshot);
+          if (!parent) return;
+          const child = locateScope(parent.value, select);
+          return child && { value: child.value, path: [...parent.path, ...child.path] };
+        });
+      },
+    });
+  }
+  return scope<Slice>(snapshot => locateScope(snapshot, select));
 }
 
 /** Publication belongs to the controlled Store, while consumers only get a reader. */

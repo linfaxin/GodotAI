@@ -30,6 +30,7 @@ export default class Player extends CharacterBody2D {
     player: pose(64, 232, true), body: pose(350, 50, false), dropActive: false, zoneInside: false,
     entered: 0, jumps: 0, jumpHeld: false, score: 0, reachedTarget: false,
   }, 27931);
+  private readonly bodyScope = this.store.createScope(state => state.body);
   readonly reader = this.store.reader;
   private readonly motion = new PhysicsTestMotionParameters2D();
   private readonly contact = new PhysicsTestMotionResult2D();
@@ -137,7 +138,9 @@ export default class Player extends CharacterBody2D {
     next.zoneInside = !this.get_world_2d()!.direct_space_state!.intersect_shape(this.area, 1).is_empty();
     if (next.zoneInside && !previous.zoneInside) this.store.enqueue('checkpoint-entered', 1, 'native');
     next.reachedTarget ||= next.player.y < 160;
-    this.store.commit(next);
+    const { body, ...gameplay } = next;
+    if (body !== previous.body) this.bodyScope.update(draft => { Object.assign(draft, body); });
+    this.store.update(draft => { Object.assign(draft, gameplay); });
   }
 
   private present({ player, body, score }: Readonly<JumpState>) {

@@ -48,6 +48,95 @@ test('scoped writes share one immutable snapshot and publish only the final chan
   assert.deepEqual(initial.players.hero, { hp: 3 });
 });
 
+test('reusable and nested scopes follow entity IDs across steps and publish only their selected snapshot', () => {
+  const store = new ControlledPlaytestStore('scope-v1', {
+    players: [{ id: 'hero', stats: { hp: 3 } }, { id: 'ally', stats: { hp: 5 } }],
+    phase: 'ready',
+  });
+  const hero = store.createScope(state => state.players.find(player => player.id === 'hero'));
+  const health = hero.createScope(player => player.stats);
+  const updates = [];
+  const detach = health.reader.subscribe(() => updates.push(health.reader.getSnapshot()?.hp));
+
+  const initial = health.reader.getSnapshot();
+  store.begin(1);
+  store.update(state => { state.players[1].stats.hp--; });
+  store.finish();
+  assert.equal(health.reader.getSnapshot(), initial);
+  assert.deepEqual(updates, []);
+
+  store.begin(2);
+  store.update(state => { state.players.reverse(); });
+  health.update(stats => { stats.hp += 3; });
+  health.update(stats => { stats.hp--; });
+  assert.equal(health.read().hp, 5);
+  assert.equal(health.reader.getSnapshot().hp, 3);
+  assert.deepEqual(updates, []);
+  store.finish();
+  assert.deepEqual(store.value.players.map(player => [player.id, player.stats.hp]), [['ally', 4], ['hero', 5]]);
+  assert.deepEqual(updates, [5]);
+
+  store.begin(3);
+  store.update(state => { state.players.pop(); });
+  store.finish();
+  assert.equal(hero.read(), undefined);
+  assert.equal(health.reader.getSnapshot(), undefined);
+  assert.deepEqual(updates, [5, undefined]);
+  store.begin(4);
+  store.update(state => { state.phase = 'changed'; });
+  assert.throws(() => health.update(stats => { stats.hp++; }), /scope is unavailable/);
+  assert.throws(() => store.finish(), /scope is unavailable/);
+  store.abort();
+  assert.equal(store.value.phase, 'ready');
+  assert.deepEqual(store.value.players, [{ id: 'ally', stats: { hp: 4 } }]);
+
+  detach();
+  store.begin(4);
+  store.update(state => { state.players.unshift({ id: 'hero', stats: { hp: 1 } }); });
+  health.update(stats => { stats.hp++; });
+  store.finish();
+  assert.equal(health.reader.getSnapshot().hp, 2);
+  assert.deepEqual(updates, [5, undefined]);
+  assert.throws(() => health.update(stats => { stats.hp++; }), /writable step/);
+});
+
+test('scope resolution rejects copies, stale targets and other trees', () => {
+  const store = new ControlledPlaytestStore('scope-v1', { player: { hp: 3 }, ally: { hp: 4 } });
+  const other = new ControlledPlaytestStore('scope-v1', { player: { hp: 3 } });
+  const original = store.value.player;
+  const player = store.createScope(state => state.player);
+  assert.throws(() => store.createScope(state => ({ ...state.player })), /current snapshot/);
+  assert.throws(() => store.createScope(() => other.value.player), /current snapshot/);
+  assert.throws(() => player.createScope(() => store.value.ally), /current snapshot/);
+
+  const captured = store.createScope(() => original);
+  store.begin(1);
+  store.update(state => { state.player.hp = 2; });
+  assert.throws(() => captured.update(state => { state.hp = 1; }), /current snapshot/);
+  assert.throws(() => store.finish(), /current snapshot/);
+  store.abort();
+  assert.equal(player.read(), original);
+  assert(Object.isFrozen(player.read()));
+});
+
+test('a scope reader follows archive presentation independently of gameplay state', () => {
+  const store = new ControlledPlaytestStore('scope-v1', { player: { hp: 3 }, ally: { hp: 4 } });
+  const scope = store.createScope(state => state.player);
+  const published = [];
+  scope.reader.subscribe(() => published.push(scope.reader.getSnapshot().hp));
+  const finishProjection = store.beginProjection();
+  store.viewSnapshot({ player: { hp: 7 }, ally: { hp: 4 } });
+  store.viewSnapshot({ player: { hp: 7 }, ally: { hp: 8 } });
+  assert.equal(scope.read().hp, 3);
+  assert.equal(scope.reader.getSnapshot().hp, 7);
+  assert.deepEqual(published, [7]);
+  assert.throws(() => scope.update(player => { player.hp++; }), /writable step/);
+  finishProjection();
+  store.restoreCheckpoint(1, { player: { hp: 7 }, ally: { hp: 8 } }, { timers: [], pending: [], heldOrder: [] });
+  assert.equal(scope.read().hp, 7);
+  assert.deepEqual(published, [7]);
+});
+
 test('a caught write failure poisons the transaction and async work cannot write a later snapshot', async () => {
   const store = new ControlledPlaytestStore('scope-v1', { nested: { n: 0 }, sequence: [1, 2, 3] });
   const before = store.reader.getSnapshot();

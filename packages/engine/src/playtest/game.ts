@@ -1,7 +1,9 @@
 /** The project side of playtest v1. Also shipped as source in the Godot template. */
-import { applyStoreRecipe, createStorePublisher, readStoreScope, requireSynchronous, selectStoreValue, snapshotStore, updateStoreScope,
-  type GameStoreReader, type StoreObject, type StorePath, type StoreRecipe, type StoreScope, type StoreSnapshot } from './store.js';
+import { applyStoreRecipe, createGameStoreScope, createStorePublisher, readStoreScope, requireSynchronous, selectStoreValue, snapshotStore, updateStoreScope,
+  type GameStoreReader, type GameStoreScope, type StoreObject, type StorePath, type StoreRecipe, type StoreScope, type StoreSelector,
+  type StoreSnapshot } from './store.js';
 export { selectStoreValue as readPlaytestStoreField } from './store.js';
+export type { GameStoreScope, StoreSelector } from './store.js';
 
 export const PLAYTEST_CHANNEL = 'godotai.playtest/1';
 export const PLAYTEST_GROUP = '__godotai_playtest_v1';
@@ -360,6 +362,11 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   /** Stage another synchronous write; uncommitted snapshots never reach subscribers. */
   update(recipe: StoreRecipe<State>) {
     this.edit(value => applyStoreRecipe(value, recipe));
+  }
+
+  /** Keep a slice across steps and resolve each write in the current root transaction. */
+  createScope<Slice extends object>(select: StoreSelector<State, Slice>): GameStoreScope<Slice> {
+    return createGameStoreScope<State, Slice>(this.reader, () => this.read(), change => this.edit(change), select);
   }
 
   scope<U extends object = StoreObject>(path: StorePath): StoreScope<U> {
