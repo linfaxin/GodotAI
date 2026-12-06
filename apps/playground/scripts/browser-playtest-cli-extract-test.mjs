@@ -27,7 +27,13 @@ const reject = (code, ...args) => {
   return error;
 };
 const hash = async filename => createHash('sha256').update(await readFile(filename)).digest('hex');
+const frameIdAt = (filename, step, ...flags) => {
+  const { frameId } = check('frame', 'evidence', filename, '--step', String(step), ...flags);
+  assert.equal(typeof frameId, 'string');
+  return frameId;
+};
 const input = path.join(directory, 'input.json');
+const replacement = path.join(directory, 'replacement.json');
 const original = path.join(directory, 'original.godotrecord');
 const main = path.join(directory, 'branched.godotrecord');
 const swap = main + '.swp';
@@ -38,19 +44,31 @@ const executable = path.join(directory, 'trial.godotrecord');
 const stale = path.join(directory, 'stale.json');
 const invalid = path.join(directory, 'invalid.json');
 
-await writeFile(input, JSON.stringify({
-  steps: [true, false].map(pressed => ({ steps: 1, input: [{ action: 'increment', pressed }] })),
-}));
+const steps = [true, false].map(pressed => ({ steps: 1, input: [{ action: 'increment', pressed }] }));
+await writeFile(input, JSON.stringify({ steps }));
+await writeFile(replacement, JSON.stringify({ steps: [...steps, ...steps] }));
 assert.equal(check('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', original,
   '--store-delta').committedThrough, 2);
 assert.equal(check('branch', original, '--step', '2', '--name', 'candidate', '--input', input, '--out', main).committedThrough, 4);
+const retiredId = frameIdAt(main, 4, '--timeline', 'candidate');
 reject('E_PLAYTEST_SWAP_MISSING', 'extract', main, '--dry-run', '--from', '0', '--to', '0', '--out', invalid);
-assert.equal(check('step', main, '--dry-run', '--timeline', 'candidate', '--expect-head', '4', '--input', input).committedThrough, 6);
+assert.equal(check('step', main, '--dry-run', '--timeline', 'candidate', '--expect-head', '4', '--from', '2',
+  '--input', replacement).committedThrough, 6);
 
 const mainHash = await hash(main);
 const swapHash = await hash(swap);
-const range = ['--timeline', 'candidate', '--from', '2', '--to', '6', '--dry-run'];
-assert.equal(check('extract', main, '--from', '0', '--to', '0', '--out', baseline).positions, 1);
+const trial = ['--timeline', 'candidate', '--dry-run'];
+const startId = frameIdAt(main, 2, ...trial);
+const endId = frameIdAt(main, 6, ...trial);
+assert.equal(startId, frameIdAt(original, 2));
+assert.notEqual(retiredId, frameIdAt(main, 4, ...trial));
+const expectedCoordinates = { fromStep: 2, toStep: 6, fromFrameId: startId, toFrameId: endId };
+const coordinates = ({ fromStep, toStep, fromFrameId, toFrameId }) => ({ fromStep, toStep, fromFrameId, toFrameId });
+const range = [...trial, '--from-frame-id', startId, '--to-frame-id', endId];
+const initialId = frameIdAt(main, 0);
+const opening = check('extract', main, '--from-frame-id', initialId, '--to', '0', '--out', baseline);
+assert.equal(opening.positions, 1);
+assert.deepEqual(coordinates(opening), { fromStep: 0, toStep: 0, fromFrameId: initialId, toFrameId: initialId });
 const initial = JSON.parse(await readFile(baseline, 'utf8'));
 assert.equal(initial.baseline.store.count, 0);
 assert.deepEqual(initial.frames, []);
@@ -60,6 +78,7 @@ assert.equal(exported.stale, false);
 assert.equal(exported.schemaVersion, 2);
 assert.equal(exported.effectivePath, swap);
 assert.equal(exported.positions, 5);
+assert.deepEqual(coordinates(exported), expectedCoordinates);
 const clip = JSON.parse(await readFile(json, 'utf8'));
 assert.equal(clip.feedback, undefined);
 assert.deepEqual(clip.frames.map(frame => [frame.step, frame.ownerPath]), [[2, 'original'], ...[3, 4, 5, 6].map(step => [step, 'candidate'])]);
@@ -67,7 +86,9 @@ for (const frame of clip.frames) {
   const query = check('frame', 'query', main, '--timeline', 'candidate', '--dry-run', '--step', String(frame.step));
   assert.deepEqual(frame.store, query.value);
 }
-assert.equal(check('extract', main, ...range, '--out', html).positions, 5);
+const offlineExport = check('extract', main, ...trial, '--from', '2', '--from-frame-id', startId, '--to', '6', '--out', html);
+assert.equal(offlineExport.positions, 5);
+assert.deepEqual(coordinates(offlineExport), expectedCoordinates);
 const browser = await launchBrowser({ headless: true, args: ['--no-sandbox'] });
 let offline;
 try {
@@ -77,6 +98,7 @@ try {
 } finally { await browser.close(); }
 
 const cut = check('extract', main, ...range, '--out', executable);
+assert.deepEqual(coordinates(cut), expectedCoordinates);
 assert.equal(cut.schemaVersion, 3);
 assert.equal(cut.restoredFrom, 2);
 assert.equal(cut.verifiedThrough, 6);
@@ -87,16 +109,44 @@ assert.equal(replay.through, 6);
 assert.equal(replay.source.digestFrom, 2);
 assert.equal(replay.sourceTimelineSha256, cut.timelineSha256);
 assert.deepEqual(replay.original.event.frame.store, clip.frames.at(-1).store);
-const start = check('frame', 'evidence', main, '--timeline', 'candidate', '--dry-run', '--step', '2');
-assert.equal(typeof start.frameId, 'string');
-const boundary = check('verify', executable, '--frame-id', start.frameId);
-assert.equal(boundary.frameId, start.frameId);
+const boundary = check('verify', executable, '--frame-id', startId);
+assert.equal(boundary.frameId, startId);
 assert.equal(boundary.original.event.command, 'restore-checkpoint');
 assert.equal(boundary.through, 2);
-assert.equal(check('frame', 'evidence', executable, '--step', '6').sourceOwnerPath, 'candidate');
+const end = check('frame', 'evidence', executable, '--frame-id', endId);
+assert.equal(end.step, 6);
+assert.equal(end.sourceOwnerPath, 'candidate');
 reject('E_PLAYTEST', 'frame', 'query', executable, '--step', '1');
 reject('clip_read_only', 'step', executable, '--dry-run', '--input', input);
 await assert.rejects(stat(executable + '.swp'), { code: 'ENOENT' });
+
+const reexport = path.join(directory, 'reexported.json');
+assert.deepEqual(coordinates(check('extract', executable, '--from-frame-id', startId, '--to-frame-id', endId,
+  '--out', reexport)), expectedCoordinates);
+assert.deepEqual(JSON.parse(await readFile(reexport, 'utf8')).frames, clip.frames);
+reject('frame_unavailable', 'extract', executable, '--from-frame-id', initialId, '--to-frame-id', endId, '--out', invalid);
+reject('E_PLAYTEST', 'extract', main, ...trial, '--from-frame-id', endId, '--to-frame-id', startId, '--out', invalid);
+reject('frame_unavailable', 'extract', main, ...range, '--from', '3', '--out', invalid);
+reject('frame_unavailable', 'extract', main, ...trial, '--from', '2', '--to', '5', '--to-frame-id', endId, '--out', invalid);
+await assert.rejects(stat(invalid), { code: 'ENOENT' });
+const invalidHtml = path.join(directory, 'wrong-path.html');
+reject('frame_unavailable', 'extract', main, '--from-frame-id', startId, '--to-frame-id', retiredId, '--out', invalidHtml);
+await assert.rejects(stat(invalidHtml), { code: 'ENOENT' });
+const invalidClip = path.join(directory, 'retired.godotrecord');
+reject('frame_unavailable', 'extract', main, ...trial, '--from-frame-id', startId, '--to-frame-id', retiredId, '--out', invalidClip);
+await assert.rejects(stat(invalidClip), { code: 'ENOENT' });
+
+const legacy = path.join(directory, 'legacy.godotrecord');
+const legacyJson = path.join(directory, 'legacy.json');
+await copyFile(original, legacy);
+const legacyDB = new DatabaseSync(legacy);
+try { legacyDB.exec('DROP TABLE frame_ids'); }
+finally { legacyDB.close(); }
+const legacyExport = check('extract', legacy, '--from', '1', '--to', '2', '--out', legacyJson);
+assert.equal(legacyExport.fromStep, 1);
+assert.equal(legacyExport.toStep, 2);
+assert.equal('fromFrameId' in legacyExport, false);
+assert.equal('toFrameId' in legacyExport, false);
 
 const divergent = path.join(directory, 'divergent.godotrecord');
 const unpublished = path.join(directory, 'unpublished.godotrecord');
@@ -124,12 +174,14 @@ try {
     .run('{"text":"External edit after export"}');
 } finally { editor.close(); }
 const changedMainHash = await hash(main);
-assert.equal(check('extract', main, '--timeline', 'candidate', '--dry-run', '--from', '6', '--to', '6', '--out', stale).stale, true);
+assert.equal(check('extract', main, ...trial, '--from-frame-id', endId, '--to-frame-id', endId, '--out', stale).stale, true);
 assert.deepEqual(JSON.parse(await readFile(stale, 'utf8')).frames, clip.frames.slice(-1));
 assert.equal(await hash(main), changedMainHash);
 assert.equal(await hash(swap), swapHash);
 
 const result = { exported, offline, executable: cut, boundaryVerified: true, boundaryFrameId: boundary.frameId,
+  frameTargets: { ...expectedCoordinates, initialId, retiredId, wrongTimelineRejected: true, retiredIdRejected: true,
+    mismatchedStepRejected: true, reexportedById: true, legacyNumericRange: true },
   rejectedDivergenceAt: failed.diagnostics.original.event.step,
   firstStore: clip.frames[0].store, lastStore: clip.frames.at(-1).store,
   owners: clip.frames.map(frame => ({ step: frame.step, path: frame.ownerPath })), sourceBytesUnchanged: true,

@@ -42,32 +42,47 @@ async function extractPlaytestRange(filename, args) {
   const { values } = parseArgs({ args, options: {
     out: { type: 'string' }, timeline: { type: 'string', default: 'original' },
     from: { type: 'string' }, to: { type: 'string' }, 'dry-run': { type: 'boolean' }, timeout: { type: 'string' },
+    'from-frame-id': { type: 'string' }, 'to-frame-id': { type: 'string' },
     'replay-prefix': { type: 'boolean' },
   } });
-  const first = integerOption(values, 'from');
-  const last = integerOption(values, 'to');
+  const fromStep = integerOption(values, 'from');
+  const toStep = integerOption(values, 'to');
+  const fromFrameId = values['from-frame-id'];
+  const toFrameId = values['to-frame-id'];
   const extension = path.extname(values.out ?? '');
-  if (!filename || first === undefined || last === undefined || !['.html', '.json', '.godotrecord'].includes(extension))
-    throw Error('extract requires FILE --from N --to N --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord');
+  if (!filename || (fromStep === undefined && fromFrameId === undefined) || (toStep === undefined && toFrameId === undefined)
+    || !['.html', '.json', '.godotrecord'].includes(extension))
+    throw Error('extract requires FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord');
   const out = path.resolve(values.out);
+  const timeline = values.timeline;
   const open = () => readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
+  const resolveRange = archive => {
+    const from = archive.frameTarget(timeline, fromStep, fromFrameId);
+    const to = archive.frameTarget(timeline, toStep, toFrameId);
+    return { fromStep: from.step, toStep: to.step, fromFrameId: from.frameId, toFrameId: to.frameId };
+  };
   if (extension === '.godotrecord') {
     const timeout = timeoutOption(values);
-    let trial;
+    let trial, coordinates;
     const result = await publishPlaytestClip(out, async database => {
       const source = await open();
       trial = source.trial;
-      try { return await source.archive.extractClip(database, values.timeline, first, last, { replayPrefix: values['replay-prefix'] }); }
-      finally { source.close(); }
+      try {
+        coordinates = resolveRange(source.archive);
+        return await source.archive.extractClip(database, timeline, coordinates.fromStep, coordinates.toStep,
+          { replayPrefix: values['replay-prefix'] });
+      } finally { source.close(); }
     }, temporary => verifyPlaytestArchive(temporary, { timeout }));
-    return withDryRun(result, trial);
+    return withDryRun({ ...result, ...coordinates }, trial);
   }
   if (values['replay-prefix']) throw Error('--replay-prefix applies to executable .godotrecord clips');
   if (values.timeout !== undefined) throw Error('--timeout applies to executable .godotrecord clips');
   const { archive, close, trial } = await open();
-  let clip;
-  try { clip = await archive.rangeExcerpt(values.timeline, first, last); }
-  finally { close(); }
+  let clip, coordinates;
+  try {
+    coordinates = resolveRange(archive);
+    clip = await archive.rangeExcerpt(timeline, coordinates.fromStep, coordinates.toStep);
+  } finally { close(); }
   let payload;
   if (extension === '.html') {
     const { createPlaytestReplayHtml } = await import('../apps/playground/src/workbench/playtest-replay.ts');
@@ -76,7 +91,7 @@ async function extractPlaytestRange(filename, args) {
   } else payload = playtestExcerptJSON(clip);
   await publishPlaytestArtifact(out, payload);
   return withDryRun({ ok: true, out, schemaVersion: archive.schemaVersion, build: clip.build, originalRunId: clip.originalRunId,
-    timeline: clip.timeline, range: clip.range, positions: last - first + 1 }, trial);
+    timeline: clip.timeline, range: clip.range, positions: clip.range.last - clip.range.first + 1, ...coordinates }, trial);
 }
 
 export async function bundlePlaytestReplay(archive, { out, timeline = 'original', step, frameId,
@@ -145,7 +160,7 @@ node scripts/playtest-archive.mjs frame query FILE (--step N | --frame-id ID) [-
 node scripts/playtest-archive.mjs frame evidence FILE (--step N | --frame-id ID) [--timeline original] [--dry-run]
 node scripts/playtest-archive.mjs frame diff FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline original] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run]
-node scripts/playtest-archive.mjs extract FILE --from N --to N --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--replay-prefix] [--timeout MS]
+node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--replay-prefix] [--timeout MS]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--name ID] [--timeout MS]
 node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--from N] [--frame-id ID] [--expect-head N] [--timeout MS] [--dry-run] [--replay-prefix]

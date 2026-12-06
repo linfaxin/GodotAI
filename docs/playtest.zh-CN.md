@@ -122,10 +122,12 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 `extract` 从 v1、v2 归档或 v3 片段导出一条时间线的闭区间，无需预先保存反馈。输出 `.html` 时可以离线打开并逐步查看 Store、输入、原生观测和断言。输出 `.json` 时可用脚本读取同一份数据。
 
+区间两端可以各自用步号（`--from`、`--to`）或帧 ID（`--from-frame-id`、`--to-frame-id`）指定。同一端同时提供步号和 ID 时，两者必须指向所选时间线上的同一帧。重录后失效的 ID、其他时间线的帧和不匹配的步号会返回 `frame_unavailable`，文件不会发布。回执包含原路径的 `fromStep`、`toStep`，以及归档中可用的 `fromFrameId`、`toFrameId`。
+
 ```sh
 node scripts/playtest-archive.mjs extract run.godotrecord --from 0 --to 12 --out opening.html
 node scripts/playtest-archive.mjs extract run.godotrecord --timeline candidate \
-  --dry-run --from 12 --to 24 --out trial.json
+  --dry-run --from-frame-id "$start_id" --to-frame-id "$end_id" --out trial.json
 ```
 
 默认时间线是 `original`。片段保留原始步号、构建和录制身份，每帧包含 `ownerPath`，继承帧仍指向原所属分支。第 0 步的初始状态保存在 `baseline` 中。`--dry-run` 读取已有旁档，回执包含 `effectivePath` 和 `stale`，过期旁档也可导出。HTML 和 JSON 片段最多 600 个位置，产物最多 8 MiB。输出需要新文件名，CLI 不会修改输入归档。
