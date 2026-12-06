@@ -42,7 +42,8 @@ try {
       postMessage(message, ...transfer) {
         if (this.operations && (message.op === 'append' || message.op === 'export-live-capture-share')) {
           this.operations.set(message.id, message.op);
-          globalThis.liveCaptureWire.push({id: message.id, op: message.op, kind: 'request', at: performance.now()});
+          globalThis.liveCaptureWire.push({id: message.id, op: message.op, kind: 'request', at: performance.now(),
+            recentSteps: message.selection?.recentSteps});
         }
         return super.postMessage(message, ...transfer);
       }
@@ -57,12 +58,17 @@ try {
     event.op === 'append' && event.kind === 'reply' && event.through >= through), through);
   await player.goto(origin(editor));
   await player.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  assert(await control(player, 'live-share-bar').isHidden());
   await control(player, 'toggle').click();
   await control(player, 'native-template').click();
   await status(player, '模板已打开');
   await control(player, 'store-delta').check();
   await control(player, 'record').click();
   await status(player, '正在录制。');
+  assert(await control(player, 'live-share').isDisabled());
+  const windows = control(player, 'live-windows');
+  assert.equal(await windows.locator('[aria-pressed=true]').textContent(), '30 秒');
+  assert.deepEqual(await windows.locator('button').allTextContents(), ['10 秒', '30 秒', '60 秒']);
   const archiveId = await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);
   const empty = await player.evaluate(archiveId => globalThis.godotPlayground.export_playtest_live_capture_clip({archiveId}), archiveId);
   assert.equal(empty.error?.code, 'not_ready', JSON.stringify(empty));
@@ -114,8 +120,35 @@ try {
   assert.equal(bytes.length, snapshot.size);
   const digest = data => createHash('sha256').update(data).digest('hex');
   const frozenDigest = digest(bytes);
+
+  await waitForCommit(620);
+  const canvas = player.locator('#preview iframe').contentFrame().locator('canvas');
+  await canvas.focus();
+  await windows.getByRole('button', {name: '10 秒'}).click();
+  assert.equal(await windows.locator('[aria-pressed=true]').textContent(), '10 秒');
+  const playerDownload = player.waitForEvent('download');
+  await control(player, 'live-share').click();
+  assert(await player.evaluate(() => document.activeElement === document.querySelector('#preview iframe')));
+  await player.locator('#preview iframe').contentFrame().locator('canvas:focus').waitFor();
   await player.keyboard.press('Space', {delay: 45});
-  await waitForCommit(last + 36);
+  const playerFile = path.join(output, 'player-share.godotrecord');
+  const sharedDownload = await playerDownload;
+  await sharedDownload.saveAs(playerFile);
+  const playerShareRequest = await player.evaluate(() => globalThis.liveCaptureWire.findLast(event =>
+    event.op === 'export-live-capture-share' && event.kind === 'request'));
+  assert.equal(playerShareRequest.recentSteps, 600);
+  let playerRange;
+  const openedByPlayer = await readPlaytestArchive(playerFile);
+  try {
+    const {archive} = openedByPlayer;
+    playerRange = {first: archive.header.clip.first, last: archive.paths()[0].through,
+      lastFrameId: archive.frameTarget('original', archive.paths()[0].through).frameId};
+    assert.equal(playerRange.last - playerRange.first + 1, 600);
+    assert.equal(sharedDownload.suggestedFilename(), 'playtest-' + playerRange.first + '-' + playerRange.last + '.godotrecord');
+  } finally { openedByPlayer.close(); }
+  assert.equal(await control(player, 'live-share-status').textContent(), '已下载第 ' + playerRange.first + '–' + playerRange.last + ' 步');
+  assert(await previewFrame.evaluate(frame => frame === document.querySelector('#preview iframe')));
+  await waitForCommit(playerRange.last + 12);
   await control(player, 'toggle').click();
   await control(player, 'finish').click();
   await status(player, '录制结束');
@@ -125,7 +158,13 @@ try {
     console.error(JSON.stringify({finalCapture, range: snapshot.receipt.range, recentArchiveEvents}, null, 2));
   }
   assert.equal(finalCapture.reason, 'complete');
-  assert(finalCapture.committedThrough >= last + 36);
+  assert(finalCapture.committedThrough >= playerRange.last + 12);
+  const finalFrame = await player.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input), {
+    archiveId, timeline: 'original', step: finalCapture.committedThrough,
+  });
+  assert.equal(finalFrame.ok, true, JSON.stringify(finalFrame));
+  assert.equal(finalFrame.result.frame.store.count, 2, 'Space must still reach the game after sharing');
+  assert(await control(player, 'live-share-bar').isHidden());
   assert.equal(digest(await readFile(captureFile)), frozenDigest);
 
   const {archive, close} = await readPlaytestArchive(captureFile);
@@ -134,7 +173,9 @@ try {
     assert.equal(archive.header.clip.first, first);
     assert.equal(archive.paths()[0].through, last);
     assert.equal(archive.frameTarget('original', first).frameId, firstFrameId);
-    assert.equal(archive.frameTarget('original', last).frameId, lastFrameId);
+    const end = archive.frameTarget('original', last);
+    assert.equal(end.frameId, lastFrameId);
+    assert.equal(end.frame.store.count, 1);
   } finally { close(); }
 
   // Reopening in a fresh document exercises branch asset preparation from persisted data.
@@ -184,7 +225,17 @@ try {
   assert.deepEqual(replay.result.parked, {step: last, frameId: lastFrameId});
   assert.equal(replay.result.verification.outcome, 'suffix-verified');
   assert.equal(replay.result.verification.verifiedThrough, last);
-  const report = {snapshot: snapshot.receipt, continuedDuringExport, finalCapture, branchRange, replay: replay.result, frozenDigest};
+
+  await control(recipient, 'file').setInputFiles(playerFile);
+  const playerReplay = await recipient.evaluate(frameId => globalThis.godotPlayground.open_playtest_capture_clip({
+    file: document.getElementById('playtest-file').files[0], startAt: {frameId},
+  }), playerRange.lastFrameId);
+  assert.equal(playerReplay.ok, true, JSON.stringify(playerReplay));
+  assert.deepEqual(playerReplay.result.parked, {step: playerRange.last, frameId: playerRange.lastFrameId});
+  assert.equal(playerReplay.result.verification.outcome, 'suffix-verified');
+  assert.equal(playerReplay.result.verification.verifiedThrough, playerRange.last);
+  const report = {snapshot: snapshot.receipt, continuedDuringExport, finalCapture, branchRange, replay: replay.result, frozenDigest,
+    playerShare: {range: playerRange, resumedKeyboardInput: true, replay: playerReplay.result}};
   await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report));
 } finally {

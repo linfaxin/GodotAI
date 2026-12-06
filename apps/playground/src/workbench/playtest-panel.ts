@@ -115,6 +115,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const sharePrefixLabel = get('playtest-replay-share-prefix-label');
   const sharePrefix = get<HTMLInputElement>('playtest-replay-share-prefix');
   const shareLinkText = get<HTMLInputElement>('playtest-replay-share-link-text');
+  const liveShareBar = get('playtest-live-share-bar');
+  const liveWindows = Array.from(get('playtest-live-windows').querySelectorAll('button'));
+  const preview = get('preview');
+  const liveShare = get<HTMLButtonElement>('playtest-live-share');
+  const liveSharePrefix = get<HTMLButtonElement>('playtest-live-share-prefix');
+  const liveShareStatus = get('playtest-live-share-status');
   const operations = Array.from(dialog.querySelectorAll<HTMLButtonElement>('[data-playtest-operation]'));
   let store: BrowserPlaytestStore | undefined;
   let summary: PlaytestArchiveSummary | undefined;
@@ -122,8 +128,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let session: PlaytestSession | undefined;
   let recording: PlaytestRecording | undefined;
   let recordingOwner: PlaytestSession | undefined;
-  let recordingTarget: { path: () => string | undefined; firstCaptureStep: number; cancelBeforeStep?: number } | undefined;
+  let recordingTarget: { path: () => string | undefined; firstCaptureStep: number; hasCommitted: boolean; cancelBeforeStep?: number } | undefined;
   let captureAssets: { archiveId: string; assets: readonly PlaytestAssetBlob[] } | undefined;
+  let liveSharing = false;
   let captureId: number | undefined;
   let pending: { id: string; abort: AbortController; dismiss: boolean } | undefined;
   let parked: (FrameAnchor & { archiveId: string; path: string; clock: PlaytestFrame['clock']; checkpoint?: number; renderSerial?: number }) | undefined;
@@ -162,7 +169,15 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       && parked.path === clip.timeline.path && parked.step === clip.range.anchor
       && (!clip.feedback.frameId || clip.feedback.frameId === parked.frameId);
   }
+  function refreshLiveShareControls() {
+    liveShareBar.hidden = !recording && !liveSharing;
+    const busy = liveSharing || !recording || !!pending || !!recording.stopping;
+    for (const window of liveWindows) window.disabled = busy;
+    liveShare.disabled = liveSharePrefix.disabled = busy
+      || !recordingTarget?.hasCommitted || captureAssets?.archiveId !== summary?.id;
+  }
   function refreshReplayControls() {
+    refreshLiveShareControls();
     const busy = !!pending || !!recording || !!continuation;
     const clip = summary?.header.clip;
     const hasCheckpoint = summary?.header.contract.checkpointVersion === 1;
@@ -346,8 +361,18 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let storage = archive();
     let destination = parent?.head ? undefined : path;
     const recordingRun = active?.identity;
+    const target = { path: () => destination, firstCaptureStep: cut + 1, hasCommitted: false,
+      cancelBeforeStep: parent?.head ? cut + 1 : undefined };
+    function markCommitted<T extends { through: number }>(receipt: T) {
+      if (recordingTarget === target && !target.hasCommitted && Number.isSafeInteger(receipt.through) && receipt.through > cut) {
+        target.hasCommitted = true;
+        liveShareStatus.textContent = captureAssets?.archiveId === archiveId ? '' : '当前录制的分享资产不可用';
+        refreshLiveShareControls();
+      }
+      return receipt;
+    }
     const current = new PlaytestRecording({
-      append: (id, frames) => storage.append(destination ?? id, frames, archiveId),
+      append: (id, frames) => storage.append(destination ?? id, frames, archiveId).then(markCommitted),
       finish: (id, state) => storage.finish(destination ?? id, state, archiveId),
       async reopen() {
         if (recording !== current && summary?.id !== archiveId) throw new PlaytestWriteUnconfirmedError('归档已切换，提交结果待确认');
@@ -375,7 +400,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           void storage.summary().then(updated => {
             if (recording === current && summary?.id === archiveId && updated.id === archiveId) update(updated, receipt.path);
           }).catch(() => {});
-          return receipt;
+          return markCommitted(receipt);
         },
       } : {}),
     }, path, cut, () => {
@@ -383,7 +408,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     });
     recording = current;
     recordingOwner = owner;
-    recordingTarget = { path: () => destination, firstCaptureStep: cut + 1, cancelBeforeStep: parent?.head ? cut + 1 : undefined };
+    recordingTarget = target;
+    liveSharePrefix.hidden = true;
+    liveShareStatus.textContent = '等待写入首帧…';
     captureId = undefined;
     refreshReplayControls();
     void current.result.then(async result => {
@@ -392,6 +419,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       recordingOwner = undefined;
       recordingTarget = undefined;
       captureId = undefined;
+      refreshLiveShareControls();
       if (result.reason !== 'complete' || result.acceptedThrough > cut) parked = undefined;
       if (parent?.head && result.acceptedThrough > cut && destination === undefined) {
         verified = undefined;
@@ -675,6 +703,40 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     button.click();
     setTimeout(() => URL.revokeObjectURL(url), 120_000);
   }
+  liveShareBar.addEventListener('mousedown', event => {
+    // Clicking a share control while playing should leave gameplay focus in the canvas.
+    if (event.button === 0 && event.target instanceof HTMLButtonElement
+      && document.activeElement === preview.querySelector('iframe')) event.preventDefault();
+  });
+  for (const window of liveWindows) window.onclick = () => {
+    for (const option of liveWindows) option.setAttribute('aria-pressed', String(option === window));
+    liveSharePrefix.hidden = true;
+    liveShareStatus.textContent = '';
+  };
+  async function shareRecentPlay(replayPrefix = false) {
+    const source = summary;
+    const window = liveWindows.find(option => option.getAttribute('aria-pressed') === 'true');
+    if (!source || !window || liveShare.disabled) return;
+    const target = recordingTarget;
+    const recentSteps = Number(window.value) * source.header.contract.tickRate;
+    liveSharePrefix.hidden = true;
+    liveShareStatus.textContent = '正在生成片段…';
+    try {
+      const result = await exportLiveCaptureShare({ archiveId: source.id, recentSteps, replayPrefix });
+      if (!result) throw Error('当前试玩归档已切换');
+      const { first, last } = result.range;
+      downloadArchive(result.file, 'playtest-' + first + '-' + last);
+      if (target === recordingTarget) liveShareStatus.textContent = '已下载第 ' + first + '–' + last + ' 步';
+    } catch (error) {
+      if (target !== recordingTarget) return;
+      if (!replayPrefix && error instanceof PlaytestArchiveError && error.code === 'checkpoint_unavailable') {
+        liveShareStatus.textContent = '此选区缺少检查点，回放需要选区前的输入。';
+        liveSharePrefix.hidden = false;
+      } else liveShareStatus.textContent = operationError(error);
+    }
+  }
+  liveShare.onclick = () => { void shareRecentPlay(); };
+  liveSharePrefix.onclick = () => { void shareRecentPlay(true); };
   bind('playtest-export', async signal => {
     await finishRecording();
     const file = await archive().export(signal, (done, total) => label('导出中 ' + Math.floor(done * 100 / total) + '%'));
@@ -1411,6 +1473,27 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }, signal);
   }
 
+  async function exportLiveCaptureShare(input: { archiveId: string } & PlaytestLiveCaptureShareSelection, signal?: AbortSignal) {
+    const { archiveId, recentSteps, replayPrefix } = input;
+    if (summary?.id !== archiveId) return undefined;
+    const target = recordingTarget;
+    const timeline = target?.path();
+    if (!recording || recording.stopping || !target || !timeline)
+      throw new PlaytestArchiveError('not_ready', '当前录制尚未提交可分享的帧');
+    if (pending || continuation || liveSharing) throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
+    if (captureAssets?.archiveId !== archiveId)
+      throw new PlaytestArchiveError('not_ready', '当前录制的快照资产不可用');
+    liveSharing = true;
+    refreshLiveShareControls();
+    try {
+      return await archive().exportLiveCaptureShare(archiveId,
+        { timeline, firstCaptureStep: target.firstCaptureStep, recentSteps, replayPrefix }, captureAssets.assets, signal);
+    } finally {
+      liveSharing = false;
+      refreshLiveShareControls();
+    }
+  }
+
   refreshReplayControls();
   return {
     context: archiveContext,
@@ -1441,19 +1524,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       return exportSharedClip(archiveId, operationSignal =>
         archive().exportCaptureShare(archiveId, { timeline, from: clipAddress(from), to: clipAddress(to), replayPrefix }, operationSignal), signal);
     },
-    async exportLiveCaptureShare(input: { archiveId: string } & PlaytestLiveCaptureShareSelection, signal?: AbortSignal) {
-      const { archiveId, recentSteps, replayPrefix } = input;
-      if (summary?.id !== archiveId) return undefined;
-      const target = recordingTarget;
-      const timeline = target?.path();
-      if (!recording || recording.stopping || !target || !timeline)
-        throw new PlaytestArchiveError('not_ready', '当前录制尚未提交可分享的帧');
-      if (pending || continuation) throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
-      if (captureAssets?.archiveId !== archiveId)
-        throw new PlaytestArchiveError('not_ready', '当前录制的快照资产不可用');
-      return archive().exportLiveCaptureShare(archiveId,
-        { timeline, firstCaptureStep: target.firstCaptureStep, recentSteps, replayPrefix }, captureAssets.assets, signal);
-    },
+    exportLiveCaptureShare,
     async openFeedbackClip(file: File, signal?: AbortSignal) {
       const { imported, clip, receipt } = await openSharedClip(
         (operationSignal, progress) => archive().openFeedbackClip(file, operationSignal, progress), signal);
