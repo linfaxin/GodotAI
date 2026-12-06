@@ -613,9 +613,12 @@ test('windowed replay seeks without loading the suffix and continues past the pr
   const parked = [];
   session.subscribe(event => { if (event.kind === 'parked') parked.push(event); });
   const end = 1000;
+  let releaseRefill;
+  const refill = new Promise(resolve => { releaseRefill = resolve; });
   try {
     await session.prepare({ contract, initial: observed(0) }, end, 1, async (first, last) => {
       reads.push([first, last]);
+      if (first === 2) await refill;
       return Array.from({ length: last - first + 1 }, (_, index) => source(first + index));
     });
     controller.advance(1 / 60);
@@ -624,14 +627,26 @@ test('windowed replay seeks without loading the suffix and continues past the pr
     assert.equal(parked[0].sourceEnd, false);
     assert.deepEqual(reads, [[1, 1]]);
     await session.send('resume');
-    for (let loop = 0; loop < end + 40 && !parked[1]; loop++) {
+    assert.equal((await session.send('describe')).mode, 'buffering');
+    await session.send('pause-replay');
+    assert.equal(parked.length, 1);
+    releaseRefill();
+    for (let loop = 0; loop < 40 && !parked[1]; loop++) {
       if (paused) await new Promise(resolve => setImmediate(resolve));
       else { controller.advance(1 / 60); controller.postStep(clock(step)); }
     }
-    assert.equal(parked[1]?.step, end);
-    assert.equal(parked[1]?.sourceEnd, true);
+    assert.equal(parked[1]?.step, 2);
+    assert.equal(parked[1]?.reason, 'paused');
+    assert.equal(paused, true);
+    await session.send('resume');
+    for (let loop = 0; loop < end + 40 && !parked[2]; loop++) {
+      if (paused) await new Promise(resolve => setImmediate(resolve));
+      else { controller.advance(1 / 60); controller.postStep(clock(step)); }
+    }
+    assert.equal(parked[2]?.step, end);
+    assert.equal(parked[2]?.sourceEnd, true);
     assert(reads.every(([first, last]) => last - first < 32));
-  } finally { session.close(); }
+  } finally { releaseRefill(); session.close(); }
 });
 
 test('controlled store enforces one commit, separates native events and replays recorded external results', () => {

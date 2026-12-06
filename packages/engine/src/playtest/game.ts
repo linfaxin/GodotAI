@@ -594,6 +594,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private stepped = false;
   private single = false;
   private verifiedThrough = 0;
+  private pauseReplay = false;
   private effects: PlaytestEffect[] = [];
   private initial?: PlaytestState;
   private fast = false;
@@ -716,7 +717,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     const acknowledge = (fields: object = {}) => this.emit('ack', { command, request: message.request ?? null, ...fields });
     if (!this.initial) { reject('baseline-unavailable'); return true; }
     if (this.mode === 'presenting' && command !== 'describe') { reject('presentation-pending'); return true; }
-    if ((this.pendingStep || this.settling) && command !== 'describe') { reject('step-settling'); return true; }
+    if ((this.pendingStep || this.settling) && command !== 'describe' && command !== 'pause-replay') { reject('step-settling'); return true; }
     if (this.mode === 'viewing' && command !== 'describe' && command !== 'view-frame') { reject('view-only'); return true; }
     const rollingCapture = this.game.contract.checkpointTakeover === true && this.game.contract.checkpointRetention === true;
     switch (command) {
@@ -888,6 +889,11 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         this.target = this.sourceEnd;
         this.fast = false;
         this.startReplay();
+        acknowledge();
+        break;
+      case 'pause-replay':
+        if (this.compareModel || this.mode !== 'replay' && this.mode !== 'buffering') { reject('replay-not-playing'); break; }
+        this.pauseReplay = true;
         acknowledge();
         break;
       case 'source-ready':
@@ -1099,7 +1105,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         const replayable = (checkpoint: PlaytestCheckpoint) =>
           ({ ...checkpoint, pending: checkpoint.pending.filter(effect => effect.kind === 'native') });
         if (playtestJSON(replayable(frame.checkpoint)) !== playtestJSON(replayable(expected.checkpoint))) differences.push('checkpoint');
-        if (!differences.length && this.step === this.target) {
+        if (!differences.length && (this.step === this.target || this.pauseReplay)) {
           // A branch can consume pending host effects without a next source frame.
           this.game.store.restorePendingEvents(expected.checkpoint.pending);
           frame.checkpoint.pending = expected.checkpoint.pending;
@@ -1108,10 +1114,12 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       if (differences.length) { this.fail('diverged', differences); return; }
       this.verifiedThrough = this.step;
     }
-    if (this.step >= this.target) {
+    if (this.step >= this.target || this.pauseReplay) {
+      const paused = this.pauseReplay;
+      this.pauseReplay = false;
       this.mode = 'parked';
       this.game.pause(true);
-      this.emit('parked', { step: this.step, frame, sourceEnd: this.step === this.sourceEnd });
+      this.emit('parked', { step: this.step, frame, sourceEnd: this.step === this.sourceEnd, ...(paused && { reason: 'paused' }) });
     } else if (!this.source.length) this.startReplay();
   }
 

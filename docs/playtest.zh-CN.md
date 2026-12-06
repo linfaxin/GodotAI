@@ -73,6 +73,10 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 将停帧的 `runId` 和同一帧坐标传给 `resume_playtest_replay({archiveId, timeline, runId, step?, frameId?}, signal?)`，即可继续播放原输入至所选时间线末尾。`godotai.playtest.replay-resume/1` 回执包含起点、预期末帧、核验结果和实际停帧。需要从保留检查点重建时，`verification` 会记录核验起点。检查点续播失败后，回执可附带另一次核验的 `recovery`。输入出现偏差时，回执保留已核验末步、发生偏差的步号及字段。两项调用都支持取消，已经失效的运行或停帧会返回 `not_ready`。
 
+续播过程中可以从 `get_playtest_archive().result.replay` 取得本次 `replayId`，再调用 `pause_playtest_replay({archiveId, replayId}, signal?)`。新版驱动在下一帧核验成功时停下，旧驱动会在已确认的范围内重建停帧。暂停和续播回执都给出本次 `replayId`、`paused` 和实际 `parked`。如果已自然播到末尾，回执给出末帧，`paused` 为 `false`。暂停请求发出后会等待停帧结果。
+
+宿主可调用 `step_playtest_replay({archiveId, timeline, runId, step?, frameId?, delta}, signal?)`，在已核验停帧上向前或向后移动一个录制帧。`delta` 为 `1` 或 `-1`。单步重放到相邻帧并返回新停帧，下一次操作须使用回执里的坐标和运行 ID。到达首尾边界时留在当前帧，并返回 `moved: false`。
+
 各时间线独立裁剪，其他路线仍引用的帧和观测会保留到最后一个引用过期。滚动归档首次裁剪分支时升级为 v5，支持独立检查点的完整归档开启滚动续录时升级为 v6，并沿用已有帧的编码。回放从所选时间线的最早检查点开始，原步号和帧 ID 保持有效。快照分享期间暂缓裁剪，分享文件仍为 v3。候选验证和从开局核验需要含有完整前缀的时间线。
 
 新版试玩驱动可在滚动模式或已有裁剪起点上跨过第 36,000 步，分享、回放、查询和接管继续使用原步号。从开局完整录制最多保留 36,000 步。归档仍运行录制时的构建，使用旧驱动的录制沿用当时的步数上限。跨过旧上限的片段需要新版播放器。

@@ -219,6 +219,36 @@ test('Store replay controls validate coordinates and preserve verification outco
   assert.deepEqual(calls.slice(-2), [{input, signal}, {input: resume, signal}]);
 });
 
+test('Store pause and single-step validate playback identity and direction', async () => {
+  const calls = [], signal = new AbortController().signal;
+  const pause = {paused: true, parked: {step: 8, runId: 'parked-run'}};
+  const step = {moved: false, parked: pause.parked};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async pauseReplay(input, signal) {
+        calls.push({input, signal});
+        if (input.replayId === 'stale') throw new PlaytestArchiveError('not_ready', 'No matching replay');
+        return pause;
+      },
+      async stepReplay(input, signal) {
+        calls.push({input, signal});
+        return step;
+      },
+    }),
+  });
+  const playback = {archiveId: 'opened', replayId: 'playing'};
+  const input = {archiveId: 'opened', timeline: 'original', runId: 'parked-run', step: 8, delta: 1};
+  assert.equal((await api.pause_playtest_replay({archiveId: playback.archiveId})).error.code, 'invalid_input');
+  assert.equal((await api.pause_playtest_replay(playback, AbortSignal.abort())).error.code, 'cancelled');
+  for (const delta of [undefined, 0, 2, -2, 0.5, '1'])
+    assert.equal((await api.step_playtest_replay({...input, delta})).error.code, 'invalid_input');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.pause_playtest_replay({...playback, replayId: 'stale'})).error.code, 'not_ready');
+  assert.deepEqual(unwrap(await api.pause_playtest_replay(playback, signal)), pause);
+  assert.deepEqual(unwrap(await api.step_playtest_replay(input, signal)), step);
+  assert.deepEqual(calls.slice(-2), [{input: playback, signal}, {input, signal}]);
+});
+
 test('finishing a Store capture validates its run and returns the confirmed result after abort', async () => {
   const controller = new AbortController(), calls = [];
   const receipt = {schema: 'godotai.playtest.capture-finish/1', range: {first: 10, last: 22}, parked: {step: 22}};

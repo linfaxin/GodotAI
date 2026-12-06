@@ -10,6 +10,7 @@ import { createStaticServer } from './serve.mjs';
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', defaultTestDirectory()));
 const out = path.resolve(option('--out', '.artifacts/playtest-replay-control'));
+const legacy = option('--legacy-archive', undefined);
 const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
 const command = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 120_000 }));
 await mkdir(out, { recursive: true });
@@ -72,6 +73,36 @@ try {
   function resumeInput({ archiveId, timeline, parked }) {
     return { archiveId, timeline, ...parked };
   }
+  async function pauseDuringResume(start) {
+    const { pause, resume, stale } = await page.evaluate(async input => {
+      const api = globalThis.godotPlayground;
+      const status = document.getElementById('playtest-status');
+      let pause, stale;
+      const observer = new MutationObserver(() => {
+        const through = /^已核验 (\d+) \/ /.exec(status.textContent)?.[1];
+        const replayId = api.get_playtest_archive().result.replay?.replayId;
+        if (pause || !replayId || Number(through) < 32 || through === undefined) return;
+        stale = api.pause_playtest_replay({ archiveId: input.archiveId, replayId: 'stale-replay' });
+        pause = api.pause_playtest_replay({ archiveId: input.archiveId, replayId });
+      });
+      observer.observe(status, { childList: true });
+      try {
+        const resume = await api.resume_playtest_replay(input);
+        return { resume, pause: await pause, stale: await stale };
+      } finally { observer.disconnect(); }
+    }, resumeInput(start));
+    assert.equal(stale?.error?.code, 'not_ready', JSON.stringify({ resume, pause, stale }));
+    const result = unwrap(pause), resumed = unwrap(resume);
+    assert.equal(result.paused, true, JSON.stringify(result));
+    assert.equal(resumed.paused, true);
+    assert.equal(result.replayId, resumed.replayId);
+    assert.deepEqual(result.parked, resumed.parked);
+    assert.equal(result.verification.verifiedThrough, result.parked.step);
+    assert(result.parked.step > start.parked.step && result.parked.step < resumed.target.step);
+    assert.equal((await call('pause_playtest_replay', { archiveId: result.archiveId, replayId: result.replayId })).error.code, 'not_ready');
+    return result;
+  }
+  const move = (start, delta) => call('step_playtest_replay', { ...resumeInput(start), delta });
 
   const position = { archiveId: (await open(source)).archiveId, timeline: 'original' };
   const byStep = unwrap(await call('seek_playtest_frame', { ...position, step: 7 }));
@@ -94,6 +125,21 @@ try {
   assert.equal(resumed.verification.verifiedThrough, last);
   assert.equal(JSON.parse(await control('evidence').textContent()).store.count, 1);
   assert.equal((await call('resume_playtest_replay', resumeInput(resumed))).error.code, 'not_ready');
+  const atEnd = unwrap(await move(resumed, 1));
+  assert.equal(atEnd.moved, false);
+  assert.deepEqual(atEnd.parked, resumed.parked);
+
+  const pauseFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 8 }));
+  const paused = await pauseDuringResume(pauseFrom);
+  assert.equal(paused.parked.runId, pauseFrom.parked.runId);
+  const previous = unwrap(await move(paused, -1));
+  assert.equal(previous.parked.step, paused.parked.step - 1);
+  assert.equal(previous.verification.outcome, 'verified');
+  assert.equal((await move(paused, 1)).error.code, 'not_ready');
+  const next = unwrap(await move(previous, 1));
+  assert.equal(next.parked.step, paused.parked.step);
+  assert.equal(next.parked.frameId, paused.parked.frameId);
+  assert.equal(unwrap(await call('resume_playtest_replay', resumeInput(next))).parked.step, last);
 
   const abortFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 7 }));
   const cancelled = await page.evaluate(async input => {
@@ -131,8 +177,23 @@ try {
   assert.equal(retainedReplay.verification.verifiedThrough, rollingEnd);
   assert.equal(retainedReplay.parked.step, rollingEnd);
   assert.notEqual(retainedReplay.parked.runId, suffix.parked.runId);
+  const retentionStart = unwrap(await call('seek_playtest_frame', { ...retained, step: window.retainedFrom }));
+  const atStart = unwrap(await move(retentionStart, -1));
+  assert.equal(atStart.moved, false);
+  assert.deepEqual(atStart.parked, retentionStart.parked);
 
-  const result = { byStep, byId, resumed, cancellation: cancelled.error.code, mismatch, suffix, retainedReplay };
+  let legacyPause;
+  if (legacy) {
+    const archived = { ...position, archiveId: (await open(legacy)).archiveId };
+    const legacyFrom = unwrap(await call('seek_playtest_frame', { ...archived, step: 8 }));
+    legacyPause = await pauseDuringResume(legacyFrom);
+    assert.notEqual(legacyPause.parked.runId, legacyFrom.parked.runId);
+    const legacyResume = unwrap(await call('resume_playtest_replay', resumeInput(legacyPause)));
+    assert.equal(legacyResume.parked.step, legacyResume.target.step);
+  }
+
+  const result = { byStep, byId, resumed, paused, previous, next, atStart, atEnd,
+    cancellation: cancelled.error.code, mismatch, suffix, retainedReplay, legacyPause };
   await writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2) + '\n');
   console.log(JSON.stringify(result));
 } finally {

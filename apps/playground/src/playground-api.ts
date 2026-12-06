@@ -617,6 +617,15 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     resume_playtest_replay: tool('resume_playtest_replay', async (input: PlaytestReplayInput & {runId: string}, signal?: AbortSignal) =>
       !validRecordedPosition(input) || !isId(input.runId) ? fail('invalid_input', '需要归档、时间线、录制帧位置及停帧运行 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.resumeReplay(input, signal), signal)),
+    pause_playtest_replay: tool('pause_playtest_replay', async (input: {archiveId: string; replayId: string}, signal?: AbortSignal) => {
+      if (!isId(input?.archiveId) || !isId(input.replayId)) return fail('invalid_input', '需要归档 ID 和续播 ID');
+      if (signal?.aborted) return fail('cancelled', '操作已取消');
+      return archivedEvidence(() => actions.playtestArchive?.()?.pauseReplay(input, signal));
+    }),
+    step_playtest_replay: tool('step_playtest_replay', async (input: PlaytestReplayInput & {runId: string; delta: -1 | 1}, signal?: AbortSignal) =>
+      !validRecordedPosition(input) || !isId(input.runId) || input.delta !== -1 && input.delta !== 1
+        ? fail('invalid_input', '需要归档、时间线、停帧地址、运行 ID 及单步方向')
+        : archivedEvidence(() => actions.playtestArchive?.()?.stepReplay(input, signal), signal)),
     continue_playtest_from_frame: tool('continue_playtest_from_frame', async (input: PlaytestContinuationInput, signal?: AbortSignal) => {
       if (!validRecordedPosition(input)
         || input.mode !== 'fork' && input.mode !== 'replace'
