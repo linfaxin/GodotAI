@@ -123,15 +123,19 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 ### 已录制帧的反馈
 
-`feedback add` 给选定帧追加一条反馈，并返回保存后的记录。`feedback list` 按记录 ID 从新到旧返回该帧最多 64 条可见反馈。将回执中的 `next` 作为下一页的 `--before-id`，为 `null` 时已读完。两条命令均接受 `--step` 或 `--frame-id`，同时传入时必须指向同一帧。重录后失效的 ID 返回 `frame_unavailable`。旧档缺少帧 ID 时可以按步号操作。
+`feedback add` 给选定帧追加反馈，并在回执中返回稳定的 `feedbackId`。传入自定义 `--feedback-id` 时，也要传入 `--frame-id`，以便重试时仍能核对原帧。用相同的反馈 ID、时间线、帧和文本重试会返回原记录。该 ID 已绑定其他位置或文本时，命令返回 `feedback_conflict`。
+
+`feedback update` 按 `--feedback-id` 修改已有反馈的文本，沿用原记录的时间线、帧和分页顺序。反馈不存在时返回 `feedback_unavailable`。`feedback list` 按记录 ID 从新到旧返回该帧最多 64 条可见反馈，将回执的 `next` 作为下一页的 `--before-id`，为 `null` 时已读完。帧可以按 `--step` 或 `--frame-id` 选择，同时传入时必须指向同一帧。重录后失效的帧 ID 返回 `frame_unavailable`。旧档缺少帧 ID 时仍可按步号新增反馈，由 CLI 生成反馈 ID。旧反馈仍可分页读取。
 
 ```sh
 node scripts/playtest-archive.mjs feedback add run.godotrecord --timeline candidate \
-  --frame-id "$frame_id" --text "检查这一步的 Store"
+  --frame-id "$frame_id" --feedback-id "$feedback_id" --text "检查这一步的 Store"
+node scripts/playtest-archive.mjs feedback update run.godotrecord --timeline candidate \
+  --frame-id "$frame_id" --feedback-id "$feedback_id" --text "已核对这一步的 Store"
 node scripts/playtest-archive.mjs feedback list run.godotrecord --timeline candidate --frame-id "$frame_id"
 ```
 
-在分支上给继承帧新增反馈时，反馈归属所选分支，帧 ID 沿用原帧。写入只追加反馈。使用 `feedback add --dry-run` 时，首次写入创建旁档，后续写入复用旁档。旁档过期后仍可用 `feedback list --dry-run` 查看。采纳旁档后，反馈随其他已提交内容一起进入主档。
+在分支上给继承帧新增反馈时，反馈归属所选分支，帧 ID 沿用原帧。使用 `feedback add --dry-run` 或 `feedback update --dry-run` 时，首次写入创建旁档，后续写入复用旁档。旁档过期后仍可用 `feedback list --dry-run` 查看。采纳旁档后，反馈随其他已提交内容一起进入主档。可执行片段保留其中反馈的稳定 ID。
 
 ### 导出 Store 区间
 

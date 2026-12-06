@@ -30,6 +30,7 @@ export type PlaytestStoreTask =
 export interface PlaytestFeedback {
   ownerPath: string;
   id: number;
+  feedbackId?: string;
   step: number;
   frameId?: string;
   text: string;
@@ -140,6 +141,7 @@ export interface PlaytestAsset {
 
 const digestPattern = /^[0-9a-f]{64}$/;
 const pathPattern = /^[A-Za-z0-9_-]{1,80}$/;
+const feedbackIdPattern = /^[A-Za-z0-9._:-]{1,128}$/;
 const metadataBytes = 16 * 1024 * 1024;
 const maxObservationBytes = 64 * 1024;
 // Keep newly written paths cheap to seek while still reading older, longer chains.
@@ -208,7 +210,7 @@ function branchOriginData(origin: PlaytestBranchOrigin) {
 
 export class PlaytestArchiveError extends Error {
   constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset' | 'checkpoint_unavailable' | 'prefix_unavailable'
-    | 'clip_read_only' | 'frame_unavailable', message: string) {
+    | 'clip_read_only' | 'frame_unavailable' | 'feedback_unavailable' | 'feedback_conflict', message: string) {
     super(message);
   }
 }
@@ -863,7 +865,11 @@ export class PlaytestArchive {
     if (typeof data?.text !== 'string' || !data.text.trim()) throw Error('归档中的反馈文本无效');
     if (data.frameId !== undefined && data.frameId !== frameId)
       throw new PlaytestArchiveError('frame_unavailable', 'Feedback frame ID is no longer available');
-    return { ownerPath: row.path, id: row.id, step: row.step, text: data.text, ...(frameId === undefined ? {} : { frameId }) };
+    const { feedbackId } = data;
+    if (feedbackId !== undefined && (typeof feedbackId !== 'string' || !feedbackIdPattern.test(feedbackId)))
+      throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest feedback ID');
+    return { ownerPath: row.path, id: row.id, step: row.step, text: data.text,
+      ...(frameId === undefined ? {} : { frameId }), ...(feedbackId === undefined ? {} : { feedbackId }) };
   }
 
   feedbackAt(path: string, step: number, beforeId: number | null, frameId?: string) {
@@ -1293,12 +1299,40 @@ export class PlaytestArchive {
     return digest({ header: this.header, path, through, chunks });
   }
 
-  addFeedback(timeline: string, step: number | undefined, text: string, frameId?: string) {
+  addFeedback(timeline: string, step: number | undefined, text: string, frameId?: string, feedbackId?: string) {
+    if (feedbackId !== undefined && frameId === undefined) throw Error('A supplied feedback ID requires a frame ID when adding feedback');
+    return this.writeFeedback(timeline, step, text, { frameId, feedbackId: feedbackId ?? crypto.randomUUID(), operation: 'add' });
+  }
+
+  updateFeedback(timeline: string, step: number | undefined, text: string, feedbackId: string, frameId?: string) {
+    return this.writeFeedback(timeline, step, text, { frameId, feedbackId, operation: 'update' });
+  }
+
+  private writeFeedback(timeline: string, step: number | undefined, text: string, { frameId, feedbackId, operation }: {
+    frameId?: string; feedbackId: string; operation: 'add' | 'update';
+  }) {
     if (typeof text !== 'string' || !text.trim()) throw Error('Expected nonempty playtest feedback');
+    if (typeof feedbackId !== 'string' || !feedbackIdPattern.test(feedbackId)) throw Error('Invalid playtest feedback ID');
     return transaction(this.db, () => {
       const target = this.frameTarget(timeline, step, frameId);
+      const rows = this.db.all(
+        "SELECT id,path,step,json FROM observations WHERE kind='feedback' AND json_extract(json,'$.feedbackId')=? LIMIT 2", feedbackId);
+      if (rows.length > 1) throw new PlaytestArchiveError('invalid_archive', 'Duplicate playtest feedback ID');
+      const existing = rows[0];
+      if (existing) {
+        if (existing.path !== timeline || existing.step !== target.step)
+          throw new PlaytestArchiveError('feedback_conflict', 'Feedback ID belongs to another timeline or step');
+        const note = this.readFeedback(existing, target.frameId);
+        if (note.text === text) return note;
+        if (operation === 'add')
+          throw new PlaytestArchiveError('feedback_conflict', 'Feedback text differs for this ID. Use feedback update to edit it.');
+        const json = playtestObservationJSON({ ...JSON.parse(String(existing.json)), text });
+        this.db.exec('UPDATE observations SET json=? WHERE id=?', json, note.id);
+        return { ...note, text };
+      }
+      if (operation === 'update') throw new PlaytestArchiveError('feedback_unavailable', 'Feedback ID does not exist');
       this.insertObservation(timeline, target.step, 'feedback',
-        { text, ...(target.frameId === undefined ? {} : { frameId: target.frameId }) });
+        { text, feedbackId, ...(target.frameId === undefined ? {} : { frameId: target.frameId }) });
       const row = this.db.one('SELECT id,path,step,json FROM observations WHERE id=last_insert_rowid()');
       if (!row) throw Error('Missing receipt for playtest feedback');
       return this.readFeedback(row, target.frameId);

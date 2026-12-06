@@ -107,7 +107,8 @@ test('an executable clip reanchors Store deltas and preserves absolute branch co
     source.addObservation('original', 1, 'feedback', { text: 'Before window' });
     source.addObservation('original', 2, 'feedback', { text: 'Inherited feedback' });
     source.addObservation('original', 5, 'feedback', { text: 'Off branch' });
-    source.addObservation('branch', 5, 'feedback', { text: 'Branch feedback' });
+    const branchId = source.frameTarget('branch', 5).frameId;
+    const branchNote = source.addFeedback('branch', 5, 'Branch feedback', branchId, 'clip:branch');
     assert.equal(input.prepare("SELECT store_kind FROM frames WHERE path='original' AND step=2").get().store_kind, 'delta');
     const clip = await source.extractClip(adapt(output), 'branch', 2, 6);
     const opened = PlaytestArchive.open(adapt(output));
@@ -120,15 +121,17 @@ test('an executable clip reanchors Store deltas and preserves absolute branch co
     assert.deepEqual(opened.frames('original', 2, 6), source.frames('branch', 2, 6));
     assert.deepEqual(opened.clipCheckpoint(), source.frames('branch', 2, 2)[0]);
     assert.equal(opened.frameEvidence('original', 5).sourceOwnerPath, 'branch');
-    const branchId = source.frameEvidence('branch', 5).frameId;
     assert.equal(opened.frameEvidence('original', undefined, branchId).step, 5);
     assert.deepEqual(opened.frameList('original', { fromFrameId: branchId, limit: 1 }).items,
       [{ step: 5, frameId: branchId, ownerPath: 'original', sourceOwnerPath: 'branch' }]);
-    assert.equal(opened.feedbackAt('original', 5, null).items[0].frameId, branchId);
+    assert.deepEqual(opened.feedbackAt('original', 5, null).items, [{ ...branchNote, ownerPath: 'original' }]);
     assert.throws(() => opened.frameEvidence('original', undefined, source.frameEvidence('branch', 1).frameId),
       { code: 'frame_unavailable' });
     assert.equal(opened.feedbackAt('original', 2, null).items[0].text, 'Inherited feedback');
-    assert.deepEqual(opened.feedbackAt('original', 5, null).items.map(note => note.text), ['Branch feedback']);
+    const clipEdit = opened.updateFeedback('original', 5, 'Edited copy', branchNote.feedbackId, branchId);
+    assert.deepEqual(clipEdit, { ...branchNote, ownerPath: 'original', text: 'Edited copy' });
+    assert.deepEqual(source.feedbackAt('branch', 5, null).items, [branchNote]);
+    assert.deepEqual((await opened.excerpt({ path: 'original', feedback: clipEdit, before: 0, after: 0 })).feedback, clipEdit);
     assert.throws(() => opened.queryFrame('original', 0, ''), /committed prefix/);
     assert.throws(() => opened.fork('another', 'original', 5), { code: 'clip_read_only' });
     await assert.rejects(opened.extractClip(adapt(recut), 'original', 4, 6, { replayPrefix: true }), { code: 'prefix_unavailable' });

@@ -164,7 +164,8 @@ node scripts/playtest-archive.mjs frame query FILE (--step N | --frame-id ID) [-
 node scripts/playtest-archive.mjs frame evidence FILE (--step N | --frame-id ID) [--timeline original] [--dry-run]
 node scripts/playtest-archive.mjs frame diff FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline original] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run]
-node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--timeline original] [--dry-run]
+node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--feedback-id ID] [--timeline original] [--dry-run]
+node scripts/playtest-archive.mjs feedback update FILE (--step N | --frame-id ID) --feedback-id ID --text TEXT [--timeline original] [--dry-run]
 node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline original] [--before-id N] [--dry-run]
 node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--replay-prefix] [--timeout MS]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
@@ -299,9 +300,10 @@ async function readFrameCommand(operation, filename, args) {
   } finally { close(); }
 }
 
-async function addPlaytestFeedback(filename, { timeline, step, frameId, text, dryRun }) {
+async function writePlaytestFeedback(filename, { operation, timeline, step, frameId, feedbackId, text, dryRun }) {
   const { main, trialRequested } = await resolvePlaytestWriteTarget(filename, dryRun);
-  const save = archive => archive.addFeedback(timeline, step, text, frameId);
+  const save = archive => operation === 'update' ? archive.updateFeedback(timeline, step, text, feedbackId, frameId)
+    : archive.addFeedback(timeline, step, text, frameId, feedbackId);
   return withPlaytestTargetLock(main, async () => {
     if (!trialRequested) {
       assertNoPlaytestSwap(main);
@@ -324,18 +326,19 @@ async function addPlaytestFeedback(filename, { timeline, step, frameId, text, dr
 }
 
 async function playtestFeedbackCommand(operation, filename, args) {
-  if (!filename || !['add', 'list'].includes(operation)) throw Error(usage);
+  if (!filename || !['add', 'list', 'update'].includes(operation)) throw Error(usage);
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string', default: 'original' }, 'dry-run': { type: 'boolean' },
     step: { type: 'string' }, 'frame-id': { type: 'string' },
-    ...(operation === 'add' ? { text: { type: 'string' } } : { 'before-id': { type: 'string' } }),
+    ...(operation === 'list' ? { 'before-id': { type: 'string' } } : { text: { type: 'string' }, 'feedback-id': { type: 'string' } }),
   } });
-  const { timeline, text, 'frame-id': frameId, 'dry-run': dryRun } = values;
+  const { timeline, text, 'frame-id': frameId, 'feedback-id': feedbackId, 'dry-run': dryRun } = values;
   const step = integerOption(values, 'step');
   if (step === undefined && frameId === undefined) throw Error('Feedback requires --step N or --frame-id ID');
-  if (operation === 'add') {
-    if (!text?.trim()) throw Error('feedback add requires nonempty --text');
-    return addPlaytestFeedback(filename, { timeline, step, frameId, text, dryRun });
+  if (operation !== 'list') {
+    if (!text?.trim()) throw Error('feedback ' + operation + ' requires nonempty --text');
+    if (operation === 'update' && feedbackId === undefined) throw Error('feedback update requires --feedback-id');
+    return writePlaytestFeedback(filename, { operation, timeline, step, frameId, feedbackId, text, dryRun });
   }
   const beforeId = integerOption(values, 'before-id') ?? null;
   const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun });

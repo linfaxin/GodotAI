@@ -72,9 +72,14 @@ test('CLI feedback paginates inherited frames and writes atomically to main or t
   const feedback = async (op, filename, ...args) => JSON.parse((await command('feedback', op, filename, ...args)).stdout);
   const reject = (code, ...args) => assert.rejects(command('feedback', ...args), error => JSON.parse(error.stderr).code === code);
   const selected = ['--timeline', 'branch', '--frame-id', sharedId];
+  const stable = ['--feedback-id', 'review:branch'];
   const text = '同一前缀上的分支反馈';
-  const added = await feedback('add', main, ...selected, '--step', '2', '--text', text);
-  assert.deepEqual(added.feedback, { ownerPath: 'branch', id: added.feedback.id, step: 2, frameId: sharedId, text });
+  const [added, retried] = await Promise.all([
+    feedback('add', main, ...selected, ...stable, '--step', '2', '--text', text),
+    feedback('add', main, ...selected, ...stable, '--text', text),
+  ]);
+  assert.deepEqual(added.feedback, { ownerPath: 'branch', id: added.feedback.id, step: 2, frameId: sharedId, feedbackId: stable[1], text });
+  assert.deepEqual(retried.feedback, added.feedback);
   assert.equal((await feedback('list', main, '--step', '2')).items[0].text, '65');
   const page = await feedback('list', main, ...selected);
   assert.equal(page.items.length, 64);
@@ -82,22 +87,41 @@ test('CLI feedback paginates inherited frames and writes atomically to main or t
   const tail = await feedback('list', main, ...selected, '--before-id', String(page.next));
   assert.deepEqual(tail.items.map(note => note.text), ['2', '1']);
   assert.equal(tail.next, null);
+  const edited = '修订分支反馈';
+  await reject('feedback_conflict', 'add', main, ...selected, ...stable, '--text', edited);
+  await reject('feedback_conflict', 'add', main, '--frame-id', sharedId, ...stable, '--text', text);
+  await reject('feedback_conflict', 'update', main, '--timeline', 'branch', '--frame-id', siblingId, ...stable, '--text', edited);
+  await reject('E_PLAYTEST', 'add', main, '--timeline', 'branch', '--step', '2', ...stable, '--text', text);
+  const edit = await feedback('update', main, ...selected, ...stable, '--text', edited);
+  assert.deepEqual(edit.feedback, { ...added.feedback, text: edited });
+  assert.deepEqual((await feedback('update', main, ...selected, ...stable, '--text', edited)).feedback, edit.feedback);
+  await reject('feedback_conflict', 'add', main, ...selected, ...stable, '--text', text);
+  const editedPage = await feedback('list', main, ...selected);
+  assert.deepEqual(editedPage.items, [edit.feedback, ...page.items.slice(1)]);
+  assert.equal(editedPage.next, page.next);
   await reject('frame_unavailable', 'add', main, '--frame-id', siblingId, '--text', 'wrong timeline');
+  const retired = ['--feedback-id', 'review:retired'];
+  await feedback('add', main, '--frame-id', retiredId, ...retired, '--text', 'retired frame');
   await writePlaytestArchive(main, archive => {
     const head = archive.paths().find(path => path.id === 'original');
     archive.continueAndAppendFirst(head, 'unused', 2, frames[2], { run: data.header.recordingRun, captureId: 1 });
     archive.finish('original', 'complete');
   });
   const unchanged = await readFile(main);
-  await reject('frame_unavailable', 'add', main, '--frame-id', retiredId, '--text', 'stale frame', '--dry-run');
+  await reject('frame_unavailable', 'add', main, '--frame-id', retiredId, ...retired, '--text', 'retired frame', '--dry-run');
+  await reject('feedback_unavailable', 'update', main, '--step', '3', ...retired, '--text', 'removed note', '--dry-run');
   await reject('frame_unavailable', 'list', main, '--frame-id', retiredId);
   await reject('E_PLAYTEST', 'add', main, ...selected, '--text', '界'.repeat(22_000), '--dry-run');
   await assert.rejects(stat(swap), { code: 'ENOENT' });
   assert.deepEqual(await readFile(main), unchanged);
 
-  const trial = await feedback('add', main, ...selected, '--text', 'first trial', '--dry-run');
+  const trialId = ['--feedback-id', 'review:trial'];
+  const trial = await feedback('add', main, ...selected, ...trialId, '--text', 'first trial', '--dry-run');
   assert.equal(trial.swapCreated, true);
   assert.equal(trial.effectivePath, swap);
+  assert.deepEqual((await feedback('add', swap, ...selected, ...trialId, '--text', 'first trial')).feedback, trial.feedback);
+  const revisedTrial = await feedback('update', main, ...selected, ...trialId, '--text', 'revised trial', '--dry-run');
+  assert.deepEqual(revisedTrial.feedback, { ...trial.feedback, text: 'revised trial' });
   await reject('E_PLAYTEST_SWAP_EXISTS', 'add', main, ...selected, '--text', 'blocked main');
   const concurrent = await Promise.all([
     feedback('add', main, ...selected, '--text', 'second trial', '--dry-run'),
@@ -105,15 +129,18 @@ test('CLI feedback paginates inherited frames and writes atomically to main or t
   ]);
   assert(concurrent.every(result => result.effectivePath === swap && !result.swapCreated));
   assert.notEqual(concurrent[0].feedback.id, concurrent[1].feedback.id);
+  assert.notEqual(concurrent[0].feedback.feedbackId, concurrent[1].feedback.feedbackId);
+  assert(concurrent.every(result => typeof result.feedback.feedbackId === 'string'));
   const trialList = await feedback('list', main, ...selected, '--dry-run');
   assert.deepEqual(trialList.items.slice(0, 2).map(note => note.id).sort(),
     concurrent.map(result => result.feedback.id).sort());
-  assert.equal((await feedback('list', main, ...selected)).items[0].text, text);
+  assert.equal((await feedback('list', main, ...selected)).items[0].text, edited);
   assert.deepEqual(await readFile(main), unchanged);
   assert.equal((await finishPlaytestDryRun(main, 'adopt')).adopted, true);
   assert.deepEqual(await feedback('list', main, ...selected), {
     ok: true, timeline: 'branch', step: 2, frameId: sharedId, items: trialList.items, next: trialList.next,
   });
+  assert.deepEqual((await feedback('add', main, ...selected, ...trialId, '--text', 'revised trial')).feedback, revisedTrial.feedback);
 
   await feedback('add', main, ...selected, '--text', 'new trial', '--dry-run');
   await writePlaytestArchive(main, archive => archive.addObservation('original', 2, 'feedback', { text: 'external edit' }));
