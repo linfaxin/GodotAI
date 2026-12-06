@@ -42,12 +42,22 @@ try {
           this.operations.delete(data.id);
           globalThis.liveCaptureWire.push({id: data.id, op, kind: 'reply', through: data.value?.through, error: data.error, at: performance.now()});
         });
+        this.addEventListener('message', event => {
+          if (this.lostFinishId === undefined || event.data.id !== this.lostFinishId || event.data.error || event.data.progress) return;
+          this.lostFinishId = undefined;
+          event.stopImmediatePropagation();
+          queueMicrotask(() => this.dispatchEvent(new Event('messageerror')));
+        });
       }
       postMessage(message, ...transfer) {
-        if (this.operations && (message.op === 'append' || message.op === 'export-live-capture-share')) {
+        if (this.operations && (message.op === 'append' || message.op === 'finish' || message.op === 'export-live-capture-share')) {
           this.operations.set(message.id, message.op);
           globalThis.liveCaptureWire.push({id: message.id, op: message.op, kind: 'request', at: performance.now(),
-            recentSteps: message.selection?.recentSteps});
+            recentSteps: message.selection?.recentSteps, path: message.path});
+          if (message.op === 'finish' && globalThis.dropFinishReceipt) {
+            this.lostFinishId = message.id;
+            globalThis.dropFinishReceipt = false;
+          }
         }
         return super.postMessage(message, ...transfer);
       }
@@ -88,6 +98,25 @@ try {
   assert.equal(await windows.locator('[aria-pressed=true]').textContent(), '30 秒');
   assert.deepEqual(await windows.locator('button').allTextContents(), ['10 秒', '30 秒', '60 秒']);
   const archiveId = await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);
+  const finishCapture = async ({abort = false, dropReceipt = false} = {}) => {
+    const reply = await player.evaluate(async ({archiveId, abort, dropReceipt}) => {
+      const api = globalThis.godotPlayground;
+      const capture = api.get_playtest_archive().result.capture;
+      globalThis.dropFinishReceipt = dropReceipt;
+      const controller = new AbortController();
+      const finishing = api.finish_playtest_capture({archiveId, ...capture}, controller.signal);
+      if (abort) controller.abort();
+      return finishing;
+    }, {archiveId, abort, dropReceipt});
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    const result = reply.result;
+    assert.equal(result.schema, 'godotai.playtest.capture-finish/1');
+    assert.equal(result.archiveId, archiveId);
+    assert.equal(result.recording.acceptedThrough, result.recording.committedThrough);
+    assert.equal(result.recording.reason, 'complete', JSON.stringify(result));
+    assert(result.parked?.frameId, JSON.stringify(result));
+    return result;
+  };
   const empty = await player.evaluate(archiveId => globalThis.godotPlayground.export_playtest_live_capture_clip({archiveId}), archiveId);
   assert.equal(empty.error?.code, 'not_ready', JSON.stringify(empty));
 
@@ -168,23 +197,26 @@ try {
   assert.equal(await control(player, 'live-share-status').textContent(), '已下载第 ' + playerRange.first + '–' + playerRange.last + ' 步');
   assert(await previewFrame.evaluate(frame => frame === document.querySelector('#preview iframe')));
   await waitForCommit(playerRange.last + 12);
-  await control(player, 'toggle').click();
-  await control(player, 'finish').click();
-  await status(player, '录制结束');
-  const finalCapture = JSON.parse(await control(player, 'evidence').textContent());
-  if (finalCapture.reason !== 'complete') {
-    const recentArchiveEvents = await player.evaluate(() => globalThis.liveCaptureWire.slice(-40));
-    console.error(JSON.stringify({finalCapture, range: snapshot.receipt.range, recentArchiveEvents}, null, 2));
-  }
+  const stale = await player.evaluate(archiveId =>
+    globalThis.godotPlayground.finish_playtest_capture({archiveId, runId: 'stale-run', captureId: 1}), archiveId);
+  assert.equal(stale.error?.code, 'not_ready');
+  const rootFinish = await finishCapture({abort: true});
+  const finalCapture = rootFinish.recording;
   assert.equal(finalCapture.reason, 'complete');
+  assert.equal(rootFinish.timeline, 'original');
+  assert.equal(rootFinish.range.last, finalCapture.committedThrough);
+  assert.equal(rootFinish.parked.step, finalCapture.committedThrough);
+  assert.notEqual(rootFinish.parked.runId, rootFinish.runId);
   assert(finalCapture.committedThrough >= playerRange.last + 12);
   const context = await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result);
+  assert.equal(context.capture, undefined);
   let retainedFrom;
   if (rolling) {
     retainedFrom = finalCapture.committedThrough - windowSteps + 1;
     assert.equal(context.schemaVersion, 4);
     assert.equal(context.retentionSteps, windowSteps);
     assert.equal(context.retainedFrom, retainedFrom);
+    assert.equal(rootFinish.range.first, retainedFrom);
     assert.equal(context.paths[0].cut, retainedFrom - 1);
     const expired = await player.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input), {
       archiveId, timeline: 'original', frameId: firstFrameId,
@@ -195,6 +227,7 @@ try {
     archiveId, timeline: 'original', step: finalCapture.committedThrough,
   });
   assert.equal(finalFrame.ok, true, JSON.stringify(finalFrame));
+  assert.equal(finalFrame.result.frameId, rootFinish.parked.frameId);
   assert.equal(finalFrame.result.frame.store.count, 2, 'Space must still reach the game after sharing');
   assert(await control(player, 'live-share-bar').isHidden());
   assert.equal(digest(await readFile(captureFile)), frozenDigest);
@@ -233,6 +266,21 @@ try {
   const unstartedBranch = await player.evaluate(archiveId =>
     globalThis.godotPlayground.export_playtest_live_capture_clip({archiveId}), archiveId);
   assert.equal(unstartedBranch.error?.code, 'not_ready', JSON.stringify(unstartedBranch));
+  const emptyBranchFinish = await finishCapture();
+  assert.equal(emptyBranchFinish.timeline, 'original');
+  assert.equal(emptyBranchFinish.recording.committedThrough, cut);
+  assert.equal(emptyBranchFinish.range.last, finalCapture.committedThrough);
+  assert.equal(emptyBranchFinish.parked.step, cut);
+  assert.equal(emptyBranchFinish.parked.runId, emptyBranchFinish.runId);
+  assert.deepEqual(await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.paths.map(path => path.id)), ['original']);
+  await control(player, 'toggle').click();
+  if (branchWindowSteps !== windowSteps) await control(player, 'continuation-retention').selectOption('30');
+  await control(player, 'takeover').click();
+  await status(player, '分支已就绪');
+  const oldCapture = await player.evaluate(input => globalThis.godotPlayground.finish_playtest_capture(input), {
+    archiveId, runId: emptyBranchFinish.runId, captureId: emptyBranchFinish.captureId,
+  });
+  assert.equal(oldCapture.error?.code, 'not_ready', JSON.stringify(oldCapture));
   await player.evaluate(() => { globalThis.liveCaptureWire = []; });
   await player.locator('#preview iframe').contentFrame().locator('canvas').focus();
   await player.keyboard.press('Space', {delay: 45});
@@ -259,14 +307,25 @@ try {
     assert.equal(rollingBranchShare.range.last - rollingBranchShare.range.first + 1, branchWindowSteps);
     assert(rollingBranchShare.range.first > cut + 1);
   }
-  await control(player, 'toggle').click();
-  await control(player, 'finish').click();
-  await status(player, '录制结束');
-  const branchCapture = JSON.parse(await control(player, 'evidence').textContent());
-  assert.equal(branchCapture.reason, 'complete');
+  const branchFinish = await finishCapture({dropReceipt: true});
+  const branchCapture = branchFinish.recording;
+  assert.equal(branchFinish.timeline, branchRange.timeline);
+  assert.equal(branchFinish.runId, emptyBranchFinish.runId);
+  assert(branchFinish.captureId > emptyBranchFinish.captureId);
+  assert.equal(branchFinish.range.last, branchCapture.committedThrough);
+  assert.equal(branchFinish.parked.step, branchCapture.committedThrough);
+  assert.deepEqual(await player.evaluate(() => globalThis.liveCaptureWire.filter(event => event.op === 'finish' && event.kind === 'request')
+    .map(event => event.path)), [branchFinish.timeline, branchFinish.timeline]);
+  const parkedFrame = await player.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input), {
+    archiveId, timeline: branchFinish.timeline, frameId: branchFinish.parked.frameId,
+  });
+  assert.equal(parkedFrame.ok, true, JSON.stringify(parkedFrame));
+  assert.equal(parkedFrame.result.step, branchCapture.committedThrough);
   let rollingResult;
   if (rolling) {
     const branchFirst = branchCapture.committedThrough - branchWindowSteps + 1;
+    assert.equal(branchFinish.range.first, branchFirst);
+    await control(player, 'toggle').click();
     const exported = player.waitForEvent('download');
     await control(player, 'export').click();
     const archivePath = path.join(output, 'rolling.godotrecord');
@@ -325,6 +384,7 @@ try {
   assert.equal(playerReplay.result.verification.outcome, 'suffix-verified');
   assert.equal(playerReplay.result.verification.verifiedThrough, playerRange.last);
   const report = {snapshot: snapshot.receipt, continuedDuringExport, finalCapture, branchRange, replay: replay.result, frozenDigest,
+    hostFinish: {root: rootFinish, emptyBranch: emptyBranchFinish, branch: branchFinish, recoveredFinishReceipt: true},
     playerShare: {range: playerRange, resumedKeyboardInput: true, replay: playerReplay.result}, ...(rollingResult && { rolling: rollingResult })};
   await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report));

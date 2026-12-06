@@ -65,6 +65,10 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 预览提示接管就绪后可输入新操作。首个新帧写入归档后，调用返回 `godotai.playtest.continuation/1` 回执，包含 `source`、`runId`、实际写入的 `timeline`、`keptBranch`、生效的 `retentionSeconds` 和首笔写入时的 `range`。`range.first` 是当时实际保留的最早步，`range.last` 是首个新帧的绝对步号。后续仍可录制，范围随写入和裁剪变化。首帧进入录制队列前可用 `AbortSignal` 取消。首帧进入队列后，调用会等待写入结果。若重开归档并重试后仍无法确认，返回 `write_unconfirmed`，可以重开归档检查已提交的帧。
 
+宿主可用 `finish_playtest_capture({archiveId, runId, captureId}, signal?)` 结束指定录制。`runId` 和 `captureId` 从 `get_playtest_archive().result.capture` 取得。同一预览可以多次接管，每次接管使用新的 `captureId`。调用等待队列中的帧提交并完成归档裁剪，返回 `godotai.playtest.capture-finish/1`。`timeline` 和 `range` 给出最终写入的路线和保留范围，`recording` 给出结束原因以及已接收和已提交的末步。`parked` 给出可回放的步号、帧 ID 和停帧预览的运行 ID。停帧可能在同一归档的新预览里完成，此时回执同时提供两个运行 ID。
+
+接管后还没有提交新帧时，结束录制会停在来源帧，回执给出来源时间线及其保留范围。新录制从未写入一帧时，`parked` 为 `null`。归档已写入而预览恢复失败时，回执仍包含最终范围，并用 `parkingError` 说明问题。发出结束命令之前可以取消。命令发出后，调用会等写入和停帧结果。两次尝试后仍无法确认归档最终状态时，返回 `write_unconfirmed`。
+
 各时间线独立裁剪，其他路线仍引用的帧和观测会保留到最后一个引用过期。滚动归档首次裁剪分支时升级为 v5，支持独立检查点的完整归档开启滚动续录时升级为 v6，并沿用已有帧的编码。回放从所选时间线的最早检查点开始，原步号和帧 ID 保持有效。快照分享期间暂缓裁剪，分享文件仍为 v3。候选验证和从开局核验需要含有完整前缀的时间线。
 
 新版试玩驱动可在滚动模式或已有裁剪起点上跨过第 36,000 步，分享、回放、查询和接管继续使用原步号。从开局完整录制最多保留 36,000 步。归档仍运行录制时的构建，使用旧驱动的录制沿用当时的步数上限。跨过旧上限的片段需要新版播放器。

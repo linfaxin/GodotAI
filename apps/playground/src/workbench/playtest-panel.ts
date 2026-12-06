@@ -3,7 +3,7 @@ import type { PlaytestArchiveVersion, PlaytestAsset, PlaytestAssetBlob, Playtest
   PlaytestLiveCaptureShareSelection } from '@godot-js/engine/playtest/archive';
 import { PLAYTEST_EXTENSION, PLAYTEST_ROLLING_VERSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, supportsPlaytestRetention, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
-import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
+import { PlaytestRecording, PlaytestWriteUnconfirmedError, type PlaytestRecordingResult } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
@@ -45,7 +45,17 @@ const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 
 type FrameAnchor = Pick<PlaytestFrameTarget, 'step' | 'frameId'>;
 export type PlaytestContinuationInput = { archiveId: string; mode: 'fork' | 'replace'; retentionSeconds?: 0 | 10 | 30 | 60 } & PlaytestFrameSelector;
+export type PlaytestCaptureIdentity = { archiveId: string; runId: string; captureId: number };
 type FirstContinuationWrite = { path: string; through: number; retainedFrom: number; runId: string };
+type FinishedRecording = { result: PlaytestRecordingResult; archive?: PlaytestArchiveSummary };
+type RecordingTarget = {
+  path: () => string | undefined;
+  parent?: { path: string; frameId?: string };
+  firstCaptureStep: number;
+  hasCommitted: boolean;
+  cancelBeforeStep?: number;
+  finished: Promise<FinishedRecording>;
+};
 const unavailableFrame = (error: unknown) => error instanceof PlaytestArchiveError && error.code === 'frame_unavailable';
 const operationError = (error: unknown) => unavailableFrame(error) ? '此帧已失效或不在所选时间线'
   : error instanceof PlaytestArchiveError && error.code === 'feedback_unavailable' ? '此反馈已失效或不在所选时间线'
@@ -133,7 +143,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let session: PlaytestSession | undefined;
   let recording: PlaytestRecording | undefined;
   let recordingOwner: PlaytestSession | undefined;
-  let recordingTarget: { path: () => string | undefined; firstCaptureStep: number; hasCommitted: boolean; cancelBeforeStep?: number } | undefined;
+  let recordingTarget: RecordingTarget | undefined;
   let captureAssets: { archiveId: string; assets: readonly PlaytestAssetBlob[] } | undefined;
   let liveSharing = false;
   let captureId: number | undefined;
@@ -249,7 +259,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (!summary) return undefined;
     const { id: archiveId, paths, schemaVersion, header, retainedFrom } = summary;
     const { buildKey, artifactId, releaseId } = header;
+    const capture = recording && active && recordingOwner === session && captureId !== undefined
+      ? { runId: active.runId, captureId } : undefined;
     return { archiveId, paths, schemaVersion, build: { buildKey, artifactId, releaseId }, ...(header.clip && { clip: header.clip }),
+      ...(capture && { capture }),
       ...(retainedFrom !== undefined && { retainedFrom, retentionSteps: header.retentionSteps ?? 0 }) };
   }
   function selected() {
@@ -381,8 +394,6 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let storage = archive();
     let destination = parent?.head ? undefined : path;
     const recordingRun = active?.identity;
-    const target = { path: () => destination, firstCaptureStep: cut + 1, hasCommitted: false,
-      cancelBeforeStep: parent?.head ? cut + 1 : undefined };
     function markCommitted<T extends { through: number; rolling?: { schemaVersion: PlaytestArchiveVersion; path: PlaytestPath } }>(receipt: T) {
       if (recordingTarget === target && summary?.id === archiveId && receipt.rolling) {
         const { schemaVersion, path } = receipt.rolling;
@@ -435,15 +446,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }, path, cut, () => {
       void owner.send('end-recording').catch(() => {});
     });
-    recording = current;
-    recordingOwner = owner;
-    recordingTarget = target;
-    liveSharePrefix.hidden = true;
-    liveShareStatus.textContent = '等待写入首帧…';
-    captureId = undefined;
-    refreshReplayControls();
-    void current.result.then(async result => {
-      if (recording !== current) return;
+    const finished = current.result.then(async (result): Promise<FinishedRecording> => {
+      if (recording !== current) return { result };
       recording = undefined;
       recordingOwner = undefined;
       recordingTarget = undefined;
@@ -456,11 +460,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       }
       let evidence: object = parent?.head && destination
         ? { ...result, timeline: destination, keptBranch: destination !== parent.path } : result;
+      let updatedArchive: PlaytestArchiveSummary | undefined;
       if (storage.available) {
         try {
           const updated = await storage.summary();
-          if (updated.id === archiveId && summary?.id === archiveId)
+          if (updated.id === archiveId && summary?.id === archiveId) {
             update(updated, updated.paths.some(item => item.id === destination) ? destination : parent?.path);
+            updatedArchive = updated;
+          }
         }
         catch (error) { evidence = { ...evidence, archiveSummaryError: String(error) }; }
       }
@@ -471,21 +478,32 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       label(result.reason === 'takeover-cancelled' ? '接管已取消，预览已停止'
         : result.reason === 'takeover-unconfirmed' ? '接管未确认，预览已停止' : captureStatus);
       show(evidence);
+      return { result, archive: updatedArchive };
     });
+    const target: RecordingTarget = { path: () => destination, firstCaptureStep: cut + 1, hasCommitted: false,
+      parent: parent && { path: parent.path, frameId: parent.frameId }, cancelBeforeStep: parent?.head ? cut + 1 : undefined, finished };
+    recording = current;
+    recordingOwner = owner;
+    recordingTarget = target;
+    liveSharePrefix.hidden = true;
+    liveShareStatus.textContent = '等待写入首帧…';
+    captureId = undefined;
+    refreshReplayControls();
     return current;
   }
   async function finishRecording(reason = 'complete') {
-    const current = recording;
-    if (!current) return;
+    const current = recording, target = recordingTarget, owner = recordingOwner;
+    if (!current || !target) return;
     let terminal = reason;
-    if (session) {
+    if (owner && !current.stopping) {
       try {
-        const reply = await session.send('end-recording');
+        const reply = await owner.send('end-recording');
         if (terminal === 'complete' && reply.step !== current.receivedThrough) terminal = 'sequence-gap';
       }
       catch { if (terminal === 'complete') terminal = 'runtime-unconfirmed'; }
     }
     await current.end(terminal);
+    return target.finished;
   }
   async function runArchive(header: PlaytestHeader, signal: AbortSignal, showFrame = false, checkTarget?: () => Promise<unknown>) {
     const source = summary!;
@@ -1512,7 +1530,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           if (window && !supportsPlaytestRetention(source.header.contract))
             throw new PlaytestArchiveError('not_ready', '滚动保留需要可独立恢复的检查点');
           const { timeline, step, frameId } = input;
-          const target = await readTarget(source, { timeline, step, frameId }, operationSignal);
+          const position = step === undefined ? { timeline, frameId } : { timeline, step, frameId };
+          const target = await readTarget(source, position, operationSignal);
           const head = source.paths.find(item => item.id === target.timeline)!;
           if (!isParkedAt(source, head.id, target)) {
             const ready = source.header.contract.checkpointTakeover
@@ -1548,6 +1567,56 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           mode: input.mode, timeline: receipt.path, keptBranch: receipt.path !== target.timeline, retentionSeconds: window / tickRate,
           range: { first: receipt.retainedFrom, last: receipt.through } };
       } finally { operationSignal.removeEventListener('abort', cancel); }
+    }, signal);
+  }
+
+  async function finishCapture({ archiveId, runId, captureId: requestedCaptureId }: PlaytestCaptureIdentity, signal?: AbortSignal) {
+    if (summary?.id !== archiveId) return undefined;
+    if (pending || continuation) throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
+    const target = recordingTarget;
+    if (!target || !recording || active?.runId !== runId || captureId !== requestedCaptureId)
+      throw new PlaytestArchiveError('not_ready', '指定的试玩录制已不可用');
+    return performOperation('playtest-host-finish', async operationSignal => {
+      if (operationSignal.aborted) throw new DOMException('操作已取消', 'AbortError');
+      label('正在写入剩余录制帧…');
+      const finished = await finishRecording();
+      if (!finished) throw new PlaytestArchiveError('not_ready', '指定预览已结束录制');
+      const { archive: source, result } = finished;
+      const { committedThrough, reason } = result;
+      const emptyBranch = target.parent && committedThrough < target.firstCaptureStep ? target.parent : undefined;
+      const item = source?.paths.find(path => path.id === (emptyBranch?.path ?? target.path()));
+      if (!source || !item || reason === 'write-unconfirmed' || reason === 'write-conflict'
+        || reason === 'finalize-failed' || result.finalizationError
+        || !emptyBranch && (item.through !== committedThrough || item.state !== reason)) {
+        if (active?.runId === runId) await stopPreview().catch(() => {});
+        throw new PlaytestWriteUnconfirmedError('归档最终写入或时间线状态待确认');
+      }
+
+      // The owned capture is already closed. Finish restoring the committed frame even if the caller aborts.
+      const replaySignal = new AbortController().signal;
+      let position: (FrameAnchor & { runId: string }) | null = null;
+      let parkingError: string | undefined;
+      try {
+        if (committedThrough > 0) {
+          const anchor = await readTarget(source, { timeline: item.id, step: committedThrough, frameId: emptyBranch?.frameId }, replaySignal);
+          if (!isParkedAt(source, item.id, anchor)) {
+            const ready = source.header.contract.checkpointTakeover
+              ? await restoreArchive(source, item, anchor, replaySignal)
+              : !!(await seekArchive(source, item, anchor, replaySignal)).position;
+            if (!ready) throw Error('无法恢复最后提交的录制帧');
+          }
+          if (!active || !isParkedAt(source, item.id, anchor)) throw Error('停帧预览已失效');
+          position = { step: anchor.step, ...(anchor.frameId === undefined ? {} : { frameId: anchor.frameId }), runId: active.runId };
+          label('录制结束 · 已停在第 ' + anchor.step + ' 步');
+        } else if (active?.runId === runId) await stopPreview();
+      } catch (error) {
+        if (active?.runId === runId) await stopPreview().catch(() => {});
+        parkingError = operationError(error);
+        label('录制已写入 · 无法停在最后提交的帧');
+      }
+      return { schema: 'godotai.playtest.capture-finish/1' as const, archiveId, runId, captureId: requestedCaptureId, timeline: item.id,
+        range: { first: retainedStart(source, item.id), last: item.through }, recording: result, parked: position,
+        ...(parkingError === undefined ? {} : { parkingError }) };
     }, signal);
   }
 
@@ -1622,6 +1691,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   return {
     context: archiveContext,
     continueFromFrame,
+    finishCapture,
     openFrameLink,
     async frame(input: { archiveId: string } & PlaytestFrameSelector, signal?: AbortSignal) {
       const current = archiveContext();

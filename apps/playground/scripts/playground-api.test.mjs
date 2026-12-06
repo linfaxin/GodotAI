@@ -188,6 +188,34 @@ test('Store continuation validates the source and preserves the durable receipt 
   assert.deepEqual(calls.at(-1), {input, signal: controller.signal});
 });
 
+test('finishing a Store capture validates its run and returns the confirmed result after abort', async () => {
+  const controller = new AbortController(), calls = [];
+  const receipt = {schema: 'godotai.playtest.capture-finish/1', range: {first: 10, last: 22}, parked: {step: 22}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async finishCapture(input, signal) {
+        calls.push({input, signal});
+        if (input.archiveId === 'unknown') return undefined;
+        if (input.runId === 'stale') throw new PlaytestArchiveError('not_ready', 'No matching capture');
+        if (input.runId === 'unconfirmed') throw new PlaytestWriteUnconfirmedError('Final write receipt missing');
+        controller.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', runId: 'recording-run', captureId: 2};
+  for (const captureId of [undefined, 0, -1, 1.5, '2'])
+    assert.equal((await api.finish_playtest_capture({...input, captureId})).error.code, 'invalid_input');
+  assert.equal((await api.finish_playtest_capture({...input, runId: undefined})).error.code, 'invalid_input');
+  assert.equal((await api.finish_playtest_capture(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.finish_playtest_capture({...input, archiveId: 'unknown'})).error.code, 'not_found');
+  assert.equal((await api.finish_playtest_capture({...input, runId: 'stale'})).error.code, 'not_ready');
+  assert.equal((await api.finish_playtest_capture({...input, runId: 'unconfirmed'})).error.code, 'write_unconfirmed');
+  assert.deepEqual(unwrap(await api.finish_playtest_capture(input, controller.signal)), receipt);
+  assert.deepEqual(calls.at(-1), {input, signal: controller.signal});
+});
+
 test('Summer project context reports the active run and its observed capabilities', () => {
   let observation = {supported: null, ready: false};
   const {agent, api, recorder, start} = fixture(undefined, {observationState: () => observation});

@@ -9,7 +9,7 @@ import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_ST
   type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
   type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import {MAX_PLAYTEST_STEPS} from '@godot-js/engine/playtest/game';
-import type {createPlaytestPanel, PlaytestContinuationInput} from './workbench/playtest-panel';
+import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestContinuationInput} from './workbench/playtest-panel';
 import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -616,6 +616,12 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
         return fail('invalid_input', '需要归档 ID、录制帧、接管方式及有效的保留时长');
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.continueFromFrame(input, signal));
+    }),
+    finish_playtest_capture: tool('finish_playtest_capture', async (input: PlaytestCaptureIdentity, signal?: AbortSignal) => {
+      if (!isId(input?.archiveId) || !isId(input.runId) || !isRevision(input.captureId) || input.captureId === 0)
+        return fail('invalid_input', '需要归档 ID、预览运行 ID 和录制代次');
+      if (signal?.aborted) return fail('cancelled', '操作已取消');
+      return archivedEvidence(() => actions.playtestArchive?.()?.finishCapture(input, signal));
     }),
     export_playtest_feedback_clip: tool('export_playtest_feedback_clip',
       async (input: {archiveId: string} & PlaytestFeedbackShareSelection, signal?: AbortSignal) => {
