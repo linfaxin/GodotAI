@@ -126,6 +126,12 @@ export interface PlaytestFrameEvidence extends PlaytestFrameTarget {
   observations: PlaytestObservation[];
   nextObservationId: number | null;
 }
+export interface PlaytestFrameListItem {
+  step: number;
+  frameId?: string;
+  ownerPath: string;
+  sourceOwnerPath?: string;
+}
 export interface PlaytestAsset {
   path: string;
   sha256: string;
@@ -606,6 +612,44 @@ export class PlaytestArchive {
     return this.readFrames(path, first, last, this.header.clip?.first ?? 0);
   }
 
+  /** List the selected path's frame coordinates without loading frame payloads. */
+  frameList(timeline: string, { from, to, fromFrameId, toFrameId, limit = 64 }: {
+    from?: number; to?: number; fromFrameId?: string; toFrameId?: string; limit?: number;
+  } = {}) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 128) throw Error('Expected a frame list limit of 1–128');
+    const chain = this.chain(timeline);
+    const committedThrough = chain.at(-1)!.through;
+    const first = fromFrameId === undefined ? from ?? this.header.clip?.first ?? 0
+      : this.resolvePosition({ timeline, step: from, frameId: fromFrameId }).step;
+    const last = toFrameId === undefined ? to ?? committedThrough
+      : this.resolvePosition({ timeline, step: to, frameId: toFrameId }).step;
+    this.requireStep(chain, first);
+    this.requireStep(chain, last);
+    if (first > last) throw Error('Invalid playtest frame range');
+
+    const end = Math.min(last, first + limit - 1);
+    const items: PlaytestFrameListItem[] = [];
+    const add = (ownerPath: string, step: number, frameId?: string) => {
+      const sourceOwnerPath = this.sourceOwnerPath(step);
+      items.push({ ownerPath, step, ...(frameId === undefined ? {} : { frameId }), ...(sourceOwnerPath && { sourceOwnerPath }) });
+    };
+    if (first === 0) add('original', 0, this.idAt('original', 0));
+    const query = this.hasFrameIds()
+      ? `SELECT f.step, i.frame_id FROM frames f LEFT JOIN frame_ids i ON i.path=f.path AND i.step=f.step
+        WHERE f.path=? AND f.step BETWEEN ? AND ? ORDER BY f.step LIMIT ?`
+      : 'SELECT step FROM frames WHERE path=? AND step BETWEEN ? AND ? ORDER BY step LIMIT ?';
+    for (const { ownerPath, from, to } of this.frameWindows(chain, first, end)) {
+      const rows = this.db.all(query, ownerPath, from, to, to - from + 2);
+      for (const { step, frame_id } of rows) {
+        const expected = first + items.length;
+        if (step !== expected) throw new InvalidPlaytestFrame(ownerPath, expected);
+        add(ownerPath, step, this.storedFrameId(ownerPath, step, frame_id ?? undefined));
+      }
+      if (first + items.length !== to + 1) throw new InvalidPlaytestFrame(ownerPath, first + items.length);
+    }
+    return { ok: true as const, timeline, committedThrough, fromStep: first, toStep: last, items, nextStep: end < last ? end + 1 : null };
+  }
+
   replayFrames(path: string, first: number, last: number): PlaytestFrame[] {
     return this.readFrames(path, first, last, this.replayStart);
   }
@@ -633,6 +677,10 @@ export class PlaytestArchive {
     if (step === 0) return 'initial:' + this.header.recordingRun.runId;
     if (!this.hasFrameIds()) return undefined;
     const id = this.db.one('SELECT frame_id FROM frame_ids WHERE path=? AND step=?', ownerPath, step)?.frame_id;
+    return this.storedFrameId(ownerPath, step, id);
+  }
+
+  private storedFrameId(ownerPath: string, step: number, id: unknown) {
     if (id === undefined) return undefined;
     if (!isPlaytestFrameId(id) || id.startsWith('initial:'))
       throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest frame identity at ' + ownerPath + ':' + step);
@@ -720,15 +768,20 @@ export class PlaytestArchive {
       throw Error('Playtest range exceeds the committed prefix');
   }
 
-  private ownedFrames(chain: PlaytestPath[], first: number, last: number) {
-    const result: { frame: PlaytestFrame; ownerPath: string }[] = [];
+  private *frameWindows(chain: PlaytestPath[], first: number, last: number) {
     for (const [index, current] of chain.entries()) {
       const from = Math.max(first, current.cut + 1);
       const to = Math.min(last, this.prefixEnd(chain, index));
-      if (from > to) continue;
-      for (const frame of this.readOwnFrames(current.id, from, to)) {
+      if (from <= to) yield { ownerPath: current.id, from, to };
+    }
+  }
+
+  private ownedFrames(chain: PlaytestPath[], first: number, last: number) {
+    const result: { frame: PlaytestFrame; ownerPath: string }[] = [];
+    for (const { ownerPath, from, to } of this.frameWindows(chain, first, last)) {
+      for (const frame of this.readOwnFrames(ownerPath, from, to)) {
         if (frame.step !== first + result.length) throw Error('Invalid playtest frame');
-        result.push({ frame, ownerPath: current.id });
+        result.push({ frame, ownerPath });
       }
     }
     if (result.length !== last - first + 1) throw Error('Playtest range has a gap');

@@ -94,6 +94,7 @@ node scripts/playtest-archive.mjs frames sample.godotrecord original 1 10
 node scripts/playtest-archive.mjs frame query sample.godotrecord --step 1 --field /count
 node scripts/playtest-archive.mjs frame diff sample.godotrecord --from 1 --to 2 --field /count
 node scripts/playtest-archive.mjs frame plan sample.godotrecord --plan-file tasks.json
+node scripts/playtest-archive.mjs frame list sample.godotrecord --timeline original --limit 32
 node scripts/playtest-archive.mjs frame evidence sample.godotrecord --step 1
 node scripts/playtest-archive.mjs observations sample.godotrecord original
 node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-directory
@@ -102,6 +103,8 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 `frame query` 和 `frame diff` 从 SQLite 读取已提交的 Store，运行资产缺失时也可以查询。可用 `--step 0` 或 `--from 0` 引用初始状态。省略 `--field` 时读取整个 Store，指定字段时使用 JSON Pointer，例如 `/players/0/score`。`query` 的 `found` 区分缺失字段和显式的 `null`。`diff` 返回新增、删除和变更的路径，默认比较同一条时间线，跨分支比较时用 `--from-timeline` 指定起点的时间线，用 `--timeline` 指定终点的时间线。
 
 新提交的帧带有稳定的 `frameId`。可以在 Playground 的帧记录或 CLI 的 `frame evidence` 回执中读取它。`frame query`、`frame evidence` 和 `bundle-replay` 支持 `--frame-id`，`frame diff` 支持 `--from-frame-id` 和 `--to-frame-id`。同时指定步号和 ID 时，两者须指向所选时间线上的同一帧。重录后旧 ID 会返回 `frame_unavailable`。跨分支继承的前缀和导出的可执行片段保留原帧 ID。此前没有保存 ID 的帧仍可按步号查阅。
+
+`frame list` 在一个只读快照中按所选时间线的步号列出帧坐标。每项包含 `step`、`ownerPath` 和可用的 `frameId`。v3 片段额外返回 `sourceOwnerPath`，并从片段的可见起点开始列出。可用 `--from`、`--to` 或对应的 `--from-frame-id`、`--to-frame-id` 指定闭区间。`--limit` 默认为 64，最多为 128。翻页时将回执的 `nextStep` 和 `toStep` 分别传给下一次的 `--from` 和 `--to`。`nextStep` 为 `null` 时已到达区间末尾。`--dry-run` 可读取旁档。列表只读取坐标，可以用 `frames FILE PATH FIRST LAST` 或 `frame evidence` 获取完整帧。
 
 `verify`、`branch` 和 `step` 也接受 `--frame-id` 来定位验证末步、分叉点或续录起点。可同时提供 `--step`（`verify`、`branch`）或 `--from`（`step`）核对步号。成功回执带有所选的 `frameId`。使用 `step` 时仍可用 `--expect-head` 独立核对当前末步。提交事务会再次检查起点 ID，防止并发重录在同一步号放入新帧后继续写入。
 

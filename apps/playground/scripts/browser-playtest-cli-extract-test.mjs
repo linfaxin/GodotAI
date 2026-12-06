@@ -58,10 +58,22 @@ assert.equal(check('step', main, '--dry-run', '--timeline', 'candidate', '--expe
 const mainHash = await hash(main);
 const swapHash = await hash(swap);
 const trial = ['--timeline', 'candidate', '--dry-run'];
-const startId = frameIdAt(main, 2, ...trial);
-const endId = frameIdAt(main, 6, ...trial);
+const firstPage = check('frame', 'list', main, ...trial, '--from', '2', '--limit', '3');
+assert.equal(firstPage.effectivePath, swap);
+assert.equal(firstPage.nextStep, 5);
+const secondPage = check('frame', 'list', main, ...trial, '--from', String(firstPage.nextStep), '--to', String(firstPage.toStep));
+assert.equal(secondPage.nextStep, null);
+const listed = [...firstPage.items, ...secondPage.items];
+assert.deepEqual(listed.map(row => [row.step, row.ownerPath]), [
+  [2, 'original'], [3, 'candidate'], [4, 'candidate'], [5, 'candidate'], [6, 'candidate'],
+]);
+const { frameId: startId } = listed[0];
+const { frameId: endId } = listed.at(-1);
 assert.equal(startId, frameIdAt(original, 2));
-assert.notEqual(retiredId, frameIdAt(main, 4, ...trial));
+assert.equal(endId, frameIdAt(main, 6, ...trial));
+assert.notEqual(retiredId, listed[2].frameId);
+reject('frame_unavailable', 'frame', 'list', main, ...trial, '--from-frame-id', retiredId);
+assert.deepEqual(check('frames', main, 'candidate', '2', '3').map(row => row.step), [2, 3]);
 const expectedCoordinates = { fromStep: 2, toStep: 6, fromFrameId: startId, toFrameId: endId };
 const coordinates = ({ fromStep, toStep, fromFrameId, toFrameId }) => ({ fromStep, toStep, fromFrameId, toFrameId });
 const range = [...trial, '--from-frame-id', startId, '--to-frame-id', endId];
@@ -116,6 +128,8 @@ assert.equal(boundary.through, 2);
 const end = check('frame', 'evidence', executable, '--frame-id', endId);
 assert.equal(end.step, 6);
 assert.equal(end.sourceOwnerPath, 'candidate');
+const clipListing = check('frame', 'list', executable, '--from-frame-id', startId, '--to-frame-id', endId);
+assert.deepEqual(clipListing.items, listed.map(row => ({ ...row, ownerPath: 'original', sourceOwnerPath: row.ownerPath })));
 reject('E_PLAYTEST', 'frame', 'query', executable, '--step', '1');
 reject('clip_read_only', 'step', executable, '--dry-run', '--input', input);
 await assert.rejects(stat(executable + '.swp'), { code: 'ENOENT' });
@@ -180,6 +194,7 @@ assert.equal(await hash(main), changedMainHash);
 assert.equal(await hash(swap), swapHash);
 
 const result = { exported, offline, executable: cut, boundaryVerified: true, boundaryFrameId: boundary.frameId,
+  frameList: { firstPage, secondPage, clipListing, usedForExtraction: true },
   frameTargets: { ...expectedCoordinates, initialId, retiredId, wrongTimelineRejected: true, retiredIdRejected: true,
     mismatchedStepRejected: true, reexportedById: true, legacyNumericRange: true },
   rejectedDivergenceAt: failed.diagnostics.original.event.step,

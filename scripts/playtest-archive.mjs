@@ -156,6 +156,7 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
 
 const usage = `node scripts/playtest-archive.mjs inspect FILE [--dry-run]
 node scripts/playtest-archive.mjs frames|observations|materialize FILE [path or destination] [first] [last]
+node scripts/playtest-archive.mjs frame list FILE [--timeline original] [--from N] [--to N] [--from-frame-id ID] [--to-frame-id ID] [--limit N] [--dry-run]
 node scripts/playtest-archive.mjs frame query FILE (--step N | --frame-id ID) [--timeline original] [--field JSON_POINTER] [--dry-run]
 node scripts/playtest-archive.mjs frame evidence FILE (--step N | --frame-id ID) [--timeline original] [--dry-run]
 node scripts/playtest-archive.mjs frame diff FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline original] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
@@ -244,7 +245,20 @@ export async function verifyPlaytestArchive(filename, options = {}) {
 }
 
 async function readFrameCommand(operation, filename, args) {
-  if (!filename || !['query', 'diff', 'evidence', 'plan'].includes(operation)) throw Error(usage);
+  if (!filename || !['list', 'query', 'diff', 'evidence', 'plan'].includes(operation)) throw Error(usage);
+  if (operation === 'list') {
+    const { values } = parseArgs({ args, options: {
+      timeline: { type: 'string', default: 'original' }, 'dry-run': { type: 'boolean' },
+      from: { type: 'string' }, to: { type: 'string' }, limit: { type: 'string' },
+      'from-frame-id': { type: 'string' }, 'to-frame-id': { type: 'string' },
+    } });
+    const from = integerOption(values, 'from'), to = integerOption(values, 'to'), limit = integerOption(values, 'limit');
+    const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
+    try {
+      return withDryRun(archive.frameList(values.timeline, { from, to, limit,
+        fromFrameId: values['from-frame-id'], toFrameId: values['to-frame-id'] }), trial);
+    } finally { close(); }
+  }
   if (operation === 'plan') {
     const { values } = parseArgs({ args, options: { 'plan-file': { type: 'string' }, 'dry-run': { type: 'boolean' } } });
     if (!values['plan-file']) throw Error('frame plan requires --plan-file TASKS.json');

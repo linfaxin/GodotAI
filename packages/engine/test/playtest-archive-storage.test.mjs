@@ -52,6 +52,48 @@ async function createPortableFixture(db, version) {
   return archive;
 }
 
+test('frame listing pages through visible owners without reading Store values', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    const archive = PlaytestArchive.create(db, header, 2);
+    assert.deepEqual(archive.frameList('original').items, [{ step: 0, ownerPath: 'original', frameId: 'initial:fixture-run' }]);
+    archive.append('original', Array.from({ length: 64 }, (_, index) => frame(index + 1)));
+    archive.append('original', [frame(65), frame(66)]);
+    const defaultPage = archive.frameList('original');
+    assert.equal(defaultPage.items.length, 64);
+    assert.equal(defaultPage.nextStep, 64);
+    assert.equal(defaultPage.toStep, 66);
+    archive.forkAndAppendFirst('branch', 'original', 4, frame(5));
+    archive.forkAndAppendFirst('nested', 'branch', 3, frame(4));
+    archive.append('nested', [frame(5)]);
+
+    const first = archive.frameList('nested', { from: 2, limit: 2 });
+    const lastId = archive.frameTarget('nested', 5).frameId;
+    const second = archive.frameList('nested', { from: first.nextStep, to: first.toStep, toFrameId: lastId });
+    assert.equal(first.nextStep, 4);
+    assert.equal(second.nextStep, null);
+    assert.deepEqual([...first.items, ...second.items], [2, 3, 4, 5].map(step => {
+      const { ownerPath, frameId } = archive.frameTarget('nested', step);
+      return { step, ownerPath, frameId };
+    }));
+    assert.deepEqual(second.items.map(row => row.ownerPath), ['nested', 'nested']);
+    assert.throws(() => archive.frameList('nested', { toFrameId: archive.frameTarget('branch', 5).frameId }),
+      { code: 'frame_unavailable' });
+    assert.throws(() => archive.frameList('nested', { to: 4, toFrameId: lastId }), { code: 'frame_unavailable' });
+    assert.throws(() => archive.frameList('nested', { limit: 129 }), /limit/);
+
+    sqlite.exec("UPDATE frames SET store_json='broken' WHERE path='nested' AND step=5");
+    assert.throws(() => archive.frameTarget('nested', 5), /nested:5/);
+    assert.deepEqual(archive.frameList('nested', { from: 4 }).items, second.items);
+    sqlite.exec("DELETE FROM frame_ids WHERE path='nested' AND step=5; DELETE FROM frames WHERE path='nested' AND step=5");
+    assert.throws(() => archive.frameList('nested', { from: 4 }), { code: 'invalid_archive', message: /nested:5/ });
+    sqlite.exec('DROP TABLE frame_ids');
+    const legacy = PlaytestArchive.open(db);
+    assert.deepEqual(legacy.frameList('original', { from: 1, to: 1 }).items, [{ ownerPath: 'original', step: 1 }]);
+  } finally { sqlite.close(); }
+});
+
 test('an executable clip reanchors Store deltas and preserves absolute branch coordinates', async () => {
   const input = new DatabaseSync(':memory:');
   const output = new DatabaseSync(':memory:');
@@ -80,6 +122,8 @@ test('an executable clip reanchors Store deltas and preserves absolute branch co
     assert.equal(opened.frameEvidence('original', 5).sourceOwnerPath, 'branch');
     const branchId = source.frameEvidence('branch', 5).frameId;
     assert.equal(opened.frameEvidence('original', undefined, branchId).step, 5);
+    assert.deepEqual(opened.frameList('original', { fromFrameId: branchId, limit: 1 }).items,
+      [{ step: 5, frameId: branchId, ownerPath: 'original', sourceOwnerPath: 'branch' }]);
     assert.equal(opened.feedbackAt('original', 5, null).items[0].frameId, branchId);
     assert.throws(() => opened.frameEvidence('original', undefined, source.frameEvidence('branch', 1).frameId),
       { code: 'frame_unavailable' });
@@ -115,6 +159,7 @@ test('a clip may retain and verify the input prefix without exposing it as the s
     assert.equal(archive.clipCheckpoint(), undefined);
     assert.throws(() => archive.frames('original', 1, 3), /committed prefix/);
     assert.deepEqual(archive.frames('original', 4, 6), source.frames('original', 4, 6));
+    assert.deepEqual(archive.frameList('original').items.map(row => row.step), [4, 5, 6]);
     assert.deepEqual(archive.replayFrames('original', 1, 6), source.frames('original', 1, 6));
     assert.deepEqual(archive.observations('original').map(entry => entry.step), [4]);
     const digest = await archive.timelineDigest('original', 6);
