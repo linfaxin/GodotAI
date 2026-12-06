@@ -247,6 +247,37 @@ test('Store replay state validates archive access and subscription callbacks', (
   assert.deepEqual(observed, [active]);
 });
 
+test('Store replay rates validate input and acknowledge archived driver capabilities', async () => {
+  const calls = [];
+  const active = {replayId: 'playing', rate: 0.5, rateSupported: true};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      getReplayState(archiveId) { return archiveId === 'opened' ? active : archiveId === 'new' ? null : undefined; },
+      async setReplayRate(input) {
+        calls.push(input);
+        if (input.archiveId === 'legacy') throw new PlaytestArchiveError('unsupported', 'Fixed replay rate');
+        return input;
+      },
+      async resumeReplay(input) { calls.push(input); return input; },
+    }),
+  });
+  const set = {archiveId: 'opened', replayId: 'playing', rate: 4};
+  const resume = {archiveId: 'opened', timeline: 'original', step: 9, runId: 'parked-run', rate: 0.25};
+  for (const rate of [0, 0.24, 4.01, NaN, Infinity, '2']) {
+    assert.equal((await api.set_playtest_replay_rate({...set, rate})).error.code, 'invalid_input');
+    assert.equal((await api.resume_playtest_replay({...resume, rate})).error.code, 'invalid_input');
+  }
+  assert.equal((await api.set_playtest_replay_rate(set, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal(api.get_playtest_replay_rate({archiveId: 'missing'}).error.code, 'not_found');
+  assert.deepEqual(unwrap(api.get_playtest_replay_rate({archiveId: 'new'})), {archiveId: 'new', replayId: null, rate: 1, supported: null});
+  assert.deepEqual(unwrap(api.get_playtest_replay_rate(set)), {archiveId: 'opened', replayId: 'playing', rate: 0.5, supported: true});
+  assert.equal((await api.set_playtest_replay_rate({...set, archiveId: 'legacy'})).error.code, 'unsupported');
+  assert.deepEqual(unwrap(await api.set_playtest_replay_rate(set)), set);
+  assert.deepEqual(unwrap(await api.resume_playtest_replay(resume)), resume);
+  assert.deepEqual(calls.slice(-2), [set, resume]);
+});
+
 test('Store pause and single-step validate playback identity and direction', async () => {
   const calls = [], signal = new AbortController().signal;
   const pause = {paused: true, parked: {step: 8, runId: 'parked-run'}};

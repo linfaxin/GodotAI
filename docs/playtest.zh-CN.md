@@ -71,7 +71,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 宿主可调用 `seek_playtest_frame({archiveId, timeline, step?, frameId?}, signal?)`，在已打开的归档核验到指定录制帧。步号使用原时间线坐标，须在当前保留范围内且大于 0。同时提供步号和帧 ID 时，两者必须指向同一帧。`godotai.playtest.replay-seek/1` 回执包含目标、核验结果和实际停帧。`parked` 包含步号、可用的帧 ID 及预览运行 ID。
 
-将停帧的 `runId` 和同一帧坐标传给 `resume_playtest_replay({archiveId, timeline, runId, step?, frameId?}, signal?)`，即可继续播放原输入至所选时间线末尾。`godotai.playtest.replay-resume/1` 回执包含起点、预期末帧、核验结果和实际停帧。需要从保留检查点重建时，`verification` 会记录核验起点。检查点续播失败后，回执可附带另一次核验的 `recovery`。输入出现偏差时，回执保留已核验末步、发生偏差的步号及字段。两项调用都支持取消，已经失效的运行或停帧会返回 `not_ready`。
+将停帧的 `runId` 和同一帧坐标传给 `resume_playtest_replay({archiveId, timeline, runId, step?, frameId?, rate?}, signal?)`，即可继续播放原输入至所选时间线末尾。`godotai.playtest.replay-resume/1` 回执包含起点、预期末帧、核验结果和实际停帧。需要从保留检查点重建时，`verification` 会记录核验起点。检查点续播失败后，回执可附带另一次核验的 `recovery`。输入出现偏差时，回执保留已核验末步、发生偏差的步号及字段。两项调用都支持取消，已经失效的运行或停帧会返回 `not_ready`。
 
 续播过程中可以从 `get_playtest_archive().result.replay` 取得本次 `replayId`，再调用 `pause_playtest_replay({archiveId, replayId}, signal?)`。新版驱动在下一帧核验成功时停下，旧驱动会在已确认的范围内重建停帧。暂停和续播回执都给出本次 `replayId`、`paused` 和实际 `parked`。如果已自然播到末尾，回执给出末帧，`paused` 为 `false`。暂停请求发出后会等待停帧结果。
 
@@ -80,6 +80,8 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 `get_playtest_replay_state({archiveId})` 返回当前归档最近一次宿主续播的状态。`result` 包含 `replayId`、时间线、运行 ID、起始步 `fromStep`、目标步 `targetStep` 和已核验的末步 `verifiedThrough`。`status` 依次用 `preparing`、`playing`、`buffering`、`pausing`、`paused`、`ended`、`failed` 和 `cancelled` 表示准备、播放、缓冲、正在暂停、已暂停、到达末尾、失败和取消。暂停和到达末尾时，`parked` 给出可用于下一次操作的停帧。重建预览时，`runId` 和 `verifiedThrough` 可以暂时为 `null`。归档还没有宿主续播时，`result` 为 `null`。
 
 `subscribe_playtest_replay_state({archiveId}, callback, signal?)` 立即把当前快照交给回调，此后推送状态和核验进度。新版驱动每隔八个已核验步报告一次，旧驱动按输入窗口报告，结束回执给出精确步号。调用返回 `result.unsubscribe()`，也可以通过 `AbortSignal` 取消订阅。切换归档时，原订阅收到 `null` 后结束。
+
+续播默认使用 `1×`。新版驱动接受 `0.25–4×` 的 `rate`，改变真实时间内推进的帧数，每个逻辑步仍使用固定的 60 Hz 物理步长。`get_playtest_replay_rate({archiveId})` 返回最近一次续播的 `replayId`、`rate` 和 `supported`。开始续播前，`replayId` 和 `supported` 为 `null`。播放中可以调用 `set_playtest_replay_rate({archiveId, replayId, rate}, signal?)`，驱动确认后，状态订阅和续播回执会报告生效倍率。旧驱动可用 `1×` 续播，其他倍率返回 `unsupported`。暂停使用 `pause_playtest_replay`。
 
 各时间线独立裁剪，其他路线仍引用的帧和观测会保留到最后一个引用过期。滚动归档首次裁剪分支时升级为 v5，支持独立检查点的完整归档开启滚动续录时升级为 v6，并沿用已有帧的编码。回放从所选时间线的最早检查点开始，原步号和帧 ID 保持有效。快照分享期间暂缓裁剪，分享文件仍为 v3。候选验证和从开局核验需要含有完整前缀的时间线。
 

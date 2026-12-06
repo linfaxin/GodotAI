@@ -654,6 +654,56 @@ test('windowed replay seeks without loading the suffix and continues past the pr
   } finally { releaseRefill(); session.close(); }
 });
 
+test('replay rate schedules native ticks while keeping every simulated delta fixed', t => {
+  let now = 0, paused = false;
+  t.mock.method(Date, 'now', () => now);
+  const messages = [], deltas = [];
+  const store = new ControlledPlaytestStore(contract.stateVersion, { step: 0 }, contract.seed);
+  const controller = new PlaytestController({
+    contract, store, pause(value) { paused = value; },
+    observe: value => ({ native: { player: { x: value.step } }, assertions: { reached: value.step >= 5 } }),
+    advance(step, _input, _held, delta) { deltas.push(delta); store.commit({ step }); },
+    publish(data) { messages.push(data); return true; },
+  });
+  const send = (command, fields) => controller.command({ channel: PLAYTEST_CHANNEL, command, ...fields });
+  let physics = 0;
+  const tick = () => {
+    if (!paused) controller.advance(1 / 60);
+    controller.postStep(clock(++physics));
+  };
+  controller.ready();
+  controller.postStep(clock(0));
+  send('prepare', { contract, initial: state(0), steps: 4 });
+  send('source', { frames: [1, 2, 3, 4].map(step => frame(step)) });
+  send('seek', { step: 1 });
+  tick();
+  send('set-replay-rate', { rate: 0 });
+  assert.equal(messages.at(-1).reason, 'invalid-replay-rate');
+  send('set-replay-rate', { rate: 0.5 });
+  assert.equal(messages.at(-1).playbackRate, 0.5);
+  send('resume');
+
+  assert.equal(controller.budget(), 1);
+  assert.equal(paused, true);
+  controller.advance(1 / 60); // A process-always driver may still receive the reserved tick.
+  controller.postStep(clock(++physics));
+  assert.equal(store.value.step, 1);
+  assert.equal(paused, false);
+  now = 34;
+  assert.equal(controller.budget(), 1);
+  tick();
+  assert.equal(store.value.step, 2);
+
+  send('set-replay-rate', { rate: 2 });
+  now += 17;
+  assert.equal(controller.budget(), 2);
+  tick();
+  tick();
+  assert.equal(messages.at(-1).kind, 'parked');
+  assert.equal(messages.at(-1).step, 4);
+  assert.deepEqual(deltas, Array(4).fill(1 / 60));
+});
+
 test('controlled store enforces one commit, separates native events and replays recorded external results', () => {
   const store = new ControlledPlaytestStore('fixture-v2', { count: 0 }, 19);
   store.begin(1);

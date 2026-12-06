@@ -2,7 +2,7 @@ import { BrowserPlaytestStore, type PlaytestArchiveSummary, type PlaytestFrameLi
 import type { PlaytestArchiveVersion, PlaytestAsset, PlaytestAssetBlob, PlaytestCaptureShareSelection, PlaytestClipAddress, PlaytestFeedbackShareSelection,
   PlaytestLiveCaptureShareSelection } from '@godot-js/engine/playtest/archive';
 import { PLAYTEST_EXTENSION, PLAYTEST_ROLLING_VERSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, supportsPlaytestRetention, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
-import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
+import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, isPlaytestReplayRate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError, type PlaytestRecordingResult } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
@@ -49,11 +49,13 @@ type ReplayStatus = 'preparing' | 'playing' | 'buffering' | 'pausing' | 'paused'
 export type PlaytestReplayState = Readonly<{
   archiveId: string; replayId: string; timeline: string; status: ReplayStatus;
   runId: string | null; fromStep: number; targetStep: number; verifiedThrough: number | null;
+  rate: number; rateSupported: boolean;
   parked: Readonly<FrameAnchor & { runId: string }> | null; reason?: string;
 }>;
 export type PlaytestReplayObserver = (state: PlaytestReplayState | null) => void;
-type ReplayProgress = Partial<Pick<PlaytestReplayState, 'status' | 'runId' | 'verifiedThrough'>>;
-type ReplayControl = { signal?: AbortSignal; from: number; report: (change: ReplayProgress) => void };
+type ReplayProgress = Partial<Pick<PlaytestReplayState, 'status' | 'runId' | 'verifiedThrough' | 'rate'>>;
+type ReplayControl = { signal?: AbortSignal; from: number; report: (change: ReplayProgress) => void;
+  rate?: { bind: (owner: PlaytestSession) => Promise<void>; release: (owner: PlaytestSession) => void } };
 export type PlaytestReplayInput = { archiveId: string } & PlaytestFrameSelector;
 export type PlaytestContinuationInput = { archiveId: string; mode: 'fork' | 'replace'; retentionSeconds?: 0 | 10 | 30 | 60 } & PlaytestFrameSelector;
 export type PlaytestCaptureIdentity = { archiveId: string; runId: string; captureId: number };
@@ -166,7 +168,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   type ReplayVerification = Awaited<ReturnType<typeof finishReplay>>;
   type ReplayResult = { position: FrameAnchor | null; verification: ReplayVerification; recovery?: ReplayVerification };
   let hostPlayback: { archiveId: string; replayId: string; timeline: string; pause: AbortController;
-    done: Promise<ReplayResult>; report: (change: ReplayProgress) => void } | undefined;
+    done: Promise<ReplayResult>; report: (change: ReplayProgress) => void; changeRate: (rate: number) => Promise<void> } | undefined;
   let replayState: PlaytestReplayState | null = null;
   const replayObservers = new Set<{ observer: PlaytestReplayObserver; unsubscribe: () => void }>();
   let verified: { id: string; path: string; through: number } | undefined;
@@ -645,6 +647,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       });
     };
     try {
+      await control?.rate?.bind(owner);
+      signal.throwIfAborted();
       await start();
       control?.report({ status: buffering ? 'buffering' : 'playing' });
       control?.signal?.addEventListener('abort', requestPause, { once: true });
@@ -652,6 +656,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const result = await terminal;
       return fallback ?? result;
     } finally {
+      control?.rate?.release(owner);
       attempt.abort();
       control?.signal?.removeEventListener('abort', requestPause);
     }
@@ -715,7 +720,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       catch (error) { if (active === run) await stopPreview(); throw error; }
       phase = 'pause';
       if (terminal.kind === 'pause-rebuild' || terminal.step !== step)
-        return seekArchive(source, item, anchor, signal, phase, { ...control, signal: undefined });
+        return seekArchive(source, item, anchor, signal, phase, { ...control, signal: undefined, rate: undefined });
     }
     const verification = await finishReplay(source, item, run, first, anchor, phase, terminal, signal, checkpoint);
     const position = run && active === run && isParkedAt(source, item.id, anchor)
@@ -1343,7 +1348,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           if (result.kind === 'parked') result = { ...result, sourceEnd: result.step === item.through };
         }
       } else {
-        result = await playbackTerminal(next, signal, () => next.prepare(source.header, item.through, target, read, options), control);
+        result = await playbackTerminal(next, signal,
+          () => next.prepare(source.header, item.through, target, read, { ...options, ...(control?.rate && { fast: false }) }), control);
       }
     } catch (error) {
       if (!run && unavailableFrame(error)) throw error;
@@ -1681,10 +1687,16 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       verification, ...(recovery && { recovery }) };
   }
 
-  async function resumeReplay(input: PlaytestReplayInput & { runId: string }, signal?: AbortSignal) {
+  async function resumeReplay(input: PlaytestReplayInput & { runId: string; rate?: number }, signal?: AbortSignal) {
     return hostReplay(input.archiveId, async (source, operationSignal) => {
       const paused = expectReplayPosition(input);
       const target = await resumeTarget(paused, operationSignal);
+      const driver = await paused.owner.send('describe');
+      operationSignal.throwIfAborted();
+      expectReplayPosition(input);
+      const rateSupported = isPlaytestReplayRate(driver.playbackRate);
+      let rate = input.rate ?? 1;
+      if (!rateSupported && rate !== 1) throw new PlaytestArchiveError('unsupported', '归档中的回放驱动仅支持 1×');
       const replayId = crypto.randomUUID(), pause = new AbortController();
       const current = () => replayState?.replayId === replayId && summary?.id === source.id ? replayState : null;
       const report = (change: ReplayProgress) => {
@@ -1692,19 +1704,56 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         if (!previous) return;
         const status = pause.signal.aborted ? 'pausing' : change.status ?? previous.status;
         const runId = change.runId === undefined ? previous.runId : change.runId;
+        const playbackRate = change.rate ?? previous.rate;
         let verifiedThrough = previous.verifiedThrough;
         if (change.verifiedThrough === null) verifiedThrough = null;
         else if (change.verifiedThrough !== undefined && Number.isSafeInteger(change.verifiedThrough)
           && change.verifiedThrough >= 0 && change.verifiedThrough <= target.end.step)
           verifiedThrough = Math.max(verifiedThrough ?? 0, change.verifiedThrough);
-        if (previous.status !== status || previous.runId !== runId || previous.verifiedThrough !== verifiedThrough)
-          publishReplayState({ ...previous, status, runId, verifiedThrough });
+        if (previous.status !== status || previous.runId !== runId || previous.verifiedThrough !== verifiedThrough || previous.rate !== playbackRate)
+          publishReplayState({ ...previous, status, runId, verifiedThrough, rate: playbackRate });
       };
-      const done = Promise.resolve().then(() => resumeArchive(paused, target, operationSignal, { signal: pause.signal, from: paused.step, report }));
-      const playback = { archiveId: source.id, replayId, timeline: paused.path, pause, done, report };
+      let rateOwner: PlaytestSession | undefined;
+      let changingRate = false;
+      const applyRate = async (owner: PlaytestSession, next: number) => {
+        const receipt = await owner.send('set-replay-rate', { rate: next });
+        if (receipt.playbackRate !== next) throw new PlaytestArchiveError('not_ready', '回放倍率未确认');
+      };
+      const rateControl = rateSupported ? {
+        async bind(owner: PlaytestSession) {
+          await applyRate(owner, rate);
+          rateOwner = owner;
+        },
+        release(owner: PlaytestSession) {
+          if (rateOwner === owner) rateOwner = undefined;
+        },
+      } : undefined;
+      const done = Promise.resolve().then(() => resumeArchive(paused, target, operationSignal,
+        { signal: pause.signal, from: paused.step, report, rate: rateControl }));
+      const playback = { archiveId: source.id, replayId, timeline: paused.path, pause, done, report,
+        async changeRate(next: number) {
+          if (!rateSupported) {
+            if (next === 1) return;
+            throw new PlaytestArchiveError('unsupported', '归档中的回放驱动仅支持 1×');
+          }
+          const owner = rateOwner;
+          if (!owner || owner !== session || pause.signal.aborted || operationSignal.aborted)
+            throw new PlaytestArchiveError('not_ready', '当前回放无法调整倍率');
+          if (changingRate) throw new PlaytestArchiveError('busy', '正在调整回放倍率');
+          if (next === rate) return;
+          changingRate = true;
+          try {
+            await applyRate(owner, next);
+            if (rateOwner !== owner || session !== owner || hostPlayback?.replayId !== replayId)
+              throw new PlaytestArchiveError('not_ready', '回放已切换或结束');
+            rate = next;
+            report({ rate });
+          } finally { changingRate = false; }
+        },
+      };
       hostPlayback = playback;
       publishReplayState({ archiveId: source.id, replayId, timeline: paused.path, runId: paused.run.runId,
-        status: 'preparing', fromStep: paused.step, targetStep: target.end.step, verifiedThrough: paused.step, parked: null });
+        status: 'preparing', fromStep: paused.step, targetStep: target.end.step, verifiedThrough: paused.step, rate, rateSupported, parked: null });
       let terminal: PlaytestReplayState | undefined;
       try {
         const replay = await done;
@@ -1717,7 +1766,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           parked: receipt.parked && Object.freeze({ ...receipt.parked }), ...(verification.reason && { reason: verification.reason }) };
         return { schema: 'godotai.playtest.replay-resume/1' as const, archiveId: source.id, replayId, timeline: paused.path,
           from: { step: paused.step, frameId: paused.frameId, runId: paused.run.runId },
-          target: { step: target.end.step, frameId: target.end.frameId }, ...receipt };
+          target: { step: target.end.step, frameId: target.end.frameId }, rate, ...receipt };
       } catch (error) {
         const previous = current();
         const cancelled = operationSignal.aborted;
@@ -1728,6 +1777,15 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         if (terminal && current()) publishReplayState(terminal);
       }
     }, signal);
+  }
+
+  async function setReplayRate({ archiveId, replayId, rate }: { archiveId: string; replayId: string; rate: number }) {
+    if (summary?.id !== archiveId) return undefined;
+    const playback = hostPlayback;
+    if (!playback || playback.archiveId !== archiveId || playback.replayId !== replayId)
+      throw new PlaytestArchiveError('not_ready', '指定的续播已不可用');
+    await playback.changeRate(rate);
+    return { archiveId, replayId, rate };
   }
 
   async function pauseReplay({ archiveId, replayId }: { archiveId: string; replayId: string }, signal?: AbortSignal) {
@@ -1940,6 +1998,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     seekFrame,
     resumeReplay,
     pauseReplay,
+    setReplayRate,
     stepReplay,
     continueFromFrame,
     finishCapture,

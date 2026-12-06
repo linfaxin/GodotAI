@@ -293,7 +293,7 @@ function branchOriginData(origin: PlaytestBranchOrigin) {
 export class PlaytestArchiveError extends Error {
   constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset' | 'checkpoint_unavailable' | 'prefix_unavailable'
     | 'clip_read_only' | 'frame_unavailable' | 'feedback_unavailable' | 'feedback_conflict' | 'feedback_link_unavailable'
-    | 'busy' | 'not_ready', message: string) {
+    | 'busy' | 'not_ready' | 'unsupported', message: string) {
     super(message);
   }
 }

@@ -578,6 +578,10 @@ type PendingStep = {
   consumedInput: number;
 };
 
+export function isPlaytestReplayRate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0.25 && value <= 4;
+}
+
 export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private mode: Mode = 'idle';
   private step = 0;
@@ -595,6 +599,9 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private single = false;
   private verifiedThrough = 0;
   private pauseReplay = false;
+  private playbackRate = 1;
+  private replayAnchor = { ms: 0, step: 0 };
+  private replayGate = false;
   private effects: PlaytestEffect[] = [];
   private initial?: PlaytestState;
   private fast = false;
@@ -717,13 +724,14 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     const acknowledge = (fields: object = {}) => this.emit('ack', { command, request: message.request ?? null, ...fields });
     if (!this.initial) { reject('baseline-unavailable'); return true; }
     if (this.mode === 'presenting' && command !== 'describe') { reject('presentation-pending'); return true; }
-    if ((this.pendingStep || this.settling) && command !== 'describe' && command !== 'pause-replay') { reject('step-settling'); return true; }
+    if ((this.pendingStep || this.settling) && command !== 'describe' && command !== 'pause-replay'
+      && command !== 'set-replay-rate') { reject('step-settling'); return true; }
     if (this.mode === 'viewing' && command !== 'describe' && command !== 'view-frame') { reject('view-only'); return true; }
     const rollingCapture = this.game.contract.checkpointTakeover === true && this.game.contract.checkpointRetention === true;
     switch (command) {
       case 'describe':
         acknowledge({ contract: this.game.contract, initial: this.initial, step: this.step, mode: this.mode,
-          controlled: this.configured, ...(rollingCapture && { rollingCapture: true }) });
+          controlled: this.configured, playbackRate: this.playbackRate, ...(rollingCapture && { rollingCapture: true }) });
         break;
       case 'view-frame': {
         const presenter = this.game.restore;
@@ -896,6 +904,17 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         this.pauseReplay = true;
         acknowledge();
         break;
+      case 'set-replay-rate':
+        if (this.compareModel || !['idle', 'preparing', 'parked', 'replay', 'buffering'].includes(this.mode)) {
+          reject('replay-rate-unavailable'); break;
+        }
+        if (!isPlaytestReplayRate(message.rate)) { reject('invalid-replay-rate'); break; }
+        if (this.playbackRate !== message.rate) {
+          this.playbackRate = message.rate;
+          this.replayAnchor = { ms: Date.now(), step: this.settled };
+        }
+        acknowledge({ playbackRate: this.playbackRate });
+        break;
       case 'source-ready':
         if (this.mode !== 'buffering' || !this.source.length) { reject('source-range'); break; }
         this.startReplay();
@@ -933,6 +952,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private startReplay() {
     if (this.source.length) {
       this.mode = 'replay';
+      this.replayAnchor = { ms: Date.now(), step: this.step };
       this.game.pause(false);
     } else {
       this.mode = 'buffering';
@@ -943,12 +963,22 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
 
   budget(): number {
     if (this.captureStep) return 1;
-    if (this.mode !== 'replay' || !this.fast && !this.single) return 0;
-    return Math.min(this.target - this.step, this.source.length, this.single ? 1 : 24);
+    if (this.mode !== 'replay') return 0;
+    if (this.single || this.fast) return Math.min(this.target - this.step, this.source.length, this.single ? 1 : 24);
+    if (this.playbackRate === 1) return 0;
+    const now = Date.now();
+    if (now < this.replayAnchor.ms) this.replayAnchor = { ms: now, step: this.step };
+    const due = Math.floor((now - this.replayAnchor.ms) * this.playbackRate * PLAYTEST_TICK_RATE / 1000)
+      - (this.step - this.replayAnchor.step);
+    if (due > 0) return Math.min(due, this.target - this.step, this.source.length, 24);
+    // A positive budget reserves one native tick. Holding the tree through its solve leaves the world unchanged.
+    this.replayGate = true;
+    this.game.pause(true);
+    return 1;
   }
 
   advance(delta: number) {
-    if (this.settling || !this.initial || ['presenting', 'viewing', 'preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
+    if (this.replayGate || this.settling || !this.initial || ['presenting', 'viewing', 'preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
     if (this.manualCapture && !this.captureStep) return;
     if (this.step === 0 && this.mode !== 'replay' && !this.captureStep && !this.hasInput()) return;
     if (this.mode === 'idle') this.mode = 'live';
@@ -1023,11 +1053,17 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   /** Called by Godot after each physics solve, including a paused iteration. */
   postStep(clock: PlaytestClock, tickRate = 60, driverCount = 1, timeScale = 1) {
     if (this.settling) return;
+    const gated = this.replayGate;
+    this.replayGate = false;
     this.configured = validClock(clock) && tickRate === PLAYTEST_TICK_RATE && driverCount === 1 && timeScale === 1;
     if (!this.configured) {
       if (this.pendingStep) this.failStep('unqualified-clock');
       else if (this.mode === 'replay' || this.mode === 'buffering') this.fail('unqualified-clock');
       else if (this.mode === 'record' || this.mode === 'branch') this.interruptCapture('unqualified-clock', true);
+      return;
+    }
+    if (gated) {
+      if (this.mode === 'replay') this.game.pause(false);
       return;
     }
     if (this.mode === 'takeover' && this.hasInput()) {
