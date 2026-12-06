@@ -1,10 +1,12 @@
-import type { default as sqlite3InitModule, OpfsSAHPoolDatabase, SAHPoolUtil } from '@sqlite.org/sqlite-wasm';
+import type { default as sqlite3InitModule, Database, OpfsSAHPoolDatabase, SAHPoolUtil } from '@sqlite.org/sqlite-wasm';
 import {
   MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, PlaytestArchiveError,
   isPlaytestFeedbackId, isPlaytestFrameId, type PlaytestDatabase, type PlaytestFeedbackClipSelection,
   type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
   type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestClipFeedbackTarget,
+  type PlaytestLiveCaptureShareSelection, type PlaytestAssetBlob,
 } from './archive.js';
+import { MAX_PLAYTEST_STEPS } from './game.js';
 
 type SQLite = Awaited<ReturnType<typeof sqlite3InitModule>>;
 type Scope = {
@@ -23,7 +25,7 @@ const removeEntry = (directory: FileSystemDirectoryHandle, name: string) => dire
 });
 const yieldTask = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
-function database(db: OpfsSAHPoolDatabase): PlaytestDatabase {
+function database(db: Database): PlaytestDatabase {
   return {
     exec(sql, ...bindings) { if (bindings.length) db.exec({ sql, bind: bindings }); else db.exec(sql); },
     one(sql, ...bindings) { return db.selectObject(sql, bindings.length ? bindings : undefined); },
@@ -68,6 +70,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   type OpenArchive = { name: string; db: OpfsSAHPoolDatabase; archive: PlaytestArchive; executionVerified?: boolean };
   let current: OpenArchive | undefined;
   let staged: OpenArchive | undefined;
+  let liveExportId: number | undefined;
 
   const post = (id: number, value: unknown) => scope.postMessage({ id, value });
   const progress = (id: number, completed: number, total: number) => scope.postMessage({ id, progress: { completed, total } });
@@ -181,7 +184,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       (unavailable ? unavailable + '。' : '') + '请选择并打开包含此反馈的试玩归档');
   }
 
-  async function copyFile(sqlite: SQLite, db: OpfsSAHPoolDatabase, id: number, filename?: string) {
+  async function copyFile(sqlite: SQLite, db: Database, id: number, filename?: string) {
     const { capi, wasm } = sqlite;
     const directory = await exportDirectory();
     const name = crypto.randomUUID() + PLAYTEST_EXTENSION;
@@ -249,6 +252,10 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     };
     const { op, id } = request;
     check(id);
+    if (liveExportId !== undefined && liveExportId !== id && ['create', 'open', 'reopen', 'reopen-feedback-link', 'remove', 'complete-build',
+      'discard-build', 'fork-and-append-first', 'continue-and-append-first', 'export', 'export-feedback-clip',
+      'export-feedback-share', 'export-capture-share', 'export-live-capture-share', 'prepare-live-assets'].includes(op))
+      throw new PlaytestArchiveError('busy', '正在导出录制快照');
     if (op === 'list') return pool.getFileNames().filter(name => validName.test(name) && name !== staged?.name);
     if (staged && ['create', 'open', 'reopen', 'reopen-feedback-link', 'remove'].includes(op))
       throw Error('Finish or discard the staged playtest build first');
@@ -369,29 +376,45 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     }
     if (!current) throw Error('Open a playtest archive first');
     if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
-      'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share'].includes(op)
+      'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share',
+      'export-live-capture-share', 'prepare-live-assets'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
       throw Error('Playtest archive changed during recording');
     const { archive, db } = current;
     async function exportClip(timeline: string, first: number, last: number, replayPrefix: boolean | undefined,
-      feedbackTarget: PlaytestClipFeedbackTarget | null) {
+      feedbackTarget: PlaytestClipFeedbackTarget | null, lastObservationId?: number) {
       const options = { check: () => check(id), yieldPage: yieldTask };
-      await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
-      const name = makeName();
-      await staging.getFileHandle(name.slice(1), { create: true });
-      let clipDb: OpfsSAHPoolDatabase | undefined;
+      const name = op === 'export-live-capture-share' ? undefined : makeName();
+      if (name) {
+        await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
+        await staging.getFileHandle(name.slice(1), { create: true });
+      }
+      let clipDb: Database | undefined;
       try {
-        clipDb = openDatabase(pool, name);
-        const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget });
+        // The recording stays on the durable VFS. Building the disposable live clip in memory
+        // avoids synchronously flushing whole asset inserts ahead of waiting recording writes.
+        clipDb = name ? openDatabase(pool, name) : new sqlite.oo1.DB(':memory:');
+        if (!name) {
+          clipDb.exec('PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;');
+          clipDb.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(clipDb.selectValue('PRAGMA page_size'))));
+        }
+        const retained = !name ? new Map((request.assets as PlaytestAssetBlob[]).map(asset => [asset.path, asset])) : undefined;
+        const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget, lastObservationId,
+          assetReader: retained && (async path => {
+            const asset = retained.get(path);
+            if (!asset) throw new PlaytestArchiveError('missing_asset', 'Missing retained playtest asset ' + path);
+            return { path, sha256: asset.sha256, bytes: new Uint8Array(await asset.blob.arrayBuffer()) };
+          }) });
         await PlaytestArchive.open(database(clipDb)).validatePortable({ ...options, assetsAlreadyVerified: true });
-        const filename = op === 'export-feedback-clip' ? undefined : 'playtest-' + first + '-' + last + PLAYTEST_EXTENSION;
-        const file = await copyFile(sqlite, clipDb, id, filename);
+        const filename = 'playtest-' + first + '-' + last + PLAYTEST_EXTENSION;
+        const file = name ? await copyFile(sqlite, clipDb, id, op === 'export-feedback-clip' ? undefined : filename)
+          : new File([sqlite.capi.sqlite3_js_db_export(clipDb.pointer!)], filename, { type: 'application/octet-stream' });
         return { file, recordingRunId: archive.header.recordingRun.runId, timeline: clip.timeline,
           range: { first, last }, replayPrefix: clip.replayPrefix === true };
       } finally {
-        try { clipDb?.close(); } finally { await discard(name); }
+        try { clipDb?.close(); } finally { if (name) await discard(name); }
       }
     }
     switch (op) {
@@ -428,6 +451,13 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         }
         return;
       }
+      case 'prepare-live-assets': {
+        const assets: PlaytestAssetBlob[] = [];
+        await archive.validateExecution({ check: () => check(id), yieldPage: yieldTask, onAsset: async ({ path, sha256, bytes }) => {
+          assets.push({ path, sha256, blob: new Blob([bytes as Uint8Array<ArrayBuffer>]) });
+        } });
+        return assets;
+      }
       case 'export': return copyFile(sqlite, db, id);
       case 'export-feedback-clip':
       case 'export-feedback-share': {
@@ -451,11 +481,27 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         if (op === 'export-feedback-clip') return exported.file;
         return { schema: 'godotai.playtest.feedback-share/1', ...exported, feedback: { ...feedbackTarget, text } } satisfies PlaytestFeedbackShare;
       }
-      case 'export-capture-share': {
-        const { timeline, from, to, replayPrefix }: PlaytestCaptureShareSelection = request.selection;
+      case 'export-capture-share':
+      case 'export-live-capture-share': {
+        let selection: PlaytestCaptureShareSelection;
+        let lastObservationId: number | undefined;
+        if (op === 'export-live-capture-share') {
+          const { timeline, firstCaptureStep, recentSteps = archive.header.contract.tickRate * 30, replayPrefix }:
+            PlaytestLiveCaptureShareSelection & { timeline: string; firstCaptureStep: number } = request.selection;
+          if (!Number.isSafeInteger(recentSteps) || recentSteps < 1 || recentSteps > MAX_PLAYTEST_STEPS
+            || !Number.isSafeInteger(firstCaptureStep) || firstCaptureStep < 1)
+            throw Error('录制快照窗口无效');
+          const path = archive.paths().find(path => path.id === timeline);
+          if (path?.state !== 'recording' || path.through < firstCaptureStep)
+            throw new PlaytestArchiveError('not_ready', '当前录制尚未提交可分享的帧');
+          selection = { timeline, from: { step: Math.max(firstCaptureStep, path.through - recentSteps + 1) },
+            to: { step: path.through }, replayPrefix };
+          lastObservationId = archive.observationHead();
+        } else selection = request.selection;
+        const { timeline, from, to, replayPrefix } = selection;
         const first = archive.frameTarget(timeline, from.step, from.frameId);
         const last = archive.frameTarget(timeline, to.step, to.frameId);
-        const exported = await exportClip(timeline, first.step, last.step, replayPrefix, null);
+        const exported = await exportClip(timeline, first.step, last.step, replayPrefix, null, lastObservationId);
         return { schema: 'godotai.playtest.capture-share/1', ...exported,
           range: { ...exported.range, firstFrameId: first.frameId, lastFrameId: last.frameId } } satisfies PlaytestCaptureShare;
       }
@@ -463,21 +509,28 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     }
   }
 
+  async function respond(data: Request) {
+    try {
+      const result = await dispatch(data);
+      if (data.op === 'asset' && result && typeof result === 'object' && 'bytes' in result && result.bytes instanceof Uint8Array)
+        scope.postMessage({ id: data.id, value: result }, [result.bytes.buffer as ArrayBuffer]);
+      else post(data.id, result);
+    } catch (error) {
+      scope.postMessage({ id: data.id, error: error instanceof Error ? error.message : String(error),
+        ...(error instanceof PlaytestArchiveError ? { code: error.code } : {}) });
+    } finally { pending.delete(data.id); cancelled.delete(data.id); }
+  }
+
   scope.onmessage = ({ data }: MessageEvent<Request>) => {
     if (data?.op === 'cancel') { if (pending.has(data.target)) cancelled.add(data.target); return; }
     if (!Number.isSafeInteger(data?.id) || pending.has(data.id)) return;
     if (pending.size >= 32) { scope.postMessage({ id: data.id, error: 'Playtest archive queue is full' }); return; }
     pending.add(data.id);
-    queue = queue.then(async () => {
-      try {
-        const result = await dispatch(data);
-        if (data.op === 'asset' && result && typeof result === 'object' && 'bytes' in result && result.bytes instanceof Uint8Array)
-          scope.postMessage({ id: data.id, value: result }, [result.bytes.buffer as ArrayBuffer]);
-        else post(data.id, result);
-      } catch (error) {
-        scope.postMessage({ id: data.id, error: error instanceof Error ? error.message : String(error),
-          ...(error instanceof PlaytestArchiveError ? { code: error.code } : {}) });
-      } finally { pending.delete(data.id); cancelled.delete(data.id); }
+    queue = queue.then(() => {
+      if (data.op !== 'export-live-capture-share' || liveExportId !== undefined) return respond(data);
+      // Freeze the committed window in queue order, then let later append/finish requests run.
+      liveExportId = data.id;
+      void respond(data).finally(() => { liveExportId = undefined; });
     });
   };
 }

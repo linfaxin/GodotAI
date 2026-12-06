@@ -1,5 +1,6 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary, type PlaytestFrameLinkResult } from '@godot-js/engine/playtest/browser-store';
-import type { PlaytestCaptureShareSelection, PlaytestClipAddress, PlaytestFeedbackShareSelection } from '@godot-js/engine/playtest/archive';
+import type { PlaytestAsset, PlaytestAssetBlob, PlaytestCaptureShareSelection, PlaytestClipAddress, PlaytestFeedbackShareSelection,
+  PlaytestLiveCaptureShareSelection } from '@godot-js/engine/playtest/archive';
 import { PLAYTEST_EXTENSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
@@ -54,22 +55,31 @@ async function fetchBytes(url: URL, signal?: AbortSignal) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
-async function storeBuild(store: BrowserPlaytestStore, build: PlaytestBuildRun, signal: AbortSignal) {
+async function storeBuild(store: BrowserPlaytestStore, build: PlaytestBuildRun, signal: AbortSignal, retainAssets = false) {
   const root = new URL(build.releaseRoot);
   const get = (name: string) => fetchBytes(new URL(name, root), signal);
+  let retained: PlaytestAssetBlob[] | undefined = retainAssets ? [] : undefined;
+  const save = async (asset: PlaytestAsset) => {
+    await store.putAsset(asset);
+    if (retained) {
+      try { retained.push({ path: asset.path, sha256: asset.sha256, blob: new Blob([asset.bytes as Uint8Array<ArrayBuffer>]) }); }
+      catch { retained = undefined; }
+    }
+  };
   const [releaseBytes, manifestBytes] = await Promise.all([get('engine-release.json'), get('manifest.json')]);
   const release = JSON.parse(new TextDecoder().decode(releaseBytes)) as PlaytestReleaseDocument;
   const site = JSON.parse(new TextDecoder().decode(manifestBytes)) as PlaytestSiteDocument;
-  await store.putAsset({ path: 'engine-release.json', sha256: build.context.descriptorHash, bytes: releaseBytes });
-  await store.putAsset({ path: 'manifest.json', sha256: build.context.candidateId, bytes: manifestBytes });
+  await save({ path: 'engine-release.json', sha256: build.context.descriptorHash, bytes: releaseBytes });
+  await save({ path: 'manifest.json', sha256: build.context.candidateId, bytes: manifestBytes });
   for (const asset of playtestRuntimeAssets(release, site)) {
     signal.throwIfAborted();
-    await store.putAsset({ path: asset.path, sha256: asset.sha256, bytes: await get(asset.path) });
+    await save({ path: asset.path, sha256: asset.sha256, bytes: await get(asset.path) });
   }
   for (const [sha256, bytes] of build.packs) {
     signal.throwIfAborted();
-    await store.putAsset({ path: 'packs/' + sha256 + '.pck', sha256, bytes });
+    await save({ path: 'packs/' + sha256 + '.pck', sha256, bytes });
   }
+  return retained;
 }
 
 export function createPlaytestPanel(bindings: PlaytestBindings) {
@@ -112,7 +122,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let session: PlaytestSession | undefined;
   let recording: PlaytestRecording | undefined;
   let recordingOwner: PlaytestSession | undefined;
-  let recordingTarget: { path: () => string | undefined; cancelBeforeStep?: number } | undefined;
+  let recordingTarget: { path: () => string | undefined; firstCaptureStep: number; cancelBeforeStep?: number } | undefined;
+  let captureAssets: { archiveId: string; assets: readonly PlaytestAssetBlob[] } | undefined;
   let captureId: number | undefined;
   let pending: { id: string; abort: AbortController; dismiss: boolean } | undefined;
   let parked: (FrameAnchor & { archiveId: string; path: string; clock: PlaytestFrame['clock']; checkpoint?: number; renderSerial?: number }) | undefined;
@@ -248,6 +259,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     return { ...parked, owner: session, run: active, source: summary };
   }
   function update(next?: PlaytestArchiveSummary, selectedId = pathControl.value) {
+    if (captureAssets?.archiveId !== next?.id) captureAssets = undefined;
     if (summary?.id !== next?.id) {
       evidence.textContent = '';
       frameIdControl.value = '';
@@ -371,7 +383,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     });
     recording = current;
     recordingOwner = owner;
-    recordingTarget = { path: () => destination, cancelBeforeStep: parent?.head ? cut + 1 : undefined };
+    recordingTarget = { path: () => destination, firstCaptureStep: cut + 1, cancelBeforeStep: parent?.head ? cut + 1 : undefined };
     captureId = undefined;
     refreshReplayControls();
     void current.result.then(async result => {
@@ -622,12 +634,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       await storage.create(header, run.project, schemaVersion);
       staged = storage;
       label('正在保存匹配的构建和运行资产…');
-      await storeBuild(storage, run, signal);
+      const assets = await storeBuild(storage, run, signal, true);
       signal.throwIfAborted();
       const document = await storage.completeBuild(signal);
       staged = undefined;
       published = { storage, id: document.id };
       if (session !== next) throw Error('录制启动时预览已停止');
+      captureAssets = assets && { archiveId: document.id, assets };
       capture = beginRecording('original', 0, next, document.id);
       const receipt = await next.send('record');
       signal.throwIfAborted();
@@ -1233,6 +1246,17 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       // A visual checkpoint can match without rebuilding enough simulation state for new input.
       if (!(await seekArchive(source, head, { step, frameId }, signal, 'takeover')).position) return;
     }
+    if (captureAssets?.archiveId !== source.id) {
+      try {
+        const assets = await archive().prepareLiveAssets(source.id, signal);
+        signal.throwIfAborted();
+        captureAssets = { archiveId: source.id, assets };
+      } catch {
+        signal.throwIfAborted();
+        // A capture may continue even if its optional sharing assets could not be retained.
+        captureAssets = undefined;
+      }
+    }
     signal.throwIfAborted();
     const { owner, run, checkpoint: restoredFrom } = pausedSelection();
     const status = await owner.send('describe');
@@ -1416,6 +1440,19 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const { archiveId, timeline, from, to, replayPrefix } = input;
       return exportSharedClip(archiveId, operationSignal =>
         archive().exportCaptureShare(archiveId, { timeline, from: clipAddress(from), to: clipAddress(to), replayPrefix }, operationSignal), signal);
+    },
+    async exportLiveCaptureShare(input: { archiveId: string } & PlaytestLiveCaptureShareSelection, signal?: AbortSignal) {
+      const { archiveId, recentSteps, replayPrefix } = input;
+      if (summary?.id !== archiveId) return undefined;
+      const target = recordingTarget;
+      const timeline = target?.path();
+      if (!recording || recording.stopping || !target || !timeline)
+        throw new PlaytestArchiveError('not_ready', '当前录制尚未提交可分享的帧');
+      if (pending || continuation) throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
+      if (captureAssets?.archiveId !== archiveId)
+        throw new PlaytestArchiveError('not_ready', '当前录制的快照资产不可用');
+      return archive().exportLiveCaptureShare(archiveId,
+        { timeline, firstCaptureStep: target.firstCaptureStep, recentSteps, replayPrefix }, captureAssets.assets, signal);
     },
     async openFeedbackClip(file: File, signal?: AbortSignal) {
       const { imported, clip, receipt } = await openSharedClip(

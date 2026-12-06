@@ -136,6 +136,32 @@ test('capture sharing accepts absolute frame addresses and keeps file bytes out 
   assert.deepEqual(calls, [{input, signal}, {file, startAt, signal}]);
 });
 
+test('live capture snapshots validate the rolling window and report a capture with no committed frames', async () => {
+  const file = new File([new Uint8Array(512)], 'playtest-2-3.godotrecord');
+  const payload = {schema: 'godotai.playtest.capture-share/1', file, timeline: 'original', range: {first: 2, last: 3}};
+  const calls = [], trace = [];
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async exportLiveCaptureShare(input, signal) {
+        calls.push({input, signal});
+        if (input.archiveId === 'empty') throw new PlaytestArchiveError('not_ready', 'No committed frames');
+        return payload;
+      },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  const input = {archiveId: 'live', recentSteps: 2};
+  for (const recentSteps of [0, -1, 1.5, 36001])
+    assert.equal((await api.export_playtest_live_capture_clip({...input, recentSteps})).error.code, 'invalid_input');
+  assert.equal((await api.export_playtest_live_capture_clip(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.export_playtest_live_capture_clip({archiveId: 'empty'})).error.code, 'not_ready');
+  const signal = new AbortController().signal;
+  assert.equal(unwrap(await api.export_playtest_live_capture_clip(input, signal)).file, file);
+  assert.deepEqual(calls.at(-1), {input, signal});
+  assert.deepEqual(unwrap(trace.at(-1).result), {...payload, file: {name: file.name, byteLength: file.size}});
+});
+
 test('Summer project context reports the active run and its observed capabilities', () => {
   let observation = {supported: null, ready: false};
   const {agent, api, recorder, start} = fixture(undefined, {observationState: () => observation});

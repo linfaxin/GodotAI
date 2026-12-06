@@ -7,7 +7,8 @@ import type {
 import type {WorkerRunIdentity} from '@godot-js/engine/browser/dedicated/worker-protocol';
 import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
   type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
-  type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
+  type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
+import {MAX_PLAYTEST_STEPS} from '@godot-js/engine/playtest/game';
 import type {createPlaytestPanel} from './workbench/playtest-panel';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -557,7 +558,7 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     } catch (error) {
       const archiveError = error instanceof PlaytestArchiveError ? error.code : undefined;
       const code = signal?.aborted || error instanceof DOMException && error.name === 'AbortError' ? 'cancelled'
-        : archiveError === 'busy' ? 'busy'
+        : archiveError === 'busy' || archiveError === 'not_ready' ? archiveError
         : archiveError === 'frame_unavailable' || archiveError === 'feedback_unavailable' ? 'not_found' : 'invalid_input';
       return fail(code, error instanceof Error ? error.message : String(error));
     }
@@ -622,6 +623,14 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
           || input.replayPrefix !== undefined && typeof input.replayPrefix !== 'boolean')
           return fail('invalid_input', '需要归档 ID、时间线及有效的起止帧');
         return archivedEvidence(() => actions.playtestArchive?.()?.exportCaptureShare(input, signal), signal);
+      }, summarizeClipExport),
+    export_playtest_live_capture_clip: tool('export_playtest_live_capture_clip',
+      async (input: {archiveId: string} & PlaytestLiveCaptureShareSelection, signal?: AbortSignal) => {
+        if (!isId(input?.archiveId)
+          || input.recentSteps !== undefined && (!isRevision(input.recentSteps) || input.recentSteps < 1 || input.recentSteps > MAX_PLAYTEST_STEPS)
+          || input.replayPrefix !== undefined && typeof input.replayPrefix !== 'boolean')
+          return fail('invalid_input', '需要归档 ID 及有效的录制快照窗口');
+        return archivedEvidence(() => actions.playtestArchive?.()?.exportLiveCaptureShare(input, signal), signal);
       }, summarizeClipExport),
     open_playtest_feedback_clip: tool('open_playtest_feedback_clip',
       async (input: {file: File}, signal?: AbortSignal) => {

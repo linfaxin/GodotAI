@@ -178,6 +178,29 @@ test('a shared clip validates its selected feedback and carries it across a recu
   } finally { input.close(); output.close(); included.close(); excluded.close(); capture.close(); }
 });
 
+test('a live clip freezes its committed frame and observation bounds while the source grows', async () => {
+  const input = new DatabaseSync(':memory:');
+  const output = new DatabaseSync(':memory:');
+  try {
+    const source = await createPortableFixture(adapt(input), 2);
+    source.append('original', [frame(1), frame(2), frame(3)]);
+    source.addObservation('original', 2, 'feedback', { text: 'Already committed' });
+    const lastObservationId = source.observationHead();
+    let appended = false;
+    await source.extractClip(adapt(output), 'original', 2, 3, { lastObservationId, yieldPage() {
+      if (appended) return;
+      appended = true;
+      source.append('original', [frame(4)]);
+      source.addObservation('original', 2, 'feedback', { text: 'Written after the snapshot' });
+    } });
+    const shared = PlaytestArchive.open(adapt(output));
+    assert.equal(source.paths()[0].through, 4);
+    assert.equal(shared.paths()[0].through, 3);
+    assert.equal(shared.frameTarget('original', 3).frameId, source.frameTarget('original', 3).frameId);
+    assert.deepEqual(shared.feedbackAt('original', 2, null).items.map(note => note.text), ['Already committed']);
+  } finally { input.close(); output.close(); }
+});
+
 test('a clip may retain and verify the input prefix without exposing it as the selected range', async () => {
   const input = new DatabaseSync(':memory:');
   const output = new DatabaseSync(':memory:');

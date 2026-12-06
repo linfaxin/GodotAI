@@ -59,6 +59,10 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 接收方调用 `open_playtest_capture_clip({file, startAt?}, signal?)`。省略 `startAt` 时停在片段内首个录制帧，也可用 `{step}` 或 `{frameId}` 指定片段内要核验的录制帧。回执 `godotai.playtest.capture-replay/1` 提供本地归档 ID、来源时间线、实际停帧与核验结果。用本地归档 ID 和 `original` 时间线查询导入的帧，或在试玩归档面板用「保存反馈」标注停帧。
 
+录制时可调用 `export_playtest_live_capture_clip({archiveId, recentSteps?, replayPrefix?}, signal?)`。默认取当前录制最近 30 秒内已提交的帧，也可用 `recentSteps` 指定步数。快照的末帧在归档 Worker 接收请求并选定区间时固定，从历史位置接管时，区间从本次录制的首个新帧起算。导出期间可继续输入、写入新帧或结束录制。没有可分享的新帧时返回 `not_ready`，同一归档 Worker 正在导出时返回 `busy`。
+
+出参沿用 `godotai.playtest.capture-share/1`，接收方可继续用 `open_playtest_capture_clip` 打开。默认使用选区首帧的检查点。对于依赖完整输入历史的项目，可传入 `replayPrefix: true` 将重放需要的前缀一起存入文件。
+
 ## 项目接入
 
 Playground 的「新建 React 项目」从受控 Store 计数示例起步。预览中按空格增加计数。修改 `src/Counter.ts` 可改变状态、输入和断言。React 订阅 Store 的场景投影，支持录制的发行构建可浏览和恢复计数检查点。

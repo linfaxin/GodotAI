@@ -1,7 +1,7 @@
-import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
+import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset, type PlaytestAssetBlob,
   type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection, type PlaytestFeedback, type PlaytestFrameTarget,
   type PlaytestFeedbackClipSelection, type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
-  type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress,
+  type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestLiveCaptureShareSelection,
   type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
 import type { PlaytestFrameSelector } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
@@ -61,6 +61,11 @@ export class BrowserPlaytestStore {
     return new Promise<T>((resolve, reject) => {
       const cancel = () => { if (!this.closed) this.worker.postMessage({ op: 'cancel', target: id }); };
       const timer = setTimeout(() => {
+        if (op === 'export-live-capture-share') {
+          cancel();
+          finish({ id, error: '等待录制快照导出超时' });
+          return;
+        }
         // Do not keep accepting writes on a transport whose last commit is unknown.
         this.close('Playtest archive Worker timed out; reopen to recover the committed prefix');
       }, durableReceipt ? 5000 : 120_000);
@@ -204,6 +209,16 @@ export class BrowserPlaytestStore {
 
   exportCaptureShare(expectedArchiveId: string, selection: PlaytestCaptureShareSelection, signal?: AbortSignal) {
     return this.request<PlaytestCaptureShare>('export-capture-share', { expectedArchiveId, selection }, signal);
+  }
+
+  exportLiveCaptureShare(expectedArchiveId: string,
+    selection: PlaytestLiveCaptureShareSelection & { timeline: string; firstCaptureStep: number }, assets: readonly PlaytestAssetBlob[],
+    signal?: AbortSignal) {
+    return this.request<PlaytestCaptureShare>('export-live-capture-share', { expectedArchiveId, selection, assets }, signal);
+  }
+
+  prepareLiveAssets(expectedArchiveId: string, signal?: AbortSignal) {
+    return this.request<PlaytestAssetBlob[]>('prepare-live-assets', { expectedArchiveId }, signal);
   }
 
   observations(path: string, step: number) {

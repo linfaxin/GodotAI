@@ -42,6 +42,7 @@
     "test:browser:game-probe": "node scripts/browser-game-probe-test.mjs",
     "test:browser:playtest": "node scripts/browser-playtest-test.mjs",
     "test:browser:playtest-store": "node scripts/browser-playtest-store-test.mjs",
+    "test:browser:playtest-live-capture": "node scripts/browser-playtest-live-capture-test.mjs",
     "test:browser:playtest-scroll": "node scripts/browser-playtest-scroll-test.mjs",
     "test:browser:playtest-rigid-body": "node scripts/browser-playtest-rigid-body-test.mjs",
     "test:browser:playtest-platform": "node scripts/browser-playtest-platform-test.mjs",

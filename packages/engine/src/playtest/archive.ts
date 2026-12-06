@@ -81,6 +81,11 @@ export interface PlaytestCaptureShareSelection {
   replayPrefix?: boolean;
 }
 
+export interface PlaytestLiveCaptureShareSelection {
+  recentSteps?: number;
+  replayPrefix?: boolean;
+}
+
 export interface PlaytestCaptureShare extends Omit<PlaytestFeedbackShare, 'schema' | 'feedback'> {
   schema: 'godotai.playtest.capture-share/1';
   range: { first: number; last: number; firstFrameId?: string; lastFrameId?: string };
@@ -190,6 +195,10 @@ export interface PlaytestAsset {
   bytes: Uint8Array;
 }
 
+export interface PlaytestAssetBlob extends Pick<PlaytestAsset, 'path' | 'sha256'> {
+  blob: Blob;
+}
+
 const digestPattern = /^[0-9a-f]{64}$/;
 const pathPattern = /^[A-Za-z0-9_-]{1,80}$/;
 const feedbackIdPattern = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -264,7 +273,8 @@ function branchOriginData(origin: PlaytestBranchOrigin) {
 
 export class PlaytestArchiveError extends Error {
   constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset' | 'checkpoint_unavailable' | 'prefix_unavailable'
-    | 'clip_read_only' | 'frame_unavailable' | 'feedback_unavailable' | 'feedback_conflict' | 'feedback_link_unavailable' | 'busy', message: string) {
+    | 'clip_read_only' | 'frame_unavailable' | 'feedback_unavailable' | 'feedback_conflict' | 'feedback_link_unavailable'
+    | 'busy' | 'not_ready', message: string) {
     super(message);
   }
 }
@@ -516,10 +526,11 @@ export class PlaytestArchive {
   }
 
   /** Verify assets required to execute the recorded build independently of the editable source and frame data. */
-  async validateExecution({ check = () => {}, assetsAlreadyVerified = false, onAsset, yieldPage = () => {} }: {
+  async validateExecution({ check = () => {}, assetsAlreadyVerified = false, onAsset, assetReader, yieldPage = () => {} }: {
     check?: () => void;
     assetsAlreadyVerified?: boolean;
     onAsset?: (asset: PlaytestAsset) => Promise<void>;
+    assetReader?: (path: string) => Promise<PlaytestAsset>;
     yieldPage?: () => void | Promise<void>;
   } = {}) {
     const { compiled, artifactSet, artifactId, buildKey, releaseId, descriptorHash, candidateId, packs } = this.header;
@@ -537,7 +548,16 @@ export class PlaytestArchive {
       if (entry.sha256 !== digest || bytes !== undefined && entry.byteLength !== bytes)
         throw new PlaytestArchiveError('corrupt_asset', 'Playtest asset receipt differs for ' + path);
     };
-    const readAsset = (path: string) => assetsAlreadyVerified ? this.readAsset(path) : this.asset(path);
+    const readAsset = async (path: string) => {
+      if (!assetReader) return assetsAlreadyVerified ? this.readAsset(path) : this.asset(path);
+      const asset = await assetReader(path);
+      const entry = entries.get(path);
+      if (!entry || asset.path !== path || asset.sha256 !== entry.sha256 || asset.bytes.byteLength !== entry.byteLength)
+        throw new PlaytestArchiveError('corrupt_asset', 'Playtest asset receipt differs for ' + path);
+      if (!assetsAlreadyVerified && await playtestDigest(asset.bytes) !== asset.sha256)
+        throw new PlaytestArchiveError('corrupt_asset', 'Playtest asset digest differs for ' + path);
+      return asset;
+    };
     check();
     requireAsset('engine-release.json', descriptorHash);
     requireAsset('manifest.json', candidateId);
@@ -1038,10 +1058,15 @@ export class PlaytestArchive {
     return first ? this.checkpointAt('original', first) : undefined;
   }
 
+  observationHead() {
+    return Number(this.db.one('SELECT max(id) AS head FROM observations')?.head ?? 0);
+  }
+
   /** Copy a committed window into a private, empty database before publication. */
   async extractClip(db: PlaytestDatabase, path: string, first: number, last: number,
-    { replayPrefix = false, feedbackTarget, check = () => {}, yieldPage = () => {} }:
+    { replayPrefix = false, feedbackTarget, lastObservationId, assetReader, check = () => {}, yieldPage = () => {} }:
     { replayPrefix?: boolean; feedbackTarget?: PlaytestClipFeedbackTarget | null;
+      lastObservationId?: number; assetReader?: (path: string) => Promise<PlaytestAsset>;
       check?: () => void; yieldPage?: () => void | Promise<void> } = {}) {
     check();
     const chain = this.chain(path);
@@ -1075,20 +1100,21 @@ export class PlaytestArchive {
         batch.map(({ frame, ownerPath }) => this.idAt(ownerPath, frame.step))));
       await yieldPage();
     }
-    await this.copyClipObservations(db, chain, first, last, check, yieldPage);
-    await this.validateExecution({ check, yieldPage, assetsAlreadyVerified: true, onAsset: asset => copy.addAsset(asset) });
+    await this.copyClipObservations(db, chain, first, last, lastObservationId, check, yieldPage);
+    await this.validateExecution({ check, yieldPage, assetsAlreadyVerified: true, assetReader, onAsset: asset => copy.addAsset(asset) });
     copy.finish('original', 'complete');
     return clip;
   }
 
   private async copyClipObservations(db: PlaytestDatabase, chain: PlaytestPath[], first: number, last: number,
-    check: () => void, yieldPage: () => void | Promise<void>) {
+    lastObservationId: number | undefined, check: () => void, yieldPage: () => void | Promise<void>) {
     const paths = chain.flatMap((entry, index) => [entry.id, this.prefixEnd(chain, index)]);
     const visible = chain.map(() => '(path=? AND step<=?)').join(' OR ');
     for (let cursor = 0; ;) {
       check();
       const rows = this.db.all(`SELECT id,step,kind,json FROM observations WHERE id>? AND step BETWEEN ? AND ?
-        AND (${visible}) ORDER BY id LIMIT 64`, cursor, first, last, ...paths);
+        AND (? IS NULL OR id<=?) AND (${visible}) ORDER BY id LIMIT 64`,
+      cursor, first, last, lastObservationId ?? null, lastObservationId ?? null, ...paths);
       if (!rows.length) break;
       transaction(db, () => {
         for (const { id, step, kind, json } of rows)
