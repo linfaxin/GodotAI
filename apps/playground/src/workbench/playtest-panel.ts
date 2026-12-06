@@ -1,4 +1,5 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary, type PlaytestFrameLinkResult } from '@godot-js/engine/playtest/browser-store';
+import type { PlaytestFeedbackShareSelection } from '@godot-js/engine/playtest/archive';
 import { PLAYTEST_EXTENSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
@@ -537,20 +538,25 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     refreshReplayControls();
   }
 
-  const runOperation = async (id: string, operation: (signal: AbortSignal) => Promise<unknown>) => {
-    if (pending) return;
+  async function performOperation<T>(id: string, operation: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal) {
     const request = { id, abort: new AbortController(), dismiss: false };
     pending = request;
     operations.forEach(button => { button.disabled = true; });
     refreshReplayControls();
-    try { await operation(request.abort.signal); }
-    catch (error) { label(operationError(error)); }
-    finally {
+    try {
+      const operationSignal = signal ? AbortSignal.any([signal, request.abort.signal]) : request.abort.signal;
+      return await operation(operationSignal);
+    } finally {
       if (pending === request) pending = undefined;
       operations.forEach(button => { button.disabled = false; });
       refreshReplayControls();
       if (request.dismiss) dialog.close();
     }
+  }
+  const runOperation = async (id: string, operation: (signal: AbortSignal) => Promise<unknown>) => {
+    if (pending) return;
+    try { await performOperation(id, operation); }
+    catch (error) { label(operationError(error)); }
   };
   const bind = (id: string, operation: (signal: AbortSignal) => Promise<unknown>) => {
     get<HTMLButtonElement>(id).onclick = () => runOperation(id, operation);
@@ -1340,6 +1346,22 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (!current || current.archiveId !== input.archiveId) return undefined;
       return { archiveId: input.archiveId, build: current.build,
         ...await archive().storePlan(input.archiveId, input.tasks, signal) };
+    },
+    async exportFeedbackShare(input: { archiveId: string } & PlaytestFeedbackShareSelection, signal?: AbortSignal) {
+      const { archiveId, timeline, feedbackId, before, after, step, frameId, replayPrefix } = input;
+      if (summary?.id !== archiveId) return undefined;
+      if (pending || recording || continuation)
+        throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
+      return performOperation('playtest-replay-export-feedback', async operationSignal => {
+        try {
+          const result = await archive().exportFeedbackShare(archiveId, { timeline, feedbackId, before, after, step, frameId, replayPrefix }, operationSignal);
+          operationSignal.throwIfAborted();
+          return result;
+        } catch (error) {
+          if (operationSignal.aborted) throw new DOMException('操作已取消', 'AbortError');
+          throw error;
+        }
+      }, signal);
     },
   };
 }

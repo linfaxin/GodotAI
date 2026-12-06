@@ -300,11 +300,64 @@ try {
   await sender.get('step').fill(String(feedbackFrame.step));
   await sender.get('seek').click();
   await sender.status('已核验并停在第 4 步');
+  await senderPage.waitForFunction(() => !document.getElementById('playtest-replay-open').disabled);
+  const sourceHeader = check('inspect', browserSource).header;
+  const senderId = () => senderPage.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);
+  const sourceId = await senderId();
+  const senderPreview = await senderPage.locator('#preview iframe').elementHandle();
+  const hostInput = { archiveId: sourceId, timeline: 'candidate', before: 2, after: 1, feedbackId: selectedFeedback.feedbackId };
+  const downloads = [];
+  const recordDownload = download => downloads.push(download);
+  senderPage.on('download', recordDownload);
+  const host = await senderPage.evaluate(async ({ input, wrongFrameId }) => {
+    const api = globalThis.godotPlayground;
+    const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle('godotai-playtest-exports', { create: true });
+    const list = async () => (await Array.fromAsync(directory.keys())).sort();
+    const initialExports = await list();
+    const missing = await api.export_playtest_feedback_clip({ ...input, feedbackId: 'missing' });
+    const wrongFrame = await api.export_playtest_feedback_clip({ ...input, frameId: wrongFrameId });
+    const abort = new AbortController();
+    const cancelled = api.export_playtest_feedback_clip(input, abort.signal);
+    abort.abort();
+    const aborted = await cancelled;
+    const exporting = api.export_playtest_feedback_clip(input);
+    const busy = await api.export_playtest_feedback_clip(input);
+    const reply = await exporting;
+    if (!reply.ok) throw Error(JSON.stringify(reply.error));
+    const { file, ...receipt } = reply.result;
+    const exportsAfter = await list();
+    return { receipt, filename: file.name, isFile: file instanceof File, size: file.size, url: URL.createObjectURL(file),
+      initialExports, exportsAfter, errors: [missing.error?.code, wrongFrame.error?.code, aborted.error?.code, busy.error?.code] };
+  }, { input: hostInput, wrongFrameId: startId });
+  senderPage.off('download', recordDownload);
+  assert.equal(downloads.length, 0);
+  assert.equal(host.isFile, true);
+  assert.equal(host.filename, 'playtest-2-5.godotrecord');
+  assert.deepEqual(host.initialExports, host.exportsAfter);
+  assert.deepEqual(host.errors, ['not_found', 'not_found', 'cancelled', 'busy']);
+  assert.deepEqual(host.receipt, {
+    schema: 'godotai.playtest.feedback-share/1', recordingRunId: sourceHeader.recordingRun.runId, timeline: 'candidate',
+    feedback: { step: feedbackFrame.step, frameId: feedbackFrame.frameId, feedbackId: selectedFeedback.feedbackId, text: selectedFeedback.text },
+    range: { first: 2, last: 5 }, replayPrefix: false,
+  });
+  const hostedFile = path.join(directory, 'host-shared.godotrecord');
+  const [hostDownload] = await Promise.all([senderPage.waitForEvent('download', { timeout: 60_000 }),
+    senderPage.evaluate(({ url, filename }) => {
+      const save = document.createElement('a');
+      save.href = url;
+      save.download = filename;
+      save.click();
+    }, host)]);
+  await hostDownload.saveAs(hostedFile);
+  await senderPage.evaluate(url => URL.revokeObjectURL(url), host.url);
+  assert.equal((await stat(hostedFile)).size, host.size);
+  assert.equal(await senderId(), sourceId);
+  assert(await senderPreview.evaluate(frame => frame === document.querySelector('#preview iframe')));
+
   await sender.get('replay-open').click();
   await sender.status('回放页面已准备好');
   assert.match(await sender.get('replay-summary').textContent(), /Newer feedback at the same step$/);
   await sender.get('replay-feedback').selectOption({ label: 'candidate · ' + selectedFeedback.text });
-  const sourceHeader = check('inspect', browserSource).header;
   await sender.get('replay-before').fill(String(2 / sourceHeader.contract.tickRate));
   await sender.get('replay-after').fill(String(1 / sourceHeader.contract.tickRate));
   const share = sender.get('replay-share-clip');
@@ -312,9 +365,6 @@ try {
   await sender.get('replay-prepare').click();
   const expectedShareSummary = '第 2–5 步 · 反馈第 4 步 · ' + selectedFeedback.text;
   await sender.get('replay-summary').filter({ hasText: expectedShareSummary }).waitFor();
-  const senderId = () => senderPage.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);
-  const sourceId = await senderId();
-  const senderPreview = await senderPage.locator('#preview iframe').elementHandle();
   async function downloadSharedClip(filename) {
     const [download] = await Promise.all([senderPage.waitForEvent('download', { timeout: 60_000 }), share.click()]);
     assert.equal(download.suggestedFilename(), 'playtest-2-5.godotrecord');
@@ -332,6 +382,8 @@ try {
   assert.deepEqual(sharedArchive.header.clip, { timeline: 'candidate', first: 2, last: 5,
     feedbackTarget: { step: feedbackFrame.step, frameId: feedbackFrame.frameId, feedbackId: selectedFeedback.feedbackId },
     owners: [{ path: 'original', first: 2, last: 2 }, { path: 'candidate', first: 3, last: 5 }] });
+  assert.deepEqual(check('inspect', hostedFile).header.clip, sharedArchive.header.clip);
+  assert.equal(await hash(hostedFile), await hash(sharedClip));
   const sharedFeedback = check('feedback', 'list', sharedClip, '--frame-id', feedbackFrame.frameId);
   assert.equal(sharedFeedback.items.find(item => item.feedbackId === selectedFeedback.feedbackId)?.text, selectedFeedback.text);
   const verifiedShare = check('verify', sharedClip);
@@ -358,13 +410,15 @@ try {
   assert.deepEqual(await sender.get('local').locator('option').evaluateAll(options => options.map(option => option.value)), [sourceId]);
   assert.equal(await hash(browserSource), swapHash);
 
+  // Retire the existing game workers before opening a fresh recipient.
+  await Promise.all([page.close(), prefixPage.close(), senderPage.close()]);
   const recipientPage = await clipBrowser.newPage();
   const recipient = controls(recipientPage);
   await recipientPage.goto(origin(editorServer));
   await recipient.get('toggle').click();
   // A previous feedback selection can leave the controls narrower than the shared window.
   for (const side of ['before', 'after']) await recipient.get('replay-' + side).evaluate(input => { input.value = '0'; });
-  await recipient.open(sharedClip);
+  await recipient.open(hostedFile);
   await recipient.status('回放页面已准备好');
   assert.equal(await recipient.get('replay-summary').textContent(), expectedShareSummary);
   const received = await recipient.evidence();
@@ -393,7 +447,9 @@ try {
   await recipient.get('replay-summary').filter({ hasText: newerFeedback.text }).waitFor();
   clipSharing = { feedbackId: selectedFeedback.feedbackId, range: [2, 5], clipboardFallback: true,
     replayPrefixOptIn: true, senderPreviewPreserved: true, isolatedRecipientOpenedFileWithoutLink: true,
-    invalidTargetPreservedRecipientPreview: true, explicitLinkSelectedOwnFeedback: true };
+    invalidTargetPreservedRecipientPreview: true, explicitLinkSelectedOwnFeedback: true,
+    hostExport: { filename: host.filename, size: host.size, receipt: host.receipt, errors: host.errors,
+      noAutomaticDownload: true, fileReadableAfterTemporaryCleanup: true } };
 } finally {
   await clipBrowser?.close();
   await Promise.all([editorServer, previewServer].map(server => new Promise(resolve => server.close(resolve))));

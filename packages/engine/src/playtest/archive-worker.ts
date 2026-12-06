@@ -1,7 +1,8 @@
 import type { default as sqlite3InitModule, OpfsSAHPoolDatabase, SAHPoolUtil } from '@sqlite.org/sqlite-wasm';
 import {
-  MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
-  type PlaytestDatabase, type PlaytestFeedbackClipSelection, type PlaytestFeedbackLinkTarget,
+  MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, PlaytestArchiveError,
+  isPlaytestFeedbackId, isPlaytestFrameId, type PlaytestDatabase, type PlaytestFeedbackClipSelection,
+  type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
 } from './archive.js';
 
 type SQLite = Awaited<ReturnType<typeof sqlite3InitModule>>;
@@ -179,7 +180,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       (unavailable ? unavailable + '。' : '') + '请选择并打开包含此反馈的试玩归档');
   }
 
-  async function copyFile(sqlite: SQLite, db: OpfsSAHPoolDatabase, id: number) {
+  async function copyFile(sqlite: SQLite, db: OpfsSAHPoolDatabase, id: number, filename?: string) {
     const { capi, wasm } = sqlite;
     const directory = await exportDirectory();
     const name = crypto.randomUUID() + PLAYTEST_EXTENSION;
@@ -225,6 +226,15 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     } finally {
       handle.close();
       if (!completed) await directory.removeEntry(name);
+    }
+    if (filename !== undefined) {
+      try {
+        check(id);
+        // Materialize the returned bytes before deleting the temporary OPFS file.
+        const blob = await new Response((await file.getFile()).stream()).blob();
+        check(id);
+        return new File([blob], filename, { type: 'application/octet-stream' });
+      } finally { await removeExport(name); }
     }
     setTimeout(() => { void removeExport(name).catch(() => {}); }, exportLifetime);
     return file.getFile();
@@ -344,7 +354,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     }
     if (!current) throw Error('Open a playtest archive first');
     if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
-      'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip'].includes(op)
+      'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip', 'export-feedback-share'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
@@ -385,8 +395,24 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return;
       }
       case 'export': return copyFile(sqlite, db, id);
-      case 'export-feedback-clip': {
-        const { timeline, step, frameId, feedbackId, first, last, replayPrefix }: PlaytestFeedbackClipSelection = request.selection;
+      case 'export-feedback-clip':
+      case 'export-feedback-share': {
+        const selection: PlaytestFeedbackClipSelection | PlaytestFeedbackShareSelection = request.selection;
+        const { timeline, feedbackId, replayPrefix } = selection;
+        const { step, frameId, text } = archive.feedbackById(timeline, feedbackId, selection);
+        if (!frameId || step === 0) throw Error('回放片段需要带稳定帧 ID 的已录制反馈');
+        let first: number, last: number;
+        if (op === 'export-feedback-clip') ({ first, last } = selection as PlaytestFeedbackClipSelection);
+        else {
+          const { before, after } = selection as PlaytestFeedbackShareSelection;
+          if (![before, after].every(value => Number.isSafeInteger(value) && value >= 0 && value < MAX_PLAYTEST_EXCERPT_POSITIONS))
+            throw Error('回放选区的前后步数无效');
+          const through = archive.paths().find(path => path.id === timeline)!.through;
+          first = Math.max(archive.header.clip?.first ?? 0, step - before);
+          last = Math.min(through, step + after);
+          if (last - first + 1 > MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('回放最多包含 600 个位置，请缩短区间');
+        }
+        const feedbackTarget = { step, frameId, feedbackId };
         const options = { check: () => check(id), yieldPage: yieldTask };
         await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
         const name = makeName();
@@ -394,10 +420,15 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         let clipDb: OpfsSAHPoolDatabase | undefined;
         try {
           clipDb = openDatabase(pool, name);
-          await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix,
-            feedbackTarget: { step, frameId, feedbackId } });
+          const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget });
           await PlaytestArchive.open(database(clipDb)).validatePortable({ ...options, assetsAlreadyVerified: true });
-          return await copyFile(sqlite, clipDb, id);
+          if (op === 'export-feedback-clip') return await copyFile(sqlite, clipDb, id);
+          const file = await copyFile(sqlite, clipDb, id, 'playtest-' + first + '-' + last + PLAYTEST_EXTENSION);
+          return {
+            schema: 'godotai.playtest.feedback-share/1', file, recordingRunId: archive.header.recordingRun.runId,
+            timeline: clip.timeline, feedback: { ...feedbackTarget, text }, range: { first, last },
+            replayPrefix: clip.replayPrefix === true,
+          } satisfies PlaytestFeedbackShare;
         } finally {
           try { clipDb?.close(); } finally { await discard(name); }
         }

@@ -5,7 +5,8 @@ import type {
   createDebugRecorder, DebugBuild, DebugCheck, DebugRun, DebugContext, DebugExit, ReadRunEventsOptions,
 } from './debug-api';
 import type {WorkerRunIdentity} from '@godot-js/engine/browser/dedicated/worker-protocol';
-import {MAX_PLAYTEST_STORE_TASKS, PlaytestArchiveError, isPlaytestFrameId, type PlaytestFrameSelector, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
+import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_STORE_TASKS, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
+  type PlaytestFeedbackShareSelection, type PlaytestFrameSelector, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import type {createPlaytestPanel} from './workbench/playtest-panel';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -542,7 +543,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       signal?.throwIfAborted();
       return result === undefined ? fail('not_found', '请先打开指定的试玩归档') : ok(result);
     } catch (error) {
-      const code = signal?.aborted ? 'cancelled' : error instanceof PlaytestArchiveError && error.code === 'frame_unavailable' ? 'not_found' : 'invalid_input';
+      const archiveError = error instanceof PlaytestArchiveError ? error.code : undefined;
+      const code = signal?.aborted || error instanceof DOMException && error.name === 'AbortError' ? 'cancelled'
+        : archiveError === 'busy' ? 'busy'
+        : archiveError === 'frame_unavailable' || archiveError === 'feedback_unavailable' ? 'not_found' : 'invalid_input';
       return fail(code, error instanceof Error ? error.message : String(error));
     }
   }
@@ -590,6 +594,20 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       !isId(input?.archiveId) || !Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > MAX_PLAYTEST_STORE_TASKS
         ? fail('invalid_input', '需要归档 ID 及 1–' + MAX_PLAYTEST_STORE_TASKS + ' 项 Store 查询或比较任务')
         : archivedEvidence(() => actions.playtestArchive?.()?.storePlan(input, signal), signal)),
+    export_playtest_feedback_clip: tool('export_playtest_feedback_clip',
+      async (input: {archiveId: string} & PlaytestFeedbackShareSelection, signal?: AbortSignal) => {
+        if (!isId(input?.archiveId) || !isId(input.timeline) || !isPlaytestFeedbackId(input.feedbackId)
+          || ![input.before, input.after].every(size => isRevision(size) && size < MAX_PLAYTEST_EXCERPT_POSITIONS)
+          || input.step !== undefined && (!isRevision(input.step) || input.step === 0)
+          || input.frameId !== undefined && (!isPlaytestFrameId(input.frameId) || input.frameId.startsWith('initial:'))
+          || input.replayPrefix !== undefined && typeof input.replayPrefix !== 'boolean')
+          return fail('invalid_input', '需要归档 ID、时间线、反馈 ID 及有效的前后步数');
+        return archivedEvidence(() => actions.playtestArchive?.()?.exportFeedbackShare(input, signal), signal);
+      }, result => {
+        if (!result.ok) return result;
+        const {file, ...metadata} = result.result;
+        return ok({...metadata, file: {name: file.name, byteLength: file.size}});
+      }),
     get_project_context: tool('get_project_context', getProjectContext),
     check: tool('check', async (input: ProjectInput) => {
       const rejected = admit(input, 'check');

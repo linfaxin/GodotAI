@@ -20,6 +20,16 @@
 
 有稳定 ID 的反馈可点「下载片段并复制链接」。生成的 v3 `.godotrecord` 内含所选反馈的位置、选区和运行资产。只需把文件交给接收方。接收方在 Playground 的试玩归档面板点击「打开」，校验通过后会停在所选反馈的原帧，并展示原选区。同一步有多条反馈时，会打开分享时选中的那条。链接也可用于打开已有的匹配副本，浏览器禁止写入剪贴板时可手动复制。
 
+平台和 Agent 可以直接调用 `window.godotPlayground.export_playtest_feedback_clip(input, signal?)`。从 `get_playtest_archive()` 获取当前的 `archiveId`，从 `read_playtest_frame()` 返回的反馈观测读取 `feedbackId`。用 `before`、`after` 指定所选时间线上反馈前后的物理步数，可选的 `step`、`frameId` 用于核对反馈位置。选区按源归档边界截取，最多包含 600 个位置。省略 `replayPrefix` 时从选区起点恢复，传 `true` 会保留可用的输入前缀。
+
+```js
+const share = await window.godotPlayground.export_playtest_feedback_clip({
+  archiveId, timeline: 'candidate', feedbackId, before: 60, after: 30,
+});
+```
+
+成功结果包含 `schema`（`godotai.playtest.feedback-share/1`）、`file`（可独立读取的浏览器 `File`）、`recordingRunId`、来源 `timeline`、`range`、`feedback` 和实际的 `replayPrefix`。宿主可自行保存或交接文件，调试记录只保留文件名和字节数。归档或反馈失效返回 `not_found`，正在录制或执行另一项试玩操作返回 `busy`。可用 `AbortSignal` 取消导出。
+
 从中途开始的片段默认使用选区起点的检查点。如果起点缺少检查点，或场景依赖先前的物理步骤，可勾选「包含选区前的帧，从头重放」。生成的文件会额外包含选区之前的输入和状态，接收方仍只会看到所选区间。Playground 在导出时校验文件，在接收方播放时核验实际运行。
 
 在支持打开本地 HTML 文件的浏览器中，双击下载文件即可断网查看。页面打开时定位到反馈，可以单步、拖动或播放时间线，查看输入、状态、断言和构建信息。同一个 HTML 可放在静态站点上，通过 `#step=数字` 定位绝对步号。静态站点应把文件作为 `text/html` 提供，并设置 `X-Content-Type-Options: nosniff`。需要重新执行或接管时，在 Playground 打开完整 `.godotrecord`，选择页上显示的构建对应的时间线和步。

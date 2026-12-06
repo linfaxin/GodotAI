@@ -54,6 +54,24 @@ export interface PlaytestFeedbackClipSelection extends PlaytestClipFeedbackTarge
   replayPrefix: boolean;
 }
 
+export interface PlaytestFeedbackShareSelection extends Pick<PlaytestFeedbackLinkTarget, 'timeline' | 'feedbackId'> {
+  before: number;
+  after: number;
+  step?: number;
+  frameId?: string;
+  replayPrefix?: boolean;
+}
+
+export interface PlaytestFeedbackShare {
+  schema: 'godotai.playtest.feedback-share/1';
+  file: File;
+  recordingRunId: string;
+  timeline: string;
+  feedback: PlaytestClipFeedbackTarget & Pick<PlaytestFeedback, 'text'>;
+  range: { first: number; last: number };
+  replayPrefix: boolean;
+}
+
 export interface PlaytestExcerptSelection {
   path: string;
   feedback: Pick<PlaytestFeedback, 'ownerPath' | 'id' | 'frameId' | 'feedbackId'>;
@@ -232,7 +250,7 @@ function branchOriginData(origin: PlaytestBranchOrigin) {
 
 export class PlaytestArchiveError extends Error {
   constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset' | 'checkpoint_unavailable' | 'prefix_unavailable'
-    | 'clip_read_only' | 'frame_unavailable' | 'feedback_unavailable' | 'feedback_conflict' | 'feedback_link_unavailable', message: string) {
+    | 'clip_read_only' | 'frame_unavailable' | 'feedback_unavailable' | 'feedback_conflict' | 'feedback_link_unavailable' | 'busy', message: string) {
     super(message);
   }
 }

@@ -1,6 +1,7 @@
 import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
   type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection, type PlaytestFeedback, type PlaytestFrameTarget,
-  type PlaytestFeedbackClipSelection, type PlaytestFeedbackLinkTarget, type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
+  type PlaytestFeedbackClipSelection, type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
+  type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
 import type { PlaytestFrameSelector } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
@@ -185,6 +186,10 @@ export class BrowserPlaytestStore {
   exportFeedbackClip(expectedArchiveId: string, selection: PlaytestFeedbackClipSelection, signal?: AbortSignal,
     progress?: (completed: number, total: number) => void) {
     return this.request<File>('export-feedback-clip', { expectedArchiveId, selection }, signal, progress);
+  }
+
+  exportFeedbackShare(expectedArchiveId: string, selection: PlaytestFeedbackShareSelection, signal?: AbortSignal) {
+    return this.request<PlaytestFeedbackShare>('export-feedback-share', { expectedArchiveId, selection }, signal);
   }
 
   observations(path: string, step: number) {

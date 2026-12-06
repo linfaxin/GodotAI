@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createPlaygroundApi} from '../src/playground-api.ts';
 import {createDebugRecorder, debugFailure} from '../src/debug-api.ts';
+import {PlaytestArchiveError} from '@godot-js/engine/playtest/archive';
 
 const release = {releaseId: 'a'.repeat(64), engineProfile: 'full-engine-v1', descriptorSha256: 'b'.repeat(64)};
 const configuration = {executionBackend: 'worker', presentationBackend: 'direct'};
@@ -55,6 +56,34 @@ function fixture(beforeCheck = () => {}, observation, runtimeWrite, runtimePrope
   }
   return {recorder, api, agent, calls, start};
 }
+
+test('feedback clip export forwards a stable selection and keeps binary bytes out of diagnostics', async () => {
+  const input = {archiveId: 'archive', timeline: 'candidate', feedbackId: 'feedback:1', before: 2, after: 1};
+  const file = new File(['snapshot'], 'playtest-2-5.godotrecord');
+  const receipt = {schema: 'godotai.playtest.feedback-share/1', file, recordingRunId: 'run', timeline: 'candidate',
+    feedback: {step: 4, frameId: 'frame-4', feedbackId: input.feedbackId, text: 'Test feedback'}, range: {first: 2, last: 5}, replayPrefix: false};
+  const calls = [], trace = [];
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async exportFeedbackShare(selection, signal) {
+        calls.push({selection, signal});
+        if (selection.feedbackId === 'missing') throw new PlaytestArchiveError('feedback_unavailable', 'Feedback not found');
+        return receipt;
+      },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  for (const invalid of [undefined, {...input, before: -1}, {...input, after: 600}, {...input, feedbackId: 'bad id'},
+    {...input, step: 0}, {...input, replayPrefix: 'true'}])
+    assert.equal((await api.export_playtest_feedback_clip(invalid)).error.code, 'invalid_input');
+  assert.equal((await api.export_playtest_feedback_clip(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.export_playtest_feedback_clip({...input, feedbackId: 'missing'})).error.code, 'not_found');
+  const signal = new AbortController().signal;
+  assert.equal(unwrap(await api.export_playtest_feedback_clip(input, signal)).file, file);
+  assert.deepEqual(calls.at(-1), {selection: input, signal});
+  assert.deepEqual(unwrap(trace.at(-1).result), {...receipt, file: {name: file.name, byteLength: file.size}});
+});
 
 test('Summer project context reports the active run and its observed capabilities', () => {
   let observation = {supported: null, ready: false};
