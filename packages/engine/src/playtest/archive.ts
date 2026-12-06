@@ -183,6 +183,12 @@ function validBranchOrigin(origin: PlaytestBranchOrigin, through: number, contra
       && Number.isSafeInteger(origin.restoredFrom) && origin.restoredFrom > 0 && origin.restoredFrom <= through);
 }
 
+function branchOriginData(origin: PlaytestBranchOrigin) {
+  const { runId, workerId, runConfigurationHash } = origin.run;
+  return { run: { runId, workerId, runConfigurationHash }, captureId: origin.captureId,
+    ...(origin.restoredFrom === undefined ? {} : { restoredFrom: origin.restoredFrom }) };
+}
+
 export class PlaytestArchiveError extends Error {
   constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset' | 'checkpoint_unavailable' | 'prefix_unavailable' | 'clip_read_only', message: string) {
     super(message);
@@ -549,28 +555,28 @@ export class PlaytestArchive {
     const json = this.validatedFrameJSON(frame, first);
     if (origin !== undefined && !validBranchOrigin(origin, cut, this.header.contract))
       throw Error('Invalid playtest branch capture identity');
-    const originJSON = origin && playtestJSON({ run: { runId: origin.run.runId, workerId: origin.run.workerId,
-      runConfigurationHash: origin.run.runConfigurationHash }, captureId: origin.captureId,
-      ...(origin.restoredFrom === undefined ? {} : { restoredFrom: origin.restoredFrom }) });
-    return transaction(this.db, () => {
-      this.frames(parent, cut, cut);
-      const entry = this.db.one('SELECT parent,cut,through FROM paths WHERE id=?', id);
-      if (entry) {
-        if (entry.parent !== parent || entry.cut !== cut || typeof entry.through !== 'number' || entry.through < first
-          || playtestJSON(this.readOwnFrames(id, first, first)[0]) !== json)
-          throw Error('Playtest branch first frame conflicts with committed data');
-        if (originJSON) {
-          const captured = this.db.all("SELECT json FROM observations WHERE path=? AND step=? AND kind='branch-origin' LIMIT 2", id, first);
-          if (captured.length !== 1 || captured[0].json !== originJSON) throw Error('Playtest branch capture identity conflicts with committed data');
-        }
-        return { through: entry.through };
+    return transaction(this.db, () => this.writeFirstBranchFrame(id, parent, cut, json, origin && playtestJSON(branchOriginData(origin))));
+  }
+
+  private writeFirstBranchFrame(id: string, parent: string, cut: number, json: string, originJSON?: string) {
+    const first = cut + 1;
+    this.frames(parent, cut, cut);
+    const entry = this.db.one('SELECT parent,cut,through FROM paths WHERE id=?', id);
+    if (entry) {
+      if (entry.parent !== parent || entry.cut !== cut || typeof entry.through !== 'number' || entry.through < first
+        || playtestJSON(this.readOwnFrames(id, first, first)[0]) !== json)
+        throw Error('Playtest branch first frame conflicts with committed data');
+      if (originJSON) {
+        const captured = this.db.all("SELECT json FROM observations WHERE path=? AND step=? AND kind='branch-origin' LIMIT 2", id, first);
+        if (captured.length !== 1 || captured[0].json !== originJSON) throw Error('Playtest branch capture identity conflicts with committed data');
       }
-      if (this.paths().length >= 128) throw Error('Branch exceeds capacity');
-      this.db.exec("INSERT INTO paths VALUES (?,?,?,'recording',?)", id, parent, cut, first);
-      this.insertFrame(id, first, json);
-      if (originJSON) this.db.exec("INSERT INTO observations(path,step,kind,json) VALUES (?,?,'branch-origin',?)", id, first, originJSON);
-      return { through: first };
-    });
+      return { through: entry.through };
+    }
+    if (this.paths().length >= 128) throw Error('Branch exceeds capacity');
+    this.db.exec("INSERT INTO paths VALUES (?,?,?,'recording',?)", id, parent, cut, first);
+    this.insertFrame(id, first, json);
+    if (originJSON) this.db.exec("INSERT INTO observations(path,step,kind,json) VALUES (?,?,'branch-origin',?)", id, first, originJSON);
+    return { through: first };
   }
 
   frames(path: string, first: number, last: number): PlaytestFrame[] {
@@ -946,13 +952,17 @@ export class PlaytestArchive {
     return { through: Math.max(last, timeline.through) };
   }
 
+  private branchUsingSuffix(timeline: string, from: number, paths: readonly PlaytestPath[]) {
+    return paths.find(path => path.parent === timeline && path.cut > from);
+  }
+
   private requireContinuationStart(head: PlaytestPath, from: number, paths: readonly PlaytestPath[]) {
     if (head.state === 'recording')
       throw new PlaytestContinuationError('E_PLAYTEST_HEAD_BUSY', 'Playtest timeline is still recording');
     if (!Number.isSafeInteger(from) || from < head.cut || from > head.through)
       throw new PlaytestContinuationError('E_PLAYTEST_STEP_RANGE',
         'Continuation start must be within ' + head.id + ':' + head.cut + '–' + head.through);
-    const child = paths.find(path => path.parent === head.id && path.cut > from);
+    const child = this.branchUsingSuffix(head.id, from, paths);
     if (child) throw new PlaytestContinuationError('E_PLAYTEST_SUFFIX_OCCUPIED',
       'Cannot replace the suffix of ' + head.id + ' after step ' + from + ': ' + child.id + ' branches at step ' + child.cut);
   }
@@ -961,6 +971,58 @@ export class PlaytestArchive {
     this.db.exec('DELETE FROM frames WHERE path=? AND step>?', path, from);
     this.db.exec('DELETE FROM observations WHERE path=? AND step>?', path, from);
     this.db.exec('UPDATE paths SET through=? WHERE id=?', from, path);
+  }
+
+  /** Decide where to record and commit the first frame together on the browser's exclusive archive handle. */
+  continueAndAppendFirst(expected: PlaytestPath, fallback: string, from: number, frame: PlaytestFrame, origin: PlaytestBranchOrigin) {
+    this.requireContinuable();
+    const { id, through: head } = expected;
+    if (typeof id !== 'string' || !pathPattern.test(id) || typeof fallback !== 'string' || !pathPattern.test(fallback)
+      || fallback === id || fallback === 'original' || !Number.isSafeInteger(from) || from < 1 || from >= MAX_PLAYTEST_STEPS
+      || !Number.isSafeInteger(head) || from > head || !validBranchOrigin(origin, from, this.header.contract))
+      throw Error('Invalid playtest continuation');
+    const first = from + 1;
+    const json = this.validatedFrameJSON(frame, first);
+    const capture = branchOriginData(origin);
+    const replacing = from < head;
+    const kind = replacing ? 'head-replace' : 'head-append';
+    const receiptStep = replacing ? from : first;
+    const receipt = { ...capture, continuationId: fallback, previousHead: head, from, through: first };
+    const receiptJSON = playtestObservationJSON(receipt);
+    return transaction(this.db, () => {
+      const paths = this.paths();
+      const current = paths.find(path => path.id === id);
+      const saved = this.db.one(`SELECT json FROM observations WHERE path=? AND step=? AND kind=?
+        AND json_extract(json,'$.continuationId')=?`, id, receiptStep, kind, fallback);
+      if (saved) {
+        if (saved.json !== receiptJSON || !current || current.through < first
+          || playtestJSON(this.readOwnFrames(id, first, first)[0]) !== json)
+          throw Error('Playtest continuation conflicts with committed data');
+        return { path: id, through: current.through };
+      }
+      if (paths.some(path => path.id === fallback))
+        return { path: fallback, ...this.writeFirstBranchFrame(fallback, id, from, json, playtestJSON(capture)) };
+      if (!current || current.parent !== expected.parent || current.cut !== expected.cut
+        || current.state !== expected.state || current.through !== head)
+        throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id);
+      try { this.requireContinuationStart(current, from, paths); }
+      catch (error) {
+        if (error instanceof PlaytestContinuationError
+          && (error.code === 'E_PLAYTEST_SUFFIX_OCCUPIED' || error.code === 'E_PLAYTEST_STEP_RANGE' && from < current.cut))
+          return { path: fallback, ...this.writeFirstBranchFrame(fallback, id, from, json, playtestJSON(capture)) };
+        throw error;
+      }
+      this.frames(id, from, from);
+      if (replacing) {
+        // Write the receipt at the retained step before pruning observation IDs.
+        this.addObservation(id, receiptStep, kind, receipt);
+        this.trimSuffix(id, from);
+      }
+      this.db.exec("UPDATE paths SET state='recording' WHERE id=?", id);
+      this.appendFrames(id, [frame]);
+      if (!replacing) this.addObservation(id, receiptStep, kind, receipt);
+      return { path: id, through: first };
+    });
   }
 
   private async continuationBaseDigest(path: string, from: number, head: number, check: () => void) {

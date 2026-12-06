@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
+import { createStaticServer } from './serve.mjs';
+
+const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
+const site = path.resolve(option('--site', defaultTestDirectory()));
+const out = path.resolve(option('--out', '.artifacts/playtest-continue'));
+const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+const command = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 120_000 }));
+await mkdir(out, { recursive: true });
+const original = path.join(out, 'original.godotrecord');
+const shared = path.join(out, 'shared.godotrecord');
+const input = path.join(out, 'input.json');
+const branchInput = path.join(out, 'branch-input.json');
+const cut = 49;
+const previousHead = 150;
+const jump = { steps: 1, input: [{ action: 'jump', pressed: true }] };
+await writeFile(input, JSON.stringify({ steps: [jump, { steps: 75 }, { steps: previousHead - 76 }] }));
+await writeFile(branchInput, JSON.stringify({ steps: [jump, { steps: 7 }] }));
+assert.equal(command('record', path.join(site, 'playtest/platform-template.json'), '--site', site, '--input', input, '--out', original,
+  '--store-delta').committedThrough, previousHead);
+const db = new DatabaseSync(original);
+try {
+  const note = db.prepare("INSERT INTO observations(path,step,kind,json) VALUES ('original',?,'feedback',?)");
+  note.run(cut, '{"text":"retained feedback"}');
+  note.run(cut + 1, '{"text":"old feedback at a reused step"}');
+} finally { db.close(); }
+const keeperCut = 72;
+const keeper = command('branch', original, '--step', String(keeperCut), '--name', 'keeper', '--input', branchInput, '--out', shared);
+assert.equal(keeper.committedThrough, keeperCut + 8);
+
+const editor = createStaticServer(site);
+const preview = createStaticServer(site);
+const origin = server => 'http://127.0.0.1:' + server.address().port;
+const serve = editor.listeners('request')[0];
+editor.removeAllListeners('request');
+editor.on('request', (request, response) => {
+  if (request.url !== '/preview-config.json') return serve(request, response);
+  response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(preview) }));
+});
+await Promise.all([editor, preview].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
+
+let browser;
+const result = { cut, previousHead };
+try {
+  browser = await launchBrowser({ headless: true,
+    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  await page.addInitScript(() => {
+    globalThis.continuations = { requests: [], dropNext: false, lost: 0 };
+    const drops = new WeakMap();
+    const post = Worker.prototype.postMessage;
+    const listen = Worker.prototype.addEventListener;
+    Worker.prototype.postMessage = function (message, ...rest) {
+      if (message?.op === 'continue-and-append-first') {
+        globalThis.continuations.requests.push({ archive: message.expectedArchiveId, fallback: message.fallback });
+        if (globalThis.continuations.dropNext) {
+          drops.set(this, message.id);
+          globalThis.continuations.dropNext = false;
+        }
+      }
+      return post.call(this, message, ...rest);
+    };
+    Worker.prototype.addEventListener = function (type, listener, ...rest) {
+      return listen.call(this, type,
+        type === 'message' && typeof listener === 'function' ? function (event) {
+          if (drops.has(this) && event.data?.id === drops.get(this) && !event.data.error) {
+            drops.delete(this);
+            globalThis.continuations.lost++;
+            return;
+          }
+          return listener.call(this, event);
+        } : listener, ...rest);
+    };
+  });
+  const control = name => page.locator('#playtest-' + name);
+  const click = name => control(name).click();
+  const panel = async () => { if (!(await control('dialog').evaluate(dialog => dialog.open))) await click('toggle'); };
+  const status = text => page.waitForFunction(expected => document.querySelector('#playtest-status').textContent.includes(expected),
+    text, { timeout: 60_000 }).catch(async error => {
+    throw Error(await control('status').textContent() + '\n' + (await page.locator('#logs').textContent()).slice(-3000), { cause: error });
+  });
+  const workbenchReady = () => page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  const open = async file => {
+    await panel();
+    await control('file').setInputFiles(file);
+    await click('open');
+    await status('归档已打开');
+  };
+  const continueHere = async () => {
+    await panel();
+    await control('step').fill(String(cut));
+    await click('restore');
+    await status('已恢复第 ' + cut + ' 步');
+    await click('continue-here');
+    await status('续玩已就绪');
+  };
+  const download = async name => {
+    const event = page.waitForEvent('download');
+    await click('export');
+    const file = path.join(out, name + '.godotrecord');
+    await (await event).saveAs(file);
+    return file;
+  };
+  const read = async (file, check) => {
+    const { archive, close } = await readPlaytestArchive(file);
+    try { return await check(archive); }
+    finally { close(); }
+  };
+  const play = async settled => {
+    const requests = await page.evaluate(() => {
+      globalThis.continuations.dropNext = true;
+      return globalThis.continuations.requests.length;
+    });
+    await page.locator('#preview iframe').contentFrame().locator('canvas').focus();
+    await page.keyboard.press('Space');
+    await page.waitForFunction(requests => globalThis.continuations.requests.length > requests, requests);
+    await panel();
+    await click('finish');
+    await status(settled);
+    const details = JSON.parse(await control('evidence').textContent());
+    assert.equal(details.reason, 'complete');
+    return details;
+  };
+
+  await page.goto(origin(editor));
+  await workbenchReady();
+  await open(original);
+  await continueHere();
+  await panel();
+  await click('cancel');
+  await status('接管已取消，预览已停止');
+  assert.deepEqual(await page.evaluate(() => globalThis.continuations.requests), []);
+  const untouched = await download('cancelled');
+  const originalHash = await read(original, archive => archive.timelineDigest('original', previousHead));
+  assert.equal(await read(untouched, archive => archive.timelineDigest('original', previousHead)), originalHash);
+  assert.equal(await read(untouched, archive => archive.observations('original').filter(note => note.kind === 'feedback').length), 2);
+  console.log('Cancelled continuation before first input', { retainedThrough: previousHead });
+
+  await continueHere();
+  const replaced = await play('已续写当前时间线');
+  assert.equal(replaced.timeline, 'original');
+  assert.equal(replaced.keptBranch, false);
+  const replacedFile = await download('replaced');
+  await read(replacedFile, archive => {
+    assert.deepEqual(archive.paths().map(item => item.id), ['original']);
+    assert(replaced.committedThrough < previousHead);
+    assert.equal(archive.paths()[0].through, replaced.committedThrough);
+    assert.equal(archive.frames('original', cut + 1, cut + 1)[0].store.rider.contact, null);
+    const notes = archive.observations('original');
+    assert.deepEqual(notes.filter(note => note.kind === 'feedback').map(note => note.data.text), ['retained feedback']);
+    const replace = notes.filter(note => note.kind === 'head-replace');
+    assert.equal(replace.length, 1);
+    assert.equal(replace[0].step, cut);
+    assert.equal(replace[0].data.restoredFrom, cut);
+  });
+  assert.equal(command('verify', replacedFile).through, replaced.committedThrough);
+  console.log('Replaced exclusive suffix after losing the write receipt', { through: replaced.committedThrough });
+
+  await open(shared);
+  await continueHere();
+  const branched = await play('已保留原路线并建立分支');
+  assert.equal(branched.keptBranch, true);
+  assert.notEqual(branched.timeline, 'original');
+  const exported = await download('auto-branch');
+  const traces = await page.evaluate(() => globalThis.continuations);
+  assert.equal(traces.lost, 2);
+  assert.equal(traces.requests.length, 4);
+  assert.deepEqual(traces.requests[0], traces.requests[1]);
+  assert.deepEqual(traces.requests[2], traces.requests[3]);
+  assert.equal(traces.requests[2].fallback, branched.timeline);
+  const keeperDigest = await read(shared, archive => archive.timelineDigest('keeper', keeper.committedThrough));
+  await read(exported, async archive => {
+    assert.equal(await archive.timelineDigest('original', previousHead), originalHash);
+    assert.equal(await archive.timelineDigest('keeper', keeper.committedThrough), keeperDigest);
+    const timeline = archive.paths().find(item => item.id === branched.timeline);
+    assert.equal(timeline.parent, 'original');
+    assert.equal(timeline.cut, cut);
+    assert.equal(archive.frames(timeline.id, cut + 1, cut + 1)[0].store.rider.contact, null);
+    assert.equal(archive.observations(timeline.id).filter(note => note.kind === 'branch-origin').length, 1);
+  });
+
+  await page.reload();
+  await workbenchReady();
+  await panel();
+  await click('recover-list');
+  await status('请选择本地归档');
+  await control('local').selectOption(traces.requests[2].archive);
+  await click('recover');
+  await status('已打开最后一次提交的数据');
+  for (const [timeline, last] of [['original', previousHead], ['keeper', keeper.committedThrough],
+    [branched.timeline, branched.committedThrough]]) {
+    await control('path').selectOption(timeline);
+    await control('step').fill(String(last));
+    await click('seek');
+    await status('原记录已核验到末尾');
+    assert.equal(JSON.parse(await control('evidence').textContent()).step, last);
+  }
+  Object.assign(result, { cancelledBeforeInput: true, replacedThrough: replaced.committedThrough,
+    automaticBranch: branched.timeline, branchThrough: branched.committedThrough, receiptsRecovered: traces.lost,
+    reopenedTimelinesVerified: 3 });
+} finally {
+  await browser?.close();
+  await Promise.all([editor, preview].map(server => new Promise(resolve => server.close(resolve))));
+}
+
+await writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2) + '\n');
+console.log(JSON.stringify(result));

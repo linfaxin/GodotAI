@@ -45,6 +45,7 @@
     "test:browser:playtest-scroll": "node scripts/browser-playtest-scroll-test.mjs",
     "test:browser:playtest-rigid-body": "node scripts/browser-playtest-rigid-body-test.mjs",
     "test:browser:playtest-platform": "node scripts/browser-playtest-platform-test.mjs",
+    "test:browser:playtest-continue": "node scripts/browser-playtest-continue-test.mjs",
     "test:browser:playtest-cli-branch": "node scripts/browser-playtest-cli-branch-test.mjs",
     "test:browser:playtest-cli-dry-run": "node scripts/browser-playtest-cli-dry-run-test.mjs",
     "test:browser:playtest-cli-extract": "node scripts/browser-playtest-cli-extract-test.mjs",

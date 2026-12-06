@@ -419,6 +419,60 @@ test('v1 frame evidence inherits and paginates observations and branch capture p
   } finally { sqlite.close(); }
 });
 
+test('browser continuation chooses and commits a timeline with its first frame and can recover either receipt', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    let failFrame = false;
+    const archive = PlaytestArchive.create(adapt(sqlite, (sql, [path, step]) => {
+      if (failFrame && path === 'original' && step === 5 && sql.startsWith('INSERT INTO frames'))
+        throw Error('Injected first continuation frame failure');
+    }), header, 2);
+    archive.append('original', [1, 2, 3, 4, 5, 6].map(step => frame(step)));
+    archive.finish('original', 'complete');
+    archive.forkAndAppendFirst('keeper', 'original', 3, frame(4));
+    archive.finish('keeper', 'complete');
+    archive.addObservation('original', 4, 'feedback', { text: 'retained' });
+    archive.addObservation('original', 5, 'feedback', { text: 'obsolete' });
+    const head = path => archive.paths().find(item => item.id === path);
+    const original = head('original');
+    const origin = { run: header.recordingRun, captureId: 2 };
+    const newFrame = step => frame(step, { count: 200 });
+    const shared = () => archive.continueAndAppendFirst(original, 'shared-fallback', 2, newFrame(3), origin);
+    assert.deepEqual(shared(), { path: 'shared-fallback', through: 3 });
+    assert.deepEqual(shared(), { path: 'shared-fallback', through: 3 });
+    assert.deepEqual(head('original'), original);
+    assert.equal(archive.observations('shared-fallback').length, 1);
+    const keeper = head('keeper');
+    assert.deepEqual(archive.continueAndAppendFirst(keeper, 'inherited-fallback', 2, newFrame(3), origin),
+      { path: 'inherited-fallback', through: 3 });
+    assert.deepEqual(head('keeper'), keeper);
+
+    const replace = (source = origin) => archive.continueAndAppendFirst(original, 'replacement', 4, newFrame(5), source);
+    const frames = archive.frames('original', 1, 6);
+    const notes = archive.observations('original');
+    failFrame = true;
+    assert.throws(() => replace(), /Injected first continuation frame failure/);
+    assert.deepEqual(archive.frames('original', 1, 6), frames);
+    assert.deepEqual(archive.observations('original'), notes);
+    assert.deepEqual(head('original'), original);
+    failFrame = false;
+    assert.deepEqual(replace(), { path: 'original', through: 5 });
+    assert.deepEqual(replace(), { path: 'original', through: 5 });
+    assert.throws(() => replace({ ...origin, captureId: 3 }), /conflicts with committed data/);
+    assert.throws(() => archive.continueAndAppendFirst(original, 'stale', 4, newFrame(5), origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    assert.equal(head('original').state, 'recording');
+    assert.equal(head('replacement'), undefined);
+    assert.deepEqual(archive.frames('original', 1, 5), [...frames.slice(0, 4), newFrame(5)]);
+    assert.deepEqual(archive.observations('original').map(note => [note.kind, note.step]), [['feedback', 4], ['head-replace', 4]]);
+    archive.append('original', [newFrame(6)]);
+    archive.finish('original', 'complete');
+    const newHead = head('original');
+    assert.deepEqual(archive.continueAndAppendFirst(newHead, 'head-continuation', 6, newFrame(7), origin),
+      { path: 'original', through: 7 });
+    assert.equal(archive.observations('original').at(-1).kind, 'head-append');
+  } finally { sqlite.close(); }
+});
+
 test('candidate evidence fits in both archives when the first changed Store value is large', () => {
   const sqlite = new DatabaseSync(':memory:');
   const saved = new DatabaseSync(':memory:');

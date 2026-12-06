@@ -247,7 +247,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     if (!current) throw Error('Open a playtest archive first');
     if (['feedback-at', 'excerpt', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at', 'require-execution'].includes(op)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
-    if ((op === 'fork-and-append-first' || op === 'append' || op === 'finish') && request.expectedArchiveId !== current.name)
+    if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
       throw Error('Playtest archive changed during recording');
     const { archive, db } = current;
     switch (op) {
@@ -257,6 +257,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'append': return archive.append(request.path, request.frames);
       case 'finish': return archive.finish(request.path, request.state);
       case 'fork-and-append-first': return archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame, request.origin);
+      case 'continue-and-append-first': return archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame, request.origin);
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
       case 'frames': return archive.frames(request.path, request.first, request.last);
       case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step);

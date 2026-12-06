@@ -18,7 +18,7 @@ export class PlaytestWriteUnconfirmedError extends Error {
 export interface PlaytestFrameWriter {
   append(path: string, frames: readonly PlaytestFrame[]): Promise<{ through: number }>;
   finish(path: string, state: string): Promise<void>;
-  /** Create a branch with its first frame in one transaction. */
+  /** Commit the first capture frame and any timeline changes in one transaction. */
   appendInitial?(path: string, cut: number, frame: PlaytestFrame): Promise<{ through: number }>;
   /** Reopen the same archive so a write with an unknown outcome can be retried once. */
   reopen?(): Promise<void>;

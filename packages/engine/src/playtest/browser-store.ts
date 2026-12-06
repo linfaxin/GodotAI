@@ -46,7 +46,7 @@ export class BrowserPlaytestStore {
   }
 
   private request<T>(op: string, fields: object = {}, signal?: AbortSignal, progress?: (completed: number, total: number) => void): Promise<T> {
-    const durableReceipt = ['append', 'finish', 'fork-and-append-first'].includes(op);
+    const durableReceipt = ['append', 'finish', 'fork-and-append-first', 'continue-and-append-first'].includes(op);
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.closed) return Promise.reject(durableReceipt ? new PlaytestWriteUnconfirmedError('Playtest archive Worker closed')
       : Error('Playtest archive Worker closed'));
@@ -106,6 +106,12 @@ export class BrowserPlaytestStore {
 
   forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame, origin?: PlaytestBranchOrigin) {
     return this.request<{ through: number }>('fork-and-append-first', { expectedArchiveId, path, parent, cut, frame, origin });
+  }
+
+  continueAndAppendFirst(expectedArchiveId: string, head: PlaytestPath, fallback: string, step: number,
+    frame: PlaytestFrame, origin: PlaytestBranchOrigin) {
+    return this.request<{ path: string; through: number }>('continue-and-append-first',
+      { expectedArchiveId, head, fallback, step, frame, origin });
   }
 
   timelineDigest(path: string, through: number) {
