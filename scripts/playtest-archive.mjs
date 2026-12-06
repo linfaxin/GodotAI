@@ -146,7 +146,7 @@ node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-
 node scripts/playtest-archive.mjs extract FILE --from N --to N --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--replay-prefix] [--timeout MS]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--name ID] [--timeout MS]
-node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--expect-head N] [--timeout MS] [--dry-run]
+node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--from N] [--expect-head N] [--timeout MS] [--dry-run] [--replay-prefix]
 node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS] [--dry-run]
@@ -190,13 +190,13 @@ async function executePlaytest(operation, filename, args) {
   }
   if (operation === 'step') {
     const { values } = parseArgs({ args, options: {
-      timeline: { type: 'string' }, 'expect-head': { type: 'string' },
+      timeline: { type: 'string' }, from: { type: 'string' }, 'expect-head': { type: 'string' },
       input: { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'replay-prefix': { type: 'boolean' },
     } });
     if (!values.input) throw Error('step requires FILE.godotrecord --input SCRIPT.json');
     const { stepPlaytest } = await import('./playtest-run.mjs');
     return stepPlaytest(filename, { timeline: values.timeline, input: values.input, dryRun: values['dry-run'], replayPrefix: values['replay-prefix'],
-      expectHead: integerOption(values, 'expect-head'), timeout: timeoutOption(values) });
+      from: integerOption(values, 'from'), expectHead: integerOption(values, 'expect-head'), timeout: timeoutOption(values) });
   }
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string', default: 'original' }, step: { type: 'string' },

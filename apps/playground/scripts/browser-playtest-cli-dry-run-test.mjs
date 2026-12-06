@@ -75,6 +75,48 @@ const adoptedVerification = check('verify', accepted);
 assert.equal(adoptedVerification.sourceTimelineSha256, second.timelineSha256);
 assert.equal(adoptedVerification.through, 6);
 
+const historical = path.join(output, 'historical.godotrecord');
+const historicalSwap = historical + '.swp';
+const idle = path.join(output, 'idle.json');
+await writeFile(idle, JSON.stringify({ steps: [{ steps: 2 }] }));
+await copyFile(accepted, historical);
+const annotations = new DatabaseSync(historical);
+try {
+  const mark = annotations.prepare("INSERT INTO observations(path,step,kind,json) VALUES ('original',?,'feedback',?)");
+  mark.run(2, '{"text":"retained feedback"}');
+  mark.run(3, '{"text":"old feedback at a reused step"}');
+  mark.run(6, '{"text":"removed feedback"}');
+} finally { annotations.close(); }
+const historicalMainHash = await hash(historical);
+const retained = check('frames', historical, 'original', '1', '2');
+const replaced = check('step', historical, '--dry-run', '--from', '2', '--expect-head', '6', '--input', idle);
+assert.equal(replaced.previousHead, 6);
+assert.equal(replaced.from, 2);
+assert.equal(replaced.replacedSteps, 4);
+assert.equal(replaced.committedThrough, 4);
+assert.deepEqual(check('frames', historicalSwap, 'original', '1', '2'), retained);
+assert.equal(check('frame', 'query', historical, '--dry-run', '--step', '4', '--field', '/count').value, 1);
+assert.equal(check('frame', 'query', historical, '--step', '6', '--field', '/count').value, 3);
+const notes = check('observations', historicalSwap, 'original');
+assert.deepEqual(notes.map(note => [note.kind, note.step]), [['feedback', 2], ['head-replace', 2]]);
+assert.equal(notes[0].data.text, 'retained feedback');
+assert.equal(check('verify', historical, '--dry-run').sourceTimelineSha256, replaced.timelineSha256);
+assert.equal(await hash(historical), historicalMainHash);
+const historicalTrialHash = await hash(historicalSwap);
+const abortedReplacement = run('step', historical, '--dry-run', '--from', '2', '--expect-head', '4', '--input', unmet);
+assert.equal(abortedReplacement.status, 1);
+assert.match(abortedReplacement.stderr, /state-condition-not-met/);
+assert.equal(await hash(historicalSwap), historicalTrialHash);
+assert.equal(check('dry-run', 'adopt', historical).paths[0].through, 4);
+assert.equal(check('verify', historical).sourceTimelineSha256, replaced.timelineSha256);
+
+const shared = path.join(output, 'shared-suffix.godotrecord');
+check('branch', accepted, '--step', '4', '--name', 'keeper', '--input', idle, '--out', shared);
+const sharedHash = await hash(shared);
+reject('E_PLAYTEST_SUFFIX_OCCUPIED', 'step', shared, '--from', '3', '--expect-head', '6', '--input', idle);
+reject('E_PLAYTEST_STEP_RANGE', 'step', shared, '--timeline', 'keeper', '--from', '3', '--input', idle);
+assert.equal(await hash(shared), sharedHash);
+
 const raced = path.join(output, 'raced.godotrecord');
 await copyFile(main, raced);
 const compete = promisify(execFile);
@@ -134,6 +176,8 @@ reject('E_PLAYTEST_SWAP_MISSING', 'inspect', main, '--dry-run');
 assert.equal(check('step', main, '--expect-head', '2', '--input', input).committedThrough, 4);
 
 const report = { heads: [2, 4, 6], main, mainUnchangedBeforeExternalWrite: true, failedTrialUnchanged: true,
+  historical: { previousHead: replaced.previousHead, from: replaced.from, replacedSteps: replaced.replacedSteps,
+    adoptedThrough: replaced.committedThrough, failedTrialUnchanged: true, sharedSuffixUnchanged: true, inheritedStartRejected: true },
   conflictingWritersAccepted: 1, raceWinner: normal.status === 'fulfilled' ? 'main' : 'dry-run',
   stale: true, staleVerifiedThrough: verification.through, accepted, adoptedVerifiedThrough: adoptedVerification.through,
   staleAdoptionUnchanged: true, discardUnchanged: true, mainWritableAfterDiscard: true,

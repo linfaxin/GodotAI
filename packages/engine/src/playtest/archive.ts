@@ -193,6 +193,12 @@ export class PlaytestHeadChangedError extends Error {
   readonly code = 'E_PLAYTEST_HEAD_CHANGED';
 }
 
+class PlaytestContinuationError extends Error {
+  constructor(readonly code: 'E_PLAYTEST_HEAD_BUSY' | 'E_PLAYTEST_STEP_RANGE' | 'E_PLAYTEST_SUFFIX_OCCUPIED', message: string) {
+    super(message);
+  }
+}
+
 class InvalidPlaytestFrame extends PlaytestArchiveError {
   constructor(path: string, step: number) {
     super('invalid_archive', `Invalid playtest frame at ${path}:${step}`);
@@ -940,25 +946,96 @@ export class PlaytestArchive {
     return { through: Math.max(last, timeline.through) };
   }
 
-  /** Use an exclusive connection. Verify the captured prefix under the same lock as the append. */
-  async appendAtHead(expected: PlaytestPath, prefixSha256: string, through: number,
-    read: (first: number, last: number) => readonly PlaytestFrame[], origin: PlaytestBranchOrigin, check = () => {}) {
+  private requireContinuationStart(head: PlaytestPath, from: number, paths: readonly PlaytestPath[]) {
+    if (head.state === 'recording')
+      throw new PlaytestContinuationError('E_PLAYTEST_HEAD_BUSY', 'Playtest timeline is still recording');
+    if (!Number.isSafeInteger(from) || from < head.cut || from > head.through)
+      throw new PlaytestContinuationError('E_PLAYTEST_STEP_RANGE',
+        'Continuation start must be within ' + head.id + ':' + head.cut + '–' + head.through);
+    const child = paths.find(path => path.parent === head.id && path.cut > from);
+    if (child) throw new PlaytestContinuationError('E_PLAYTEST_SUFFIX_OCCUPIED',
+      'Cannot replace the suffix of ' + head.id + ' after step ' + from + ': ' + child.id + ' branches at step ' + child.cut);
+  }
+
+  private trimSuffix(path: string, from: number) {
+    this.db.exec('DELETE FROM frames WHERE path=? AND step>?', path, from);
+    this.db.exec('DELETE FROM observations WHERE path=? AND step>?', path, from);
+    this.db.exec('UPDATE paths SET through=? WHERE id=?', from, path);
+  }
+
+  private async continuationBaseDigest(path: string, from: number, head: number, check: () => void) {
+    const frames = await this.timelineDigest(path, head, check);
+    if (from === head) return frames;
+    const observations: string[] = [];
+    let after = 0;
+    while (true) {
+      check();
+      // A replacement can leave the same frame values and numeric HEAD.
+      const rows = this.db.all(`SELECT id,step,kind,json FROM observations
+        WHERE path=? AND (step>? OR kind='head-replace') AND id>? ORDER BY id LIMIT 32`,
+        path, from, after);
+      if (!rows.length) break;
+      observations.push(await playtestDigest(new TextEncoder().encode(playtestJSON(rows))));
+      after = Number(rows.at(-1)!.id);
+      if (rows.length < 32) break;
+    }
+    check();
+    return playtestDigest(new TextEncoder().encode(playtestJSON({ from, frames, observations })));
+  }
+
+  /** Open the selected timeline on an isolated capture copy. */
+  async prepareContinuationCapture(id: string, { from, expectHead, check = () => {} }: {
+    from?: number; expectHead?: number; check?: () => void;
+  } = {}) {
+    this.requireContinuable();
+    const paths = this.paths();
+    const head = paths.find(path => path.id === id);
+    if (expectHead !== undefined && head?.through !== expectHead)
+      throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id + ' (expected ' + expectHead + ', found ' + (head?.through ?? 'missing') + ')');
+    if (!head) throw Error('Unknown playtest timeline');
+    const start = from ?? head.through;
+    this.requireContinuationStart(head, start, paths);
+    const baseSha256 = start < head.through ? await this.continuationBaseDigest(id, start, head.through, check) : undefined;
+    check();
+    transaction(this.db, () => {
+      if (start < head.through) this.trimSuffix(id, start);
+      this.db.exec("UPDATE paths SET state='recording' WHERE id=?", id);
+    });
+    return { head, start, baseSha256 };
+  }
+
+  /** Verify the captured HEAD, then replace its exclusive suffix and append in the same transaction. */
+  async appendAtHead(expected: PlaytestPath, baseSha256: string, through: number,
+    read: (first: number, last: number) => readonly PlaytestFrame[], origin: PlaytestBranchOrigin,
+    check = () => {}, from = expected.through) {
     this.requireContinuable();
     const { id, parent, cut, state, through: head } = expected;
-    if (!Number.isSafeInteger(head) || head < 0 || state === 'recording' || !digestPattern.test(prefixSha256)
-      || !Number.isSafeInteger(through) || through <= head || through > MAX_PLAYTEST_STEPS
-      || !validBranchOrigin(origin, head, this.header.contract))
+    if (!Number.isSafeInteger(head) || head < 0 || state === 'recording' || !digestPattern.test(baseSha256)
+      || !Number.isSafeInteger(through) || through <= from || through > MAX_PLAYTEST_STEPS
+      || !validBranchOrigin(origin, from, this.header.contract))
       throw Error('Invalid playtest HEAD append');
     check();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       check();
-      const current = this.paths().find(path => path.id === id);
+      const paths = this.paths();
+      const current = paths.find(path => path.id === id);
       if (!current || current.through !== head || current.parent !== parent || current.cut !== cut || current.state !== state)
         throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id + ' (expected ' + head + ', found ' + (current?.through ?? 'missing') + ')');
-      if (await this.timelineDigest(id, head, check) !== prefixSha256)
-        throw new PlaytestHeadChangedError('Playtest prefix changed at ' + id + ':' + head);
-      for (let first = head + 1; first <= through; first += 32) {
+      this.requireContinuationStart(current, from, paths);
+      const replacing = from < head;
+      if (await this.continuationBaseDigest(id, from, head, check) !== baseSha256)
+        throw new PlaytestHeadChangedError((replacing ? 'Playtest continuation base changed at ' : 'Playtest prefix changed at ') + id + ':' + head);
+      const capture = {
+        previousHead: head, run: origin.run, captureId: origin.captureId,
+        ...(origin.restoredFrom === undefined ? {} : { restoredFrom: origin.restoredFrom }),
+      };
+      if (replacing) {
+        // Reserve a new observation ID before deleting old observations so existing IDs cannot be reused.
+        this.addObservation(id, from, 'head-replace', { ...capture, from, through, baseSha256 });
+        this.trimSuffix(id, from);
+      }
+      for (let first = from + 1; first <= through; first += 32) {
         check();
         const last = Math.min(first + 31, through);
         const batch = read(first, last);
@@ -967,10 +1044,7 @@ export class PlaytestArchive {
         this.appendFrames(id, batch, true);
       }
       this.db.exec("UPDATE paths SET state='complete' WHERE id=?", id);
-      this.addObservation(id, head + 1, 'head-append', {
-        previousHead: head, prefixSha256, run: origin.run, captureId: origin.captureId,
-        ...(origin.restoredFrom === undefined ? {} : { restoredFrom: origin.restoredFrom }),
-      });
+      if (!replacing) this.addObservation(id, head + 1, 'head-append', { ...capture, prefixSha256: baseSha256 });
       check();
       this.db.exec('COMMIT');
       return { through };

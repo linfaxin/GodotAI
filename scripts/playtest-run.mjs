@@ -421,7 +421,8 @@ export async function branchPlaytest(source, { timeline = 'original', step, name
     }, signal));
 }
 
-export async function stepPlaytest(source, { timeline = 'original', expectHead, input, timeout = 90_000, dryRun = false, replayPrefix = false }) {
+export async function stepPlaytest(source, { timeline = 'original', from, expectHead, input, timeout = 90_000,
+  dryRun = false, replayPrefix = false }) {
   const resolved = await realpath(source);
   const directSwap = resolved.endsWith('.swp');
   const main = directSwap ? canonicalPlaytestPath(resolved.slice(0, -4)) : resolved;
@@ -451,17 +452,10 @@ export async function stepPlaytest(source, { timeline = 'original', expectHead, 
     const filename = trial?.effectivePath ?? main;
     const scratch = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-step-'));
     try {
-      return await withPlaytestArchiveCopy(filename, path.join(scratch, 'capture.sqlite'), async (archive, copy) => {
-        archive.requireContinuable();
-        const head = archive.paths().find(path => path.id === timeline);
-        if (expectHead !== undefined && head?.through !== expectHead)
-          throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + timeline + ' (expected ' + expectHead + ', found ' + (head?.through ?? 'missing') + ')');
-        if (!head) throw Error('Unknown playtest timeline');
-        if (head.state === 'recording') throw Object.assign(Error('Playtest timeline is still recording'), { code: 'E_PLAYTEST_HEAD_BUSY' });
-
-        // Open the selected path only in the private copy. The live archive stays closed until commit.
-        copy.prepare("UPDATE paths SET state='recording' WHERE id=?").run(timeline);
-        const capture = await captureContinuation(archive, head, head.through, timeline, script, { timeout, signal, replayPrefix });
+      return await withPlaytestArchiveCopy(filename, path.join(scratch, 'capture.sqlite'), async archive => {
+        const { head, start, baseSha256 } = await archive.prepareContinuationCapture(timeline, { from, expectHead, check });
+        const capture = await captureContinuation(archive, { ...head, through: start }, start, timeline, script,
+          { timeout, signal, replayPrefix });
         const { run, captureId, restoredFrom, sourceTimelineSha256, committedThrough } = capture;
         await withPlaytestTargetLock(main, async () => {
           if (trial) {
@@ -471,11 +465,12 @@ export async function stepPlaytest(source, { timeline = 'original', expectHead, 
           } else assertNoPlaytestSwap(main);
           await writePlaytestArchive(filename, live => {
             if (live.schemaVersion !== archive.schemaVersion) throw new PlaytestHeadChangedError('Playtest archive format changed');
-            return live.appendAtHead(head, sourceTimelineSha256, committedThrough, (first, last) => archive.frames(timeline, first, last),
-              { run, captureId, restoredFrom }, check);
+            return live.appendAtHead(head, baseSha256 ?? sourceTimelineSha256, committedThrough,
+              (first, last) => archive.frames(timeline, first, last), { run, captureId, restoredFrom }, check, start);
           });
         }, signal);
         return { ok: true, out: filename, schemaVersion: archive.schemaVersion, timeline, previousHead: head.through,
+          ...(from === undefined ? {} : { from: start, replacedSteps: head.through - start }),
           reason: 'complete', firstMissing: null, ...capture, ...(trial && { ...dryRunOutput(trial), swapCreated }) };
       }, signal);
     } finally { await rm(scratch, { recursive: true, force: true }); }

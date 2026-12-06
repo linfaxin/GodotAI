@@ -7,7 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
-import { publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
+import { publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, withPlaytestArchiveCopy, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
 import { finishPlaytestDryRun, markPlaytestDryRun, readPlaytestDryRun } from '../../../scripts/playtest-dry-run.mjs';
 import { playtestDigest } from '../dist/playtest/archive.js';
 
@@ -202,6 +202,70 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
     assert.deepEqual(archive.frames(head.id, 2, 4).map(frame => frame.store.count), [99, 3, 4]);
     assert.equal(archive.paths().find(item => item.id === 'branch').state, 'complete');
   });
+});
+
+test('historical continuation replaces only an exclusive suffix and rolls back frames and observations together', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-replace-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, 'source.godotrecord');
+  const data = await fixture();
+  const writer = await publishPlaytestRecording(filename, data.header, archive => storeFixture(archive, data), undefined, 2);
+  const frame = (step, count = step) => ({ ...data.frame, step, store: { count, label: 'stable state '.repeat(20) } });
+  const oldHead = 38;
+  const from = 35;
+  const original = Array.from({ length: oldHead }, (_, index) => frame(index + 1));
+  try {
+    writer.archive.append('original', original);
+    writer.archive.finish('original', 'complete');
+    // A child using the retained boundary can stay attached to the same timeline.
+    writer.archive.forkAndAppendFirst('keeper', 'original', from, frame(from + 1, 2));
+    writer.archive.finish('keeper', 'complete');
+    writer.archive.addObservation('original', from, 'feedback', { text: 'keep' });
+    writer.archive.addObservation('original', from + 1, 'feedback', { text: 'replace' });
+    writer.archive.addObservation('keeper', from + 1, 'feedback', { text: 'child' });
+  } finally { writer.close(); }
+
+  let copyIndex = 0;
+  const prepare = (timeline, from) => withPlaytestArchiveCopy(filename, path.join(directory, 'capture-' + ++copyIndex), async archive =>
+    archive.prepareContinuationCapture(timeline, { from }));
+  await assert.rejects(prepare('keeper', from - 1), { code: 'E_PLAYTEST_STEP_RANGE' });
+  await assert.rejects(prepare('original', from - 1), { code: 'E_PLAYTEST_SUFFIX_OCCUPIED' });
+  const plan = await prepare('original', from);
+  assert.equal(plan.head.through, oldHead);
+  const origin = { run: data.header.recordingRun, captureId: 2 };
+  const read = (first, last) => Array.from({ length: last - first + 1 }, (_, index) => frame(first + index, 200 + first + index));
+  const commit = (file, plan, through, readBatch = read) => writePlaytestArchive(file, archive =>
+    archive.appendAtHead(plan.head, plan.baseSha256, through, readBatch, origin, undefined, plan.start));
+  const before = await readFile(filename);
+  await assert.rejects(commit(filename, plan, from + 33, (first, last) => first > from + 32 ? [] : read(first, last)),
+    /Incomplete playtest HEAD append/);
+  assert.deepEqual(await readFile(filename), before);
+
+  const shared = path.join(directory, 'shared.godotrecord');
+  await publishPlaytestCopy(filename, shared, archive => { archive.fork('late-child', 'original', from + 2); });
+  await assert.rejects(commit(shared, plan, oldHead), { code: 'E_PLAYTEST_SUFFIX_OCCUPIED' });
+  await writePlaytestArchive(filename, archive =>
+    archive.addObservation('original', oldHead, 'feedback', { text: 'arrived during capture' }));
+  await assert.rejects(commit(filename, plan, oldHead), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+
+  const refreshed = await prepare('original', from);
+  assert.deepEqual(await commit(filename, refreshed, oldHead), { through: oldHead });
+  await assert.rejects(commit(filename, refreshed, oldHead), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+  const reopened = await readPlaytestArchive(filename);
+  try {
+    const { archive } = reopened;
+    assert.deepEqual(archive.frames('original', 1, oldHead), [...original.slice(0, from), ...read(from + 1, oldHead)]);
+    assert.deepEqual(archive.frames('keeper', from, from + 1), [frame(from), frame(from + 1, 2)]);
+    const [retained, replacement] = archive.observations('original');
+    assert.equal(archive.observations('original').length, 2);
+    assert.equal(retained.data.text, 'keep');
+    assert.equal(replacement.kind, 'head-replace');
+    assert.equal(replacement.step, from);
+    assert.equal(replacement.data.previousHead, oldHead);
+    assert.equal(replacement.data.through, oldHead);
+    assert(replacement.id > 4);
+    assert.equal(archive.observations('keeper')[0].data.text, 'child');
+  } finally { reopened.close(); }
 });
 
 test('dry-run identity follows committed WAL data and survives a checkpoint', async t => {

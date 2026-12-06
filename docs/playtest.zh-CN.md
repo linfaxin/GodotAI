@@ -185,7 +185,7 @@ node scripts/playtest-archive.mjs verify branched.godotrecord --timeline another
 
 分支续录支持按键 `actions` 脚本。逐步 `steps` 脚本要求归档中的驱动支持脚本化接管。命令从只读快照复制原有时间线、反馈和运行资产，并沿用 v1 或 v2 格式。完成恢复或前缀核验、续录及最终写入后，才发布新文件。冷恢复成功时，命令回执和首个新帧的来源证据包含 `restoredFrom`。条件未满足等失败会返回非零状态。
 
-使用 `step` 原地推进已经结束录制的时间线。默认选择 `original`，也可以指定分支。命令从该时间线的最后已提交步接管，使用与 `branch` 相同的检查点策略、`--replay-prefix` 选项和输入脚本。自动化可以传入 `--expect-head` 核对起点，省略时以命令读取的 HEAD 为准。
+使用 `step` 原地推进已经结束录制的时间线。默认选择 `original`，也可以指定分支。命令默认从该时间线的最后已提交步接管，使用与 `branch` 相同的检查点策略、`--replay-prefix` 选项和输入脚本。自动化可以传入 `--expect-head` 核对所读的旧 HEAD。
 
 ```sh
 node scripts/playtest-archive.mjs step branched.godotrecord --timeline another-run \
@@ -193,9 +193,16 @@ node scripts/playtest-archive.mjs step branched.godotrecord --timeline another-r
 node scripts/playtest-archive.mjs verify branched.godotrecord --timeline another-run
 ```
 
-录制先写入私有副本。提交时在同一 SQLite 事务内核对路径、HEAD 和前缀摘要，再追加全部帧。并发续写从同一个旧 HEAD 开始时，已经过期的命令返回 `E_PLAYTEST_HEAD_CHANGED`，可以重新查询 HEAD。成功回执包含 `previousHead` 和新的 `committedThrough`，首个新增帧记录本次输入捕获身份。脚本未完成或事务回滚时，原来已提交的帧仍可查询和重放。
+显式传入 `--from N` 可以保留第 N 步及之前的轨迹，用新输入替换后面的独占帧和归属该时间线的批注。根时间线可以从第 0 步开始，分支的起点必须位于其分叉步至 HEAD 之间。其他分支引用了待替换的帧时，命令返回 `E_PLAYTEST_SUFFIX_OCCUPIED`。起点落在分叉步之前或 HEAD 之后时返回 `E_PLAYTEST_STEP_RANGE`。可先用旁档试跑，再查看新轨迹。
 
-使用 `step --dry-run` 在旁档试跑。首次调用把主档的已提交内容复制到同目录的 `文件名.godotrecord.swp`。后续调用从旁档的 HEAD 推进。旁档存在时，主档的 `step` 写入返回 `E_PLAYTEST_SWAP_EXISTS`。两种写入在选择目标和提交时共用 SQLite 锁。
+```sh
+node scripts/playtest-archive.mjs step branched.godotrecord --timeline another-run \
+  --dry-run --from 3 --expect-head 5 --input input.json
+```
+
+录制先写入私有副本。提交时在同一 SQLite 事务内核对路径、HEAD 和所读内容。历史步续写还会核对待替换的批注和其他分支的引用，再截断并追加。并发操作改变了所读的版本时，过期的命令返回 `E_PLAYTEST_HEAD_CHANGED`。成功回执包含 `previousHead` 和新的 `committedThrough`，指定历史起点时还报告 `from` 和被替换的旧帧数 `replacedSteps`。档案在替换起点记录 `head-replace`，包括旧 HEAD、新末步和输入捕获身份。脚本未完成或事务回滚时，原来已提交的帧和批注仍可查询。
+
+使用 `step --dry-run` 在旁档试跑。首次调用把主档的已提交内容复制到同目录的 `文件名.godotrecord.swp`。后续调用在当前旁档上选择起点和核对 HEAD。旁档存在时，主档的 `step` 写入返回 `E_PLAYTEST_SWAP_EXISTS`。两种写入在选择目标和提交时共用 SQLite 锁。
 
 ```sh
 node scripts/playtest-archive.mjs step branched.godotrecord --dry-run \
