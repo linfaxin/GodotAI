@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -22,7 +22,9 @@ const check = (...args) => {
 const reject = (code, ...args) => {
   const result = run(...args);
   assert.equal(result.status, 1, result.error?.message ?? result.stdout);
-  assert.equal(JSON.parse(result.stderr).code, code);
+  const error = JSON.parse(result.stderr);
+  assert.equal(error.code, code);
+  return error;
 };
 const hash = async filename => createHash('sha256').update(await readFile(filename)).digest('hex');
 const input = path.join(directory, 'input.json');
@@ -32,6 +34,7 @@ const swap = main + '.swp';
 const baseline = path.join(directory, 'baseline.json');
 const json = path.join(directory, 'trial.json');
 const html = path.join(directory, 'trial.html');
+const executable = path.join(directory, 'trial.godotrecord');
 const stale = path.join(directory, 'stale.json');
 const invalid = path.join(directory, 'invalid.json');
 
@@ -73,6 +76,37 @@ try {
   } });
 } finally { await browser.close(); }
 
+const cut = check('extract', main, ...range, '--out', executable);
+assert.equal(cut.schemaVersion, 3);
+assert.equal(cut.restoredFrom, 2);
+assert.equal(cut.verifiedThrough, 6);
+assert.deepEqual(cut.clip.owners, [{ path: 'original', first: 2, last: 2 }, { path: 'candidate', first: 3, last: 6 }]);
+const replay = check('verify', executable);
+assert.equal(replay.original.restoredFrom, 2);
+assert.equal(replay.through, 6);
+assert.equal(replay.source.digestFrom, 2);
+assert.equal(replay.sourceTimelineSha256, cut.timelineSha256);
+assert.deepEqual(replay.original.event.frame.store, clip.frames.at(-1).store);
+const boundary = check('verify', executable, '--step', '2');
+assert.equal(boundary.original.event.command, 'restore-checkpoint');
+assert.equal(boundary.through, 2);
+assert.equal(check('frame', 'evidence', executable, '--step', '6').sourceOwnerPath, 'candidate');
+reject('E_PLAYTEST', 'frame', 'query', executable, '--step', '1');
+reject('clip_read_only', 'step', executable, '--dry-run', '--input', input);
+await assert.rejects(stat(executable + '.swp'), { code: 'ENOENT' });
+
+const divergent = path.join(directory, 'divergent.godotrecord');
+const unpublished = path.join(directory, 'unpublished.godotrecord');
+await copyFile(executable, divergent);
+const damage = new DatabaseSync(divergent);
+try { damage.prepare("UPDATE frames SET store_kind='full',store_json=? WHERE step=6").run('{"count":99}'); }
+finally { damage.close(); }
+const failed = reject('E_PLAYTEST_CLIP_VERIFICATION', 'extract', divergent, '--from', '2', '--to', '6', '--out', unpublished);
+assert.equal(failed.diagnostics.original.event.step, 6);
+assert.equal(failed.diagnostics.original.event.reason, 'diverged');
+assert.equal(failed.diagnostics.source.digestThrough, 5);
+await assert.rejects(stat(unpublished), { code: 'ENOENT' });
+
 const jsonHash = await hash(json);
 reject('EEXIST', 'extract', main, ...range, '--out', json);
 assert.equal(await hash(json), jsonHash);
@@ -92,7 +126,8 @@ assert.deepEqual(JSON.parse(await readFile(stale, 'utf8')).frames, clip.frames.s
 assert.equal(await hash(main), changedMainHash);
 assert.equal(await hash(swap), swapHash);
 
-const result = { exported, offline, firstStore: clip.frames[0].store, lastStore: clip.frames.at(-1).store,
+const result = { exported, offline, executable: cut, boundaryVerified: true, rejectedDivergenceAt: failed.diagnostics.original.event.step,
+  firstStore: clip.frames[0].store, lastStore: clip.frames.at(-1).store,
   owners: clip.frames.map(frame => ({ step: frame.step, path: frame.ownerPath })), sourceBytesUnchanged: true,
   existingOutputUnchanged: true, staleSidecarExported: true };
 await writeFile(path.join(directory, 'result.json'), JSON.stringify(result, null, 2) + '\n');

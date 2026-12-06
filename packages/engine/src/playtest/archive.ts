@@ -5,7 +5,7 @@ import { decodePlaytestStore, encodePlaytestStore, MAX_PLAYTEST_STORE_DELTA_CHAI
 import { diffStoreValues, type PlaytestFramePosition } from './frame-selection.js';
 import { selectStoreValue } from './store.js';
 import {
-  MAX_FRAME_BYTES, MAX_PLAYTEST_STEPS, playtestBytes, playtestJSON, validPlaytestCheckpointFields, validPlaytestContract, validPlaytestFrame, validPlaytestState,
+  MAX_FRAME_BYTES, MAX_PLAYTEST_STEPS, playtestBytes, playtestJSON, validPlaytestCheckpoint, validPlaytestCheckpointFields, validPlaytestContract, validPlaytestFrame, validPlaytestState,
   type PlaytestContract, type PlaytestFrame, type PlaytestObject, type PlaytestState, type PlaytestValue,
 } from './game.js';
 
@@ -13,7 +13,8 @@ export const PLAYTEST_EXTENSION = '.godotrecord';
 export const PLAYTEST_APPLICATION_ID = 0x47415231;
 export const PLAYTEST_SCHEMA_VERSION = 1;
 export const PLAYTEST_STORE_DELTA_VERSION = 2;
-export type PlaytestArchiveVersion = 1 | 2;
+export const PLAYTEST_CLIP_VERSION = 3;
+export type PlaytestArchiveVersion = 1 | 2 | 3;
 export const MAX_PLAYTEST_FILE_BYTES = 320 * 1024 * 1024;
 export const PLAYTEST_ASSET_BYTES = 110 * 1024 * 1024;
 export const MAX_PLAYTEST_EXCERPT_POSITIONS = 600;
@@ -75,6 +76,13 @@ export interface PlaytestBranchOrigin {
   captureId: number;
 }
 
+export interface PlaytestClipSource {
+  timeline: string;
+  first: number;
+  last: number;
+  owners: { path: string; first: number; last: number }[];
+}
+
 export interface PlaytestHeader {
   buildKey: string;
   artifactId: string;
@@ -88,6 +96,7 @@ export interface PlaytestHeader {
   packs: string[];
   contract: PlaytestContract;
   initial: PlaytestState;
+  clip?: PlaytestClipSource;
 }
 export interface PlaytestPath {
   id: string;
@@ -105,6 +114,7 @@ export interface PlaytestObservation {
 }
 export interface PlaytestFrameEvidence extends PlaytestFramePosition {
   ownerPath: string;
+  sourceOwnerPath?: string;
   frame: PlaytestFrame | (PlaytestState & { step: 0 });
   observations: PlaytestObservation[];
   nextObservationId: number | null;
@@ -166,7 +176,7 @@ function validRunIdentity(value: PlaytestRunIdentity | undefined) {
 }
 
 export class PlaytestArchiveError extends Error {
-  constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset', message: string) {
+  constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset' | 'checkpoint_unavailable' | 'clip_read_only', message: string) {
     super(message);
   }
 }
@@ -235,6 +245,22 @@ export async function playtestDigest(bytes: Uint8Array): Promise<string> {
     value => value.toString(16).padStart(2, '0')).join('');
 }
 
+function verifyClipSource(clip: PlaytestClipSource) {
+  if (!clip || typeof clip.timeline !== 'string' || !pathPattern.test(clip.timeline)
+    || !Number.isSafeInteger(clip.first) || !Number.isSafeInteger(clip.last) || clip.first < 0
+    || clip.last < Math.max(clip.first, 1) || clip.last > MAX_PLAYTEST_STEPS
+    || !Array.isArray(clip.owners) || !clip.owners.length || clip.owners.length > 128)
+    throw Error('Invalid playtest clip range');
+  let next = clip.first;
+  for (const owner of clip.owners) {
+    if (!owner || typeof owner.path !== 'string' || !pathPattern.test(owner.path) || owner.first !== next
+      || !Number.isSafeInteger(owner.last) || owner.last < owner.first || owner.last > clip.last)
+      throw Error('Invalid playtest clip frame ownership');
+    next = owner.last + 1;
+  }
+  if (next !== clip.last + 1) throw Error('Playtest clip ownership has a gap');
+}
+
 export function verifyPlaytestHeader(data: unknown): asserts data is PlaytestHeader {
   const value = data as PlaytestHeader;
   if (!value || typeof value !== 'object' || !['buildKey', 'artifactId', 'releaseId', 'descriptorHash', 'candidateId'].every(
@@ -248,6 +274,10 @@ export function verifyPlaytestHeader(data: unknown): asserts data is PlaytestHea
     || !validRunIdentity(value.recordingRun)
     || !validPlaytestState(value.initial) || playtestBytes(playtestJSON(value.initial)) > MAX_FRAME_BYTES)
     throw Error('Invalid playtest header');
+  if (value.clip !== undefined) {
+    verifyClipSource(value.clip);
+    if (value.clip.first > 0 && value.contract.checkpointVersion !== 1) throw Error('Playtest clip requires a checkpoint contract');
+  }
 }
 
 function transaction<T>(db: PlaytestDatabase, operation: () => T): T {
@@ -268,8 +298,10 @@ export class PlaytestArchive {
 
   static create(db: PlaytestDatabase, header: PlaytestHeader, schemaVersion: PlaytestArchiveVersion = PLAYTEST_SCHEMA_VERSION) {
     verifyPlaytestHeader(header);
-    if (schemaVersion !== PLAYTEST_SCHEMA_VERSION && schemaVersion !== PLAYTEST_STORE_DELTA_VERSION)
+    if (schemaVersion !== PLAYTEST_SCHEMA_VERSION && schemaVersion !== PLAYTEST_STORE_DELTA_VERSION && schemaVersion !== PLAYTEST_CLIP_VERSION)
       throw Error('Unsupported playtest archive version');
+    if ((schemaVersion === PLAYTEST_CLIP_VERSION) !== (header.clip !== undefined)) throw Error('Playtest clip version differs from its header');
+    const cut = Math.max(0, (header.clip?.first ?? 0) - 1);
     const json = JSON.stringify(header);
     if (playtestBytes(json) > metadataBytes) throw Error('Playtest metadata exceeds budget');
     transaction(db, () => {
@@ -282,15 +314,15 @@ export class PlaytestArchive {
         CREATE TABLE paths (id TEXT PRIMARY KEY, parent TEXT REFERENCES paths(id), cut INTEGER NOT NULL,
           state TEXT NOT NULL, through INTEGER NOT NULL, CHECK(cut>=0 AND through>=cut));
         CREATE TABLE frames (path TEXT NOT NULL REFERENCES paths(id), step INTEGER NOT NULL, json TEXT NOT NULL,
-          ${schemaVersion === PLAYTEST_STORE_DELTA_VERSION ? 'store_kind TEXT NOT NULL, store_json TEXT NOT NULL,' : ''}
+          ${schemaVersion !== PLAYTEST_SCHEMA_VERSION ? 'store_kind TEXT NOT NULL, store_json TEXT NOT NULL,' : ''}
           PRIMARY KEY(path, step));
         CREATE TABLE observations (id INTEGER PRIMARY KEY, path TEXT NOT NULL REFERENCES paths(id), step INTEGER NOT NULL,
           kind TEXT NOT NULL, json TEXT NOT NULL);
       `);
-      if (schemaVersion === PLAYTEST_STORE_DELTA_VERSION)
+      if (schemaVersion !== PLAYTEST_SCHEMA_VERSION)
         db.exec("CREATE INDEX frames_full_store ON frames(path, step) WHERE store_kind='full'");
       db.exec('INSERT INTO header VALUES (1,?)', json);
-      db.exec("INSERT INTO paths VALUES ('original',NULL,0,'recording',0)");
+      db.exec("INSERT INTO paths VALUES ('original',NULL,?,'recording',?)", cut, cut);
     });
     return new PlaytestArchive(db, header, schemaVersion);
   }
@@ -298,7 +330,7 @@ export class PlaytestArchive {
   static open(db: PlaytestDatabase) {
     const version = db.one('PRAGMA user_version')?.user_version;
     if (db.one('PRAGMA application_id')?.application_id !== PLAYTEST_APPLICATION_ID
-      || version !== 1 && version !== 2
+      || version !== 1 && version !== 2 && version !== PLAYTEST_CLIP_VERSION
       || db.one('PRAGMA quick_check')?.quick_check !== 'ok') throw new PlaytestArchiveError('invalid_archive', 'Invalid or unsupported playtest archive');
     for (const [name, columns] of Object.entries({
       header: 'id json', initial_project: 'id json', assets: 'path sha256 bytes',
@@ -315,6 +347,7 @@ export class PlaytestArchive {
     try {
       const value: unknown = JSON.parse(source);
       verifyPlaytestHeader(value);
+      if ((version === PLAYTEST_CLIP_VERSION) !== (value.clip !== undefined)) throw Error('Playtest clip version differs from its header');
       header = value;
     } catch { throw new PlaytestArchiveError('invalid_identity', 'Invalid playtest archive header'); }
     const archive = new PlaytestArchive(db, header, version);
@@ -328,6 +361,9 @@ export class PlaytestArchive {
       throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest event ownership, encoding or budget');
     const paths = archive.paths();
     if (!paths.some(path => path.id === 'original')) throw Error('Missing original timeline');
+    if (header.clip && (paths.length !== 1 || paths[0].through !== header.clip.last || paths[0].state !== 'complete'
+      || db.one('SELECT 1 FROM observations WHERE step<? LIMIT 1', header.clip.first)))
+      throw new PlaytestArchiveError('invalid_archive', 'Playtest clip does not match its declared range');
     for (const entry of paths) archive.chain(entry.id, paths);
     return archive;
   }
@@ -355,6 +391,7 @@ export class PlaytestArchive {
     if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
     try { const parsed: unknown = JSON.parse(project); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error(); }
     catch { throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest project snapshot'); }
+    this.clipCheckpoint();
     await this.auditFrames({ check, yieldPage });
     await this.validateExecution({ check, assetsAlreadyVerified, onAsset, yieldPage });
   }
@@ -455,7 +492,8 @@ export class PlaytestArchive {
       seen.add(current.id);
       chain.push(current);
       if (current.parent === null) {
-        if (current.id !== 'original' || current.cut !== 0) throw Error('Invalid original timeline');
+        const cut = Math.max(0, (this.header.clip?.first ?? 0) - 1);
+        if (current.id !== 'original' || current.cut !== cut) throw Error('Invalid original timeline');
         break;
       }
       const parent = paths.get(current.parent);
@@ -465,7 +503,12 @@ export class PlaytestArchive {
     return chain.reverse();
   }
 
+  requireContinuable() {
+    if (this.header.clip) throw new PlaytestArchiveError('clip_read_only', 'Continue play from the source archive of this clip');
+  }
+
   fork(id: string, parent: string, cut: number) {
+    this.requireContinuable();
     if (!pathPattern.test(id) || id === 'original' || !Number.isSafeInteger(cut) || cut < 1)
       throw Error('Invalid playtest branch');
     transaction(this.db, () => {
@@ -476,6 +519,7 @@ export class PlaytestArchive {
   }
 
   forkAndAppendFirst(id: string, parent: string, cut: number, frame: PlaytestFrame, origin?: PlaytestBranchOrigin) {
+    this.requireContinuable();
     if (typeof id !== 'string' || !pathPattern.test(id) || id === 'original'
       || typeof parent !== 'string' || !pathPattern.test(parent) || id === parent
       || !Number.isSafeInteger(cut) || cut < 1 || cut >= MAX_PLAYTEST_STEPS) throw Error('Invalid playtest branch');
@@ -510,6 +554,7 @@ export class PlaytestArchive {
     if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last - first >= 128)
       throw Error('Invalid playtest frame range');
     const chain = this.chain(path);
+    this.requireStep(chain, first);
     this.requireStep(chain, last);
     return this.ownedFrames(chain, first, last).map(({ frame }) => frame);
   }
@@ -524,7 +569,8 @@ export class PlaytestArchive {
     const chain = this.chain(timeline);
     const { ownerPath, frame } = this.frameAt(chain, step);
     const { items, next } = this.observationPage(chain, step, null);
-    return { timeline, step, ownerPath, frame, observations: items, nextObservationId: next };
+    const sourceOwnerPath = this.sourceOwnerPath(step);
+    return { timeline, step, ownerPath, ...(sourceOwnerPath && { sourceOwnerPath }), frame, observations: items, nextObservationId: next };
   }
 
   queryFrame(timeline: string, step: number, field: string) {
@@ -572,7 +618,7 @@ export class PlaytestArchive {
   }
 
   private requireStep(chain: PlaytestPath[], step: number) {
-    if (!Number.isSafeInteger(step) || step < 0 || step > chain.at(-1)!.through)
+    if (!Number.isSafeInteger(step) || step < (this.header.clip?.first ?? 0) || step > chain.at(-1)!.through)
       throw Error('Playtest range exceeds the committed prefix');
   }
 
@@ -710,7 +756,7 @@ export class PlaytestArchive {
     const note = this.readFeedback(rows[0]);
     this.requireStep(chain, note.step);
     if (note.step > this.prefixEnd(chain, owner)) throw Error('所选反馈位于分叉点之后');
-    const first = note.step - Math.min(before, note.step);
+    const first = Math.max(this.header.clip?.first ?? 0, note.step - before);
     const last = note.step + Math.min(after, selected.through - note.step);
     return this.collectExcerpt(chain, { ...this.describeExcerpt(selected, first, last, note.step), feedback: note }, yieldPage);
   }
@@ -721,6 +767,63 @@ export class PlaytestArchive {
     this.requireStep(chain, last);
     if (first > last) throw Error('Invalid playtest excerpt range');
     return this.collectExcerpt(chain, this.describeExcerpt(chain.at(-1)!, first, last, first), () => {});
+  }
+
+  private sourceOwnerPath(step: number) {
+    return this.header.clip?.owners.find(owner => step >= owner.first && step <= owner.last)?.path;
+  }
+
+  private checkpointAt(path: string, step: number) {
+    const frame = this.frames(path, step, step)[0];
+    if (this.header.contract.checkpointVersion !== 1 || !validPlaytestCheckpoint(frame, this.header.contract))
+      throw new PlaytestArchiveError('checkpoint_unavailable', 'No usable playtest checkpoint at step ' + step);
+    return frame;
+  }
+
+  clipCheckpoint() {
+    const first = this.header.clip?.first;
+    return first ? this.checkpointAt('original', first) : undefined;
+  }
+
+  /** Copy a committed window into a private, empty database before publication. */
+  async extractClip(db: PlaytestDatabase, path: string, first: number, last: number) {
+    const chain = this.chain(path);
+    this.requireStep(chain, first);
+    this.requireStep(chain, last);
+    if (last < Math.max(first, 1)) throw Error('An executable playtest clip requires a recorded frame');
+    if (first > 0) this.checkpointAt(path, first);
+    const source = this.header.clip;
+    const ownership = source?.owners ?? chain.map((owner, index) => ({
+      path: owner.id, first: index === 0 ? 0 : owner.cut + 1, last: this.prefixEnd(chain, index),
+    }));
+    const owners = ownership.map(owner => ({ path: owner.path, first: Math.max(first, owner.first), last: Math.min(last, owner.last) }))
+      .filter(owner => owner.first <= owner.last);
+    const clip = { timeline: source?.timeline ?? path, first, last, owners };
+    const copy = PlaytestArchive.create(db, { ...this.header, clip }, PLAYTEST_CLIP_VERSION);
+    const project = this.project();
+    if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
+    copy.setProject(project);
+    for (let start = Math.max(1, first); start <= last; start += 32)
+      copy.append('original', this.frames(path, start, Math.min(last, start + 31)));
+    this.copyClipObservations(db, chain, first, last);
+    await this.validateExecution({ assetsAlreadyVerified: true, onAsset: asset => copy.addAsset(asset) });
+    copy.finish('original', 'complete');
+    return clip;
+  }
+
+  private copyClipObservations(db: PlaytestDatabase, chain: PlaytestPath[], first: number, last: number) {
+    const paths = chain.flatMap((entry, index) => [entry.id, this.prefixEnd(chain, index)]);
+    const visible = chain.map(() => '(path=? AND step<=?)').join(' OR ');
+    for (let cursor = 0; ;) {
+      const rows = this.db.all(`SELECT id,step,kind,json FROM observations WHERE id>? AND step BETWEEN ? AND ?
+        AND (${visible}) ORDER BY id LIMIT 64`, cursor, first, last, ...paths);
+      if (!rows.length) break;
+      transaction(db, () => {
+        for (const { id, step, kind, json } of rows)
+          db.exec("INSERT INTO observations VALUES (?,'original',?,?,?)", Number(id), Number(step), String(kind), String(json));
+      });
+      cursor = Number(rows.at(-1)!.id);
+    }
   }
 
   private describeExcerpt(selected: PlaytestPath, first: number, last: number, anchor: number): PlaytestRangeExcerpt {
@@ -745,7 +848,7 @@ export class PlaytestArchive {
       const page = this.ownedFrames(chain, step, Math.min(last, step + 31));
       for (const { frame, ownerPath } of page) {
         const { step, input, held, store, native, assertions, clock } = frame;
-        const item = { step, input, held, store, native, assertions, clock, ownerPath };
+        const item = { step, input, held, store, native, assertions, clock, ownerPath: this.sourceOwnerPath(step) ?? ownerPath };
         bytes += playtestBytes(playtestExcerptJSON(item)) + (excerpt.frames.length ? 1 : 0);
         if (bytes > MAX_PLAYTEST_EXCERPT_BYTES) throw Error('回放超过 8 MiB，请缩短区间');
         excerpt.frames.push(item);
@@ -792,7 +895,7 @@ export class PlaytestArchive {
     if (first > timeline.through + 1) throw Error('Playtest frame gap');
     const committed = first <= timeline.through ? this.readOwnFrames(path, first, Math.min(last, timeline.through)) : [];
     let tail: StoreTail | undefined;
-    if (this.schemaVersion === PLAYTEST_STORE_DELTA_VERSION && last > timeline.through && timeline.through > timeline.cut) {
+    if (this.schemaVersion !== PLAYTEST_SCHEMA_VERSION && last > timeline.through && timeline.through > timeline.cut) {
       const base = committed.at(-1) ?? this.readOwnFrames(path, timeline.through, timeline.through)[0];
       tail = { store: base.store, anchor: this.storeAnchor(path, timeline.through) };
     }
@@ -812,6 +915,7 @@ export class PlaytestArchive {
   /** Use an exclusive connection. Verify the captured prefix under the same lock as the append. */
   async appendAtHead(expected: PlaytestPath, prefixSha256: string, through: number,
     read: (first: number, last: number) => readonly PlaytestFrame[], origin: PlaytestBranchOrigin, check = () => {}) {
+    this.requireContinuable();
     const { id, parent, cut, state, through: head } = expected;
     if (!Number.isSafeInteger(head) || head < 0 || state === 'recording' || !digestPattern.test(prefixSha256)
       || !Number.isSafeInteger(through) || through <= head || through > MAX_PLAYTEST_STEPS
@@ -884,7 +988,7 @@ export class PlaytestArchive {
     this.requireStep(this.chain(path), through);
     const digest = (value: unknown) => playtestDigest(new TextEncoder().encode(playtestJSON(value)));
     const chunks: string[] = [];
-    for (let first = 1; first <= through; first += 32) {
+    for (let first = Math.max(1, this.header.clip?.first ?? 0); first <= through; first += 32) {
       check();
       chunks.push(await digest(this.frames(path, first, Math.min(through, first + 31))));
     }

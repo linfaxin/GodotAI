@@ -102,7 +102,7 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 ### 导出 Store 区间
 
-`extract` 从 v1 或 v2 归档导出一条时间线的闭区间，无需预先保存反馈。输出 `.html` 时可以离线打开并逐步查看 Store、输入、原生观测和断言。输出 `.json` 时可用脚本读取同一份数据。
+`extract` 从 v1、v2 归档或 v3 片段导出一条时间线的闭区间，无需预先保存反馈。输出 `.html` 时可以离线打开并逐步查看 Store、输入、原生观测和断言。输出 `.json` 时可用脚本读取同一份数据。
 
 ```sh
 node scripts/playtest-archive.mjs extract run.godotrecord --from 0 --to 12 --out opening.html
@@ -110,7 +110,18 @@ node scripts/playtest-archive.mjs extract run.godotrecord --timeline candidate \
   --dry-run --from 12 --to 24 --out trial.json
 ```
 
-默认时间线是 `original`。片段保留原始步号、构建和录制身份，每帧包含 `ownerPath`，继承帧仍指向原所属分支。第 0 步的初始状态保存在 `baseline` 中。`--dry-run` 读取已有旁档，回执包含 `effectivePath` 和 `stale`，过期旁档也可导出。区间最多 600 个位置，产物最多 8 MiB。输出需要新文件名，CLI 不会修改输入归档。需要在引擎里重新执行或接管分支时，使用原始 `.godotrecord`。
+默认时间线是 `original`。片段保留原始步号、构建和录制身份，每帧包含 `ownerPath`，继承帧仍指向原所属分支。第 0 步的初始状态保存在 `baseline` 中。`--dry-run` 读取已有旁档，回执包含 `effectivePath` 和 `stale`，过期旁档也可导出。HTML 和 JSON 片段最多 600 个位置，产物最多 8 MiB。输出需要新文件名，CLI 不会修改输入归档。
+
+输出名以 `.godotrecord` 结尾时，`extract` 生成可独立验证的 v3 线性片段，携带运行资产、所选帧与可见观测。导出范围至少包含一个已录制帧。从第 0 步开始时重跑所选前缀。从非零步开始时，首帧需要可用的检查点，CLI 用匹配构建恢复这一帧，再逐帧核验到区间末尾。全部通过后才发布文件。可用 `--timeout MS` 调整核验超时。
+
+```sh
+node scripts/playtest-archive.mjs extract run.godotrecord --timeline candidate \
+  --dry-run --from 12 --to 24 --out trial.godotrecord
+node scripts/playtest-archive.mjs verify trial.godotrecord
+node scripts/playtest-archive.mjs frame evidence trial.godotrecord --step 12
+```
+
+片段的线性时间线名为 `original`，步号沿用输入档。`inspect` 的 `header.clip` 包含来源时间线和各帧区间的归属，`frame evidence` 用 `sourceOwnerPath` 返回指定帧的原归属。`verify` 回执的 `source.digestFrom` 标出覆盖起点，非零步恢复回执还会给出 `original.restoredFrom`。缺少首帧检查点会返回 `checkpoint_unavailable`，后缀偏离会返回 `E_PLAYTEST_CLIP_VERIFICATION` 并报告首处偏离。v3 片段通过 CLI 查询和验证。Playground 打开、分支续录和候选比较使用源档。
 
 候选通过后，用「保存候选归档」保存验证时的固定构建、工程快照及验证证据。如果原归档仍保存在本地，可以用「打开本次验证的原归档」回到验证使用的时间线。「试玩此归档版本」可运行已保存构建，「打开项目副本」可继续编辑。
 

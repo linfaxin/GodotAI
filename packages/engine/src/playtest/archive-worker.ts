@@ -206,6 +206,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         db = new pool.OpfsSAHPoolDb(name);
         db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096;');
         const archive = PlaytestArchive.open(database(db));
+        if (archive.header.clip) throw Error('Use the playtest CLI to verify an executable archive clip');
         db.exec('PRAGMA query_only=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;');
         db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(db.selectValue('PRAGMA page_size'))));
         if (op === 'open') await removeEntry(staging, name.slice(1));

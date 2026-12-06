@@ -1,7 +1,7 @@
 import { link, lstat, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
-import { MAX_PLAYTEST_FILE_BYTES, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
+import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_CLIP_VERSION, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
 import { assertNoPlaytestSwap } from './playtest-dry-run.mjs';
 import { adaptPlaytestDatabase, openExistingPlaytestDatabase } from './playtest-sqlite.mjs';
 
@@ -42,6 +42,26 @@ async function stageOutput(output, prepare, signal) {
 
 export async function publishPlaytestArtifact(output, bytes) {
   await stageOutput(output, temporary => writeFile(temporary, bytes, { flag: 'wx' }));
+}
+
+export async function publishPlaytestClip(output, prepare, verify) {
+  let clip, verification;
+  await stageOutput(output, async temporary => {
+    const db = new DatabaseSync(temporary);
+    try {
+      db.exec(configure);
+      const database = adaptPlaytestDatabase(db);
+      clip = await prepare(database);
+      await PlaytestArchive.open(database).validatePortable({ assetsAlreadyVerified: true });
+    } finally { db.close(); }
+    verification = await verify(temporary);
+    if (!verification.ok) throw Object.assign(Error('Playtest clip did not verify through step ' + clip.last), {
+      code: 'E_PLAYTEST_CLIP_VERIFICATION', diagnostics: verification,
+    });
+  });
+  return { ok: true, out: output, schemaVersion: PLAYTEST_CLIP_VERSION, clip,
+    verifiedThrough: verification.through, ...(verification.original.restoredFrom !== undefined && { restoredFrom: verification.original.restoredFrom }),
+    timelineSha256: verification.sourceTimelineSha256 };
 }
 
 export async function publishPlaytestRecording(output, header, prepare, signal, schemaVersion) {

@@ -10,7 +10,7 @@ import {
   MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestExcerptJSON, playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
-import { materializePlaytest, publishPlaytestArtifact } from './playtest-record-output.mjs';
+import { materializePlaytest, publishPlaytestArtifact, publishPlaytestClip } from './playtest-record-output.mjs';
 import { assertPlaytestDryRunSnapshot, dryRunOutput, finishPlaytestDryRun, readPlaytestDryRun } from './playtest-dry-run.mjs';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 
@@ -41,15 +41,28 @@ export async function readPlaytestArchive(filename, { extractTo, stateOnly = fal
 async function extractPlaytestRange(filename, args) {
   const { values } = parseArgs({ args, options: {
     out: { type: 'string' }, timeline: { type: 'string', default: 'original' },
-    from: { type: 'string' }, to: { type: 'string' }, 'dry-run': { type: 'boolean' },
+    from: { type: 'string' }, to: { type: 'string' }, 'dry-run': { type: 'boolean' }, timeout: { type: 'string' },
   } });
   const first = integerOption(values, 'from');
   const last = integerOption(values, 'to');
   const extension = path.extname(values.out ?? '');
-  if (!filename || first === undefined || last === undefined || !['.html', '.json'].includes(extension))
-    throw Error('extract requires FILE --from N --to N --out NEW_FILE.html|NEW_FILE.json');
+  if (!filename || first === undefined || last === undefined || !['.html', '.json', '.godotrecord'].includes(extension))
+    throw Error('extract requires FILE --from N --to N --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord');
   const out = path.resolve(values.out);
-  const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
+  const open = () => readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
+  if (extension === '.godotrecord') {
+    const timeout = timeoutOption(values);
+    let trial;
+    const result = await publishPlaytestClip(out, async database => {
+      const source = await open();
+      trial = source.trial;
+      try { return await source.archive.extractClip(database, values.timeline, first, last); }
+      finally { source.close(); }
+    }, temporary => verifyPlaytestArchive(temporary, { timeout }));
+    return withDryRun(result, trial);
+  }
+  if (values.timeout !== undefined) throw Error('--timeout applies to executable .godotrecord clips');
+  const { archive, close, trial } = await open();
   let clip;
   try { clip = await archive.rangeExcerpt(values.timeline, first, last); }
   finally { close(); }
@@ -128,7 +141,7 @@ node scripts/playtest-archive.mjs frame query FILE --step N [--timeline original
 node scripts/playtest-archive.mjs frame evidence FILE --step N [--timeline original] [--dry-run]
 node scripts/playtest-archive.mjs frame diff FILE --from N --to N [--timeline original] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run]
-node scripts/playtest-archive.mjs extract FILE --from N --to N --out NEW_FILE.html|NEW_FILE.json [--timeline original] [--dry-run]
+node scripts/playtest-archive.mjs extract FILE --from N --to N --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--timeout MS]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--name ID] [--timeout MS]
 node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--expect-head N] [--timeout MS] [--dry-run]

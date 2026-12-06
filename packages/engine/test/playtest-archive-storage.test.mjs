@@ -30,7 +30,7 @@ function adapt(sqlite, beforeExec) {
   };
 }
 
-async function createPortableFixture(db) {
+async function createPortableFixture(db, version) {
   const encode = new TextEncoder();
   const asset = encode.encode('fixture');
   const assetHash = await playtestDigest(asset);
@@ -44,13 +44,46 @@ async function createPortableFixture(db) {
   const descriptorHash = await playtestDigest(release), candidateId = await playtestDigest(manifest);
   const portable = { ...header, descriptorHash, candidateId, packs: [assetHash],
     compiled: { buildKey: hash, artifactId: hash, engineReleaseId: hash, packSha256: assetHash } };
-  const archive = PlaytestArchive.create(db, portable);
+  const archive = PlaytestArchive.create(db, portable, version);
   archive.setProject('{}');
   await archive.addAsset({ path: 'engine-release.json', sha256: descriptorHash, bytes: release });
   await archive.addAsset({ path: 'manifest.json', sha256: candidateId, bytes: manifest });
   for (const path of [...assetPaths, `packs/${assetHash}.pck`]) await archive.addAsset({ path, sha256: assetHash, bytes: asset });
   return archive;
 }
+
+test('an executable clip reanchors Store deltas and preserves absolute branch coordinates', async () => {
+  const input = new DatabaseSync(':memory:');
+  const output = new DatabaseSync(':memory:');
+  try {
+    const source = await createPortableFixture(adapt(input), 2);
+    source.append('original', Array.from({ length: 8 }, (_, index) => frame(index + 1)));
+    source.forkAndAppendFirst('branch', 'original', 4, frame(5, { ...playing(5).store, branch: true }));
+    source.append('branch', [frame(6, { ...playing(6).store, branch: true })]);
+    source.addObservation('original', 1, 'feedback', { text: 'Before window' });
+    source.addObservation('original', 2, 'feedback', { text: 'Inherited feedback' });
+    source.addObservation('original', 5, 'feedback', { text: 'Off branch' });
+    source.addObservation('branch', 5, 'feedback', { text: 'Branch feedback' });
+    assert.equal(input.prepare("SELECT store_kind FROM frames WHERE path='original' AND step=2").get().store_kind, 'delta');
+    const clip = await source.extractClip(adapt(output), 'branch', 2, 6);
+    const opened = PlaytestArchive.open(adapt(output));
+    await opened.validatePortable();
+    assert.equal(opened.schemaVersion, 3);
+    assert.deepEqual(opened.header.clip, clip);
+    assert.deepEqual(clip.owners, [{ path: 'original', first: 2, last: 4 }, { path: 'branch', first: 5, last: 6 }]);
+    assert.equal(output.prepare('SELECT min(step) AS first FROM frames').get().first, 2);
+    assert.equal(output.prepare('SELECT store_kind FROM frames WHERE step=2').get().store_kind, 'full');
+    assert.deepEqual(opened.frames('original', 2, 6), source.frames('branch', 2, 6));
+    assert.deepEqual(opened.clipCheckpoint(), source.frames('branch', 2, 2)[0]);
+    assert.equal(opened.frameEvidence('original', 5).sourceOwnerPath, 'branch');
+    assert.equal(opened.feedbackAt('original', 2, null).items[0].text, 'Inherited feedback');
+    assert.deepEqual(opened.feedbackAt('original', 5, null).items.map(note => note.text), ['Branch feedback']);
+    assert.throws(() => opened.queryFrame('original', 0, ''), /committed prefix/);
+    assert.throws(() => opened.fork('another', 'original', 5), { code: 'clip_read_only' });
+    output.exec("UPDATE paths SET through=7 WHERE id='original'");
+    assert.throws(() => PlaytestArchive.open(adapt(output)), /declared range/);
+  } finally { input.close(); output.close(); }
+});
 
 function writeExperimentalFrames(sqlite) {
   sqlite.exec(`

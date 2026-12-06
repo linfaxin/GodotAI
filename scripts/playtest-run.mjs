@@ -380,6 +380,7 @@ export async function branchPlaytest(source, { timeline = 'original', step, name
   const script = await readPlaytestActions(input);
   return withContinuationSignal('branch', timeout, signal =>
     publishPlaytestCopy(source, output, async archive => {
+      archive.requireContinuable();
       const paths = archive.paths();
       const parent = paths.find(path => path.id === timeline);
       const cut = step ?? parent?.through;
@@ -414,6 +415,7 @@ export async function stepPlaytest(source, { timeline = 'original', expectHead, 
       trial = await withPlaytestTargetLock(main, async () => {
         if (!hasPlaytestSwap(main)) {
           await publishPlaytestCopy(main, playtestSwapPath(main), async (archive, db) => {
+            archive.requireContinuable();
             await archive.validatePortable({ check });
             markPlaytestDryRun(db, check);
           }, signal);
@@ -428,6 +430,7 @@ export async function stepPlaytest(source, { timeline = 'original', expectHead, 
     const scratch = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-step-'));
     try {
       return await withPlaytestArchiveCopy(filename, path.join(scratch, 'capture.sqlite'), async (archive, copy) => {
+        archive.requireContinuable();
         const head = archive.paths().find(path => path.id === timeline);
         if (expectHead !== undefined && head?.through !== expectHead)
           throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + timeline + ' (expected ' + expectHead + ', found ' + (head?.through ?? 'missing') + ')');
@@ -459,31 +462,40 @@ export async function stepPlaytest(source, { timeline = 'original', expectHead, 
 
 export async function verifyPlaytest(archive, preview, { timeline = 'original', step, single, timeout = 90_000,
   candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', browser }) {
+  const { header } = archive;
+  const first = header.clip?.first ?? 0;
   const track = archive.paths().find(item => item.id === timeline);
   const through = step ?? track?.through;
-  if (!track || !Number.isSafeInteger(through) || through < 1 || through > track.through)
+  if (!track || !Number.isSafeInteger(through) || through < Math.max(first, 1) || through > track.through)
     throw Error('Replay step is outside the committed timeline');
+  if (candidate && header.clip) throw Error('Candidate verification requires the source archive of this clip');
   if (candidate && (through !== track.through || archive.header.contract.assertions[assertion] !== 'target'
     || !Number.isSafeInteger(preserveThrough) || preserveThrough < 0 || preserveThrough > through))
     throw Error('Candidate verification requires the full source timeline, a declared target assertion and a valid preserved prefix');
   if (candidateMode !== 'regression' && candidateMode !== 'repair') throw Error('Candidate mode must be regression or repair');
-  const { header } = archive;
+  const checkpoint = archive.clipCheckpoint();
   const readFrames = (first, last) => archive.frames(timeline, first, last);
   const execute = (root, input, options) => withPreview(root, { ...input, readFrames }, async (page, run) => {
+    if (checkpoint && (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial)))
+      throw Error('Initial state differs from the playtest archive');
     const candidate = options?.candidate && { ...options.candidate, initial: run.initial };
     const result = await page.evaluate(({ header, steps, through, options }) =>
       globalThis.godotPlaytestCLI.replay(header, steps, through, options),
-    { header, steps: track.through, through, options: { timeout, single, candidate } });
+    { header, steps: track.through, through, options: { timeout, single, candidate, checkpoint } });
     return { ...result, run: run.identity, releaseId: run.target.releaseId,
       buildKey: input.header.compiled.buildKey, artifactId: input.header.compiled.artifactId };
   }, browser);
   const original = await execute(preview, { header, archived: true,
     loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')) });
-  const verified = original.event.kind === 'parked' && original.event.step === through;
-  const digestThrough = Math.min(through, original.event.step ?? original.event.verifiedThrough ?? 0);
+  const verified = original.event.step === through && (original.event.kind === 'parked'
+    || (original.event.kind === 'ack' && original.event.command === 'restore-checkpoint' && original.restoredFrom === through));
+  const digestThrough = header.clip
+    ? (verified ? through : Math.max(first, Math.min(through, original.event.verifiedThrough ?? 0)))
+    : Math.min(through, original.event.step ?? original.event.verifiedThrough ?? 0);
   const sourceTimelineSha256 = await archive.timelineDigest(timeline, digestThrough);
   const source = { schemaVersion: archive.schemaVersion, path: timeline, digestThrough, sha256: sourceTimelineSha256,
-    buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, recordingRun: header.recordingRun };
+    buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, recordingRun: header.recordingRun,
+    ...(header.clip && { digestFrom: first, clip: header.clip }) };
   const report = { ok: verified, sourceTimelineSha256, timeline, through, source, original };
   if (!verified || !candidate) return report;
   const build = await readBuild(candidate, site, entry);

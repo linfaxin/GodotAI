@@ -126,6 +126,7 @@ const playtestCLI = {
   async replay(header: PlaytestHeader, steps: number, target: number, options: {
     timeout: number;
     single?: boolean;
+    checkpoint?: PlaytestFrame;
     candidate?: { assertion: string; preserveThrough: number; mode: PlaytestCandidateMode; initial: PlaytestState };
   }) {
     const plan = options.candidate;
@@ -143,16 +144,24 @@ const playtestCLI = {
       signal.addEventListener('abort', abort, { once: true });
       dispose = () => { unsubscribe(); signal.removeEventListener('abort', abort); };
     });
+    const readFrames = async (first: number, last: number) => {
+      const response = await fetch('/frames?first=' + first + '&last=' + last, { signal });
+      if (!response.ok) throw Error(await response.text());
+      const frames = await response.json() as PlaytestFrame[];
+      comparison?.expect(frames);
+      return frames;
+    };
+    let restoredFrom: number | undefined;
     try {
-      await session.prepare(header, steps, target, async (first, last) => {
-        const response = await fetch('/frames?first=' + first + '&last=' + last);
-        if (!response.ok) throw Error(await response.text());
-        const frames = await response.json() as PlaytestFrame[];
-        comparison?.expect(frames);
-        return frames;
-      }, { candidate: !!comparison, signal, single: options.single });
+      if (options.checkpoint) {
+        const receipt = await session.restore(options.checkpoint, target, readFrames, { signal });
+        restoredFrom = options.checkpoint.step;
+        if (target === restoredFrom) return { event: receipt, restoredFrom };
+        await session.send('resume');
+      } else await session.prepare(header, steps, target, readFrames, { candidate: !!comparison, signal, single: options.single });
       const event = await settled;
-      return { event, ...(comparison ? { comparison: comparison.report(target, event.kind === 'parked' ? event.step : undefined) } : {}) };
+      return { event, ...(restoredFrom === undefined ? {} : { restoredFrom }),
+        ...(comparison ? { comparison: comparison.report(target, event.kind === 'parked' ? event.step : undefined) } : {}) };
     } finally {
       dispose();
       operation.abort();
