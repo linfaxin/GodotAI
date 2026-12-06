@@ -226,16 +226,16 @@ test('historical continuation replaces only an exclusive suffix and rolls back f
   } finally { writer.close(); }
 
   let copyIndex = 0;
-  const prepare = (timeline, from) => withPlaytestArchiveCopy(filename, path.join(directory, 'capture-' + ++copyIndex), async archive =>
-    archive.prepareContinuationCapture(timeline, { from }));
+  const prepare = (timeline, from, frameId) => withPlaytestArchiveCopy(filename, path.join(directory, 'capture-' + ++copyIndex), async archive =>
+    archive.prepareContinuationCapture(timeline, { from, frameId }));
   await assert.rejects(prepare('keeper', from - 1), { code: 'E_PLAYTEST_STEP_RANGE' });
   await assert.rejects(prepare('original', from - 1), { code: 'E_PLAYTEST_SUFFIX_OCCUPIED' });
   const plan = await prepare('original', from);
   assert.equal(plan.head.through, oldHead);
   const origin = { run: data.header.recordingRun, captureId: 2 };
   const read = (first, last) => Array.from({ length: last - first + 1 }, (_, index) => frame(first + index, 200 + first + index));
-  const commit = (file, plan, through, readBatch = read) => writePlaytestArchive(file, archive =>
-    archive.appendAtHead(plan.head, plan.baseSha256, through, readBatch, origin, undefined, plan.start));
+  const commit = (file, plan, through, readBatch = read, frameId) => writePlaytestArchive(file, archive =>
+    archive.appendAtHead(plan.head, plan.baseSha256, through, readBatch, origin, undefined, plan.start, frameId));
   const before = await readFile(filename);
   await assert.rejects(commit(filename, plan, from + 33, (first, last) => first > from + 32 ? [] : read(first, last)),
     /Incomplete playtest HEAD append/);
@@ -247,6 +247,25 @@ test('historical continuation replaces only an exclusive suffix and rolls back f
   await writePlaytestArchive(filename, archive =>
     archive.addObservation('original', oldHead, 'feedback', { text: 'arrived during capture' }));
   await assert.rejects(commit(filename, plan, oldHead), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+
+  const identical = path.join(directory, 'same-head.godotrecord');
+  const { frameId, digest } = await publishPlaytestCopy(filename, identical, async archive => ({
+    frameId: archive.frameTarget('original', oldHead).frameId,
+    digest: await archive.timelineDigest('original', oldHead),
+  }));
+  const pendingAppend = await prepare('original', undefined, frameId);
+  assert.equal(pendingAppend.start, oldHead);
+  const samePrefix = await prepare('original', from);
+  await commit(identical, samePrefix, oldHead, (first, last) => original.slice(first - 1, last));
+  const rewritten = await readPlaytestArchive(identical);
+  try {
+    assert.notEqual(rewritten.archive.frameTarget('original', oldHead).frameId, frameId);
+    assert.equal(await rewritten.archive.timelineDigest('original', oldHead), digest);
+  } finally { rewritten.close(); }
+  const beforeStaleAppend = await readFile(identical);
+  await assert.rejects(commit(identical, { ...pendingAppend, baseSha256: digest }, oldHead + 1, read, frameId),
+    { code: 'frame_unavailable' });
+  assert.deepEqual(await readFile(identical), beforeStaleAppend);
 
   const refreshed = await prepare('original', from);
   assert.deepEqual(await commit(filename, refreshed, oldHead), { through: oldHead });

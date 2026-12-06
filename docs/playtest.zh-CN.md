@@ -103,6 +103,8 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 新提交的帧带有稳定的 `frameId`。可以在 Playground 的帧记录或 CLI 的 `frame evidence` 回执中读取它。`frame query`、`frame evidence` 和 `bundle-replay` 支持 `--frame-id`，`frame diff` 支持 `--from-frame-id` 和 `--to-frame-id`。同时指定步号和 ID 时，两者须指向所选时间线上的同一帧。重录后旧 ID 会返回 `frame_unavailable`。跨分支继承的前缀和导出的可执行片段保留原帧 ID。此前没有保存 ID 的帧仍可按步号查阅。
 
+`verify`、`branch` 和 `step` 也接受 `--frame-id` 来定位验证末步、分叉点或续录起点。可同时提供 `--step`（`verify`、`branch`）或 `--from`（`step`）核对步号。成功回执带有所选的 `frameId`。使用 `step` 时仍可用 `--expect-head` 独立核对当前末步。提交事务会再次检查起点 ID，防止并发重录在同一步号放入新帧后继续写入。
+
 `frame plan` 在同一次读取中执行 1–32 项 Store 查询或比较，按输入顺序返回 `results`。每项回执有自己的 `ok`，字段、位置或帧有问题时返回该项错误，并继续处理其余任务。CLI 的退出状态表示计划能否执行，检查单项是否成功时读取对应的 `ok`。Playground Agent 可将同一数组作为 `read_playtest_store_plan({ archiveId, tasks })` 的 `tasks`，归档 ID 从 `get_playtest_archive` 获取。只读计划可以查询 v1 完整帧和 v2 增量归档，无需启动游戏。
 
 批量计划和 Playground API 的帧选择接受 `{ timeline, step }` 或 `{ timeline, frameId }`，也可同时提供步号和 ID 来校验位置。新保存的反馈携带对应的帧 ID。打开或导出回放时会核对反馈是否仍指向原帧。

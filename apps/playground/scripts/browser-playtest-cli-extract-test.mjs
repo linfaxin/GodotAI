@@ -87,7 +87,10 @@ assert.equal(replay.through, 6);
 assert.equal(replay.source.digestFrom, 2);
 assert.equal(replay.sourceTimelineSha256, cut.timelineSha256);
 assert.deepEqual(replay.original.event.frame.store, clip.frames.at(-1).store);
-const boundary = check('verify', executable, '--step', '2');
+const start = check('frame', 'evidence', main, '--timeline', 'candidate', '--dry-run', '--step', '2');
+assert.equal(typeof start.frameId, 'string');
+const boundary = check('verify', executable, '--frame-id', start.frameId);
+assert.equal(boundary.frameId, start.frameId);
 assert.equal(boundary.original.event.command, 'restore-checkpoint');
 assert.equal(boundary.through, 2);
 assert.equal(check('frame', 'evidence', executable, '--step', '6').sourceOwnerPath, 'candidate');
@@ -126,7 +129,8 @@ assert.deepEqual(JSON.parse(await readFile(stale, 'utf8')).frames, clip.frames.s
 assert.equal(await hash(main), changedMainHash);
 assert.equal(await hash(swap), swapHash);
 
-const result = { exported, offline, executable: cut, boundaryVerified: true, rejectedDivergenceAt: failed.diagnostics.original.event.step,
+const result = { exported, offline, executable: cut, boundaryVerified: true, boundaryFrameId: boundary.frameId,
+  rejectedDivergenceAt: failed.diagnostics.original.event.step,
   firstStore: clip.frames[0].store, lastStore: clip.frames.at(-1).store,
   owners: clip.frames.map(frame => ({ step: frame.step, path: frame.ownerPath })), sourceBytesUnchanged: true,
   existingOutputUnchanged: true, staleSidecarExported: true };

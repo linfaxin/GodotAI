@@ -131,7 +131,13 @@ const invalidInput = await script('invalid-action', [{ steps: 1, input: [{ actio
 const emptyRecording = run('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', invalidInput, '--out', empty);
 assert.equal(emptyRecording.status, 1, emptyRecording.error?.message ?? emptyRecording.stderr);
 assert.equal(JSON.parse(emptyRecording.stdout).committedThrough, 0);
-const initialStep = check('step', empty, '--expect-head', '0', '--input', stepInput);
+const initialEvidence = run('frame', 'evidence', empty, '--step', '0');
+assert.equal(initialEvidence.status, 0, initialEvidence.error?.message ?? initialEvidence.stderr);
+const { frameId: initialId } = JSON.parse(initialEvidence.stdout);
+assert.match(initialId, /^initial:/);
+const initialStep = check('step', empty, '--from', '0', '--frame-id', initialId, '--expect-head', '0', '--input', stepInput);
+assert.equal(initialStep.frameId, initialId);
+assert.equal(initialStep.from, 0);
 assert.equal(initialStep.committedThrough, 2);
 assert.equal(check('verify', empty).sourceTimelineSha256, initialStep.timelineSha256);
 

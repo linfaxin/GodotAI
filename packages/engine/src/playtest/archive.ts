@@ -1124,8 +1124,8 @@ export class PlaytestArchive {
   }
 
   /** Open the selected timeline on an isolated capture copy. */
-  async prepareContinuationCapture(id: string, { from, expectHead, check = () => {} }: {
-    from?: number; expectHead?: number; check?: () => void;
+  async prepareContinuationCapture(id: string, { from, frameId, expectHead, check = () => {} }: {
+    from?: number; frameId?: string; expectHead?: number; check?: () => void;
   } = {}) {
     this.requireContinuable();
     const paths = this.paths();
@@ -1133,7 +1133,7 @@ export class PlaytestArchive {
     if (expectHead !== undefined && head?.through !== expectHead)
       throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id + ' (expected ' + expectHead + ', found ' + (head?.through ?? 'missing') + ')');
     if (!head) throw Error('Unknown playtest timeline');
-    const start = from ?? head.through;
+    const start = frameId === undefined ? from ?? head.through : this.resolvePosition({ timeline: id, step: from, frameId }).step;
     this.requireContinuationStart(head, start, paths);
     const baseSha256 = start < head.through ? await this.continuationBaseDigest(id, start, head.through, check) : undefined;
     check();
@@ -1147,7 +1147,7 @@ export class PlaytestArchive {
   /** Verify the captured HEAD, then replace its exclusive suffix and append in the same transaction. */
   async appendAtHead(expected: PlaytestPath, baseSha256: string, through: number,
     read: (first: number, last: number) => readonly PlaytestFrame[], origin: PlaytestBranchOrigin,
-    check = () => {}, from = expected.through) {
+    check = () => {}, from = expected.through, frameId?: string) {
     this.requireContinuable();
     const { id, parent, cut, state, through: head } = expected;
     if (!Number.isSafeInteger(head) || head < 0 || state === 'recording' || !digestPattern.test(baseSha256)
@@ -1162,6 +1162,7 @@ export class PlaytestArchive {
       const current = paths.find(path => path.id === id);
       if (!current || current.through !== head || current.parent !== parent || current.cut !== cut || current.state !== state)
         throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id + ' (expected ' + head + ', found ' + (current?.through ?? 'missing') + ')');
+      if (frameId !== undefined) this.resolvePosition({ timeline: id, step: from, frameId });
       this.requireContinuationStart(current, from, paths);
       const replacing = from < head;
       if (await this.continuationBaseDigest(id, from, head, check) !== baseSha256)

@@ -395,7 +395,7 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-export async function branchPlaytest(source, { timeline = 'original', step, name = 'branch-' + randomUUID(),
+export async function branchPlaytest(source, { timeline = 'original', step, frameId, name = 'branch-' + randomUUID(),
   input, out, timeout = 90_000, replayPrefix = false }) {
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(name) || name === 'original') throw Error('Invalid playtest branch name');
   const output = path.resolve(out);
@@ -405,23 +405,23 @@ export async function branchPlaytest(source, { timeline = 'original', step, name
       archive.requireContinuable();
       const paths = archive.paths();
       const parent = paths.find(path => path.id === timeline);
-      const cut = step ?? parent?.through;
+      const cut = frameId === undefined ? step ?? parent?.through : archive.frameTarget(timeline, step, frameId).step;
       if (!parent || !Number.isSafeInteger(cut) || cut < 1 || cut > parent.through)
         throw Error('Branch step is outside the committed timeline');
       if (paths.some(path => path.id === name)) throw Error('Playtest branch already exists: ' + name);
       if (paths.length >= 128) throw Error('Branch exceeds capacity');
       const capture = await captureContinuation(archive, parent, cut, name, script, { timeout, signal, replayPrefix,
-        appendFirst: (frame, origin) => archive.forkAndAppendFirst(name, timeline, cut, frame, origin),
+        appendFirst: (frame, origin) => archive.forkAndAppendFirst(name, timeline, cut, frame, origin, frameId),
       });
       if (capture.restoredFrom === undefined) archive.addObservation(name, cut, 'branch-prefix-verified', {
         path: timeline, through: cut, sha256: capture.sourceTimelineSha256, run: capture.run,
       });
       return { ok: true, out: output, schemaVersion: archive.schemaVersion, parent: timeline, cut, timeline: name,
-        reason: 'complete', firstMissing: null, ...capture };
+        ...(frameId === undefined ? {} : { frameId }), reason: 'complete', firstMissing: null, ...capture };
     }, signal));
 }
 
-export async function stepPlaytest(source, { timeline = 'original', from, expectHead, input, timeout = 90_000,
+export async function stepPlaytest(source, { timeline = 'original', from, frameId, expectHead, input, timeout = 90_000,
   dryRun = false, replayPrefix = false }) {
   const resolved = await realpath(source);
   const directSwap = resolved.endsWith('.swp');
@@ -439,6 +439,7 @@ export async function stepPlaytest(source, { timeline = 'original', from, expect
         if (!hasPlaytestSwap(main)) {
           await publishPlaytestCopy(main, playtestSwapPath(main), async (archive, db) => {
             archive.requireContinuable();
+            if (frameId !== undefined) archive.frameTarget(timeline, from, frameId);
             await archive.validatePortable({ check });
             markPlaytestDryRun(db, check);
           }, signal);
@@ -453,7 +454,7 @@ export async function stepPlaytest(source, { timeline = 'original', from, expect
     const scratch = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-step-'));
     try {
       return await withPlaytestArchiveCopy(filename, path.join(scratch, 'capture.sqlite'), async archive => {
-        const { head, start, baseSha256 } = await archive.prepareContinuationCapture(timeline, { from, expectHead, check });
+        const { head, start, baseSha256 } = await archive.prepareContinuationCapture(timeline, { from, frameId, expectHead, check });
         const capture = await captureContinuation(archive, { ...head, through: start }, start, timeline, script,
           { timeout, signal, replayPrefix });
         const { run, captureId, restoredFrom, sourceTimelineSha256, committedThrough } = capture;
@@ -466,23 +467,24 @@ export async function stepPlaytest(source, { timeline = 'original', from, expect
           await writePlaytestArchive(filename, live => {
             if (live.schemaVersion !== archive.schemaVersion) throw new PlaytestHeadChangedError('Playtest archive format changed');
             return live.appendAtHead(head, baseSha256 ?? sourceTimelineSha256, committedThrough,
-              (first, last) => archive.frames(timeline, first, last), { run, captureId, restoredFrom }, check, start);
+              (first, last) => archive.frames(timeline, first, last), { run, captureId, restoredFrom }, check, start, frameId);
           });
         }, signal);
         return { ok: true, out: filename, schemaVersion: archive.schemaVersion, timeline, previousHead: head.through,
-          ...(from === undefined ? {} : { from: start, replacedSteps: head.through - start }),
+          ...(from === undefined && frameId === undefined ? {} : { from: start, replacedSteps: head.through - start }),
+          ...(frameId === undefined ? {} : { frameId }),
           reason: 'complete', firstMissing: null, ...capture, ...(trial && { ...dryRunOutput(trial), swapCreated }) };
       }, signal);
     } finally { await rm(scratch, { recursive: true, force: true }); }
   });
 }
 
-export async function verifyPlaytest(archive, preview, { timeline = 'original', step, single, timeout = 90_000,
+export async function verifyPlaytest(archive, preview, { timeline = 'original', step, frameId, single, timeout = 90_000,
   candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', browser }) {
   const { header } = archive;
   const first = header.clip?.first ?? 0;
   const track = archive.paths().find(item => item.id === timeline);
-  const through = step ?? track?.through;
+  const through = frameId === undefined ? step ?? track?.through : archive.frameTarget(timeline, step, frameId).step;
   if (!track || !Number.isSafeInteger(through) || through < Math.max(first, 1) || through > track.through)
     throw Error('Replay step is outside the committed timeline');
   if (candidate && header.clip) throw Error('Candidate verification requires the source archive of this clip');
@@ -513,7 +515,8 @@ export async function verifyPlaytest(archive, preview, { timeline = 'original', 
   const source = { schemaVersion: archive.schemaVersion, path: timeline, digestThrough, sha256: sourceTimelineSha256,
     buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, recordingRun: header.recordingRun,
     ...(header.clip && { digestFrom: archive.replayStart, clip: header.clip }) };
-  const report = { ok: verified, sourceTimelineSha256, timeline, through, source, original };
+  const report = { ok: verified, sourceTimelineSha256, timeline, through, source, original,
+    ...(frameId === undefined ? {} : { frameId }) };
   if (!verified || !candidate) return report;
   const build = await readBuild(candidate, site, entry);
   const compared = await execute(site, build, { candidate: { assertion, preserveThrough, mode: candidateMode } });

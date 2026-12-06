@@ -25,6 +25,11 @@ const reject = (code, ...args) => {
   assert.equal(JSON.parse(result.stderr).code, code);
 };
 const hash = async filename => createHash('sha256').update(await readFile(filename)).digest('hex');
+const frameIdAt = (filename, step, ...flags) => {
+  const { frameId } = check('frame', 'evidence', filename, '--step', String(step), ...flags);
+  assert.equal(typeof frameId, 'string');
+  return frameId;
+};
 const main = path.join(output, 'source.godotrecord');
 const swap = main + '.swp';
 const input = path.join(output, 'input.json');
@@ -89,7 +94,12 @@ try {
 } finally { annotations.close(); }
 const historicalMainHash = await hash(historical);
 const retained = check('frames', historical, 'original', '1', '2');
-const replaced = check('step', historical, '--dry-run', '--from', '2', '--expect-head', '6', '--input', idle);
+const retainedId = frameIdAt(historical, 2);
+const retiredId = frameIdAt(historical, 4);
+reject('frame_unavailable', 'step', historical, '--dry-run', '--from', '3', '--frame-id', retainedId, '--input', idle);
+await assert.rejects(stat(historicalSwap), { code: 'ENOENT' });
+const replaced = check('step', historical, '--dry-run', '--frame-id', retainedId, '--expect-head', '6', '--input', idle);
+assert.equal(replaced.frameId, retainedId);
 assert.equal(replaced.previousHead, 6);
 assert.equal(replaced.from, 2);
 assert.equal(replaced.replacedSteps, 4);
@@ -100,7 +110,14 @@ assert.equal(check('frame', 'query', historical, '--step', '6', '--field', '/cou
 const notes = check('observations', historicalSwap, 'original');
 assert.deepEqual(notes.map(note => [note.kind, note.step]), [['feedback', 2], ['head-replace', 2]]);
 assert.equal(notes[0].data.text, 'retained feedback');
-assert.equal(check('verify', historical, '--dry-run').sourceTimelineSha256, replaced.timelineSha256);
+const newHeadId = frameIdAt(historical, 4, '--dry-run');
+assert.notEqual(newHeadId, retiredId);
+const trialVerification = check('verify', historical, '--dry-run', '--step', '4', '--frame-id', newHeadId);
+assert.equal(trialVerification.frameId, newHeadId);
+assert.equal(trialVerification.sourceTimelineSha256, replaced.timelineSha256);
+reject('frame_unavailable', 'verify', historical, '--dry-run', '--step', '2', '--frame-id', newHeadId);
+reject('frame_unavailable', 'verify', historical, '--dry-run', '--frame-id', retiredId);
+reject('frame_unavailable', 'step', historical, '--dry-run', '--frame-id', retiredId, '--input', idle);
 assert.equal(await hash(historical), historicalMainHash);
 const historicalTrialHash = await hash(historicalSwap);
 const abortedReplacement = run('step', historical, '--dry-run', '--from', '2', '--expect-head', '4', '--input', unmet);
@@ -108,13 +125,20 @@ assert.equal(abortedReplacement.status, 1);
 assert.match(abortedReplacement.stderr, /state-condition-not-met/);
 assert.equal(await hash(historicalSwap), historicalTrialHash);
 assert.equal(check('dry-run', 'adopt', historical).paths[0].through, 4);
-assert.equal(check('verify', historical).sourceTimelineSha256, replaced.timelineSha256);
+assert.equal(check('verify', historical, '--frame-id', newHeadId).sourceTimelineSha256, replaced.timelineSha256);
 
 const shared = path.join(output, 'shared-suffix.godotrecord');
-check('branch', accepted, '--step', '4', '--name', 'keeper', '--input', idle, '--out', shared);
+reject('frame_unavailable', 'branch', historical, '--frame-id', retiredId, '--input', idle, '--out', shared);
+reject('frame_unavailable', 'branch', accepted, '--step', '3', '--frame-id', retiredId, '--input', idle, '--out', shared);
+await assert.rejects(stat(shared), { code: 'ENOENT' });
+const branched = check('branch', accepted, '--frame-id', retiredId, '--name', 'keeper', '--input', idle, '--out', shared);
+assert.equal(branched.cut, 4);
+assert.equal(branched.frameId, retiredId);
+assert.equal(frameIdAt(shared, 4, '--timeline', 'keeper'), retiredId);
 const sharedHash = await hash(shared);
 reject('E_PLAYTEST_SUFFIX_OCCUPIED', 'step', shared, '--from', '3', '--expect-head', '6', '--input', idle);
-reject('E_PLAYTEST_STEP_RANGE', 'step', shared, '--timeline', 'keeper', '--from', '3', '--input', idle);
+reject('E_PLAYTEST_STEP_RANGE', 'step', shared, '--timeline', 'keeper', '--frame-id', retainedId, '--input', idle);
+reject('frame_unavailable', 'verify', shared, '--timeline', 'keeper', '--frame-id', frameIdAt(shared, 6));
 assert.equal(await hash(shared), sharedHash);
 
 const raced = path.join(output, 'raced.godotrecord');
@@ -178,6 +202,8 @@ assert.equal(check('step', main, '--expect-head', '2', '--input', input).committ
 const report = { heads: [2, 4, 6], main, mainUnchangedBeforeExternalWrite: true, failedTrialUnchanged: true,
   historical: { previousHead: replaced.previousHead, from: replaced.from, replacedSteps: replaced.replacedSteps,
     adoptedThrough: replaced.committedThrough, failedTrialUnchanged: true, sharedSuffixUnchanged: true, inheritedStartRejected: true },
+  frameTargets: { retainedId, retiredId, newHeadId, verifiedThrough: trialVerification.through, branchCut: branched.cut,
+    mismatchedStepRejected: true, retiredIdRejected: true, siblingFrameRejected: true },
   conflictingWritersAccepted: 1, raceWinner: normal.status === 'fulfilled' ? 'main' : 'dry-run',
   stale: true, staleVerifiedThrough: verification.through, accepted, adoptedVerifiedThrough: adoptedVerification.through,
   staleAdoptionUnchanged: true, discardUnchanged: true, mainWritableAfterDiscard: true,

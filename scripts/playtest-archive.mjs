@@ -147,11 +147,11 @@ node scripts/playtest-archive.mjs frame diff FILE (--from N | --from-frame-id ID
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run]
 node scripts/playtest-archive.mjs extract FILE --from N --to N --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--replay-prefix] [--timeout MS]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
-node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--name ID] [--timeout MS]
-node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--from N] [--expect-head N] [--timeout MS] [--dry-run] [--replay-prefix]
+node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--name ID] [--timeout MS]
+node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--from N] [--frame-id ID] [--expect-head N] [--timeout MS] [--dry-run] [--replay-prefix]
 node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
-node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--single] [--timeout MS] [--dry-run]
+node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--single] [--timeout MS] [--dry-run]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR --step N --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime]`;
 
@@ -181,27 +181,28 @@ async function executePlaytest(operation, filename, args) {
   }
   if (operation === 'branch') {
     const { values } = parseArgs({ args, options: {
-      timeline: { type: 'string' }, step: { type: 'string' }, name: { type: 'string' },
+      timeline: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' }, name: { type: 'string' },
       input: { type: 'string' }, out: { type: 'string' }, timeout: { type: 'string' }, 'replay-prefix': { type: 'boolean' },
     } });
     if (!values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('branch requires FILE.godotrecord --input SCRIPT.json --out NEW_FILE.godotrecord');
     const { branchPlaytest } = await import('./playtest-run.mjs');
-    return branchPlaytest(filename, { ...values, replayPrefix: values['replay-prefix'],
+    return branchPlaytest(filename, { ...values, frameId: values['frame-id'], replayPrefix: values['replay-prefix'],
       step: integerOption(values, 'step'), timeout: timeoutOption(values) });
   }
   if (operation === 'step') {
     const { values } = parseArgs({ args, options: {
-      timeline: { type: 'string' }, from: { type: 'string' }, 'expect-head': { type: 'string' },
+      timeline: { type: 'string' }, from: { type: 'string' }, 'frame-id': { type: 'string' }, 'expect-head': { type: 'string' },
       input: { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'replay-prefix': { type: 'boolean' },
     } });
     if (!values.input) throw Error('step requires FILE.godotrecord --input SCRIPT.json');
     const { stepPlaytest } = await import('./playtest-run.mjs');
     return stepPlaytest(filename, { timeline: values.timeline, input: values.input, dryRun: values['dry-run'], replayPrefix: values['replay-prefix'],
-      from: integerOption(values, 'from'), expectHead: integerOption(values, 'expect-head'), timeout: timeoutOption(values) });
+      from: integerOption(values, 'from'), frameId: values['frame-id'], expectHead: integerOption(values, 'expect-head'),
+      timeout: timeoutOption(values) });
   }
   const { values } = parseArgs({ args, options: {
-    timeline: { type: 'string', default: 'original' }, step: { type: 'string' },
+    timeline: { type: 'string', default: 'original' }, step: { type: 'string' }, 'frame-id': { type: 'string' },
     single: { type: 'boolean' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' },
     candidate: { type: 'string' }, site: { type: 'string' }, entry: { type: 'string' },
     assertion: { type: 'string' }, 'preserve-through': { type: 'string' }, 'candidate-mode': { type: 'string' },
@@ -209,8 +210,9 @@ async function executePlaytest(operation, filename, args) {
   if (values.candidate ? !values.site || !values.assertion :
     values.site || values.entry || values.assertion || values['preserve-through'] !== undefined || values['candidate-mode'] !== undefined)
     throw Error('Candidate options require --candidate, --site and --assertion');
-  return verifyPlaytestArchive(filename, { ...values, dryRun: values['dry-run'], step: integerOption(values, 'step'), timeout: timeoutOption(values),
-    preserveThrough: integerOption(values, 'preserve-through'), candidateMode: values['candidate-mode'] });
+  return verifyPlaytestArchive(filename, { ...values, dryRun: values['dry-run'], step: integerOption(values, 'step'),
+    frameId: values['frame-id'], timeout: timeoutOption(values), preserveThrough: integerOption(values, 'preserve-through'),
+    candidateMode: values['candidate-mode'] });
 }
 
 export async function verifyPlaytestArchive(filename, options = {}) {
