@@ -188,6 +188,37 @@ test('Store continuation validates the source and preserves the durable receipt 
   assert.deepEqual(calls.at(-1), {input, signal: controller.signal});
 });
 
+test('Store replay controls validate coordinates and preserve verification outcomes', async () => {
+  const calls = [], signal = new AbortController().signal;
+  const mismatch = {parked: null, verification: {outcome: 'mismatch', verifiedThrough: 8}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async seekFrame(input, signal) {
+        calls.push({input, signal});
+        if (input.archiveId === 'missing') return undefined;
+        return mismatch;
+      },
+      async resumeReplay(input, signal) {
+        calls.push({input, signal});
+        if (input.runId === 'stale') throw new PlaytestArchiveError('not_ready', 'No matching parked run');
+        return mismatch;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', timeline: 'original', step: 9};
+  for (const invalid of [{step: 0}, {step: undefined}, {frameId: 'junk'}, {timeline: ''}])
+    assert.equal((await api.seek_playtest_frame({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.resume_playtest_replay(input)).error.code, 'invalid_input');
+  assert.equal((await api.resume_playtest_replay({...input, runId: 'parked-run'}, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.seek_playtest_frame({...input, archiveId: 'missing'})).error.code, 'not_found');
+  assert.equal((await api.resume_playtest_replay({...input, runId: 'stale'})).error.code, 'not_ready');
+  assert.deepEqual(unwrap(await api.seek_playtest_frame(input, signal)), mismatch);
+  const resume = {...input, runId: 'parked-run'};
+  assert.deepEqual(unwrap(await api.resume_playtest_replay(resume, signal)), mismatch);
+  assert.deepEqual(calls.slice(-2), [{input, signal}, {input: resume, signal}]);
+});
+
 test('finishing a Store capture validates its run and returns the confirmed result after abort', async () => {
   const controller = new AbortController(), calls = [];
   const receipt = {schema: 'godotai.playtest.capture-finish/1', range: {first: 10, last: 22}, parked: {step: 22}};

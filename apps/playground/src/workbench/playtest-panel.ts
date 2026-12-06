@@ -44,6 +44,7 @@ function captureHeader(build: PlaytestBuildRun, baseline: PlaytestHeader['initia
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 type FrameAnchor = Pick<PlaytestFrameTarget, 'step' | 'frameId'>;
+export type PlaytestReplayInput = { archiveId: string } & PlaytestFrameSelector;
 export type PlaytestContinuationInput = { archiveId: string; mode: 'fork' | 'replace'; retentionSeconds?: 0 | 10 | 30 | 60 } & PlaytestFrameSelector;
 export type PlaytestCaptureIdentity = { archiveId: string; runId: string; captureId: number };
 type FirstContinuationWrite = { path: string; through: number; retainedFrom: number; runId: string };
@@ -283,7 +284,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     return frameId ? { timeline, frameId } : { timeline, step: boundary(includeInitial) };
   }
   async function readTarget(source: PlaytestArchiveSummary, position: PlaytestFrameSelector, signal: AbortSignal, includeInitial = false) {
-    const target = await archive().frameTarget(source.id, position, signal);
+    const { timeline, step, frameId } = position;
+    const selector = step === undefined ? { timeline, frameId } : { timeline, step, frameId };
+    const target = await archive().frameTarget(source.id, selector, signal);
     signal.throwIfAborted();
     if (summary?.id !== source.id) throw Error('当前归档已切换');
     if (!includeInitial && target.step === 0) throw Error('请定位到第 1 步或之后');
@@ -292,12 +295,17 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const readSource = (source: PlaytestArchiveSummary, path: string, { step, frameId }: FrameAnchor) => (first: number, last: number) =>
     archive().frames(path, first, last, { expectedArchiveId: source.id, anchor: { step, frameId } });
 
-  function pausedSelection() {
-    if (!parked || !session || !active || summary?.id !== parked.archiveId) throw Error('请先恢复或快进到指定帧');
-    const frameId = frameIdControl.value.trim();
-    if (parked.path !== pathControl.value || (frameId ? parked.frameId !== frameId : parked.step !== stepControl.valueAsNumber))
-      throw Error('请先恢复或快进到所选时间线和步数');
+  function pausedReplay() {
+    if (!parked || !session || !active || summary?.id !== parked.archiveId)
+      throw new PlaytestArchiveError('not_ready', '请先恢复或快进到指定帧');
     return { ...parked, owner: session, run: active, source: summary };
+  }
+  function pausedSelection() {
+    const current = pausedReplay();
+    const frameId = frameIdControl.value.trim();
+    if (current.path !== pathControl.value || (frameId ? current.frameId !== frameId : current.step !== stepControl.valueAsNumber))
+      throw Error('请先恢复或快进到所选时间线和步数');
+    return current;
   }
   function update(next?: PlaytestArchiveSummary, selectedId = pathControl.value) {
     if (captureAssets?.archiveId !== next?.id) captureAssets = undefined;
@@ -1328,41 +1336,52 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const item = selected(), source = summary!;
     return restoreArchive(source, item, await readTarget(source, selectedPosition(), signal), signal);
   });
-  bind('playtest-resume', async signal => {
-    const { path, step, frameId, source, owner, run, checkpoint } = pausedSelection();
+  async function resumeTarget({ path, step, frameId, source, owner, checkpoint }: ReturnType<typeof pausedReplay>, signal: AbortSignal) {
     const item = source.paths.find(timeline => timeline.id === path)!;
-    if (step >= item.through) throw Error('已到录制末尾');
+    if (step >= item.through) throw new PlaytestArchiveError('not_ready', '已到录制末尾');
     const end = await readTarget(source, { timeline: path, step: item.through }, signal);
     await readTarget(source, { timeline: path, step, frameId }, signal);
-    if (owner !== session) throw Error('当前预览已停止');
-    if ((source.header.clip || retainedStart(source, path)) && checkpoint !== undefined && step > checkpoint)
-      return seekArchive(source, item, end, signal, 'resume-recovery');
-    const abort = new AbortController();
+    if (owner !== session || !isParkedAt(source, path, { step, frameId }))
+      throw new PlaytestArchiveError('not_ready', '当前回放停帧已改变');
+    return { item, end, rebuild: !!(source.header.clip || retainedStart(source, path)) && checkpoint !== undefined && step > checkpoint };
+  }
+  async function resumeArchive({ step, source, owner, run, checkpoint }: ReturnType<typeof pausedReplay>,
+    { item, end, rebuild }: Awaited<ReturnType<typeof resumeTarget>>, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (rebuild) return seekArchive(source, item, end, signal, 'resume-recovery');
     const attempt = new AbortController();
-    const terminal = waitParked(owner, AbortSignal.any([abort.signal, attempt.signal]));
-    const done = (async () => {
-      let result: PlaytestSessionEvent;
-      try {
-        await owner.send('resume');
-        result = await terminal;
-      } catch (error) {
-        result = { channel: PLAYTEST_CHANNEL, kind: 'unavailable', reason: String(error) };
-      } finally { attempt.abort(); }
-      await finishReplay(source, item, run, step + 1, end, 'resume', result, abort.signal, checkpoint);
-      if (!source.header.clip && checkpoint !== undefined && result.kind === 'replay-ended' && result.reason === 'diverged'
-        && !abort.signal.aborted && summary?.id === source.id) {
-        if ((await seekArchive(source, item, end, abort.signal, 'resume-recovery')).position)
-          label('检查点续跑不一致 · 已从起点重新核验至第 ' + item.through + ' 步');
-      }
-    })();
+    const terminal = waitParked(owner, AbortSignal.any([signal, attempt.signal]));
+    parked = undefined;
+    label('正在继续原输入');
+    dialog.close();
+    let result: PlaytestSessionEvent;
+    try {
+      await owner.send('resume');
+      result = await terminal;
+    } catch (error) {
+      result = { channel: PLAYTEST_CHANNEL, kind: 'unavailable', reason: String(error) };
+    } finally { attempt.abort(); }
+    const verification = await finishReplay(source, item, run, step + 1, end, 'resume', result, signal, checkpoint);
+    if (!source.header.clip && checkpoint !== undefined && result.kind === 'replay-ended' && result.reason === 'diverged'
+      && !signal.aborted && summary?.id === source.id) {
+      const recovery = await seekArchive(source, item, end, signal, 'resume-recovery');
+      if (recovery.position) label('检查点续跑不一致 · 已从起点重新核验至第 ' + item.through + ' 步');
+      return { position: recovery.position, verification, recovery: recovery.verification };
+    }
+    const position = active === run && isParkedAt(source, item.id, end) ? { step: end.step, frameId: end.frameId } : null;
+    return { position, verification };
+  }
+  bind('playtest-resume', async signal => {
+    const paused = pausedSelection();
+    const target = await resumeTarget(paused, signal);
+    if (target.rebuild) return resumeArchive(paused, target, signal);
+    const abort = new AbortController();
+    const done = resumeArchive(paused, target, abort.signal).then(() => {});
     continuation = { abort, done };
     void done.catch(error => label(operationError(error))).finally(() => {
       if (continuation?.done === done) continuation = undefined;
       refreshReplayControls();
     });
-    parked = undefined;
-    label('正在继续原输入');
-    dialog.close();
   });
   function isParkedAt(source: PlaytestArchiveSummary, path: string, { step, frameId }: FrameAnchor) {
     return parked?.archiveId === source.id && parked.path === path && parked.step === step && parked.frameId === frameId;
@@ -1512,6 +1531,54 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
   }
 
+  async function hostReplay<T>(archiveId: string, replay: (source: PlaytestArchiveSummary, signal: AbortSignal) => Promise<T>, signal?: AbortSignal) {
+    const source = summary;
+    if (!source || source.id !== archiveId) return undefined;
+    requireIdlePlaytest();
+    return performOperation('playtest-replay-host', async operationSignal => {
+      try {
+        operationSignal.throwIfAborted();
+        const result = await replay(source, operationSignal);
+        operationSignal.throwIfAborted();
+        return result;
+      } catch (error) {
+        if (operationSignal.aborted) throw new DOMException('操作已取消', 'AbortError');
+        throw error;
+      }
+    }, signal);
+  }
+
+  function replayParked(position: FrameAnchor | null, verification: Awaited<ReturnType<typeof finishReplay>>) {
+    return position && verification.run ? { ...position, runId: verification.run.runId } : null;
+  }
+
+  async function seekFrame(input: PlaytestReplayInput, signal?: AbortSignal) {
+    return hostReplay(input.archiveId, async (source, operationSignal) => {
+      const target = await readTarget(source, input, operationSignal);
+      const item = source.paths.find(path => path.id === target.timeline)!;
+      const { position, verification } = await seekArchive(source, item, target, operationSignal);
+      return { schema: 'godotai.playtest.replay-seek/1' as const, archiveId: source.id, timeline: item.id,
+        target: { step: target.step, frameId: target.frameId }, parked: replayParked(position, verification), verification };
+    }, signal);
+  }
+
+  async function resumeReplay(input: PlaytestReplayInput & { runId: string }, signal?: AbortSignal) {
+    return hostReplay(input.archiveId, async (source, operationSignal) => {
+      const paused = pausedReplay();
+      if (input.runId !== paused.run.runId || input.timeline !== paused.path
+        || input.step !== undefined && input.step !== paused.step || input.frameId !== undefined && input.frameId !== paused.frameId)
+        throw new PlaytestArchiveError('not_ready', '指定的回放停帧已不可用');
+      const target = await resumeTarget(paused, operationSignal);
+      const replay = await resumeArchive(paused, target, operationSignal);
+      const recovery = 'recovery' in replay ? replay.recovery : undefined;
+      return { schema: 'godotai.playtest.replay-resume/1' as const, archiveId: source.id, timeline: paused.path,
+        from: { step: paused.step, frameId: paused.frameId, runId: paused.run.runId },
+        target: { step: target.end.step, frameId: target.end.frameId },
+        parked: replayParked(replay.position, recovery ?? replay.verification), verification: replay.verification,
+        ...(recovery && { recovery }) };
+    }, signal);
+  }
+
   async function continueFromFrame(input: PlaytestContinuationInput, signal?: AbortSignal) {
     const source = summary;
     if (!source || source.id !== input.archiveId) return undefined;
@@ -1529,9 +1596,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           if (source.header.clip) throw new PlaytestArchiveError('clip_read_only', '接管需要打开片段的源归档');
           if (window && !supportsPlaytestRetention(source.header.contract))
             throw new PlaytestArchiveError('not_ready', '滚动保留需要可独立恢复的检查点');
-          const { timeline, step, frameId } = input;
-          const position = step === undefined ? { timeline, frameId } : { timeline, step, frameId };
-          const target = await readTarget(source, position, operationSignal);
+          const target = await readTarget(source, input, operationSignal);
           const head = source.paths.find(item => item.id === target.timeline)!;
           if (!isParkedAt(source, head.id, target)) {
             const ready = source.header.contract.checkpointTakeover
@@ -1690,6 +1755,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   refreshReplayControls();
   return {
     context: archiveContext,
+    seekFrame,
+    resumeReplay,
     continueFromFrame,
     finishCapture,
     openFrameLink,

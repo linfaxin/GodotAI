@@ -54,6 +54,7 @@
     "test:browser:playtest-react": "node scripts/browser-playtest-react-test.mjs",
     "test:browser:playtest-native": "node scripts/browser-playtest-react-test.mjs --native",
     "test:browser:playtest-replay": "node scripts/browser-playtest-replay-test.mjs",
+    "test:browser:playtest-replay-control": "node scripts/browser-playtest-replay-control-test.mjs",
     "test:browser:input-script": "node scripts/browser-input-script-test.mjs",
     "test:browser:lifecycle-events": "node scripts/browser-lifecycle-events-test.mjs",
     "test:browser:runtime-recovery": "node scripts/browser-runtime-recovery-test.mjs",

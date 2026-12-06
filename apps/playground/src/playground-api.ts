@@ -9,7 +9,7 @@ import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_ST
   type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
   type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import {MAX_PLAYTEST_STEPS} from '@godot-js/engine/playtest/game';
-import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestContinuationInput} from './workbench/playtest-panel';
+import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestContinuationInput, PlaytestReplayInput} from './workbench/playtest-panel';
 import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -539,6 +539,8 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
   const validAddress = (input: {step?: unknown; frameId?: unknown} | undefined) => !!input
     && (input.frameId === undefined ? isRevision(input.step) : isPlaytestFrameId(input.frameId) && (input.step === undefined || isRevision(input.step)));
   const validPosition = (input: {timeline?: unknown; step?: unknown; frameId?: unknown} | undefined) => isId(input?.timeline) && validAddress(input);
+  const validRecordedPosition = (input: PlaytestReplayInput) => validPosition(input) && isId(input?.archiveId)
+    && input.step !== 0 && !input.frameId?.startsWith('initial:');
   const validClipFile = (file: unknown): file is File => file instanceof File && file.size >= 512 && file.size <= MAX_PLAYTEST_FILE_BYTES;
   function summarizeClipExport<T extends {file: File}>(reply: ToolError | {ok: true; result: T}) {
     if (!reply.ok) return reply;
@@ -609,8 +611,14 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       !isId(input?.archiveId) || !Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > MAX_PLAYTEST_STORE_TASKS
         ? fail('invalid_input', '需要归档 ID 及 1–' + MAX_PLAYTEST_STORE_TASKS + ' 项 Store 查询或比较任务')
         : archivedEvidence(() => actions.playtestArchive?.()?.storePlan(input, signal), signal)),
+    seek_playtest_frame: tool('seek_playtest_frame', async (input: PlaytestReplayInput, signal?: AbortSignal) =>
+      !validRecordedPosition(input) ? fail('invalid_input', '需要归档、时间线及录制帧的步号或帧 ID')
+        : archivedEvidence(() => actions.playtestArchive?.()?.seekFrame(input, signal), signal)),
+    resume_playtest_replay: tool('resume_playtest_replay', async (input: PlaytestReplayInput & {runId: string}, signal?: AbortSignal) =>
+      !validRecordedPosition(input) || !isId(input.runId) ? fail('invalid_input', '需要归档、时间线、录制帧位置及停帧运行 ID')
+        : archivedEvidence(() => actions.playtestArchive?.()?.resumeReplay(input, signal), signal)),
     continue_playtest_from_frame: tool('continue_playtest_from_frame', async (input: PlaytestContinuationInput, signal?: AbortSignal) => {
-      if (!validPosition(input) || !isId(input?.archiveId) || input.step === 0 || input.frameId?.startsWith('initial:')
+      if (!validRecordedPosition(input)
         || input.mode !== 'fork' && input.mode !== 'replace'
         || input.retentionSeconds !== undefined && ![0, 10, 30, 60].includes(input.retentionSeconds))
         return fail('invalid_input', '需要归档 ID、录制帧、接管方式及有效的保留时长');
