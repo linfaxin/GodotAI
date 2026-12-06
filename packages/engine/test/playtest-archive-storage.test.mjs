@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { PLAYTEST_BRANCH_RETENTION_VERSION, PLAYTEST_ROLLING_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
+import { PLAYTEST_BRANCH_RETENTION_VERSION, PLAYTEST_OPTIONAL_RETENTION_VERSION, PLAYTEST_ROLLING_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../dist/playtest/game.js';
 import { PlaytestCandidateComparison } from '../dist/playtest/session.js';
 
@@ -71,6 +71,58 @@ test('clips use absolute steps beyond the full capture limit and bound the store
     assert.equal(reopened.queryFrame('original', last, '/count').value, last);
     assert.deepEqual(reopened.replayFrames('original', first + 2, last), [frame(first + 2), frame(last)]);
   } finally { sqlite.close(); }
+});
+
+test('enabling retention from a full recording preserves its encoding and protects frames on other timelines', async () => {
+  for (const version of [1, 2]) {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      let fail = false;
+      const db = adapt(sqlite, sql => {
+        if (fail && sql.startsWith('INSERT INTO frames')) throw Error('simulated first-frame failure');
+      });
+      const archive = await createPortableFixture(db, version, {
+        contract: { ...contract, checkpointTakeover: true, checkpointRetention: true },
+      });
+      const append = (timeline, first, last, window) =>
+        archive.append(timeline, Array.from({ length: last - first + 1 }, (_, i) => frame(first + i)), window);
+      const columns = db.all('PRAGMA table_info(frames)').map(column => column.name);
+      append('original', 1, 64);
+      append('original', 65, 100);
+      const shared = archive.frameTarget('original', 60);
+      const note = archive.addFeedback('original', 60, 'saved on original', shared.frameId);
+      archive.finish('original', 'complete');
+
+      fail = true;
+      const start = () => archive.forkAndAppendFirst('fork', 'original', 70, frame(71), undefined, undefined, 64);
+      assert.throws(start, /simulated first-frame failure/);
+      assert.equal(archive.schemaVersion, version);
+      assert.equal(db.one('PRAGMA user_version').user_version, version);
+      assert.deepEqual(archive.paths().map(path => path.id), ['original']);
+      fail = false;
+
+      start();
+      assert.equal(archive.schemaVersion, PLAYTEST_OPTIONAL_RETENTION_VERSION);
+      assert.deepEqual(db.all('PRAGMA table_info(frames)').map(column => column.name), columns);
+      append('fork', 72, 135, 64);
+      append('fork', 136, 145, 64);
+      assert.equal(archive.visibleStartFor('fork'), 82);
+      assert.equal(archive.visibleStartFor('original'), 0);
+      assert.equal(archive.frameTarget('original', 60).frameId, shared.frameId);
+      assert.equal(archive.feedbackById('original', note.feedbackId).frameId, shared.frameId);
+      assert.throws(() => archive.frameTarget('fork', 60), { code: 'frame_unavailable' });
+      append('fork', 146, 155, 120);
+      append('fork', 156, 175, 0);
+      archive.finish('fork', 'complete', 0);
+
+      const reopened = PlaytestArchive.open(db);
+      await reopened.validatePortable();
+      assert.equal(reopened.continuationWindow(), 0);
+      assert.equal(reopened.visibleStartFor('fork'), 82);
+      assert.equal(reopened.clipCheckpoint('fork').step, 82);
+      assert.equal(reopened.frameTarget('fork', 175).frame.store.count, 175);
+    } finally { sqlite.close(); }
+  }
 });
 
 test('rolling capture bounds storage, rebases deltas atomically and preserves frames used by a branch', async () => {

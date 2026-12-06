@@ -78,7 +78,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   const summary = ({ name, archive }: OpenArchive) => ({
     id: name, schemaVersion: archive.schemaVersion,
     header: archive.header, paths: archive.paths(),
-    ...(archive.header.retentionSteps !== undefined && { retainedFrom: archive.visibleStart }),
+    ...(archive.hasRollingRetention && { retainedFrom: archive.visibleStart }),
   });
   const makeName = () => '/' + crypto.randomUUID() + PLAYTEST_EXTENSION;
   function switchArchive(next: OpenArchive) {
@@ -423,18 +423,18 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'summary': return summary(current);
       case 'project': return archive.project();
       case 'append': {
-        const keepRecent = request.keepRecent === true && archive.header.retentionSteps !== undefined;
-        const receipt = archive.append(request.path, request.frames, keepRecent && !liveExport);
-        return keepRecent ? { ...receipt, rolling: { schemaVersion: archive.schemaVersion,
+        const receipt = archive.append(request.path, request.frames, liveExport ? 0 : request.window);
+        return archive.hasRollingRetention ? { ...receipt, rolling: { schemaVersion: archive.schemaVersion,
           path: archive.paths().find(path => path.id === request.path)! } } : receipt;
       }
       case 'finish': {
-        const keepRecent = request.keepRecent === true && archive.header.retentionSteps !== undefined;
-        if (keepRecent && liveExport) await liveExport.done;
-        return archive.finish(request.path, request.state, keepRecent);
+        if (request.window && liveExport) await liveExport.done;
+        return archive.finish(request.path, request.state, request.window);
       }
-      case 'fork-and-append-first': return archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame, request.origin, request.frameId);
-      case 'continue-and-append-first': return archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame, request.origin, request.frameId);
+      case 'fork-and-append-first': return archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame,
+        request.origin, request.frameId, request.window);
+      case 'continue-and-append-first': return archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame,
+        request.origin, request.frameId, request.window);
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
       case 'frames': return archive.frames(request.path, request.first, request.last, request.anchor);
       case 'replay-frames': return archive.replayFrames(request.path, request.first, request.last, request.anchor);

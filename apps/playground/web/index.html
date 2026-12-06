@@ -211,7 +211,12 @@
     <button id="playtest-takeover" data-playtest-operation type="button">接管分支</button>
     <button id="playtest-continue-here" data-playtest-operation type="button"
       title="新输入会替换独占的后续帧和反馈。共享的后续帧会保留，并建立新分支。">从这里继续（替换独占后续）</button>
-    <span id="playtest-retention-summary" hidden></span>
+    <label id="playtest-continuation-retention-label" title="只调整本次接管或续录，缩短窗口会裁剪已过期且未被引用的帧" hidden>
+      续录保留 <select id="playtest-continuation-retention">
+        <option value="default">沿用归档默认</option><option value="0">保留全部后续</option>
+        <option value="10">最近 10 秒</option><option value="30">最近 30 秒</option><option value="60">最近 60 秒</option>
+      </select>
+    </label>
     <button id="playtest-cancel" type="button">取消操作</button>
   </div>
   <label id="playtest-view-scrubber" hidden>浏览进度 <input id="playtest-view-slider" type="range" min="0" value="0"></label>

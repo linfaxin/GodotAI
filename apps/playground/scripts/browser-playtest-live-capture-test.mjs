@@ -12,6 +12,7 @@ const site = path.resolve(option('--site', defaultTestDirectory()));
 const output = path.resolve(option('--out', '.artifacts/playtest-live-capture'));
 const rolling = process.argv.includes('--rolling');
 const windowSteps = 600;
+const branchWindowSteps = rolling && process.argv.includes('--override-window') ? 1800 : windowSteps;
 await mkdir(output, { recursive: true });
 const editor = createStaticServer(site), preview = createStaticServer(site);
 const origin = server => 'http://127.0.0.1:' + server.address().port;
@@ -223,6 +224,10 @@ try {
   await control(player, 'step').fill(String(cut));
   await control(player, rolling ? 'seek' : 'restore').click();
   await status(player, rolling ? '已核验第 ' + (retainedFrom + 1) + '–' + cut + ' 步' : '已恢复第 ' + cut + ' 步');
+  if (branchWindowSteps !== windowSteps) {
+    assert.equal(await control(player, 'continuation-retention').inputValue(), 'default');
+    await control(player, 'continuation-retention').selectOption('30');
+  }
   await control(player, 'takeover').click();
   await status(player, '分支已就绪');
   const unstartedBranch = await player.evaluate(archiveId =>
@@ -243,7 +248,7 @@ try {
   assert(branchRange.range.last >= cut + 8);
   let rollingBranchShare;
   if (rolling) {
-    await waitForCommit(cut + windowSteps + 20);
+    await waitForCommit(cut + branchWindowSteps + 20);
     rollingBranchShare = await player.evaluate(async archiveId => {
       const reply = await globalThis.godotPlayground.export_playtest_live_capture_clip({archiveId, recentSteps: 3600});
       if (!reply.ok) throw Error(JSON.stringify(reply));
@@ -251,7 +256,7 @@ try {
       return receipt;
     }, archiveId);
     assert.equal(rollingBranchShare.timeline, branchRange.timeline);
-    assert.equal(rollingBranchShare.range.last - rollingBranchShare.range.first + 1, windowSteps);
+    assert.equal(rollingBranchShare.range.last - rollingBranchShare.range.first + 1, branchWindowSteps);
     assert(rollingBranchShare.range.first > cut + 1);
   }
   await control(player, 'toggle').click();
@@ -261,7 +266,7 @@ try {
   assert.equal(branchCapture.reason, 'complete');
   let rollingResult;
   if (rolling) {
-    const branchFirst = branchCapture.committedThrough - windowSteps + 1;
+    const branchFirst = branchCapture.committedThrough - branchWindowSteps + 1;
     const exported = player.waitForEvent('download');
     await control(player, 'export').click();
     const archivePath = path.join(output, 'rolling.godotrecord');
@@ -270,12 +275,13 @@ try {
     try {
       const counts = db.prepare('SELECT count(*) AS count, min(step) AS first, max(step) AS last FROM frames WHERE path=?');
       assert.deepEqual({...counts.get('original')}, { count: windowSteps, first: retainedFrom, last: finalCapture.committedThrough });
-      assert.deepEqual({...counts.get(branchRange.timeline)}, { count: windowSteps, first: branchFirst, last: branchCapture.committedThrough });
+      assert.deepEqual({...counts.get(branchRange.timeline)}, { count: branchWindowSteps, first: branchFirst, last: branchCapture.committedThrough });
     } finally { db.close(); }
     const reopened = await readPlaytestArchive(archivePath);
     try {
       const { archive } = reopened;
       assert.equal(archive.schemaVersion, 5);
+      assert.equal(archive.continuationWindow(), windowSteps);
       assert.equal(archive.frameTarget('original', cut).step, cut);
       assert.throws(() => archive.frameTarget(branchRange.timeline, cut), { code: 'frame_unavailable' });
       assert.equal(archive.clipCheckpoint(branchRange.timeline).step, branchFirst);
@@ -295,7 +301,7 @@ try {
     await status(player, '已核验第 ' + (branchFirst + 1) + '–' + seekTo + ' 步');
     rollingResult = { retainedFrom, retainedFrames: windowSteps, archivePath, resumedFromRetainedCheckpoint: true,
       branch: { timeline: branchRange.timeline, retainedFrom: branchFirst, through: branchCapture.committedThrough,
-        retainedFrames: windowSteps, verifiedThrough: seekTo, shared: rollingBranchShare.range } };
+        retainedFrames: branchWindowSteps, verifiedThrough: seekTo, shared: rollingBranchShare.range } };
   }
 
   await player.close();

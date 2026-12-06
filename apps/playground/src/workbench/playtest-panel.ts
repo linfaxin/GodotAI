@@ -1,7 +1,7 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary, type PlaytestFrameLinkResult } from '@godot-js/engine/playtest/browser-store';
 import type { PlaytestArchiveVersion, PlaytestAsset, PlaytestAssetBlob, PlaytestCaptureShareSelection, PlaytestClipAddress, PlaytestFeedbackShareSelection,
   PlaytestLiveCaptureShareSelection } from '@godot-js/engine/playtest/archive';
-import { PLAYTEST_EXTENSION, PLAYTEST_ROLLING_VERSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
+import { PLAYTEST_EXTENSION, PLAYTEST_ROLLING_VERSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, supportsPlaytestRetention, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
@@ -95,6 +95,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const stateField = get<HTMLInputElement>('playtest-state-field');
   const storeDelta = get<HTMLInputElement>('playtest-store-delta');
   const retentionWindow = get<HTMLSelectElement>('playtest-retention');
+  const continuationRetention = get<HTMLSelectElement>('playtest-continuation-retention');
+  const continuationRetentionLabel = get('playtest-continuation-retention-label');
   const viewSlider = get<HTMLInputElement>('playtest-view-slider');
   const viewScrubber = get('playtest-view-scrubber');
   const feedbackControl = get<HTMLSelectElement>('playtest-replay-feedback');
@@ -192,6 +194,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     get<HTMLButtonElement>('playtest-resume').disabled = busy || !canContinue;
     get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue || !!clip;
     get<HTMLButtonElement>('playtest-continue-here').disabled = busy || !canContinue || !!clip;
+    continuationRetentionLabel.hidden = !summary || !!clip || !supportsPlaytestRetention(summary.header.contract);
+    continuationRetention.disabled = busy || !canContinue;
     get<HTMLButtonElement>('playtest-compare').disabled = busy || !!clip || !!retainedStart();
     get<HTMLButtonElement>('playtest-open-version').disabled = busy || !!clip;
     retentionWindow.disabled = busy;
@@ -244,7 +248,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const { id: archiveId, paths, schemaVersion, header, retainedFrom } = summary;
     const { buildKey, artifactId, releaseId } = header;
     return { archiveId, paths, schemaVersion, build: { buildKey, artifactId, releaseId }, ...(header.clip && { clip: header.clip }),
-      ...(retainedFrom !== undefined && { retainedFrom, retentionSteps: header.retentionSteps }) };
+      ...(retainedFrom !== undefined && { retainedFrom, retentionSteps: header.retentionSteps ?? 0 }) };
   }
   function selected() {
     const item = summary?.paths.find(path => path.id === pathControl.value);
@@ -285,14 +289,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (summary?.id !== next?.id) {
       evidence.textContent = '';
       frameIdControl.value = '';
+      continuationRetention.value = 'default';
     }
     if (verifiedCandidate?.result.source.archiveId !== next?.id) verifiedCandidate = undefined;
     observationPage = undefined;
     summary = next;
-    const retentionSummary = get('playtest-retention-summary');
     const retentionSteps = next?.header.retentionSteps;
-    retentionSummary.hidden = retentionSteps === undefined;
-    retentionSummary.textContent = retentionSteps === undefined ? '' : '此归档续录保留最近 ' + retentionSteps / next!.header.contract.tickRate + ' 秒';
+    continuationRetention.options[0].textContent = retentionSteps === undefined ? '沿用归档默认（全部）'
+      : '沿用归档默认（' + retentionSteps / next!.header.contract.tickRate + ' 秒）';
     clearReplaySelection();
     const paths = next?.paths ?? [];
     const previousComparison = comparePath.value;
@@ -370,7 +374,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     return next;
   }
   function beginRecording(path: string, cut: number, owner: PlaytestSession, archiveId: string,
-    parent?: { path: string; frameId?: string; restoredFrom?: number; head?: PlaytestPath }, keepRecent = false) {
+    parent?: { path: string; frameId?: string; restoredFrom?: number; head?: PlaytestPath }, window = 0) {
     let storage = archive();
     let destination = parent?.head ? undefined : path;
     const recordingRun = active?.identity;
@@ -392,8 +396,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       return receipt;
     }
     const current = new PlaytestRecording({
-      append: (id, frames) => storage.append(destination ?? id, frames, archiveId, keepRecent).then(markCommitted),
-      finish: (id, state) => storage.finish(destination ?? id, state, archiveId, keepRecent),
+      append: (id, frames) => storage.append(destination ?? id, frames, archiveId, window).then(markCommitted),
+      finish: (id, state) => storage.finish(destination ?? id, state, archiveId, window),
       async reopen() {
         if (recording !== current && summary?.id !== archiveId) throw new PlaytestWriteUnconfirmedError('归档已切换，提交结果待确认');
         try {
@@ -407,8 +411,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           if (!recordingRun || captureId === undefined) throw Error('分支录制运行未确认');
           const origin = { run: recordingRun, captureId, restoredFrom: parent.restoredFrom };
           const receipt = parent.head
-            ? await storage.continueAndAppendFirst(archiveId, parent.head, id, step, frame, origin, parent.frameId)
-            : { path, ...await storage.forkAndAppendFirst(archiveId, id, parent.path, step, frame, origin, parent.frameId) };
+            ? await storage.continueAndAppendFirst(archiveId, parent.head, id, step, frame, origin, parent.frameId, window)
+            : { path, ...await storage.forkAndAppendFirst(archiveId, id, parent.path, step, frame, origin, parent.frameId, window) };
           destination = receipt.path;
           if (parent.head) {
             if (destination === parent.path) {
@@ -703,7 +707,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       published = { storage, id: document.id };
       if (session !== next) throw Error('录制启动时预览已停止');
       captureAssets = assets && { archiveId: document.id, assets };
-      capture = beginRecording('original', 0, next, document.id, undefined, !!seconds);
+      capture = beginRecording('original', 0, next, document.id, undefined, header.retentionSteps);
       const receipt = await next.send('record', { rolling: !!seconds && declaration.rollingCapture });
       signal.throwIfAborted();
       if (!receipt.captureId || session !== next) throw Error('录制启动未确认');
@@ -1337,8 +1341,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   async function takeOver(signal: AbortSignal, continueHere: boolean) {
     const { path, step, frameId, source, checkpoint } = pausedSelection();
     if (source.header.clip) throw Error('接管需要打开片段的源归档');
-    const keepRecent = source.header.retentionSteps !== undefined;
-    if (step >= (keepRecent ? Number.MAX_SAFE_INTEGER : MAX_PLAYTEST_STEPS)) throw Error('该时间线已达到录制步数上限');
+    const window = continuationRetention.value === 'default' ? source.header.retentionSteps ?? 0
+      : Number(continuationRetention.value) * source.header.contract.tickRate;
+    const checkpointBacked = window > 0 || retainedStart(source, path) > 0;
+    if (step >= (checkpointBacked ? Number.MAX_SAFE_INTEGER : MAX_PLAYTEST_STEPS)) throw Error('该时间线已达到录制步数上限');
     const head = source.paths.find(timeline => timeline.id === path)!;
     if (checkpoint !== undefined && !source.header.contract.checkpointTakeover) {
       // A visual checkpoint can match without rebuilding enough simulation state for new input.
@@ -1362,11 +1368,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     signal.throwIfAborted();
     if (owner !== session || summary?.id !== source.id || status.mode !== 'parked' || status.step !== step || status.recording !== 'eligible')
       throw Error('接管录制需要已就绪的玩法 Store');
-    const rolling = keepRecent && status.rollingCapture === true;
+    const rolling = checkpointBacked && status.rollingCapture === true;
     if (!rolling && step >= MAX_PLAYTEST_STEPS) throw Error('归档中的旧试玩驱动已达到录制步数上限');
     const id = 'branch-' + crypto.randomUUID();
-    const current = beginRecording(id, step, owner, source.id, { path, frameId, restoredFrom, head: continueHere ? head : undefined },
-      keepRecent);
+    const current = beginRecording(id, step, owner, source.id, { path, frameId, restoredFrom, head: continueHere ? head : undefined }, window);
     try {
       signal.throwIfAborted();
       const receipt = await owner.send('takeover', { rolling });
@@ -1377,6 +1382,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       finally { await current.end(signal.aborted ? 'takeover-cancelled' : 'takeover-unconfirmed'); }
       return;
     }
+    continuationRetention.value = 'default';
     label(continueHere ? '续玩已就绪。聚焦游戏并输入新操作，或取消操作。'
       : '分支已就绪。聚焦游戏，输入游戏支持的新操作以接管。');
     dialog.close();

@@ -174,8 +174,8 @@ node scripts/playtest-archive.mjs feedback update FILE (--step N | --frame-id ID
 node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline original] [--before-id N] [--dry-run]
 node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--replay-prefix] [--timeout MS]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
-node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--name ID] [--timeout MS]
-node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--from N] [--frame-id ID] [--expect-head N] [--timeout MS] [--dry-run] [--replay-prefix]
+node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
+node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix]
 node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--single] [--timeout MS] [--dry-run]
@@ -195,6 +195,12 @@ function timeoutOption(values) {
   return timeout;
 }
 
+function retentionOption(values) {
+  const seconds = integerOption(values, 'retain-seconds');
+  if (seconds !== undefined && ![0, 10, 30, 60].includes(seconds)) throw Error('Expected 0, 10, 30, or 60 for --retain-seconds');
+  return seconds;
+}
+
 async function executePlaytest(operation, filename, args) {
   if (operation === 'record') {
     const { values } = parseArgs({ args, options: {
@@ -210,23 +216,25 @@ async function executePlaytest(operation, filename, args) {
     const { values } = parseArgs({ args, options: {
       timeline: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' }, name: { type: 'string' },
       input: { type: 'string' }, out: { type: 'string' }, timeout: { type: 'string' }, 'replay-prefix': { type: 'boolean' },
+      'retain-seconds': { type: 'string' },
     } });
     if (!values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('branch requires FILE.godotrecord --input SCRIPT.json --out NEW_FILE.godotrecord');
     const { branchPlaytest } = await import('./playtest-run.mjs');
     return branchPlaytest(filename, { ...values, frameId: values['frame-id'], replayPrefix: values['replay-prefix'],
-      step: integerOption(values, 'step'), timeout: timeoutOption(values) });
+      step: integerOption(values, 'step'), timeout: timeoutOption(values), retentionSeconds: retentionOption(values) });
   }
   if (operation === 'step') {
     const { values } = parseArgs({ args, options: {
       timeline: { type: 'string' }, from: { type: 'string' }, 'frame-id': { type: 'string' }, 'expect-head': { type: 'string' },
       input: { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'replay-prefix': { type: 'boolean' },
+      'retain-seconds': { type: 'string' },
     } });
     if (!values.input) throw Error('step requires FILE.godotrecord --input SCRIPT.json');
     const { stepPlaytest } = await import('./playtest-run.mjs');
     return stepPlaytest(filename, { timeline: values.timeline, input: values.input, dryRun: values['dry-run'], replayPrefix: values['replay-prefix'],
       from: integerOption(values, 'from'), frameId: values['frame-id'], expectHead: integerOption(values, 'expect-head'),
-      timeout: timeoutOption(values) });
+      timeout: timeoutOption(values), retentionSeconds: retentionOption(values) });
   }
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string', default: 'original' }, step: { type: 'string' }, 'frame-id': { type: 'string' },

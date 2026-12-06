@@ -58,7 +58,8 @@ export class BrowserPlaytestStore {
   private request<T>(op: string, fields: object = {}, signal?: AbortSignal, progress?: (completed: number, total: number) => void): Promise<T> {
     const durableReceipt = ['append', 'finish', 'fork-and-append-first', 'continue-and-append-first'].includes(op);
     // Finishing a rolling recording can wait for the in-flight share to release its pinned frames.
-    const waitForSnapshot = op === 'finish' && 'keepRecent' in fields && fields.keepRecent === true;
+    const waitForSnapshot = op === 'finish' && 'window' in fields
+      && (fields.window === true || typeof fields.window === 'number' && fields.window > 0);
     const timeout = waitForSnapshot ? archiveOperationTimeout + archiveWriteTimeout
       : durableReceipt ? archiveWriteTimeout : archiveOperationTimeout;
     if (signal?.aborted) return Promise.reject(signal.reason);
@@ -142,24 +143,24 @@ export class BrowserPlaytestStore {
 
   project() { return this.request<string | null>('project'); }
 
-  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string, keepRecent = false) {
+  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string, window: number | boolean = false) {
     return this.request<{ through: number; rolling?: { schemaVersion: PlaytestArchiveVersion; path: PlaytestPath } }>(
-      'append', { path, frames, expectedArchiveId, keepRecent });
+      'append', { path, frames, expectedArchiveId, window });
   }
 
-  finish(path: string, state: string, expectedArchiveId: string, keepRecent = false) {
-    return this.request<void>('finish', { path, state, expectedArchiveId, keepRecent });
+  finish(path: string, state: string, expectedArchiveId: string, window: number | boolean = false) {
+    return this.request<void>('finish', { path, state, expectedArchiveId, window });
   }
 
   forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame,
-    origin?: PlaytestBranchOrigin, frameId?: string) {
-    return this.request<{ through: number }>('fork-and-append-first', { expectedArchiveId, path, parent, cut, frame, origin, frameId });
+    origin?: PlaytestBranchOrigin, frameId?: string, window?: number) {
+    return this.request<{ through: number }>('fork-and-append-first', { expectedArchiveId, path, parent, cut, frame, origin, frameId, window });
   }
 
   continueAndAppendFirst(expectedArchiveId: string, head: PlaytestPath, fallback: string, step: number,
-    frame: PlaytestFrame, origin: PlaytestBranchOrigin, frameId?: string) {
+    frame: PlaytestFrame, origin: PlaytestBranchOrigin, frameId?: string, window?: number) {
     return this.request<{ path: string; through: number }>('continue-and-append-first',
-      { expectedArchiveId, head, fallback, step, frame, origin, frameId });
+      { expectedArchiveId, head, fallback, step, frame, origin, frameId, window });
   }
 
   timelineDigest(path: string, through: number) {

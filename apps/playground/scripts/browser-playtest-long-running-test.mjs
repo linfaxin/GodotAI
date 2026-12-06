@@ -161,10 +161,12 @@ try {
   assert.equal(await control(review, 'step').getAttribute('min'), String(retainedFrom));
   const cut = captureResult.committedThrough - 8;
   await seek(review, cut);
+  await control(review, 'continuation-retention').selectOption('0');
   await control(review, 'takeover').click();
   await status(review, '分支已就绪');
   await pressSpace(review);
   const branch = await waitForPath(review, cut + 12, true);
+  assert.equal(branch.retainedFrom, retainedFrom);
   const branchResult = await finish(review);
   const reply = await review.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input), {
     archiveId: await review.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId),
