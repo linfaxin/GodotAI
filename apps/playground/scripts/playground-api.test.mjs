@@ -247,6 +247,27 @@ test('Store replay state validates archive access and subscription callbacks', (
   assert.deepEqual(observed, [active]);
 });
 
+test('Store replay scrub accepts finite slider coordinates and preserves verified seek receipts', async () => {
+  const calls = [], signal = new AbortController().signal;
+  const receipt = {schema: 'godotai.playtest.replay-seek/1', parked: {step: 1, runId: 'parked-run'}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async scrubReplay(input, signal) {
+        calls.push({input, signal});
+        return input.archiveId === 'opened' ? receipt : undefined;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', timeline: 'original', step: -2.5};
+  for (const invalid of [{step: NaN}, {step: Infinity}, {step: '2'}, {step: undefined}, {timeline: ''}])
+    assert.equal((await api.scrub_playtest_replay({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.scrub_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.scrub_playtest_replay({...input, archiveId: 'missing'})).error.code, 'not_found');
+  assert.deepEqual(unwrap(await api.scrub_playtest_replay(input, signal)), receipt);
+  assert.deepEqual(calls.at(-1), {input, signal});
+});
+
 test('Store replay rates validate input and acknowledge archived driver capabilities', async () => {
   const calls = [];
   const active = {replayId: 'playing', rate: 0.5, rateSupported: true};

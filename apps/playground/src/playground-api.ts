@@ -9,7 +9,7 @@ import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_ST
   type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
   type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import {MAX_PLAYTEST_STEPS, isPlaytestReplayRate} from '@godot-js/engine/playtest/game';
-import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestContinuationInput, PlaytestReplayInput, PlaytestReplayObserver} from './workbench/playtest-panel';
+import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestContinuationInput, PlaytestReplayInput, PlaytestReplayObserver, PlaytestScrubInput} from './workbench/playtest-panel';
 import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -638,6 +638,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     seek_playtest_frame: tool('seek_playtest_frame', async (input: PlaytestReplayInput, signal?: AbortSignal) =>
       !validRecordedPosition(input) ? fail('invalid_input', '需要归档、时间线及录制帧的步号或帧 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.seekFrame(input, signal), signal)),
+    scrub_playtest_replay: tool('scrub_playtest_replay', async (input: PlaytestScrubInput, signal?: AbortSignal) =>
+      !isId(input?.archiveId) || !isId(input.timeline) || !Number.isFinite(input.step)
+        ? fail('invalid_input', '需要归档、时间线及有限步号')
+        : archivedEvidence(() => actions.playtestArchive?.()?.scrubReplay(input, signal), signal)),
     resume_playtest_replay: tool('resume_playtest_replay', async (input: PlaytestReplayInput & {runId: string; rate?: number}, signal?: AbortSignal) =>
       !validRecordedPosition(input) || !isId(input.runId) || input.rate !== undefined && !isPlaytestReplayRate(input.rate)
         ? fail('invalid_input', '需要归档、时间线、停帧运行和有效的回放倍率')
