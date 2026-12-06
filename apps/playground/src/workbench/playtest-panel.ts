@@ -493,6 +493,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-joint-template', () => openTemplate('joint-template', '按空格键连接关节，稍等片刻后用右方向键释放刚体。'));
   bind('playtest-scroll-template', () => openTemplate('scroll-template', '再滚动原生视口。按空格键切换 Store 切片。'));
   bind('playtest-rigid-body-template', () => openTemplate('rigid-body-template', '按空格键准备，右方向键推动刚体，下方向键切换右刚体的绑定。'));
+  bind('playtest-platform-template', () => openTemplate('platform-template', '按空格键开始，落上平台后再按空格跳离。'));
   bind('playtest-record', async signal => {
     const schemaVersion = storeDelta.checked ? PLAYTEST_STORE_DELTA_VERSION : undefined;
     label('构建并准备录制…');

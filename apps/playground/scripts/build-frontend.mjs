@@ -72,6 +72,14 @@ export async function buildFrontend(dist,mainSource,options={}){
   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/RigidPair.ts',mode:'production'},
   files:{...playtestFiles,...rigidBodyFiles,'/src/rigid-body.ts':rigidBodySource,'/package.json':JSON.stringify({private:true})},
  }));
+ const platformFiles=await readProjectFiles('playtest-template-platform',{
+  '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/MovingPlatform.ts':'MovingPlatform.ts','/src/start.ts':'start.ts','/README.md':'README.md',
+ });
+ await fs.writeFile(path.join(dist,'playtest','platform-template.json'),JSON.stringify({
+  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/MovingPlatform.ts',mode:'production'},
+  files:{...playtestFiles,...platformFiles,'/package.json':JSON.stringify({private:true})},
+ }));
  for(const [directory,name] of [['playtest-template','template'],['playtest-template-store','store-template']]){
   const files=await readProjectFiles(directory,{
    '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/Player.ts':'Player.ts','/README.md':'README.md',
