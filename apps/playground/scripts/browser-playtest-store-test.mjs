@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { launchBrowser } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
@@ -15,6 +16,8 @@ await mkdir(output, { recursive: true });
 const bundle = path.join(output, 'bundle');
 const original = path.join(output, 'store.godotrecord');
 const branched = path.join(output, 'branched.godotrecord');
+const cliPath = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+const runCli = (...args) => spawnSync(process.execPath, [cliPath, ...args], { encoding: 'utf8', timeout: 120_000 });
 const servers = [createStaticServer(site), createStaticServer(site), createStaticServer(path.join(bundle, 'player')), createStaticServer(path.join(bundle, 'preview'))];
 const [editor, preview, player, mirror] = servers;
 const origin = server => 'http://127.0.0.1:' + server.address().port;
@@ -125,7 +128,7 @@ try {
   const recordingElapsedMs = Math.round(performance.now() - recordingStartedAt);
   await note(anchor, text);
   await download(original);
-  let through;
+  let through, floorContact;
   {
     const { archive, close } = await readPlaytestArchive(original);
     try {
@@ -133,6 +136,7 @@ try {
       assert.equal(archive.schemaVersion, storeDelta ? 2 : 1);
       assert(through >= 617);
       assert.equal(archive.header.contract.checkpointVersion, 1);
+      assert.equal(archive.header.contract.stateVersion, 'store-jump-v2');
       const frames = [];
       for (let first = 1; first <= through; first += 32)
         frames.push(...archive.frames('original', first, Math.min(first + 31, through)));
@@ -140,6 +144,10 @@ try {
       assert(frames.some(frame => frame.checkpoint.timers.length));
       assert(frames.some(frame => frame.checkpoint.pending.length));
       assert.deepEqual(frames[anchor - 1].checkpoint.heldOrder, ['right', 'left']);
+      floorContact = frames.find(frame => frame.native.body.grounded);
+      assert(floorContact?.step > 1, 'the falling body must record native contact with the static floor');
+      assert(floorContact.checkpoint.heldOrder.includes('right'));
+      assert.deepEqual(floorContact.native.body, { ...floorContact.store.body, floorNormal: { x: 0, y: -1 } });
     } finally { close(); }
   }
   check('真实按键录制和检查点', { through, recordingElapsedMs, archiveBytes: (await stat(original)).size });
@@ -369,9 +377,9 @@ try {
   assert((await commands()).every(command => command.command !== 'restore-checkpoint'));
   check('缺失检查点自动走匹配构建的从头核验');
 
-  const cli = spawnSync(process.execPath, [new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname,
+  const cli = runCli(
     'bundle-replay', branched, '--out', bundle, '--timeline', branch, '--step', String(anchor),
-    '--before', String(anchor), '--after', '10', '--preview-base', origin(mirror), '--include-runtime'], { encoding: 'utf8' });
+    '--before', String(anchor), '--after', '10', '--preview-base', origin(mirror), '--include-runtime');
   assert.equal(cli.status, 0, cli.stderr);
   const launch = JSON.parse(await readFile(path.join(bundle, 'player', 'launch.json')));
   const clip = JSON.parse(await readFile(path.join(bundle, 'player', 'clip.json')));
@@ -434,23 +442,60 @@ try {
   assert.equal(await shared.locator('#viewport').isHidden(), true);
   check('CLI 双源发布，原画面跳转、播放、身份校验失败后仍可播放状态', { range: clip.range });
 
-  // The public pose can be restored, but the next step of this native
-  // CharacterBody2D uses the floor contact cached by move_and_slide().
   await shared.close();
+  const floorClip = path.join(output, 'store-floor-cold-clip.godotrecord');
+  const floorEnd = floorContact.step + 22;
+  const floorRange = ['--from', String(floorContact.step), '--to', String(floorEnd)];
+  const floorExtract = runCli('extract', original, ...floorRange, '--out', floorClip);
+  assert.equal(floorExtract.status, 0, floorExtract.error?.message ?? floorExtract.stderr);
+  const floorReceipt = JSON.parse(floorExtract.stdout);
+  assert.equal(floorReceipt.restoredFrom, floorContact.step);
+  assert.equal(floorReceipt.clip.replayPrefix, undefined);
+  const coldVerify = runCli('verify', floorClip);
+  assert.equal(coldVerify.status, 0, coldVerify.error?.message ?? coldVerify.stderr);
+  const coldReport = JSON.parse(coldVerify.stdout);
+  assert.equal(coldReport.original.restoredFrom, floorContact.step);
+  assert.equal(coldReport.source.digestFrom, floorContact.step);
+  assert.equal(coldReport.through, floorEnd);
+  assert.equal(coldReport.sourceTimelineSha256, floorReceipt.timelineSha256);
+  const recorded = await readPlaytestArchive(original, { stateOnly: true });
+  try {
+    const [end] = recorded.archive.frames('original', floorEnd, floorEnd);
+    assert.deepEqual(coldReport.original.event.frame.store, end.store);
+    assert.deepEqual(coldReport.original.event.frame.native, end.native);
+    assert.deepEqual(coldReport.original.event.frame.held, end.held);
+  } finally { recorded.close(); }
+  check('正式 Store 模板从接地帧冷恢复并核验原生观测和后续输入', { restoredFrom: floorContact.step, verifiedThrough: floorEnd });
+
+  const wrongContact = path.join(output, 'store-floor-wrong-contact.godotrecord');
+  const rejectedContact = path.join(output, 'store-floor-unpublished.godotrecord');
+  await copyFile(original, wrongContact);
+  const contactDatabase = new DatabaseSync(wrongContact);
+  try {
+    contactDatabase.prepare("UPDATE frames SET json=json_set(json,'$.native.body.floorNormal.y',1) WHERE path='original' AND step=?").run(floorContact.step);
+  } finally { contactDatabase.close(); }
+  const wrongFloor = runCli('extract', wrongContact, ...floorRange, '--out', rejectedContact);
+  assert.equal(wrongFloor.status, 1, wrongFloor.error?.message ?? wrongFloor.stdout);
+  assert.match(wrongFloor.stderr, /checkpoint-failed/);
+  await assert.rejects(stat(rejectedContact), { code: 'ENOENT' });
+  check('落体地面法线无法回读时拒绝发布冷恢复片段', { step: floorContact.step });
+
+  // Reproduce an older project that only restored the public pose. Its next input
+  // is sensitive to the native floor contact that move_and_slide() cached.
   if (await input('dialog').evaluate(dialog => dialog.open)) await press('close');
   const nativeProject = JSON.parse(await readFile(path.join(site, 'playtest', 'store-template.json'), 'utf8'));
   const filename = '/src/Player.ts';
-  const move = 'next.body = this.move(this.body, previous.body, 0, Math.min(720, previous.body.vy + 980 * delta), delta);';
-  assert(nativeProject.files[filename].includes(move));
-  nativeProject.files[filename] = nativeProject.files[filename].replace(move, `{
-      const onFloor = this.body.is_on_floor();
-      this.body.velocity = new Vector2(onFloor ? 70 : 0, onFloor ? 40 : Math.min(720, previous.body.vy + 980 * delta));
-      this.body.move_and_slide();
-      next.body = {
-        x: this.body.position.x, y: this.body.position.y,
-        vx: this.body.velocity.x, vy: this.body.velocity.y, grounded: this.body.is_on_floor(),
-      };
-    }`);
+  for (const [before, after] of [
+    ['      rebuild: state => this.rebuildBody(state.body),\n', ''],
+    ['      const floorNormal = body.grounded ? this.body.get_floor_normal() : null;\n', ''],
+    ['body: { ...body, floorNormal: floorNormal ? { x: floorNormal.x, y: floorNormal.y } : null },', 'body: { x: body.x, y: body.y },'],
+    ['this.body.velocity = new Vector2(0, Math.min(720, previous.body.vy + 980 * delta));',
+      `const onFloor = this.body.is_on_floor();
+      this.body.velocity = new Vector2(onFloor ? 70 : 0, onFloor ? 40 : Math.min(720, previous.body.vy + 980 * delta));`],
+  ]) {
+    assert(nativeProject.files[filename].includes(before));
+    nativeProject.files[filename] = nativeProject.files[filename].replace(before, after);
+  }
   const previousProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
   await page.locator('#import').setInputFiles({ name: 'native-floor-cache.json', mimeType: 'application/json',
     buffer: Buffer.from(JSON.stringify(nativeProject)) });
@@ -545,8 +590,6 @@ try {
   assert.equal(await input('path').locator('option').count(), 1);
   check('目标帧可以绘制但原生前缀不符时拒绝接管', { target: nativeCut, mismatch: 1 });
 
-  const cliPath = new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname;
-  const runCli = (...args) => spawnSync(process.execPath, [cliPath, ...args], { encoding: 'utf8', timeout: 120_000 });
   const physicsClip = path.join(output, 'native-floor-clip.godotrecord');
   const range = ['--from', String(nativeCut), '--to', String(nativeThrough), '--replay-prefix'];
   const extracted = runCli('extract', nativeRecording, ...range, '--out', physicsClip);
