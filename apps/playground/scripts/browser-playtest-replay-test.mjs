@@ -27,9 +27,11 @@ export async function verifyReplayHtml(browser, filename, {file = false, image =
     await page.goto(url);
     await page.locator('#viewer').waitFor({state: 'visible'});
     const clip = JSON.parse(await page.locator('#record').textContent());
+    if (expected?.clip) assert.deepEqual(clip, expected.clip);
     const {first, last, anchor} = clip.range;
     assert.equal(await page.locator('#step-slider').inputValue(), String(anchor));
-    assert.equal(await page.locator('#feedback').textContent(), expected?.feedback ?? clip.feedback.text);
+    assert.equal(await page.locator('#feedback-panel').isVisible(), !!(expected?.feedback ?? clip.feedback));
+    assert.equal(await page.locator('#feedback').textContent(), expected?.feedback ?? clip.feedback?.text ?? '');
     assert.equal(await page.locator('#feedback *').count(), 0);
     if (expected?.anchor !== undefined) assert.equal(anchor, expected.anchor);
     if (expected?.path !== undefined) assert.equal(clip.timeline.path, expected.path);
@@ -54,10 +56,12 @@ export async function verifyReplayHtml(browser, filename, {file = false, image =
     }
     await page.locator('#step-slider').fill(String(first));
     assert.equal(await page.locator('#step-slider').inputValue(), String(first));
+    if (expected?.stores) assert.deepEqual(JSON.parse(await page.locator('#store').textContent()), expected.stores.first);
     if (first < last) {
       await page.locator('#play').click();
       await page.waitForFunction(end => document.querySelector('#step-slider').value === String(end), last, {polling: 25});
     }
+    if (expected?.stores) assert.deepEqual(JSON.parse(await page.locator('#store').textContent()), expected.stores.last);
     await page.evaluate(step => { location.hash = 'step=' + step; }, first);
     await page.waitForFunction(start => document.querySelector('#step-slider').value === String(start), first, {polling: 25});
     await page.evaluate(() => { location.hash = 'step=99999'; });

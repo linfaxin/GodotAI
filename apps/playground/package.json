@@ -46,6 +46,7 @@
     "test:browser:playtest-rigid-body": "node scripts/browser-playtest-rigid-body-test.mjs",
     "test:browser:playtest-cli-branch": "node scripts/browser-playtest-cli-branch-test.mjs",
     "test:browser:playtest-cli-dry-run": "node scripts/browser-playtest-cli-dry-run-test.mjs",
+    "test:browser:playtest-cli-extract": "node scripts/browser-playtest-cli-extract-test.mjs",
     "test:browser:playtest-react": "node scripts/browser-playtest-react-test.mjs",
     "test:browser:playtest-native": "node scripts/browser-playtest-react-test.mjs --native",
     "test:browser:playtest-replay": "node scripts/browser-playtest-replay-test.mjs",

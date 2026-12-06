@@ -168,6 +168,10 @@ test('replay excerpt keeps the committed branch prefix, exact feedback and raw s
     assert(!playtestExcerptJSON(result).includes('</script>'));
     assert.deepEqual(JSON.parse(playtestExcerptJSON(result)), JSON.parse(JSON.stringify(result)));
     assert.equal(archive.feedbackAt('child', 3, null).items.length, 0);
+    const baselineOnly = await archive.rangeExcerpt('child', 0, 0);
+    assert.deepEqual(baselineOnly.range, { first: 0, last: 0, anchor: 0, tickRate: 60 });
+    assert.deepEqual(baselineOnly.baseline, state(0));
+    assert.deepEqual(baselineOnly.frames, []);
     await assert.rejects(archive.excerpt({ ...selection, feedback: { ownerPath: 'original', id: 1 } }), /分叉点之后/);
     await assert.rejects(archive.excerpt(selection, async () => { throw Error('cancelled'); }), /cancelled/);
     assert.equal(archive.observations('child', 0, 2).length, 64);
@@ -194,6 +198,7 @@ test('checkpoint archives enforce frame and replay excerpt byte budgets', async 
     archive.addObservation('original', 1, 'feedback', { text: 'Feedback' });
     await assert.rejects(archive.excerpt({ path: 'original', feedback: { ownerPath: 'original', id: 1 },
       before: 0, after: 59 }), /8 MiB/);
+    await assert.rejects(archive.rangeExcerpt('original', 1, 60), /8 MiB/);
   } finally { sqlite.close(); }
 });
 

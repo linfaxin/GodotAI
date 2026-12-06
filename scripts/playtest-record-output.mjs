@@ -33,12 +33,15 @@ async function stageOutput(output, prepare, signal) {
     if ((await stat(temporary)).size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest archive exceeds its byte budget');
     await requireNewPlaytestOutput(output);
     signal?.throwIfAborted();
-    // Publish only a closed, standalone SQLite file. Frame writes reopen at the final path
-    // so its journal uses that same name even if this process is abruptly stopped.
+    // Publish the completed file without overwriting another process's output.
     await link(temporary, output);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+}
+
+export async function publishPlaytestArtifact(output, bytes) {
+  await stageOutput(output, temporary => writeFile(temporary, bytes, { flag: 'wx' }));
 }
 
 export async function publishPlaytestRecording(output, header, prepare, signal, schemaVersion) {
@@ -54,6 +57,7 @@ export async function publishPlaytestRecording(output, header, prepare, signal, 
     }
   }, signal);
 
+  // Reopen at the final path so the recovery journal uses that name.
   let db;
   try {
     db = new DatabaseSync(output);

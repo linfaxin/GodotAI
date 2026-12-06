@@ -1,4 +1,4 @@
-import { MAX_PLAYTEST_EXCERPT_BYTES, playtestExcerptJSON, type PlaytestExcerpt } from '@godot-js/engine/playtest/archive';
+import { MAX_PLAYTEST_EXCERPT_BYTES, playtestExcerptJSON, type PlaytestRangeExcerpt } from '@godot-js/engine/playtest/archive';
 
 export interface PlaytestReplayImage {
   step: number;
@@ -40,9 +40,12 @@ const player = String.raw`
       || clip.frames.some((frame, index) => frame.step !== Math.max(first, 1) + index)) {
       throw new Error('回放数据格式无效');
     }
-    el('feedback').textContent = clip.feedback.text;
     el('location').textContent = clip.timeline.path + ' · 第 ' + first + '–' + last + ' 步';
-    el('feedback-location').textContent = '第 ' + anchor + ' 步 · 反馈来源 ' + clip.feedback.ownerPath + ' · 记录 ' + clip.feedback.id;
+    if (clip.feedback) {
+      el('feedback-panel').hidden = false;
+      el('feedback').textContent = clip.feedback.text;
+      el('feedback-location').textContent = '第 ' + anchor + ' 步 · 反馈来源 ' + clip.feedback.ownerPath + ' · 记录 ' + clip.feedback.id;
+    }
     el('build').textContent = clip.build.buildKey;
     el('artifact').textContent = clip.build.artifactId;
     el('release').textContent = clip.build.releaseId;
@@ -97,7 +100,7 @@ const player = String.raw`
       const match = /^#step=(\d+)$/.exec(fragment);
       const requested = match ? Number(match[1]) : anchor;
       const valid = !fragment || !!match && Number.isSafeInteger(requested) && requested >= first && requested <= last;
-      el('notice').textContent = valid ? '' : '此步不在导出范围，已返回反馈位置。';
+      el('notice').textContent = valid ? '' : '此步不在导出范围，已返回' + (clip.feedback ? '反馈位置。' : '片段起点。');
       seek(valid ? requested : anchor);
     }
     el('previous').onclick = () => seek(Math.max(first, step - 1));
@@ -145,7 +148,7 @@ function pngBase64(image: PlaytestReplayImage) {
   return btoa(binary);
 }
 
-export async function createPlaytestReplayHtml(clip: PlaytestExcerpt, image?: PlaytestReplayImage): Promise<Blob> {
+export async function createPlaytestReplayHtml(clip: PlaytestRangeExcerpt, image?: PlaytestReplayImage): Promise<Blob> {
   if (image && image.step !== clip.range.anchor) throw Error('截图与导出反馈位置不匹配');
   const payload = image
     ? { ...clip, image: { step: image.step, runId: image.runId, iteration: image.iteration, renderSerial: image.renderSerial,
@@ -169,7 +172,7 @@ export async function createPlaytestReplayHtml(clip: PlaytestExcerpt, image?: Pl
 <header><h1>GodotAI 试玩回放</h1><p id="location"></p></header>
 <p id="notice" role="status"></p>
 <main id="viewer" hidden>
-  <section><h2>反馈</h2><p id="feedback"></p><p id="feedback-location"></p><button id="feedback-step">回到反馈</button></section>
+  <section id="feedback-panel" hidden><h2>反馈</h2><p id="feedback"></p><p id="feedback-location"></p><button id="feedback-step">回到反馈</button></section>
   <section aria-label="时间线">
     <div class="controls"><button id="previous">上一步</button><button id="play">播放</button><button id="next">下一步</button>
     <output id="step-number" for="step-slider"></output></div>

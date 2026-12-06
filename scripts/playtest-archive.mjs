@@ -7,11 +7,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
-  MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestRuntimeAssets,
+  MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestExcerptJSON, playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
-import { materializePlaytest } from './playtest-record-output.mjs';
-import { dryRunOutput, finishPlaytestDryRun, readPlaytestDryRun } from './playtest-dry-run.mjs';
+import { materializePlaytest, publishPlaytestArtifact } from './playtest-record-output.mjs';
+import { assertPlaytestDryRunSnapshot, dryRunOutput, finishPlaytestDryRun, readPlaytestDryRun } from './playtest-dry-run.mjs';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 
 const withDryRun = (result, trial) => trial ? { ...result, ...dryRunOutput(trial) } : result;
@@ -24,6 +24,7 @@ export async function readPlaytestArchive(filename, { extractTo, stateOnly = fal
   const db = new DatabaseSync(effectivePath, { readOnly: true });
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cache_size=-4096; BEGIN;');
+    if (trial) assertPlaytestDryRunSnapshot(trial, db);
     const archive = PlaytestArchive.open(adaptPlaytestDatabase(db));
     if (extractTo === undefined) {
       if (!stateOnly) await archive.validatePortable();
@@ -35,6 +36,32 @@ export async function readPlaytestArchive(filename, { extractTo, stateOnly = fal
     db.close();
     throw error;
   }
+}
+
+async function extractPlaytestRange(filename, args) {
+  const { values } = parseArgs({ args, options: {
+    out: { type: 'string' }, timeline: { type: 'string', default: 'original' },
+    from: { type: 'string' }, to: { type: 'string' }, 'dry-run': { type: 'boolean' },
+  } });
+  const first = integerOption(values, 'from');
+  const last = integerOption(values, 'to');
+  const extension = path.extname(values.out ?? '');
+  if (!filename || first === undefined || last === undefined || !['.html', '.json'].includes(extension))
+    throw Error('extract requires FILE --from N --to N --out NEW_FILE.html|NEW_FILE.json');
+  const out = path.resolve(values.out);
+  const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
+  let clip;
+  try { clip = await archive.rangeExcerpt(values.timeline, first, last); }
+  finally { close(); }
+  let payload;
+  if (extension === '.html') {
+    const { createPlaytestReplayHtml } = await import('../apps/playground/src/workbench/playtest-replay.ts');
+    const html = await createPlaytestReplayHtml(clip);
+    payload = new Uint8Array(await html.arrayBuffer());
+  } else payload = playtestExcerptJSON(clip);
+  await publishPlaytestArtifact(out, payload);
+  return withDryRun({ ok: true, out, schemaVersion: archive.schemaVersion, build: clip.build, originalRunId: clip.originalRunId,
+    timeline: clip.timeline, range: clip.range, positions: last - first + 1 }, trial);
 }
 
 export async function bundlePlaytestReplay(archive, { out, timeline = 'original', step, before = 180, after = 120, previewBase, includeRuntime = false }) {
@@ -101,6 +128,7 @@ node scripts/playtest-archive.mjs frame query FILE --step N [--timeline original
 node scripts/playtest-archive.mjs frame evidence FILE --step N [--timeline original] [--dry-run]
 node scripts/playtest-archive.mjs frame diff FILE --from N --to N [--timeline original] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run]
+node scripts/playtest-archive.mjs extract FILE --from N --to N --out NEW_FILE.html|NEW_FILE.json [--timeline original] [--dry-run]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--name ID] [--timeout MS]
 node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--expect-head N] [--timeout MS] [--dry-run]
@@ -226,6 +254,10 @@ async function main([operation, filename, ...args]) {
   }
   if (operation === 'frame') {
     console.log(JSON.stringify(await readFrameCommand(filename, args[0], args.slice(1)), null, 2));
+    return;
+  }
+  if (operation === 'extract') {
+    console.log(JSON.stringify(await extractPlaytestRange(filename, args)));
     return;
   }
   if (operation === 'dry-run') {

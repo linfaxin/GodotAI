@@ -100,6 +100,18 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 `frame evidence` 同时读取指定步的实际输入、Store、断言、原生观测与反馈，回执区分当前浏览的时间线、帧和每条反馈各自所属的时间线。`observations` 列出指定时间线自身的记录。Playground 可直接比较两个位置，也可由 Agent 调用 `get_playtest_archive` 获取归档坐标，再调用 `read_playtest_frame` 或 `diff_playtest_frames`。浏览器和 CLI 都能在缺失运行资产时读取数据。帧出错时，归档列出出错的所属时间线和步号，各条时间线仍能浏览各自的连续有效前缀。启动重跑时另行校验执行资产。
 
+### 导出 Store 区间
+
+`extract` 从 v1 或 v2 归档导出一条时间线的闭区间，无需预先保存反馈。输出 `.html` 时可以离线打开并逐步查看 Store、输入、原生观测和断言。输出 `.json` 时可用脚本读取同一份数据。
+
+```sh
+node scripts/playtest-archive.mjs extract run.godotrecord --from 0 --to 12 --out opening.html
+node scripts/playtest-archive.mjs extract run.godotrecord --timeline candidate \
+  --dry-run --from 12 --to 24 --out trial.json
+```
+
+默认时间线是 `original`。片段保留原始步号、构建和录制身份，每帧包含 `ownerPath`，继承帧仍指向原所属分支。第 0 步的初始状态保存在 `baseline` 中。`--dry-run` 读取已有旁档，回执包含 `effectivePath` 和 `stale`，过期旁档也可导出。区间最多 600 个位置，产物最多 8 MiB。输出需要新文件名，CLI 不会修改输入归档。需要在引擎里重新执行或接管分支时，使用原始 `.godotrecord`。
+
 候选通过后，用「保存候选归档」保存验证时的固定构建、工程快照及验证证据。如果原归档仍保存在本地，可以用「打开本次验证的原归档」回到验证使用的时间线。「试玩此归档版本」可运行已保存构建，「打开项目副本」可继续编辑。
 
 `materialize` 在新目录恢复归档中按摘要校验的预览资源、PCK 和项目快照。独立消费者在受信的匹配预览地址使用 `prepareWorkerRelease`，再用 `@godot-js/project-tools/browser` 的 `prepareArchivedPlaytest` 核验并装载归档 PCK。已启动的运行可以用 `@godot-js/engine/playtest/session` 按帧窗口投递归档数据。

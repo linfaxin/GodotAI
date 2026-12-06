@@ -114,6 +114,11 @@ export function readPlaytestDryRun(filename, check = () => {}) {
     stale: !source || readDatabase(archivePath, db => archiveDigest(db, check)) !== base.sha256 };
 }
 
+export function assertPlaytestDryRunSnapshot(trial, db) {
+  if (readBase(db, trial.effectivePath).session !== trial.session)
+    throw trialError('E_PLAYTEST_HEAD_CHANGED', 'Dry-run archive changed: ' + trial.effectivePath);
+}
+
 export function requireFreshPlaytestDryRun(trial) {
   if (trial.stale) throw trialError('E_PLAYTEST_SWAP_STALE', 'Main archive changed since this dry run: ' + trial.archivePath);
 }

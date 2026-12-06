@@ -144,6 +144,16 @@ test('existing v2 full frames and branch-local deltas decode to the same frames 
     assert.equal(reopened.schemaVersion, 2);
     assert.deepEqual(reopened.frames('original', 28, 41), source.slice(27, 41));
     assert.deepEqual(reopened.frames('child', 32, 35), v1.frames('child', 32, 35));
+    const clip = await reopened.rangeExcerpt('child', 32, 35);
+    assert.deepEqual(clip, await v1.rangeExcerpt('child', 32, 35));
+    assert.deepEqual(clip.range, { first: 32, last: 35, anchor: 32, tickRate: 60 });
+    assert.deepEqual(clip.frames.map(entry => [entry.step, entry.ownerPath]), [[32, 'original'], [33, 'original'], [34, 'child'], [35, 'child']]);
+    assert.deepEqual(clip.frames[3].store, reopened.frames('child', 35, 35)[0].store);
+    assert.equal(clip.feedback, undefined);
+    assert.equal(clip.baseline, undefined);
+    assert.equal(clip.originalRunId, header.recordingRun.runId);
+    await assert.rejects(reopened.rangeExcerpt('child', 32, 36), /committed prefix/);
+    await assert.rejects(reopened.rangeExcerpt('child', 35, 34), /excerpt range/);
     assert.deepEqual(reopened.feedbackAt('child', 34, null), v1.feedbackAt('child', 34, null));
     const at = { timeline: 'child', step: 34 };
     const from = { timeline: 'original', step: 34 };

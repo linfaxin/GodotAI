@@ -38,15 +38,19 @@ export interface PlaytestExcerptSelection {
   after: number;
 }
 
-export interface PlaytestExcerpt {
+export interface PlaytestRangeExcerpt {
   version: 1;
   build: Pick<PlaytestHeader, 'buildKey' | 'artifactId' | 'releaseId'>;
   originalRunId: string;
   timeline: { path: string; committedThrough: number; state: string };
   range: { first: number; last: number; anchor: number; tickRate: number };
-  feedback: PlaytestFeedback;
+  feedback?: PlaytestFeedback;
   baseline?: PlaytestState;
   frames: (Omit<PlaytestFrame, 'effects' | 'nativeSource' | 'checkpoint'> & { ownerPath: string })[];
+}
+
+export interface PlaytestExcerpt extends PlaytestRangeExcerpt {
+  feedback: PlaytestFeedback;
 }
 
 export function playtestExcerptJSON(value: unknown): string {
@@ -708,19 +712,35 @@ export class PlaytestArchive {
     if (note.step > this.prefixEnd(chain, owner)) throw Error('所选反馈位于分叉点之后');
     const first = note.step - Math.min(before, note.step);
     const last = note.step + Math.min(after, selected.through - note.step);
+    return this.collectExcerpt(chain, { ...this.describeExcerpt(selected, first, last, note.step), feedback: note }, yieldPage);
+  }
+
+  async rangeExcerpt(path: string, first: number, last: number) {
+    const chain = this.chain(path);
+    this.requireStep(chain, first);
+    this.requireStep(chain, last);
+    if (first > last) throw Error('Invalid playtest excerpt range');
+    return this.collectExcerpt(chain, this.describeExcerpt(chain.at(-1)!, first, last, first), () => {});
+  }
+
+  private describeExcerpt(selected: PlaytestPath, first: number, last: number, anchor: number): PlaytestRangeExcerpt {
     if (last - first + 1 > MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('回放最多包含 600 个位置，请缩短区间');
     const { buildKey, artifactId, releaseId, recordingRun, contract, initial } = this.header;
-    const excerpt: PlaytestExcerpt = {
+    return {
       version: 1,
       build: { buildKey, artifactId, releaseId },
       originalRunId: recordingRun.runId,
-      timeline: { path, committedThrough: selected.through, state: selected.state },
-      range: { first, last, anchor: note.step, tickRate: contract.tickRate },
-      feedback: note,
+      timeline: { path: selected.id, committedThrough: selected.through, state: selected.state },
+      range: { first, last, anchor, tickRate: contract.tickRate },
       ...(first === 0 ? { baseline: { store: initial.store, native: initial.native, assertions: initial.assertions } } : {}),
       frames: [],
     };
+  }
+
+  private async collectExcerpt<T extends PlaytestRangeExcerpt>(chain: PlaytestPath[], excerpt: T, yieldPage: () => void | Promise<void>) {
+    const { first, last } = excerpt.range;
     let bytes = playtestBytes(playtestExcerptJSON(excerpt));
+    if (bytes > MAX_PLAYTEST_EXCERPT_BYTES) throw Error('回放超过 8 MiB，请缩短区间');
     for (let step = Math.max(1, first); step <= last; step += 32) {
       const page = this.ownedFrames(chain, step, Math.min(last, step + 31));
       for (const { frame, ownerPath } of page) {
