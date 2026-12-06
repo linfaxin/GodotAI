@@ -143,7 +143,8 @@ export class BrowserPlaytestStore {
   project() { return this.request<string | null>('project'); }
 
   append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string, keepRecent = false) {
-    return this.request<{ through: number; retainedFrom?: number }>('append', { path, frames, expectedArchiveId, keepRecent });
+    return this.request<{ through: number; rolling?: { schemaVersion: PlaytestArchiveVersion; path: PlaytestPath } }>(
+      'append', { path, frames, expectedArchiveId, keepRecent });
   }
 
   finish(path: string, state: string, expectedArchiveId: string, keepRecent = false) {
@@ -173,8 +174,8 @@ export class BrowserPlaytestStore {
     return this.request<PlaytestFrame[]>('replay-frames', { path, first, last, ...selection });
   }
 
-  clipCheckpoint(expectedArchiveId: string, signal?: AbortSignal) {
-    return this.request<PlaytestFrame | undefined>('clip-checkpoint', { expectedArchiveId }, signal);
+  clipCheckpoint(expectedArchiveId: string, signal?: AbortSignal, timeline?: string) {
+    return this.request<PlaytestFrame | undefined>('clip-checkpoint', { expectedArchiveId, timeline }, signal);
   }
 
   frameTarget(expectedArchiveId: string, position: PlaytestFrameSelector, signal?: AbortSignal) {

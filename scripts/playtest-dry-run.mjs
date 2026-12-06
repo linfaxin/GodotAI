@@ -78,8 +78,11 @@ function archiveDigest(db, check = () => {}) {
   const hash = createHash('sha256');
   const include = value => hash.update(JSON.stringify(value)).update('\n');
   include([db.prepare('PRAGMA application_id').get().application_id, db.prepare('PRAGMA user_version').get().user_version]);
-  const frameIds = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='frame_ids' AND type='table'").get();
-  for (const [table, order] of frameIds ? [...tables, ['frame_ids', 'path, step']] : tables) {
+  const archiveTables = [...tables];
+  const tableExists = db.prepare("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'");
+  if (tableExists.get('frame_ids')) archiveTables.push(['frame_ids', 'path, step']);
+  if (tableExists.get('path_retention')) archiveTables.push(['path_retention', 'path']);
+  for (const [table, order] of archiveTables) {
     include(table);
     for (const row of db.prepare('SELECT * FROM ' + table + ' ORDER BY ' + order).iterate()) {
       check();

@@ -57,8 +57,20 @@ try {
     text, { timeout: 90_000 }).catch(async error => {
     throw Error('Expected ' + text + ', received ' + await control(page, 'status').textContent(), {cause: error});
   });
-  const waitForCommit = through => player.waitForFunction(through => globalThis.liveCaptureWire.some(event =>
-    event.op === 'append' && event.kind === 'reply' && event.through >= through), through, { timeout: 90_000 });
+  async function waitForCommit(through) {
+    try {
+      const result = await player.waitForFunction(through => {
+        if (globalThis.liveCaptureWire.some(event => event.op === 'append' && event.kind === 'reply' && event.through >= through)) return 'committed';
+        const status = document.getElementById('playtest-status').textContent;
+        return status?.startsWith('录制结束') ? status : false;
+      }, through, { timeout: 90_000 });
+      assert.equal(await result.jsonValue(), 'committed');
+    } catch (error) {
+      const recent = await player.evaluate(() => globalThis.liveCaptureWire.slice(-16));
+      throw Error('Expected a committed frame at ' + through + '. ' + await control(player, 'status').textContent()
+        + ' ' + await control(player, 'evidence').textContent() + ' ' + JSON.stringify(recent), {cause: error});
+    }
+  }
   await player.goto(origin(editor));
   await player.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
   assert(await control(player, 'live-share-bar').isHidden());
@@ -229,29 +241,61 @@ try {
   assert.match(branchRange.timeline, /^branch-/);
   assert.equal(branchRange.range.first, cut + 1);
   assert(branchRange.range.last >= cut + 8);
+  let rollingBranchShare;
+  if (rolling) {
+    await waitForCommit(cut + windowSteps + 20);
+    rollingBranchShare = await player.evaluate(async archiveId => {
+      const reply = await globalThis.godotPlayground.export_playtest_live_capture_clip({archiveId, recentSteps: 3600});
+      if (!reply.ok) throw Error(JSON.stringify(reply));
+      const {file, ...receipt} = reply.result;
+      return receipt;
+    }, archiveId);
+    assert.equal(rollingBranchShare.timeline, branchRange.timeline);
+    assert.equal(rollingBranchShare.range.last - rollingBranchShare.range.first + 1, windowSteps);
+    assert(rollingBranchShare.range.first > cut + 1);
+  }
   await control(player, 'toggle').click();
   await control(player, 'finish').click();
   await status(player, '录制结束');
-  assert.equal(JSON.parse(await control(player, 'evidence').textContent()).reason, 'complete');
+  const branchCapture = JSON.parse(await control(player, 'evidence').textContent());
+  assert.equal(branchCapture.reason, 'complete');
   let rollingResult;
   if (rolling) {
+    const branchFirst = branchCapture.committedThrough - windowSteps + 1;
     const exported = player.waitForEvent('download');
     await control(player, 'export').click();
     const archivePath = path.join(output, 'rolling.godotrecord');
     await (await exported).saveAs(archivePath);
     const db = new DatabaseSync(archivePath, { readOnly: true });
     try {
-      const { count, first, last } = db.prepare("SELECT count(*) AS count, min(step) AS first, max(step) AS last FROM frames WHERE path='original'").get();
-      assert.deepEqual({ count, first, last }, { count: windowSteps, first: retainedFrom, last: finalCapture.committedThrough });
+      const counts = db.prepare('SELECT count(*) AS count, min(step) AS first, max(step) AS last FROM frames WHERE path=?');
+      assert.deepEqual({...counts.get('original')}, { count: windowSteps, first: retainedFrom, last: finalCapture.committedThrough });
+      assert.deepEqual({...counts.get(branchRange.timeline)}, { count: windowSteps, first: branchFirst, last: branchCapture.committedThrough });
     } finally { db.close(); }
     const reopened = await readPlaytestArchive(archivePath);
     try {
       const { archive } = reopened;
-      const parent = archive.frameTarget('original', cut);
-      assert.equal(archive.frameTarget(branchRange.timeline, cut).frameId, parent.frameId);
-      assert(archive.paths().find(item => item.id === branchRange.timeline).through >= cut + 8);
+      assert.equal(archive.schemaVersion, 5);
+      assert.equal(archive.frameTarget('original', cut).step, cut);
+      assert.throws(() => archive.frameTarget(branchRange.timeline, cut), { code: 'frame_unavailable' });
+      assert.equal(archive.clipCheckpoint(branchRange.timeline).step, branchFirst);
     } finally { reopened.close(); }
-    rollingResult = { retainedFrom, retainedFrames: windowSteps, archivePath, resumedFromRetainedCheckpoint: true };
+    await player.reload();
+    await control(player, 'toggle').click();
+    await control(player, 'recover-list').click();
+    await status(player, '请选择本地归档');
+    await control(player, 'local').selectOption(archiveId);
+    await control(player, 'recover').click();
+    await status(player, '已打开最后一次提交的数据');
+    await control(player, 'path').selectOption(branchRange.timeline);
+    assert.equal(await control(player, 'step').getAttribute('min'), String(branchFirst));
+    const seekTo = branchFirst + 12;
+    await control(player, 'step').fill(String(seekTo));
+    await control(player, 'seek').click();
+    await status(player, '已核验第 ' + (branchFirst + 1) + '–' + seekTo + ' 步');
+    rollingResult = { retainedFrom, retainedFrames: windowSteps, archivePath, resumedFromRetainedCheckpoint: true,
+      branch: { timeline: branchRange.timeline, retainedFrom: branchFirst, through: branchCapture.committedThrough,
+        retainedFrames: windowSteps, verifiedThrough: seekTo, shared: rollingBranchShare.range } };
   }
 
   await player.close();

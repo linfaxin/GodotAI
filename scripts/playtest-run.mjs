@@ -314,7 +314,7 @@ async function withContinuationSignal(operation, timeout, execute) {
   }
 }
 
-async function captureContinuation(archive, parent, cut, timeline, script, { timeout, signal, appendFirst, replayPrefix }) {
+async function captureContinuation(archive, parent, cut, timeline, script, { timeout, signal, appendFirst, replayPrefix, keepRecent = false }) {
   const { header } = archive;
   const budget = script.kind === 'manual'
     ? script.steps.reduce((total, item) => total + item.steps, 0)
@@ -324,7 +324,7 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
     throw Error('Script contains an undeclared playtest action');
 
   const check = () => signal.throwIfAborted();
-  const retained = archive.replayStart ? archive.clipCheckpoint() : undefined;
+  const retained = archive.clipCheckpoint(parent.id);
   if (replayPrefix && retained) throw Error('Playtest input before step ' + retained.step + ' was pruned');
   const sourceTimelineSha256 = await archive.timelineDigest(parent.id, cut, check);
   const [anchor] = cut && header.contract.checkpointTakeover && !replayPrefix ? archive.frames(parent.id, cut, cut) : [];
@@ -372,7 +372,7 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
         if (captureId === undefined && cut && frames.length !== 1) throw Error('Expected one initial continuation frame');
         const receipt = captureId === undefined && appendFirst
           ? appendFirst(frames[0], { run: run.identity, captureId: id, restoredFrom })
-          : archive.append(timeline, frames);
+          : archive.append(timeline, frames, keepRecent);
         captureId = id;
         return receipt;
       }), signal);
@@ -386,7 +386,7 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
       if (captureId === undefined || committedThrough === undefined || committedThrough <= cut
         || capture.acceptedThrough !== committedThrough || capture.observedThrough !== committedThrough)
         throw Error('Playtest continuation has an incomplete frame sequence');
-      archive.finish(timeline, 'complete');
+      archive.finish(timeline, 'complete', keepRecent);
       const timelineSha256 = await archive.timelineDigest(timeline, committedThrough, check);
       return { committedThrough, acceptedThrough: capture.acceptedThrough, sourceTimelineSha256, timelineSha256,
         run: run.identity, captureId, ...(restoredFrom === undefined ? {} : { restoredFrom }) };
@@ -423,8 +423,9 @@ export async function branchPlaytest(source, { timeline = 'original', step, fram
       if (paths.length >= 128) throw Error('Branch exceeds capacity');
       const capture = await captureContinuation(archive, parent, cut, name, script, { timeout, signal, replayPrefix,
         appendFirst: (frame, origin) => archive.forkAndAppendFirst(name, timeline, cut, frame, origin, frameId),
+        keepRecent: archive.header.retentionSteps !== undefined,
       });
-      if (capture.restoredFrom === undefined) archive.addObservation(name, cut, 'branch-prefix-verified', {
+      if (capture.restoredFrom === undefined && cut >= archive.visibleStartFor(name)) archive.addObservation(name, cut, 'branch-prefix-verified', {
         path: timeline, through: cut, sha256: capture.sourceTimelineSha256, run: capture.run,
       });
       return { ok: true, out: output, schemaVersion: archive.schemaVersion, parent: timeline, cut, timeline: name,
@@ -464,22 +465,24 @@ export async function stepPlaytest(source, { timeline = 'original', from, frameI
         const capture = await captureContinuation(archive, { ...head, through: start }, start, timeline, script,
           { timeout, signal, replayPrefix });
         const { run, captureId, restoredFrom, sourceTimelineSha256, committedThrough } = capture;
-        await withPlaytestTargetLock(main, async () => {
+        const committed = await withPlaytestTargetLock(main, async () => {
           if (trial) {
             const current = readPlaytestDryRun(main, check);
             requireFreshPlaytestDryRun(current);
             if (current.session !== trial.session) throw new PlaytestHeadChangedError('Dry-run archive changed');
           } else assertNoPlaytestSwap(main);
-          await writePlaytestArchive(filename, live => {
+          return writePlaytestArchive(filename, async live => {
             if (live.schemaVersion !== archive.schemaVersion) throw new PlaytestHeadChangedError('Playtest archive format changed');
-            return live.appendAtHead(head, baseSha256 ?? sourceTimelineSha256, committedThrough,
+            await live.appendAtHead(head, baseSha256 ?? sourceTimelineSha256, committedThrough,
               (first, last) => archive.frames(timeline, first, last), { run, captureId, restoredFrom }, check, start, frameId);
+            return { schemaVersion: live.schemaVersion, timelineSha256: live.header.retentionSteps === undefined
+              ? capture.timelineSha256 : await live.timelineDigest(timeline, committedThrough) };
           });
         }, signal);
-        return { ok: true, out: filename, schemaVersion: archive.schemaVersion, timeline, previousHead: head.through,
+        return { ok: true, out: filename, timeline, previousHead: head.through,
           ...(from === undefined && frameId === undefined ? {} : { from: start, replacedSteps: head.through - start }),
           ...(frameId === undefined ? {} : { frameId }),
-          reason: 'complete', firstMissing: null, ...capture, ...(trial && { ...dryRunOutput(trial), swapCreated }) };
+          reason: 'complete', firstMissing: null, ...capture, ...committed, ...(trial && { ...dryRunOutput(trial), swapCreated }) };
       }, signal);
     } finally { await rm(scratch, { recursive: true, force: true }); }
   });
@@ -488,18 +491,19 @@ export async function stepPlaytest(source, { timeline = 'original', from, frameI
 export async function verifyPlaytest(archive, preview, { timeline = 'original', step, frameId, single, timeout = 90_000,
   candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', browser }) {
   const { header } = archive;
-  const first = archive.visibleStart;
+  const first = archive.visibleStartFor(timeline);
+  const replayStart = archive.replayStartFor(timeline);
   const track = archive.paths().find(item => item.id === timeline);
   const through = frameId === undefined ? step ?? track?.through : archive.frameTarget(timeline, step, frameId).step;
   if (!track || !Number.isSafeInteger(through) || through < Math.max(first, 1) || through > track.through)
     throw Error('Replay step is outside the committed timeline');
   if (candidate && header.clip) throw Error('Candidate verification requires the source archive of this clip');
-  if (candidate && archive.replayStart) throw Error('Candidate verification requires a complete playtest prefix');
+  if (candidate && replayStart) throw Error('Candidate verification requires a complete playtest prefix');
   if (candidate && (through !== track.through || archive.header.contract.assertions[assertion] !== 'target'
     || !Number.isSafeInteger(preserveThrough) || preserveThrough < 0 || preserveThrough > through))
     throw Error('Candidate verification requires the full source timeline, a declared target assertion and a valid preserved prefix');
   if (candidateMode !== 'regression' && candidateMode !== 'repair') throw Error('Candidate mode must be regression or repair');
-  const checkpoint = archive.clipCheckpoint();
+  const checkpoint = archive.clipCheckpoint(timeline);
   const readFrames = (first, last) => archive.replayFrames(timeline, first, last);
   const execute = (root, input, options) => withPreview(root, { ...input, readFrames }, async (page, run) => {
     if (checkpoint && (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial)))
@@ -515,13 +519,13 @@ export async function verifyPlaytest(archive, preview, { timeline = 'original', 
     loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')) });
   const verified = original.event.step === through && (original.event.kind === 'parked'
     || (original.event.kind === 'ack' && original.event.command === 'restore-checkpoint' && original.restoredFrom === through));
-  const digestThrough = header.clip || archive.replayStart
-    ? (verified ? through : Math.max(archive.replayStart, Math.min(through, original.event.verifiedThrough ?? 0)))
+  const digestThrough = header.clip || replayStart
+    ? (verified ? through : Math.max(replayStart, Math.min(through, original.event.verifiedThrough ?? 0)))
     : Math.min(through, original.event.step ?? original.event.verifiedThrough ?? 0);
   const sourceTimelineSha256 = await archive.timelineDigest(timeline, digestThrough);
   const source = { schemaVersion: archive.schemaVersion, path: timeline, digestThrough, sha256: sourceTimelineSha256,
     buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, recordingRun: header.recordingRun,
-    ...((header.clip || archive.replayStart) && { digestFrom: archive.replayStart }), ...(header.clip && { clip: header.clip }) };
+    ...((header.clip || replayStart) && { digestFrom: replayStart }), ...(header.clip && { clip: header.clip }) };
   const report = { ok: verified, sourceTimelineSha256, timeline, through, source, original,
     ...(frameId === undefined ? {} : { frameId }) };
   if (!verified || !candidate) return report;

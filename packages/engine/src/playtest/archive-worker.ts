@@ -425,7 +425,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'append': {
         const keepRecent = request.keepRecent === true && archive.header.retentionSteps !== undefined;
         const receipt = archive.append(request.path, request.frames, keepRecent && !liveExport);
-        return keepRecent ? { ...receipt, retainedFrom: archive.visibleStart } : receipt;
+        return keepRecent ? { ...receipt, rolling: { schemaVersion: archive.schemaVersion,
+          path: archive.paths().find(path => path.id === request.path)! } } : receipt;
       }
       case 'finish': {
         const keepRecent = request.keepRecent === true && archive.header.retentionSteps !== undefined;
@@ -437,7 +438,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
       case 'frames': return archive.frames(request.path, request.first, request.last, request.anchor);
       case 'replay-frames': return archive.replayFrames(request.path, request.first, request.last, request.anchor);
-      case 'clip-checkpoint': return archive.clipCheckpoint();
+      case 'clip-checkpoint': return archive.clipCheckpoint(request.timeline);
       case 'frame-target': return archive.frameTarget(request.timeline, request.step, request.frameId);
       case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step, request.frameId);
       case 'frame-diff': return archive.diffFrames(request.from, request.to, request.field);
@@ -481,7 +482,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           if (![before, after].every(value => Number.isSafeInteger(value) && value >= 0 && value < MAX_PLAYTEST_EXCERPT_POSITIONS))
             throw Error('回放选区的前后步数无效');
           const through = archive.paths().find(path => path.id === timeline)!.through;
-          first = Math.max(archive.visibleStart, step - before);
+          first = Math.max(archive.visibleStartFor(timeline), step - before);
           last = Math.min(through, step + after);
           if (last - first + 1 > MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('回放最多包含 600 个位置，请缩短区间');
         }
@@ -503,7 +504,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           const path = archive.paths().find(path => path.id === timeline);
           if (path?.state !== 'recording' || path.through < firstCaptureStep)
             throw new PlaytestArchiveError('not_ready', '当前录制尚未提交可分享的帧');
-          selection = { timeline, from: { step: Math.max(firstCaptureStep, archive.visibleStart, path.through - recentSteps + 1) },
+          selection = { timeline, from: { step: Math.max(firstCaptureStep, archive.visibleStartFor(timeline), path.through - recentSteps + 1) },
             to: { step: path.through }, replayPrefix };
           lastObservationId = archive.observationHead();
         } else selection = request.selection;

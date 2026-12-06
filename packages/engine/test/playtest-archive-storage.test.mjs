@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { PLAYTEST_ROLLING_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
+import { PLAYTEST_BRANCH_RETENTION_VERSION, PLAYTEST_ROLLING_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
 import { PlaytestCandidateComparison } from '../dist/playtest/session.js';
 
 const hash = '1'.repeat(64);
@@ -110,17 +110,77 @@ test('rolling capture bounds storage, rebases deltas atomically and preserves fr
     reopened.forkAndAppendFirst(branch, 'original', first + 2, frame(first + 3));
     append(4001, 4040);
     rolling.finish('original', 'complete', true);
-    assert.equal(reopened.visibleStart, first);
-    assert.equal(reopened.frameTarget(branch, first).ownerPath, 'original');
-    assert.equal(reopened.frameTarget(branch, first + 3).ownerPath, branch);
-    await assert.rejects(reopened.extractClip(adapt(output), branch, first, first + 3, { replayPrefix: true }), { code: 'prefix_unavailable' });
-    await reopened.extractClip(adapt(output), branch, first, first + 3);
+    const updated = PlaytestArchive.open(db);
+    assert.equal(updated.schemaVersion, PLAYTEST_BRANCH_RETENTION_VERSION);
+    assert.equal(updated.visibleStart, 3921);
+    assert.equal(updated.visibleStartFor(branch), first);
+    assert.equal(updated.frameTarget(branch, first).ownerPath, 'original');
+    assert.equal(updated.frameTarget(branch, first + 3).ownerPath, branch);
+    assert.equal(db.one("SELECT count(*) AS count FROM frames WHERE path='original'").count, 123);
+    await updated.validatePortable();
+    await assert.rejects(updated.extractClip(adapt(output), branch, first, first + 3, { replayPrefix: true }), { code: 'prefix_unavailable' });
+    await updated.extractClip(adapt(output), branch, first, first + 3);
     const clip = PlaytestArchive.open(adapt(output));
     assert.equal(clip.schemaVersion, 3);
     assert.equal(clip.header.retentionSteps, undefined);
-    assert.equal(clip.frameTarget('original', first).frameId, reopened.frameTarget('original', first).frameId);
+    assert.equal(clip.frameTarget('original', first).frameId, updated.frameTarget(branch, first).frameId);
     await clip.validatePortable();
   } finally { output.close(); sqlite.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('rolling sibling windows keep inherited frames and feedback until the last reference expires', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    let failUpgrade = false;
+    const db = adapt(sqlite, sql => {
+      if (failUpgrade && sql.startsWith('INSERT INTO path_retention')) throw Error('simulated upgrade failure');
+    });
+    const archive = await createPortableFixture(db, PLAYTEST_ROLLING_VERSION, {
+      contract: { ...contract, checkpointTakeover: true, checkpointRetention: true }, retentionSteps: 64,
+    });
+    const append = (path, first, last) => archive.append(path, Array.from({ length: last - first + 1 }, (_, i) => frame(first + i)), true);
+    append('original', 1, 64);
+    archive.forkAndAppendFirst('active', 'original', 30, frame(31));
+    append('active', 32, 64);
+    archive.forkAndAppendFirst('child', 'active', 48, frame(49));
+    const shared = archive.frameTarget('active', 48).frameId;
+    const exclusive = archive.frameTarget('active', 50).frameId;
+    const inherited = archive.frameTarget('active', 10).frameId;
+    const feedback = archive.addFeedback('active', 10, 'child can still see this', inherited);
+
+    failUpgrade = true;
+    assert.throws(() => append('active', 65, 65), /simulated upgrade failure/);
+    assert.equal(db.one('PRAGMA user_version').user_version, PLAYTEST_ROLLING_VERSION);
+    assert.equal(db.one("SELECT name FROM sqlite_schema WHERE name='path_retention'"), undefined);
+    assert.equal(archive.frameList('active').committedThrough, 64);
+    failUpgrade = false;
+
+    append('active', 65, 120);
+    assert.equal(archive.schemaVersion, PLAYTEST_BRANCH_RETENTION_VERSION);
+    assert.equal(archive.frameList('active').fromStep, 57);
+    assert.equal(archive.frameList('original').fromStep, 0);
+    assert.equal(archive.frameList('child').fromStep, 0);
+    assert.equal(archive.clipCheckpoint('active').step, 57);
+    assert.equal(archive.frameTarget('child', undefined, shared).step, 48);
+    assert.throws(() => archive.frameTarget('active', undefined, shared), { code: 'frame_unavailable' });
+    assert.throws(() => archive.feedbackById('active', feedback.feedbackId), { code: 'feedback_unavailable' });
+    assert.equal(archive.feedbackById('child', feedback.feedbackId).frameId, inherited);
+    assert.equal(db.one('SELECT step FROM frame_ids WHERE frame_id=?', exclusive), undefined);
+
+    archive.forkAndAppendFirst('late', 'active', 60, frame(61));
+    const inheritedSuffix = archive.frameTarget('active', 57).frameId;
+    append('child', 50, 110);
+    append('child', 111, 130);
+    const reopened = PlaytestArchive.open(db);
+    assert.equal(reopened.frameList('child').fromStep, 67);
+    assert.equal(reopened.frameList('late').fromStep, 57);
+    assert.equal(reopened.frameTarget('late', undefined, inheritedSuffix).step, 57);
+    assert.equal(reopened.clipCheckpoint('late').step, 57);
+    assert.equal(reopened.frameTarget('original', undefined, inherited).step, 10);
+    assert.equal(db.one('SELECT step FROM frame_ids WHERE frame_id=?', shared), undefined);
+    assert.equal(db.one("SELECT id FROM observations WHERE path='active' AND step=10"), undefined);
+    await reopened.validatePortable();
+  } finally { sqlite.close(); }
 });
 
 test('frame listing pages through visible owners without reading Store values', () => {

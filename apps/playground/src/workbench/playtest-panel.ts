@@ -1,5 +1,5 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary, type PlaytestFrameLinkResult } from '@godot-js/engine/playtest/browser-store';
-import type { PlaytestAsset, PlaytestAssetBlob, PlaytestCaptureShareSelection, PlaytestClipAddress, PlaytestFeedbackShareSelection,
+import type { PlaytestArchiveVersion, PlaytestAsset, PlaytestAssetBlob, PlaytestCaptureShareSelection, PlaytestClipAddress, PlaytestFeedbackShareSelection,
   PlaytestLiveCaptureShareSelection } from '@godot-js/engine/playtest/archive';
 import { PLAYTEST_EXTENSION, PLAYTEST_ROLLING_VERSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
@@ -192,7 +192,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     get<HTMLButtonElement>('playtest-resume').disabled = busy || !canContinue;
     get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue || !!clip;
     get<HTMLButtonElement>('playtest-continue-here').disabled = busy || !canContinue || !!clip;
-    get<HTMLButtonElement>('playtest-compare').disabled = busy || !!clip || !!summary?.retainedFrom;
+    get<HTMLButtonElement>('playtest-compare').disabled = busy || !!clip || !!retainedStart();
     get<HTMLButtonElement>('playtest-open-version').disabled = busy || !!clip;
     retentionWindow.disabled = busy;
     storeDelta.closest('label')!.hidden = retentionWindow.value !== '0';
@@ -216,7 +216,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     copyFeedbackLink.textContent = selectedFeedback?.feedbackId ? '复制反馈分享链接' : '复制本地反馈帧链接';
     const shareable = !!selectedFeedback?.feedbackId && !copyFeedbackLink.disabled && !!preparedClip;
     shareClip.disabled = !shareable;
-    sharePrefixLabel.hidden = !selectedFeedback?.feedbackId || !preparedClip?.range.first || !!summary?.retainedFrom
+    sharePrefixLabel.hidden = !selectedFeedback?.feedbackId || !preparedClip?.range.first || !!retainedStart(summary, feedbackPage?.path)
       || !!(clip && !clip.replayPrefix && clip.first > 1);
     sharePrefix.disabled = busy;
     const canAttach = !!preparedClip && readyForImage(preparedClip);
@@ -236,7 +236,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   };
   const label = (text: string) => { status.textContent = text; };
   const show = (value: unknown) => { evidence.textContent = JSON.stringify(value, null, 2); };
-  const firstVisibleStep = (source = summary) => source?.header.clip?.first ?? source?.retainedFrom ?? 0;
+  const retainedStart = (source = summary, path = pathControl.value) =>
+    source?.paths.find(item => item.id === path)?.retainedFrom ?? source?.retainedFrom ?? 0;
+  const firstVisibleStep = (source = summary, path = pathControl.value) => source?.header.clip?.first ?? retainedStart(source, path);
   function archiveContext() {
     if (!summary) return undefined;
     const { id: archiveId, paths, schemaVersion, header, retainedFrom } = summary;
@@ -287,6 +289,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (verifiedCandidate?.result.source.archiveId !== next?.id) verifiedCandidate = undefined;
     observationPage = undefined;
     summary = next;
+    const retentionSummary = get('playtest-retention-summary');
+    const retentionSteps = next?.header.retentionSteps;
+    retentionSummary.hidden = retentionSteps === undefined;
+    retentionSummary.textContent = retentionSteps === undefined ? '' : '此归档续录保留最近 ' + retentionSteps / next!.header.contract.tickRate + ' 秒';
     clearReplaySelection();
     const paths = next?.paths ?? [];
     const previousComparison = comparePath.value;
@@ -305,11 +311,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   function syncStepRange() {
     const through = selected().through;
     const first = firstVisibleStep();
-    stepControl.min = viewSlider.min = compareStep.min = String(first);
+    const compareFirst = firstVisibleStep(summary, comparePath.value);
+    stepControl.min = viewSlider.min = String(first);
+    compareStep.min = String(compareFirst);
     stepControl.max = String(through);
     if (!Number.isSafeInteger(stepControl.valueAsNumber) || stepControl.valueAsNumber > through) stepControl.value = String(through);
     if (stepControl.valueAsNumber < first) stepControl.value = String(first);
-    if (compareStep.valueAsNumber < first) compareStep.value = String(first);
+    if (compareStep.valueAsNumber < compareFirst) compareStep.value = String(compareFirst);
     viewSlider.max = String(through);
     viewSlider.value = stepControl.value;
   }
@@ -368,12 +376,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const recordingRun = active?.identity;
     const target = { path: () => destination, firstCaptureStep: cut + 1, hasCommitted: false,
       cancelBeforeStep: parent?.head ? cut + 1 : undefined };
-    function markCommitted<T extends { through: number; retainedFrom?: number }>(receipt: T) {
-      if (recordingTarget === target && summary?.id === archiveId && receipt.retainedFrom !== undefined) {
-        const [original] = summary.paths;
-        summary = { ...summary, retainedFrom: receipt.retainedFrom, paths: [{ ...original, through: receipt.through,
-          cut: Math.max(0, receipt.retainedFrom - 1) }] };
-        if (dialog.open) syncStepRange();
+    function markCommitted<T extends { through: number; rolling?: { schemaVersion: PlaytestArchiveVersion; path: PlaytestPath } }>(receipt: T) {
+      if (recordingTarget === target && summary?.id === archiveId && receipt.rolling) {
+        const { schemaVersion, path } = receipt.rolling;
+        const paths = summary.paths.map(item => item.id === path.id ? path : item);
+        summary = { ...summary, schemaVersion, paths,
+          ...(path.id === 'original' && { retainedFrom: path.retainedFrom }) };
+        if (dialog.open && paths.length) syncStepRange();
       }
       if (recordingTarget === target && !target.hasCommitted && Number.isSafeInteger(receipt.through) && receipt.through > cut) {
         target.hasCommitted = true;
@@ -537,19 +546,20 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       : terminal.reason === 'diverged' ? 'mismatch' : 'insufficient-evidence';
     const verifiedThrough = frame?.step ?? Math.max(terminal.verifiedThrough ?? 0, checkpoint ?? first - 1);
     const through = Math.min(item.through, terminal.step ?? verifiedThrough);
+    const digestFrom = retainedStart(source, item.id);
     const evidence = {
       run: run?.identity ?? null, phase, outcome, input: { first, target, observedThrough: through }, verifiedThrough,
       ...(checkpoint === undefined ? {} : { restoredFrom: checkpoint }),
       ...(frameId === undefined ? {} : { frameId }),
       build: { buildKey: source.header.buildKey, artifactId: source.header.artifactId, releaseId: source.header.releaseId },
       source: { path: item.id, digestThrough: through, sha256: null as string | null,
-        ...(source.retainedFrom && { digestFrom: source.retainedFrom }) },
+        ...(digestFrom > 0 && { digestFrom }) },
       ...(terminal.reason ? { reason: terminal.reason } : {}),
       ...(terminal.differences ? { differences: terminal.differences } : {}),
     };
     let evidenceSaveError: string | undefined;
     try {
-      if (through >= firstVisibleStep(source)) {
+      if (through >= firstVisibleStep(source, item.id)) {
         const storage = archive();
         evidence.source.sha256 = await storage.timelineDigest(item.id, through);
         await storage.note(item.id, through, 'replay-result', evidence,
@@ -941,6 +951,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (summary) syncStepRange();
     changeStep();
   });
+  comparePath.addEventListener('change', syncStepRange);
   stepControl.addEventListener('input', () => {
     frameIdControl.value = '';
     viewSlider.value = stepControl.value;
@@ -1158,7 +1169,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     phase: 'seek' | 'resume-recovery' | 'takeover' = 'seek') {
     const { step: target, frameId } = anchor;
     const clip = source.header.clip;
-    const checkpoint = clip || source.retainedFrom ? await archive().clipCheckpoint(source.id, signal) : undefined;
+    const checkpoint = clip || retainedStart(source, item.id) ? await archive().clipCheckpoint(source.id, signal, item.id) : undefined;
     label(checkpoint ? '正在从第 ' + checkpoint.step + ' 步恢复…' : '正在从起点核验至第 ' + target + ' 步…');
     let run: PlaytestRun | undefined;
     let restoredFrom: number | undefined;
@@ -1294,7 +1305,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const end = await readTarget(source, { timeline: path, step: item.through }, signal);
     await readTarget(source, { timeline: path, step, frameId }, signal);
     if (owner !== session) throw Error('当前预览已停止');
-    if ((source.header.clip || source.retainedFrom) && checkpoint !== undefined && step > checkpoint)
+    if ((source.header.clip || retainedStart(source, path)) && checkpoint !== undefined && step > checkpoint)
       return seekArchive(source, item, end, signal, 'resume-recovery');
     const abort = new AbortController();
     const attempt = new AbortController();
@@ -1351,7 +1362,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (owner !== session || summary?.id !== source.id || status.mode !== 'parked' || status.step !== step || status.recording !== 'eligible')
       throw Error('接管录制需要已就绪的玩法 Store');
     const id = 'branch-' + crypto.randomUUID();
-    const current = beginRecording(id, step, owner, source.id, { path, frameId, restoredFrom, head: continueHere ? head : undefined });
+    const current = beginRecording(id, step, owner, source.id, { path, frameId, restoredFrom, head: continueHere ? head : undefined },
+      source.header.retentionSteps !== undefined);
     try {
       signal.throwIfAborted();
       const receipt = await owner.send('takeover');
@@ -1370,7 +1382,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-continue-here', signal => takeOver(signal, true));
   bind('playtest-compare', async signal => {
     const item = selected(), source = summary!;
-    if (source.header.clip || source.retainedFrom) throw Error('候选验证需要包含第 0 步的完整归档');
+    if (source.header.clip || retainedStart(source, item.id)) throw Error('候选验证需要包含第 0 步的完整归档');
     if (!verified || verified.id !== source.id || verified.path !== item.id || verified.through !== item.through)
       throw Error('请先把原构建核验到所选路径末尾');
     const assertion = get<HTMLInputElement>('playtest-assertion').value.trim();
