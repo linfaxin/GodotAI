@@ -100,6 +100,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const moreFeedback = get<HTMLButtonElement>('playtest-replay-feedback-more');
   const prepareReplay = get<HTMLButtonElement>('playtest-replay-prepare');
   const copyFeedbackLink = get<HTMLButtonElement>('playtest-feedback-link');
+  const shareClip = get<HTMLButtonElement>('playtest-replay-share-clip');
+  const sharePrefixLabel = get('playtest-replay-share-prefix-label');
+  const sharePrefix = get<HTMLInputElement>('playtest-replay-share-prefix');
+  const shareLinkText = get<HTMLInputElement>('playtest-replay-share-link-text');
   const operations = Array.from(dialog.querySelectorAll<HTMLButtonElement>('[data-playtest-operation]'));
   let store: BrowserPlaytestStore | undefined;
   let summary: PlaytestArchiveSummary | undefined;
@@ -124,8 +128,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let preparedClip: PlaytestExcerpt | undefined;
   let downloadUrl: string | undefined;
 
+  function clearShareLink() {
+    shareLinkText.hidden = true;
+    shareLinkText.value = '';
+  }
   function clearDownload() {
     preparedClip = undefined;
+    sharePrefix.checked = false;
+    clearShareLink();
     if (downloadUrl) URL.revokeObjectURL(downloadUrl);
     downloadUrl = undefined;
     downloadLink.hidden = true;
@@ -174,6 +184,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const selectedFeedback = feedbackPage?.items[feedbackControl.selectedIndex];
     copyFeedbackLink.disabled = busy || !selectedFeedback?.frameId || !selectedFeedback.step;
     copyFeedbackLink.textContent = selectedFeedback?.feedbackId ? '复制反馈分享链接' : '复制本地反馈帧链接';
+    const shareable = !!selectedFeedback?.feedbackId && !copyFeedbackLink.disabled && !!preparedClip;
+    shareClip.disabled = !shareable;
+    sharePrefixLabel.hidden = !selectedFeedback?.feedbackId || !preparedClip?.range.first
+      || !!(clip && !clip.replayPrefix && clip.first > 1);
+    sharePrefix.disabled = busy;
     const canAttach = !!preparedClip && readyForImage(preparedClip);
     attachImage.disabled = busy || !canAttach;
     imageHint.hidden = !preparedClip || canAttach;
@@ -628,15 +643,18 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     dialog.close();
   });
   bind('playtest-finish', async () => { await finishRecording(); });
-  bind('playtest-export', async signal => {
-    await finishRecording();
-    const file = await archive().export(signal, (done, total) => label('导出中 ' + Math.floor(done * 100 / total) + '%'));
+  function downloadArchive(file: File, name: string) {
     const url = URL.createObjectURL(file);
     const button = document.createElement('a');
     button.href = url;
-    button.download = 'playtest' + PLAYTEST_EXTENSION;
+    button.download = name + PLAYTEST_EXTENSION;
     button.click();
     setTimeout(() => URL.revokeObjectURL(url), 120_000);
+  }
+  bind('playtest-export', async signal => {
+    await finishRecording();
+    const file = await archive().export(signal, (done, total) => label('导出中 ' + Math.floor(done * 100 / total) + '%'));
+    downloadArchive(file, 'playtest');
     label('已导出试玩归档');
   });
   bind('playtest-open', async signal => {
@@ -830,10 +848,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     observationPage = undefined;
     clearReplaySelection();
   });
-  for (const control of [feedbackControl, beforeControl, afterControl]) control.addEventListener('change', () => {
+  function changeReplayRange() {
     clearDownload();
     refreshReplayControls();
-  });
+  }
+  feedbackControl.addEventListener('change', changeReplayRange);
+  beforeControl.addEventListener('input', changeReplayRange);
+  afterControl.addEventListener('input', changeReplayRange);
+  sharePrefix.addEventListener('change', clearShareLink);
 
   function replayReady() {
     if (recording || continuation) throw Error('请先结束录制或继续播放');
@@ -897,19 +919,53 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     for (const item of items) feedbackControl.add(new Option(item.ownerPath + ' · ' + item.text.slice(0, 120)));
   });
   bind('playtest-replay-prepare', prepareReplayExcerpt);
+  function feedbackUrl(source: PlaytestArchiveSummary, path: string, frameId: string, feedbackId?: string) {
+    const url = new URL(location.href);
+    const timeline = feedbackId ? source.header.clip?.timeline ?? path : path;
+    url.hash = new URLSearchParams({ 'playtest-archive': source.id, timeline, frameId,
+      ...(feedbackId === undefined ? {} : {
+        recordingRunId: source.header.recordingRun.runId, feedbackId,
+      }) }).toString();
+    return url.href;
+  }
   bind('playtest-feedback-link', async signal => {
     const source = replayReady(), page = feedbackPage;
     const item = page?.items[feedbackControl.selectedIndex];
     if (!page || page.archiveId !== source.id || !item?.frameId || item.step === 0) throw Error('请先选择已录制帧的反馈');
     await readTarget(source, { timeline: page.path, step: item.step, frameId: item.frameId }, signal);
-    const url = new URL(location.href);
-    const timeline = item.feedbackId ? source.header.clip?.timeline ?? page.path : page.path;
-    url.hash = new URLSearchParams({ 'playtest-archive': source.id, timeline, frameId: item.frameId,
-      ...(item.feedbackId === undefined ? {} : {
-        recordingRunId: source.header.recordingRun.runId, feedbackId: item.feedbackId,
-      }) }).toString();
-    await navigator.clipboard.writeText(url.href);
+    await navigator.clipboard.writeText(feedbackUrl(source, page.path, item.frameId, item.feedbackId));
     label(item.feedbackId ? '已复制反馈分享链接' : '已复制本地反馈帧链接');
+  });
+  bind('playtest-replay-share-clip', async signal => {
+    const source = replayReady(), page = feedbackPage, clip = preparedClip;
+    const item = page?.items[feedbackControl.selectedIndex];
+    if (!page || page.archiveId !== source.id || !item?.frameId || !item.feedbackId || !clip
+      || clip.timeline.path !== page.path || clip.feedback.feedbackId !== item.feedbackId)
+      throw Error('请先更新选段');
+    clearShareLink();
+    const { first, last } = clip.range;
+    const { step, frameId, feedbackId } = item;
+    const replayPrefix = !sharePrefixLabel.hidden && sharePrefix.checked;
+    label('正在生成回放片段…');
+    const file = await archive().exportFeedbackClip(source.id, { timeline: page.path, step, frameId, feedbackId, first, last, replayPrefix },
+      signal, (done, total) => label('正在导出回放片段 ' + Math.floor(done * 100 / total) + '%')).catch(error => {
+      if (!(error instanceof PlaytestArchiveError) || error.code !== 'checkpoint_unavailable') throw error;
+      throw Error(sharePrefixLabel.hidden ? '选区起点缺少可用检查点，请调整选区或使用原始归档'
+        : '选区起点缺少可用检查点，可勾选「包含选区前的帧」后重试');
+    });
+    signal.throwIfAborted();
+    const url = feedbackUrl(source, page.path, frameId, feedbackId);
+    downloadArchive(file, 'playtest-' + first + '-' + last);
+    try {
+      await navigator.clipboard.writeText(url);
+      label('已下载回放片段并复制反馈分享链接');
+    } catch {
+      shareLinkText.value = url;
+      shareLinkText.hidden = false;
+      shareLinkText.focus();
+      shareLinkText.select();
+      label('已下载回放片段，请复制选中的反馈分享链接');
+    }
   });
   bind('playtest-replay-attach', async signal => {
     const clip = preparedClip;

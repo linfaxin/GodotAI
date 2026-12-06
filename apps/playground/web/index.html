@@ -228,6 +228,9 @@
     <div class="playtest-controls">
       <a id="playtest-replay-download" download="playtest-replay.html" hidden>下载回放 HTML</a>
       <button id="playtest-feedback-link" data-playtest-operation type="button">复制本地反馈帧链接</button>
+      <button id="playtest-replay-share-clip" data-playtest-operation type="button">下载片段并复制链接</button>
+      <label id="playtest-replay-share-prefix-label" hidden><input id="playtest-replay-share-prefix" type="checkbox"> 包含选区前的帧，从头重放</label>
+      <input id="playtest-replay-share-link-text" type="url" aria-label="反馈分享链接" readonly hidden>
       <button id="playtest-replay-attach" data-playtest-operation type="button">附上当前预览截图</button>
       <span id="playtest-replay-image-hint" hidden>快进到反馈步后可附图</span>
     </div>

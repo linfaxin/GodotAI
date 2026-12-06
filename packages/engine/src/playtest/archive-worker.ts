@@ -1,7 +1,7 @@
 import type { default as sqlite3InitModule, OpfsSAHPoolDatabase, SAHPoolUtil } from '@sqlite.org/sqlite-wasm';
 import {
   MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
-  type PlaytestDatabase, type PlaytestFeedbackLinkTarget,
+  type PlaytestDatabase, type PlaytestFeedbackClipSelection, type PlaytestFeedbackLinkTarget,
 } from './archive.js';
 
 type SQLite = Awaited<ReturnType<typeof sqlite3InitModule>>;
@@ -341,7 +341,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     }
     if (!current) throw Error('Open a playtest archive first');
     if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
-      'require-execution', 'clip-checkpoint', 'replay-frames'].includes(op)
+      'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
@@ -382,6 +382,25 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return;
       }
       case 'export': return copyFile(sqlite, db, id);
+      case 'export-feedback-clip': {
+        const { timeline, step, frameId, feedbackId, first, last, replayPrefix }: PlaytestFeedbackClipSelection = request.selection;
+        const feedback = archive.feedbackById(timeline, feedbackId, { step, frameId });
+        if (!feedback.frameId || feedback.frameId !== frameId || !step || first > step || last < step)
+          throw Error('回放片段必须包含所选反馈帧');
+        const options = { check: () => check(id), yieldPage: yieldTask };
+        await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
+        const name = makeName();
+        await staging.getFileHandle(name.slice(1), { create: true });
+        let clipDb: OpfsSAHPoolDatabase | undefined;
+        try {
+          clipDb = openDatabase(pool, name);
+          await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix });
+          await PlaytestArchive.open(database(clipDb)).validatePortable({ ...options, assetsAlreadyVerified: true });
+          return await copyFile(sqlite, clipDb, id);
+        } finally {
+          try { clipDb?.close(); } finally { await discard(name); }
+        }
+      }
       default: throw Error('Unknown playtest archive operation');
     }
   }

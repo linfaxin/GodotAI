@@ -43,6 +43,13 @@ export interface PlaytestFeedbackLinkTarget {
   feedbackId: string;
 }
 
+export interface PlaytestFeedbackClipSelection extends Pick<PlaytestFeedbackLinkTarget, 'timeline' | 'frameId' | 'feedbackId'> {
+  step: number;
+  first: number;
+  last: number;
+  replayPrefix: boolean;
+}
+
 export interface PlaytestExcerptSelection {
   path: string;
   feedback: Pick<PlaytestFeedback, 'ownerPath' | 'id' | 'frameId' | 'feedbackId'>;
@@ -985,7 +992,10 @@ export class PlaytestArchive {
   }
 
   /** Copy a committed window into a private, empty database before publication. */
-  async extractClip(db: PlaytestDatabase, path: string, first: number, last: number, { replayPrefix = false } = {}) {
+  async extractClip(db: PlaytestDatabase, path: string, first: number, last: number,
+    { replayPrefix = false, check = () => {}, yieldPage = () => {} }:
+    { replayPrefix?: boolean; check?: () => void; yieldPage?: () => void | Promise<void> } = {}) {
+    check();
     const chain = this.chain(path);
     this.requireStep(chain, first);
     this.requireStep(chain, last);
@@ -1006,20 +1016,24 @@ export class PlaytestArchive {
     if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
     copy.setProject(project);
     for (let start = Math.max(1, copy.replayStart); start <= last; start += 32) {
+      check();
       const batch = this.ownedFrames(chain, start, Math.min(last, start + 31));
       transaction(db, () => copy.appendFrames('original', batch.map(item => item.frame), false,
         batch.map(({ frame, ownerPath }) => this.idAt(ownerPath, frame.step))));
+      await yieldPage();
     }
-    this.copyClipObservations(db, chain, first, last);
-    await this.validateExecution({ assetsAlreadyVerified: true, onAsset: asset => copy.addAsset(asset) });
+    await this.copyClipObservations(db, chain, first, last, check, yieldPage);
+    await this.validateExecution({ check, yieldPage, assetsAlreadyVerified: true, onAsset: asset => copy.addAsset(asset) });
     copy.finish('original', 'complete');
     return clip;
   }
 
-  private copyClipObservations(db: PlaytestDatabase, chain: PlaytestPath[], first: number, last: number) {
+  private async copyClipObservations(db: PlaytestDatabase, chain: PlaytestPath[], first: number, last: number,
+    check: () => void, yieldPage: () => void | Promise<void>) {
     const paths = chain.flatMap((entry, index) => [entry.id, this.prefixEnd(chain, index)]);
     const visible = chain.map(() => '(path=? AND step<=?)').join(' OR ');
     for (let cursor = 0; ;) {
+      check();
       const rows = this.db.all(`SELECT id,step,kind,json FROM observations WHERE id>? AND step BETWEEN ? AND ?
         AND (${visible}) ORDER BY id LIMIT 64`, cursor, first, last, ...paths);
       if (!rows.length) break;
@@ -1028,6 +1042,7 @@ export class PlaytestArchive {
           db.exec("INSERT INTO observations VALUES (?,'original',?,?,?)", Number(id), Number(step), String(kind), String(json));
       });
       cursor = Number(rows.at(-1)!.id);
+      await yieldPage();
     }
   }
 

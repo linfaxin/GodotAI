@@ -211,7 +211,7 @@ editorServer.on('request', (request, response) => {
   response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(previewServer) }));
 });
 await Promise.all([editorServer, previewServer].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
-let clipBrowser, clipPlayback;
+let clipBrowser, clipPlayback, clipSharing;
 try {
   clipBrowser = await launchBrowser({ headless: true,
     args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
@@ -286,13 +286,96 @@ try {
   assert.equal(await fromStart.get('step').getAttribute('min'), '2');
   clipPlayback = { feedbackId: selectedFeedback.feedbackId, sourceTimeline: 'candidate', restoredFrom: 2, feedbackStep: feedbackFrame.step,
     continuedThrough: 6, openedCheckpointDirectly: true, replayedHiddenPrefix: true, unmatchedImportPreservedPreview: true };
+
+  const browserSource = path.join(directory, 'browser-source.godotrecord');
+  await copyFile(swap, browserSource);
+  const senderPage = await clipBrowser.newPage();
+  const sender = controls(senderPage);
+  await senderPage.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: origin(editorServer) });
+  await senderPage.goto(origin(editorServer));
+  await sender.get('toggle').click();
+  await sender.open(browserSource);
+  await sender.get('path').selectOption('candidate');
+  await sender.get('step').fill(String(feedbackFrame.step));
+  await sender.get('seek').click();
+  await sender.status('已核验并停在第 4 步');
+  await sender.get('replay-open').click();
+  await sender.status('回放页面已准备好');
+  assert.match(await sender.get('replay-summary').textContent(), /Newer feedback at the same step$/);
+  await sender.get('replay-feedback').selectOption({ label: 'candidate · ' + selectedFeedback.text });
+  const sourceHeader = check('inspect', browserSource).header;
+  await sender.get('replay-before').fill(String(2 / sourceHeader.contract.tickRate));
+  await sender.get('replay-after').fill(String(1 / sourceHeader.contract.tickRate));
+  const share = sender.get('replay-share-clip');
+  assert(await share.isDisabled());
+  await sender.get('replay-prepare').click();
+  const expectedShareSummary = '第 2–5 步 · 反馈第 4 步 · ' + selectedFeedback.text;
+  await sender.get('replay-summary').filter({ hasText: expectedShareSummary }).waitFor();
+  const senderId = () => senderPage.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);
+  const sourceId = await senderId();
+  const senderPreview = await senderPage.locator('#preview iframe').elementHandle();
+  async function downloadSharedClip(filename) {
+    const [download] = await Promise.all([senderPage.waitForEvent('download', { timeout: 60_000 }), share.click()]);
+    assert.equal(download.suggestedFilename(), 'playtest-2-5.godotrecord');
+    await download.saveAs(filename);
+  }
+  const sharedClip = path.join(directory, 'browser-shared.godotrecord');
+  await downloadSharedClip(sharedClip);
+  await sender.status('已下载回放片段并复制反馈分享链接');
+  const sharedLink = await senderPage.evaluate(() => navigator.clipboard.readText());
+  const sharedTarget = new URLSearchParams(new URL(sharedLink).hash.slice(1));
+  assert.deepEqual(Object.fromEntries(sharedTarget), { 'playtest-archive': sourceId, timeline: 'candidate',
+    frameId: feedbackFrame.frameId, recordingRunId: sourceHeader.recordingRun.runId, feedbackId: selectedFeedback.feedbackId });
+  const sharedArchive = check('inspect', sharedClip);
+  assert.equal(sharedArchive.schemaVersion, 3);
+  assert.deepEqual(sharedArchive.header.clip, { timeline: 'candidate', first: 2, last: 5,
+    owners: [{ path: 'original', first: 2, last: 2 }, { path: 'candidate', first: 3, last: 5 }] });
+  const sharedFeedback = check('feedback', 'list', sharedClip, '--frame-id', feedbackFrame.frameId);
+  assert.equal(sharedFeedback.items.find(item => item.feedbackId === selectedFeedback.feedbackId)?.text, selectedFeedback.text);
+  const verifiedShare = check('verify', sharedClip);
+  assert.equal(verifiedShare.original.restoredFrom, 2);
+  assert.equal(verifiedShare.through, 5);
+
+  // The same link should be available for manual copy when clipboard permission is denied.
+  await senderPage.evaluate(() => {
+    navigator.clipboard.writeText = async () => { throw new DOMException('Clipboard permission denied', 'NotAllowedError'); };
+  });
+  await sender.get('replay-share-prefix').check();
+  const sharedPrefix = path.join(directory, 'browser-shared-prefix.godotrecord');
+  await downloadSharedClip(sharedPrefix);
+  await sender.status('已下载回放片段，请复制选中的反馈分享链接');
+  assert.equal(await sender.get('replay-share-link-text').inputValue(), sharedLink);
+  assert.deepEqual(check('inspect', sharedPrefix).header.clip, { ...sharedArchive.header.clip, replayPrefix: true });
+  const verifiedPrefix = check('verify', sharedPrefix);
+  assert.equal(verifiedPrefix.original.restoredFrom, undefined);
+  assert.equal(verifiedPrefix.through, 5);
+  assert.equal(await senderId(), sourceId);
+  assert(await senderPreview.evaluate(frame => frame === document.querySelector('#preview iframe')));
+  await sender.get('recover-list').click();
+  await sender.status('请选择本地归档');
+  assert.deepEqual(await sender.get('local').locator('option').evaluateAll(options => options.map(option => option.value)), [sourceId]);
+  assert.equal(await hash(browserSource), swapHash);
+
+  const recipientPage = await clipBrowser.newPage();
+  const recipient = controls(recipientPage);
+  await recipientPage.goto(sharedLink);
+  await recipient.status('请选择并打开包含此反馈的试玩归档');
+  await recipient.open(sharedClip);
+  await recipient.status('回放页面已准备好');
+  assert.equal(await recipient.get('replay-summary').textContent(), expectedShareSummary);
+  const received = await recipient.evidence();
+  assert.equal(received.frameId, feedbackFrame.frameId);
+  assert.equal(received.restoredFrom, 2);
+  assert.deepEqual(received.store, clip.frames[2].store);
+  clipSharing = { feedbackId: selectedFeedback.feedbackId, range: [2, 5], clipboardFallback: true,
+    replayPrefixOptIn: true, senderPreviewPreserved: true, isolatedRecipientOpenedExactFeedback: true };
 } finally {
   await clipBrowser?.close();
   await Promise.all([editorServer, previewServer].map(server => new Promise(resolve => server.close(resolve))));
 }
 
 const result = { exported, offline, executable: cut, boundaryVerified: true, boundaryFrameId: boundary.frameId,
-  clipPlayback,
+  clipPlayback, clipSharing,
   frameList: { firstPage, secondPage, clipListing, usedForExtraction: true },
   frameTargets: { ...expectedCoordinates, initialId, retiredId, wrongTimelineRejected: true, retiredIdRejected: true,
     mismatchedStepRejected: true, reexportedById: true, legacyNumericRange: true },
