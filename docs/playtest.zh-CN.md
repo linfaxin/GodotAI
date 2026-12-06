@@ -30,6 +30,10 @@ const share = await window.godotPlayground.export_playtest_feedback_clip({
 
 成功结果包含 `schema`（`godotai.playtest.feedback-share/1`）、`file`（可独立读取的浏览器 `File`）、`recordingRunId`、来源 `timeline`、`range`、`feedback` 和实际的 `replayPrefix`。宿主可自行保存或交接文件，调试记录只保留文件名和字节数。归档或反馈失效返回 `not_found`，正在录制或执行另一项试玩操作返回 `busy`。可用 `AbortSignal` 取消导出。
 
+接收方可用 `window.godotPlayground.open_playtest_feedback_clip({file}, signal?)` 直接打开这个 `File`。接口在切换当前归档前校验分享定位、帧和运行资产，随后启动预览并重放到嵌入的反馈帧。回执 `godotai.playtest.feedback-replay/1` 包含本地归档 ID、来源时间线、原选区、反馈和实际停帧 `parked`。
+
+`verification.outcome` 为 `verified` 时从起点核验，为 `suffix-verified` 时从检查点核验，`verifiedThrough` 表示实际通过的最后一步。发生重放偏离时，回执为 `mismatch`，`parked` 为 `null`，并返回偏离证据。无效文件在导入阶段返回 `invalid_input`，保留当前归档和预览。可用 `AbortSignal` 取消；若文件已导入，取消会停止本次重放。
+
 从中途开始的片段默认使用选区起点的检查点。如果起点缺少检查点，或场景依赖先前的物理步骤，可勾选「包含选区前的帧，从头重放」。生成的文件会额外包含选区之前的输入和状态，接收方仍只会看到所选区间。Playground 在导出时校验文件，在接收方播放时核验实际运行。
 
 在支持打开本地 HTML 文件的浏览器中，双击下载文件即可断网查看。页面打开时定位到反馈，可以单步、拖动或播放时间线，查看输入、状态、断言和构建信息。同一个 HTML 可放在静态站点上，通过 `#step=数字` 定位绝对步号。静态站点应把文件作为 `text/html` 提供，并设置 `X-Content-Type-Options: nosniff`。需要重新执行或接管时，在 Playground 打开完整 `.godotrecord`，选择页上显示的构建对应的时间线和步。

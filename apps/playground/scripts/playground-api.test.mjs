@@ -85,6 +85,30 @@ test('feedback clip export forwards a stable selection and keeps binary bytes ou
   assert.deepEqual(unwrap(trace.at(-1).result), {...receipt, file: {name: file.name, byteLength: file.size}});
 });
 
+test('opening a feedback clip forwards its File while recording only file metadata', async () => {
+  const file = new File([new Uint8Array(512)], 'playtest-2-5.godotrecord');
+  const receipt = {schema: 'godotai.playtest.feedback-replay/1', archiveId: 'received', recordingRunId: 'run',
+    timeline: 'candidate', parked: {step: 4, frameId: 'frame-4'}, verification: {outcome: 'suffix-verified', verifiedThrough: 4}};
+  const calls = [], trace = [];
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async openFeedbackClip(file, signal) {
+        calls.push({file, signal});
+        return receipt;
+      },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  for (const invalid of [undefined, {}, {file: new Blob([])}, {file: new File(['empty'], 'clip.godotrecord')}])
+    assert.equal((await api.open_playtest_feedback_clip(invalid)).error.code, 'invalid_input');
+  assert.equal((await api.open_playtest_feedback_clip({file}, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  const signal = new AbortController().signal;
+  assert.deepEqual(unwrap(await api.open_playtest_feedback_clip({file}, signal)), receipt);
+  assert.deepEqual(calls, [{file, signal}]);
+  assert.deepEqual(trace.at(-1).input, {file: {name: file.name, byteLength: file.size}});
+});
+
 test('Summer project context reports the active run and its observed capabilities', () => {
   let observation = {supported: null, ready: false};
   const {agent, api, recorder, start} = fixture(undefined, {observationState: () => observation});

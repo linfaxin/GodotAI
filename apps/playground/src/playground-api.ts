@@ -5,7 +5,7 @@ import type {
   createDebugRecorder, DebugBuild, DebugCheck, DebugRun, DebugContext, DebugExit, ReadRunEventsOptions,
 } from './debug-api';
 import type {WorkerRunIdentity} from '@godot-js/engine/browser/dedicated/worker-protocol';
-import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_STORE_TASKS, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
+import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
   type PlaytestFeedbackShareSelection, type PlaytestFrameSelector, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import type {createPlaytestPanel} from './workbench/playtest-panel';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
@@ -607,6 +607,18 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
         if (!result.ok) return result;
         const {file, ...metadata} = result.result;
         return ok({...metadata, file: {name: file.name, byteLength: file.size}});
+      }),
+    open_playtest_feedback_clip: tool('open_playtest_feedback_clip',
+      async (input: {file: File}, signal?: AbortSignal) => {
+        const file = input?.file;
+        if (!(file instanceof File) || file.size < 512 || file.size > MAX_PLAYTEST_FILE_BYTES)
+          return fail('invalid_input', '需要有效大小的试玩 File');
+        const archive = actions.playtestArchive?.();
+        if (!archive) return fail('not_ready', '试玩归档尚未就绪');
+        return archivedEvidence(() => archive.openFeedbackClip(file, signal), signal);
+      }, undefined, input => {
+        const file = (input as {file?: unknown} | undefined)?.file;
+        return file instanceof File ? {file: {name: file.name, byteLength: file.size}} : {omitted: true};
       }),
     get_project_context: tool('get_project_context', getProjectContext),
     check: tool('check', async (input: ProjectInput) => {

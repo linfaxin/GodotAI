@@ -305,6 +305,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           return { summary: summary(target), ...selectFrame(target.archive, request.selection) };
         if (!request.openSharedFeedback) return summary(target);
         const feedback = target.archive.header.clip?.feedbackTarget;
+        if (request.requireSharedFeedback && !feedback)
+          throw new PlaytestArchiveError('invalid_archive', '试玩文件缺少片段分享定位');
         return { summary: summary(target), ...(feedback && selectFrame(target.archive, { ...feedback, timeline: 'original' })) };
       };
       if (current?.name === name) return select(current);
@@ -313,8 +315,12 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       try {
         db = readDatabase(pool, name);
         const archive = readArchive(db);
-        const opened = { name, db, archive };
+        const opened: OpenArchive = { name, db, archive };
         const result = select(opened);
+        if (request.requireSharedFeedback) {
+          await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask });
+          opened.executionVerified = true;
+        }
         db.exec('PRAGMA query_only=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;');
         db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(db.selectValue('PRAGMA page_size'))));
         if (op === 'open') await removeEntry(staging, name.slice(1));

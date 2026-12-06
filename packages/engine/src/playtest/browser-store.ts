@@ -116,6 +116,11 @@ export class BrowserPlaytestStore {
       'open', { file, openSharedFeedback: true }, signal, progress);
   }
 
+  openFeedbackClip(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
+    return this.request<PlaytestFrameLinkResult & { feedback: PlaytestFeedback }>(
+      'open', { file, openSharedFeedback: true, requireSharedFeedback: true }, signal, progress);
+  }
+
   summary() { return this.request<PlaytestArchiveSummary>('summary'); }
 
   project() { return this.request<string | null>('project'); }

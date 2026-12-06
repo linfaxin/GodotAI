@@ -415,10 +415,37 @@ try {
   const recipientPage = await clipBrowser.newPage();
   const recipient = controls(recipientPage);
   await recipientPage.goto(origin(editorServer));
+  async function receiveClip(file, checkConcurrency = false) {
+    await recipient.get('file').setInputFiles(file);
+    return recipientPage.evaluate(async checkConcurrency => {
+      const api = globalThis.godotPlayground;
+      const file = document.getElementById('playtest-file').files[0];
+      const input = {file};
+      if (!checkConcurrency) return {reply: await api.open_playtest_feedback_clip(input)};
+      const cancelled = await api.open_playtest_feedback_clip(input, AbortSignal.abort());
+      const opening = api.open_playtest_feedback_clip(input);
+      const busy = await api.open_playtest_feedback_clip(input);
+      return {reply: await opening, errors: [cancelled.error?.code, busy.error?.code]};
+    }, checkConcurrency);
+  }
+  const {reply: imported, errors: importErrors} = await receiveClip(hostedFile, true);
+  assert.equal(imported.ok, true, JSON.stringify(imported));
+  assert.deepEqual(importErrors, ['cancelled', 'busy']);
+  const receipt = imported.result;
+  assert.equal(receipt.schema, 'godotai.playtest.feedback-replay/1');
+  assert.equal(receipt.recordingRunId, host.receipt.recordingRunId);
+  assert.equal(receipt.timeline, 'candidate');
+  assert.equal(receipt.replayPrefix, false);
+  assert.deepEqual(receipt.feedback, host.receipt.feedback);
+  assert.deepEqual(receipt.range, host.receipt.range);
+  assert.deepEqual(receipt.parked, {step: 4, frameId: feedbackFrame.frameId});
+  assert.equal(receipt.verification.outcome, 'suffix-verified');
+  assert.equal(receipt.verification.verifiedThrough, 4);
+  assert.equal(receipt.verification.restoredFrom, 2);
+  assert.match(receipt.verification.source.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(await recipientPage.locator('#playtest-dialog').evaluate(dialog => dialog.open), false);
   await recipient.get('toggle').click();
-  // A previous feedback selection can leave the controls narrower than the shared window.
-  for (const side of ['before', 'after']) await recipient.get('replay-' + side).evaluate(input => { input.value = '0'; });
-  await recipient.open(hostedFile);
+  await recipient.get('replay-prepare').click();
   await recipient.status('回放页面已准备好');
   assert.equal(await recipient.get('replay-summary').textContent(), expectedShareSummary);
   const received = await recipient.evidence();
@@ -431,9 +458,21 @@ try {
   const corrupt = new DatabaseSync(corruptShare);
   try { corrupt.prepare("UPDATE header SET json=json_set(json,'$.clip.feedbackTarget.frameId',?)").run(startId); }
   finally { corrupt.close(); }
+  const corruptAssets = path.join(directory, 'host-shared-invalid-assets.godotrecord');
+  await copyFile(hostedFile, corruptAssets);
+  const assetDb = new DatabaseSync(corruptAssets);
+  try { assetDb.exec("UPDATE assets SET bytes=zeroblob(length(bytes)) WHERE path='engine-release.json'"); }
+  finally { assetDb.close(); }
   const recipientId = () => recipientPage.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);
   const receivedId = await recipientId();
+  assert.equal(receipt.archiveId, receivedId);
   const receivedPreview = await recipientPage.locator('#preview iframe').elementHandle();
+  for (const file of [executable, corruptShare, corruptAssets]) {
+    const {reply} = await receiveClip(file);
+    assert.equal(reply.error?.code, 'invalid_input', JSON.stringify(reply));
+    assert.equal(await recipientId(), receivedId);
+    assert(await receivedPreview.evaluate(frame => frame === document.querySelector('#preview iframe')));
+  }
   await recipient.open(corruptShare);
   await recipient.status('回放片段的分享定位与反馈记录不匹配');
   assert.equal(await recipientId(), receivedId);
@@ -445,11 +484,32 @@ try {
   otherFeedbackLink.hash = sharedTarget.toString();
   await recipientPage.evaluate(hash => { location.hash = hash; }, otherFeedbackLink.hash);
   await recipient.get('replay-summary').filter({ hasText: newerFeedback.text }).waitFor();
+  await recipientPage.waitForFunction(() => !document.getElementById('playtest-open').disabled);
+  const {reply: prefixReplay} = await receiveClip(sharedPrefix);
+  assert.equal(prefixReplay.ok, true, JSON.stringify(prefixReplay));
+  assert.equal(prefixReplay.result.replayPrefix, true);
+  assert.deepEqual(prefixReplay.result.feedback, receipt.feedback);
+  assert.deepEqual(prefixReplay.result.parked, receipt.parked);
+  assert.equal(prefixReplay.result.verification.outcome, 'verified');
+  assert.equal(prefixReplay.result.verification.restoredFrom, undefined);
+  const divergentShare = path.join(directory, 'host-shared-diverged.godotrecord');
+  await copyFile(hostedFile, divergentShare);
+  const divergentDb = new DatabaseSync(divergentShare);
+  try { divergentDb.prepare("UPDATE frames SET store_kind='full',store_json=? WHERE step=4").run('{"count":99}'); }
+  finally { divergentDb.close(); }
+  const {reply: divergence} = await receiveClip(divergentShare);
+  assert.equal(divergence.ok, true, JSON.stringify(divergence));
+  assert.equal(divergence.result.parked, null);
+  assert.equal(divergence.result.verification.outcome, 'mismatch');
+  assert.equal(divergence.result.verification.verifiedThrough, 3);
+  assert.equal(divergence.result.verification.reason, 'diverged');
   clipSharing = { feedbackId: selectedFeedback.feedbackId, range: [2, 5], clipboardFallback: true,
     replayPrefixOptIn: true, senderPreviewPreserved: true, isolatedRecipientOpenedFileWithoutLink: true,
     invalidTargetPreservedRecipientPreview: true, explicitLinkSelectedOwnFeedback: true,
     hostExport: { filename: host.filename, size: host.size, receipt: host.receipt, errors: host.errors,
-      noAutomaticDownload: true, fileReadableAfterTemporaryCleanup: true } };
+      noAutomaticDownload: true, fileReadableAfterTemporaryCleanup: true },
+    hostImport: { receipt, importErrors, invalidImportsPreservedPreview: true,
+      prefixOutcome: prefixReplay.result.verification.outcome, mismatch: divergence.result.verification } };
 } finally {
   await clipBrowser?.close();
   await Promise.all([editorServer, previewServer].map(server => new Promise(resolve => server.close(resolve))));
