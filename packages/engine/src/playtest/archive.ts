@@ -662,7 +662,8 @@ export class PlaytestArchive {
     return { ok: true as const, timeline, committedThrough, fromStep: first, toStep: last, items, nextStep: end < last ? end + 1 : null };
   }
 
-  replayFrames(path: string, first: number, last: number): PlaytestFrame[] {
+  replayFrames(path: string, first: number, last: number, anchor?: Pick<PlaytestFramePosition, 'step' | 'frameId'>): PlaytestFrame[] {
+    if (anchor?.frameId !== undefined) this.resolvePosition({ timeline: path, step: anchor.step, frameId: anchor.frameId });
     return this.readFrames(path, first, last, this.replayStart);
   }
 

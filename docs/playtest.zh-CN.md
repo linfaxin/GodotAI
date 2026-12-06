@@ -12,7 +12,7 @@
 
 选择时间线后，可在「帧 ID」粘贴稳定 ID，再查看、恢复或快进到该帧。编辑物理步或拖动滑块会恢复按步号定位。恢复或快进成功后，接管会复核已停驻的帧。旧的本地链接仍可定位到对应浏览器中的归档和帧。
 
-有稳定 ID 的反馈可用「复制反馈分享链接」。将链接和包含该反馈的完整 `.godotrecord` 一起交给接收方。接收方打开链接后，如果已有匹配的本地副本，Playground 会核对录制身份、时间线、帧 ID 和反馈 ID，快进到原帧并打开指定反馈。需要选择文件时，在面板中选取归档并点击「打开」。如果当前归档和链接提示的副本均不可用，而且浏览器保存了多个匹配副本，面板会请接收方选择共享的文件。导入文件匹配失败，或目标帧和反馈已失效时，Playground 会保留当前归档和预览。
+有稳定 ID 的反馈可用「复制反馈分享链接」。将链接和包含该反馈的完整归档或 v3 可执行片段一起交给接收方。接收方打开链接后，如果已有匹配的本地副本，Playground 会核对录制身份、来源时间线、帧 ID 和反馈 ID，快进到原帧并打开指定反馈。需要选择文件时，在面板中选取 `.godotrecord` 并点击「打开」。如果当前归档和链接提示的副本均不可用，而且浏览器保存了多个匹配副本，面板会请接收方选择共享的文件。导入文件匹配失败，或目标帧和反馈已失效时，Playground 会保留当前归档和预览。
 
 ## 导出独立回放页面
 
@@ -162,7 +162,9 @@ node scripts/playtest-archive.mjs verify trial.godotrecord
 node scripts/playtest-archive.mjs frame evidence trial.godotrecord --step 12
 ```
 
-片段的线性时间线名为 `original`，步号沿用输入档。`inspect` 的 `header.clip` 包含来源时间线和各帧区间的归属，`frame evidence` 用 `sourceOwnerPath` 返回指定帧的原归属。`verify` 回执的 `source.digestFrom` 标出覆盖起点，非零步恢复回执还会给出 `original.restoredFrom`。缺少首帧检查点会返回 `checkpoint_unavailable`，后缀偏离会返回 `E_PLAYTEST_CLIP_VERIFICATION` 并报告首处偏离。v3 片段可通过 CLI 查询、验证和添加反馈。Playground 打开、分支续录和候选比较使用源档。
+片段的线性时间线名为 `original`，步号沿用输入档。`inspect` 的 `header.clip` 包含来源时间线和各帧区间的归属，`frame evidence` 用 `sourceOwnerPath` 返回指定帧的原归属。`verify` 回执的 `source.digestFrom` 标出覆盖起点，非零步恢复回执还会给出 `original.restoredFrom`。缺少首帧检查点会返回 `checkpoint_unavailable`，后缀偏离会返回 `E_PLAYTEST_CLIP_VERIFICATION` 并报告首处偏离。
+
+Playground 和 CLI 均可打开 v3 片段、回放和添加反馈。在 Playground 快进到检查点片段的中间步后，继续回放会从起始检查点重新核验到片段末尾。接管、分支续录和候选比较使用源档。
 
 对于依赖先前物理步骤的场景，可以显式加入 `--replay-prefix`。例如已有原生 `CharacterBody2D` 录制的检查点只恢复了姿态，需要原输入来重建接地缓存。
 

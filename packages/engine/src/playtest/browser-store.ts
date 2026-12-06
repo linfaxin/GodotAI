@@ -141,6 +141,14 @@ export class BrowserPlaytestStore {
     return this.request<PlaytestFrame[]>('frames', { path, first, last, ...selection });
   }
 
+  replayFrames(path: string, first: number, last: number, selection: { expectedArchiveId: string; anchor: { step: number; frameId?: string } }) {
+    return this.request<PlaytestFrame[]>('replay-frames', { path, first, last, ...selection });
+  }
+
+  clipCheckpoint(expectedArchiveId: string, signal?: AbortSignal) {
+    return this.request<PlaytestFrame | undefined>('clip-checkpoint', { expectedArchiveId }, signal);
+  }
+
   frameTarget(expectedArchiveId: string, position: PlaytestFrameSelector, signal?: AbortSignal) {
     return this.request<PlaytestFrameTarget>('frame-target', { expectedArchiveId, ...position }, signal);
   }

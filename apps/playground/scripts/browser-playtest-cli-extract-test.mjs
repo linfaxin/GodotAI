@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
 import { verifyReplayHtml } from './browser-playtest-replay-test.mjs';
+import { createStaticServer } from './serve.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', defaultTestDirectory()));
@@ -56,7 +57,6 @@ assert.equal(check('step', main, '--dry-run', '--timeline', 'candidate', '--expe
   '--input', replacement).committedThrough, 6);
 
 const mainHash = await hash(main);
-const swapHash = await hash(swap);
 const trial = ['--timeline', 'candidate', '--dry-run'];
 const firstPage = check('frame', 'list', main, ...trial, '--from', '2', '--limit', '3');
 assert.equal(firstPage.effectivePath, swap);
@@ -69,6 +69,11 @@ assert.deepEqual(listed.map(row => [row.step, row.ownerPath]), [
 ]);
 const { frameId: startId } = listed[0];
 const { frameId: endId } = listed.at(-1);
+const feedbackFrame = listed[2];
+const selectedFeedback = check('feedback', 'add', main, ...trial, '--frame-id', feedbackFrame.frameId,
+  '--feedback-id', 'share:clip-feedback', '--text', 'Selected feedback from the branch clip').feedback;
+check('feedback', 'add', main, ...trial, '--frame-id', feedbackFrame.frameId, '--text', 'Newer feedback at the same step');
+const swapHash = await hash(swap);
 assert.equal(startId, frameIdAt(original, 2));
 assert.equal(endId, frameIdAt(main, 6, ...trial));
 assert.notEqual(retiredId, listed[2].frameId);
@@ -115,6 +120,9 @@ assert.equal(cut.schemaVersion, 3);
 assert.equal(cut.restoredFrom, 2);
 assert.equal(cut.verifiedThrough, 6);
 assert.deepEqual(cut.clip.owners, [{ path: 'original', first: 2, last: 2 }, { path: 'candidate', first: 3, last: 6 }]);
+const prefixExecutable = path.join(directory, 'prefix.godotrecord');
+const prefix = check('extract', main, ...range, '--replay-prefix', '--out', prefixExecutable);
+assert.equal(prefix.clip.replayPrefix, true);
 const replay = check('verify', executable);
 assert.equal(replay.original.restoredFrom, 2);
 assert.equal(replay.through, 6);
@@ -193,7 +201,98 @@ assert.deepEqual(JSON.parse(await readFile(stale, 'utf8')).frames, clip.frames.s
 assert.equal(await hash(main), changedMainHash);
 assert.equal(await hash(swap), swapHash);
 
+const editorServer = createStaticServer(site);
+const previewServer = createStaticServer(site);
+const origin = server => 'http://127.0.0.1:' + server.address().port;
+const serve = editorServer.listeners('request')[0];
+editorServer.removeAllListeners('request');
+editorServer.on('request', (request, response) => {
+  if (request.url !== '/preview-config.json') return serve(request, response);
+  response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(previewServer) }));
+});
+await Promise.all([editorServer, previewServer].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
+let clipBrowser, clipPlayback;
+try {
+  clipBrowser = await launchBrowser({ headless: true,
+    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  const link = new URL(origin(editorServer));
+  link.hash = new URLSearchParams({
+    'playtest-archive': '/00000000-0000-0000-0000-000000000000.godotrecord',
+    timeline: 'candidate', frameId: feedbackFrame.frameId, feedbackId: selectedFeedback.feedbackId,
+    recordingRunId: check('inspect', main).header.recordingRun.runId,
+  }).toString();
+  const controls = page => ({
+    get: name => page.locator('#playtest-' + name),
+    async status(text) {
+      await page.waitForFunction(expected => document.querySelector('#playtest-status').textContent.includes(expected),
+        text, { timeout: 60_000 }).catch(async error => {
+        throw Error('Expected ' + text + ', received ' + await this.get('status').textContent(), { cause: error });
+      });
+    },
+    async open(file) {
+      await this.get('file').setInputFiles(file);
+      await this.get('open').click();
+    },
+    async evidence() { return JSON.parse(await this.get('evidence').textContent()); },
+  });
+  const page = await clipBrowser.newPage();
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: origin(editorServer) });
+  await page.goto(link.href);
+  const cold = controls(page);
+  await cold.status('请选择并打开包含此反馈的试玩归档');
+  await cold.open(executable);
+  await cold.status('回放页面已准备好');
+  assert.match(await cold.get('replay-summary').textContent(), /Selected feedback from the branch clip$/);
+  assert.deepEqual((await cold.evidence()).store, clip.frames[2].store);
+  assert.equal((await cold.evidence()).restoredFrom, 2);
+  assert.equal(await cold.get('step').getAttribute('min'), '2');
+  assert.equal(await cold.get('step').getAttribute('max'), '6');
+  for (const control of ['takeover', 'continue-here', 'compare']) assert(await cold.get(control).isDisabled());
+  await cold.get('feedback-link').click();
+  await cold.status('已复制反馈分享链接');
+  const copied = new URLSearchParams(new URL(await page.evaluate(() => navigator.clipboard.readText())).hash.slice(1));
+  assert.equal(copied.get('timeline'), 'candidate');
+  assert.equal(copied.get('feedbackId'), selectedFeedback.feedbackId);
+  await cold.get('resume').click();
+  await cold.status('已核验第 3–6 步');
+  assert.equal((await cold.evidence()).step, 6);
+  await cold.get('step').fill('2');
+  await cold.get('seek').click();
+  await cold.status('已恢复第 2 步');
+  assert.equal((await cold.evidence()).frameId, startId);
+  await page.waitForFunction(() => !document.getElementById('playtest-seek').disabled);
+  const archiveId = () => page.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);
+  const opened = await archiveId();
+  const preview = await page.locator('#preview iframe').elementHandle();
+  const wrongLink = new URL(link);
+  const wrong = new URLSearchParams(wrongLink.hash.slice(1));
+  wrong.set('feedbackId', 'not-in-this-clip');
+  await page.evaluate(hash => { location.hash = hash; }, wrong.toString());
+  await cold.status('请选择并打开包含此反馈的试玩归档');
+  await cold.open(executable);
+  await cold.status('此反馈已失效或不在所选时间线');
+  assert.equal(await archiveId(), opened);
+  assert(await preview.evaluate(frame => frame === document.querySelector('#preview iframe')));
+
+  const prefixPage = await clipBrowser.newPage();
+  const fromStart = controls(prefixPage);
+  await prefixPage.goto(link.href);
+  await fromStart.status('请选择并打开包含此反馈的试玩归档');
+  await fromStart.open(prefixExecutable);
+  await fromStart.status('回放页面已准备好');
+  assert.match(await fromStart.get('replay-summary').textContent(), /Selected feedback from the branch clip$/);
+  assert.equal((await fromStart.evidence()).step, feedbackFrame.step);
+  assert.equal((await fromStart.evidence()).restoredFrom, undefined);
+  assert.equal(await fromStart.get('step').getAttribute('min'), '2');
+  clipPlayback = { feedbackId: selectedFeedback.feedbackId, sourceTimeline: 'candidate', restoredFrom: 2, feedbackStep: feedbackFrame.step,
+    continuedThrough: 6, openedCheckpointDirectly: true, replayedHiddenPrefix: true, unmatchedImportPreservedPreview: true };
+} finally {
+  await clipBrowser?.close();
+  await Promise.all([editorServer, previewServer].map(server => new Promise(resolve => server.close(resolve))));
+}
+
 const result = { exported, offline, executable: cut, boundaryVerified: true, boundaryFrameId: boundary.frameId,
+  clipPlayback,
   frameList: { firstPage, secondPage, clipListing, usedForExtraction: true },
   frameTargets: { ...expectedCoordinates, initialId, retiredId, wrongTimelineRejected: true, retiredIdRejected: true,
     mismatchedStepRejected: true, reexportedById: true, legacyNumericRange: true },

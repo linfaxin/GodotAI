@@ -105,20 +105,27 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
 
   function readArchive(db: OpfsSAHPoolDatabase) {
     const archive = PlaytestArchive.open(database(db));
-    if (archive.header.clip) throw Error('Use the playtest CLI to verify an executable archive clip');
+    archive.clipCheckpoint();
     return archive;
   }
 
   function selectFrame(archive: PlaytestArchive, { timeline, frameId, feedbackId, recordingRunId }:
     Pick<PlaytestFeedbackLinkTarget, 'timeline' | 'frameId'> & Partial<PlaytestFeedbackLinkTarget>) {
     if (!isPlaytestFrameId(frameId) || frameId.startsWith('initial:')) throw Error('帧链接需要已录制帧的 ID');
+    let path = timeline;
     if (recordingRunId !== undefined) {
       if (!isPlaytestFeedbackId(feedbackId)) throw Error('分享链接缺少有效的反馈 ID');
       if (archive.header.recordingRun.runId !== recordingRunId)
         throw new PlaytestArchiveError('feedback_link_unavailable', '此归档的录制身份与分享链接不符，请选择匹配的试玩归档');
+      const clip = archive.header.clip;
+      if (clip) {
+        if (clip.timeline !== timeline)
+          throw new PlaytestArchiveError('feedback_link_unavailable', '片段的来源时间线与分享链接不符，请选择匹配的试玩归档');
+        path = 'original';
+      }
     }
-    const target = archive.frameTarget(timeline, undefined, frameId);
-    const feedback = feedbackId === undefined ? undefined : archive.feedbackById(timeline, feedbackId, { frameId });
+    const target = archive.frameTarget(path, undefined, frameId);
+    const feedback = feedbackId === undefined ? undefined : archive.feedbackById(path, feedbackId, { frameId });
     return { target, ...(feedback && { feedback }) };
   }
 
@@ -333,7 +340,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
-    if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at', 'require-execution'].includes(op)
+    if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
+      'require-execution', 'clip-checkpoint', 'replay-frames'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
@@ -349,6 +357,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'continue-and-append-first': return archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame, request.origin, request.frameId);
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
       case 'frames': return archive.frames(request.path, request.first, request.last, request.anchor);
+      case 'replay-frames': return archive.replayFrames(request.path, request.first, request.last, request.anchor);
+      case 'clip-checkpoint': return archive.clipCheckpoint();
       case 'frame-target': return archive.frameTarget(request.timeline, request.step, request.frameId);
       case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step, request.frameId);
       case 'frame-diff': return archive.diffFrames(request.from, request.to, request.field);
