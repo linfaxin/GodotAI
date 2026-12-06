@@ -36,6 +36,13 @@ export interface PlaytestFeedback {
   text: string;
 }
 
+export interface PlaytestFeedbackLinkTarget {
+  recordingRunId: string;
+  timeline: string;
+  frameId: string;
+  feedbackId: string;
+}
+
 export interface PlaytestExcerptSelection {
   path: string;
   feedback: Pick<PlaytestFeedback, 'ownerPath' | 'id' | 'frameId' | 'feedbackId'>;
@@ -142,6 +149,9 @@ export interface PlaytestAsset {
 const digestPattern = /^[0-9a-f]{64}$/;
 const pathPattern = /^[A-Za-z0-9_-]{1,80}$/;
 const feedbackIdPattern = /^[A-Za-z0-9._:-]{1,128}$/;
+export function isPlaytestFeedbackId(value: unknown): value is string {
+  return typeof value === 'string' && feedbackIdPattern.test(value);
+}
 const metadataBytes = 16 * 1024 * 1024;
 const maxObservationBytes = 64 * 1024;
 // Keep newly written paths cheap to seek while still reading older, longer chains.
@@ -210,7 +220,7 @@ function branchOriginData(origin: PlaytestBranchOrigin) {
 
 export class PlaytestArchiveError extends Error {
   constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset' | 'checkpoint_unavailable' | 'prefix_unavailable'
-    | 'clip_read_only' | 'frame_unavailable' | 'feedback_unavailable' | 'feedback_conflict', message: string) {
+    | 'clip_read_only' | 'frame_unavailable' | 'feedback_unavailable' | 'feedback_conflict' | 'feedback_link_unavailable', message: string) {
     super(message);
   }
 }
@@ -866,7 +876,7 @@ export class PlaytestArchive {
     if (data.frameId !== undefined && data.frameId !== frameId)
       throw new PlaytestArchiveError('frame_unavailable', 'Feedback frame ID is no longer available');
     const { feedbackId } = data;
-    if (feedbackId !== undefined && (typeof feedbackId !== 'string' || !feedbackIdPattern.test(feedbackId)))
+    if (feedbackId !== undefined && !isPlaytestFeedbackId(feedbackId))
       throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest feedback ID');
     return { ownerPath: row.path, id: row.id, step: row.step, text: data.text,
       ...(frameId === undefined ? {} : { frameId }), ...(feedbackId === undefined ? {} : { feedbackId }) };
@@ -895,7 +905,7 @@ export class PlaytestArchive {
   }
 
   private feedbackRow(feedbackId: string) {
-    if (typeof feedbackId !== 'string' || !feedbackIdPattern.test(feedbackId)) throw Error('Invalid playtest feedback ID');
+    if (!isPlaytestFeedbackId(feedbackId)) throw Error('Invalid playtest feedback ID');
     const rows = this.db.all(
       "SELECT id,path,step,json FROM observations WHERE kind='feedback' AND json_extract(json,'$.feedbackId')=? LIMIT 2", feedbackId);
     if (rows.length > 1) throw new PlaytestArchiveError('invalid_archive', 'Duplicate playtest feedback ID');

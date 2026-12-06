@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -96,7 +96,7 @@ try {
   };
   const copyLink = async () => {
     await click('feedback-link');
-    await status('已复制本地反馈帧链接');
+    await status('已复制');
     return page.evaluate(() => navigator.clipboard.readText());
   };
   const continueHere = async () => {
@@ -182,6 +182,7 @@ try {
   const currentLink = await copyLink();
   const currentLinkParams = new URLSearchParams(new URL(currentLink).hash.slice(1));
   assert.equal(currentLinkParams.get('frameId'), newId);
+  assert(currentLinkParams.get('recordingRunId'));
   const feedbackId = currentLinkParams.get('feedbackId');
   assert(feedbackId);
   await control('feedback').fill('Newer feedback on the same frame');
@@ -252,6 +253,7 @@ try {
   assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
   assert.match(await control('replay-summary').textContent(), /New frame feedback$/);
   currentLinkParams.delete('feedbackId');
+  currentLinkParams.delete('recordingRunId');
   await page.evaluate(hash => { location.hash = hash; }, currentLinkParams.toString());
   await status('已核验并停在第 ' + (cut + 1) + ' 步');
   assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
@@ -309,6 +311,65 @@ try {
   await status('回放页面已准备好');
   assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
   assert.match(await control('replay-summary').textContent(), /New frame feedback$/);
+
+  const wrongRecording = path.join(out, 'wrong-recording.godotrecord');
+  await copyFile(replacedFile, wrongRecording);
+  const mismatchedHeader = new DatabaseSync(wrongRecording);
+  try { mismatchedHeader.exec("UPDATE header SET json=json_set(json,'$.recordingRun.runId','unrelated-recording') WHERE id=1"); }
+  finally { mismatchedHeader.close(); }
+  const recipient = await browser.newContext();
+  try {
+    const sharedPage = await recipient.newPage();
+    const sharedControl = name => sharedPage.locator('#playtest-' + name);
+    const sharedStatus = message => sharedPage.waitForFunction(expected =>
+      document.querySelector('#playtest-status').textContent.includes(expected), message, { timeout: 60_000 }).catch(async error => {
+      throw Error('Expected ' + message + ', received ' + await sharedControl('status').textContent(), { cause: error });
+    });
+    const archiveId = () => sharedPage.evaluate(() => globalThis.godotPlayground?.get_playtest_archive().result?.archiveId ?? null);
+    const importFile = async file => {
+      await sharedControl('file').setInputFiles(file);
+      await sharedControl('open').click();
+    };
+    await sharedPage.goto(currentLink);
+    await sharedStatus('请选择并打开包含此反馈的试玩归档');
+    assert.equal(await archiveId(), null);
+    await importFile(wrongRecording);
+    await sharedStatus('录制身份与分享链接不符');
+    assert.equal(await archiveId(), null);
+    await importFile(replacedFile);
+    await sharedStatus('回放页面已准备好');
+    assert.match(await sharedControl('replay-summary').textContent(), /New frame feedback$/);
+    const importedId = await archiveId();
+    assert(importedId);
+    assert.notEqual(importedId, new URLSearchParams(new URL(currentLink).hash.slice(1)).get('playtest-archive'));
+    await sharedPage.reload();
+    await sharedStatus('回放页面已准备好');
+    assert.equal(await archiveId(), importedId);
+    assert.match(await sharedControl('replay-summary').textContent(), /New frame feedback$/);
+    const importedPreview = await sharedPage.locator('#preview iframe').elementHandle();
+    const missing = new URLSearchParams(new URL(currentLink).hash.slice(1));
+    missing.set('feedbackId', 'not-in-shared-file');
+    await sharedPage.evaluate(hash => { location.hash = hash; }, missing.toString());
+    await sharedStatus('请选择并打开包含此反馈的试玩归档');
+    await importFile(replacedFile);
+    await sharedStatus('此反馈已失效或不在所选时间线');
+    assert.equal(await archiveId(), importedId);
+    assert(await importedPreview.evaluate(frame => frame === document.querySelector('#preview iframe')));
+    await sharedPage.evaluate(() => history.replaceState(history.state, '', location.pathname + location.search));
+    await sharedPage.reload();
+    await sharedPage.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+    await sharedControl('toggle').click();
+    await importFile(replacedFile);
+    await sharedStatus('归档已打开');
+    assert.notEqual(await archiveId(), importedId);
+    await sharedPage.evaluate(url => history.replaceState(history.state, '', url), currentLink);
+    await sharedPage.reload();
+    await sharedStatus('找到多个匹配副本');
+    assert.equal(await archiveId(), null);
+    result.portableFeedbackLink = { isolatedBrowserContext: true, importedId, differentLocalId: true,
+      resolvedOnReload: true, rejectedWrongRecording: true, unmatchedImportPreservedPreview: true, ambiguousCopiesNeedSelection: true };
+  } finally { await recipient.close(); }
+
   Object.assign(result, { cancelledBeforeInput: true, replacedThrough: replaced.committedThrough,
     automaticBranch: branched.timeline, branchThrough: branched.committedThrough, receiptsRecovered: traces.lost,
     reopenedTimelinesVerified: 3, frameIdentity: { retained, replaced: replacedId, current: newId, feedbackVerified: true },

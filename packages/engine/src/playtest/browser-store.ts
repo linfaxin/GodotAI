@@ -1,6 +1,6 @@
 import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
   type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection, type PlaytestFeedback, type PlaytestFrameTarget,
-  type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
+  type PlaytestFeedbackLinkTarget, type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
 import type { PlaytestFrameSelector } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
@@ -10,6 +10,11 @@ export interface PlaytestArchiveSummary {
   schemaVersion: PlaytestArchiveVersion;
   header: PlaytestHeader;
   paths: PlaytestPath[];
+}
+export interface PlaytestFrameLinkResult {
+  summary: PlaytestArchiveSummary;
+  target: PlaytestFrameTarget;
+  feedback?: PlaytestFeedback;
 }
 type Result<T> = { id: number; value?: T; error?: string; unconfirmed?: boolean; code?: PlaytestArchiveError['code']; progress?: { completed: number; total: number } };
 
@@ -89,8 +94,16 @@ export class BrowserPlaytestStore {
   reopen(name: string) { return this.request<PlaytestArchiveSummary>('reopen', { name }); }
 
   reopenFrame(name: string, timeline: string, frameId: string, signal?: AbortSignal, feedbackId?: string) {
-    return this.request<{ summary: PlaytestArchiveSummary; target: PlaytestFrameTarget; feedback?: PlaytestFeedback }>('reopen',
-      { name, selection: { timeline, frameId, feedbackId } }, signal);
+    return this.request<PlaytestFrameLinkResult>('reopen', { name, selection: { timeline, frameId, feedbackId } }, signal);
+  }
+
+  reopenFeedbackLink(name: string, selection: PlaytestFeedbackLinkTarget, signal?: AbortSignal) {
+    return this.request<PlaytestFrameLinkResult>('reopen-feedback-link', { name, selection }, signal);
+  }
+
+  importFeedbackLink(file: File, selection: PlaytestFeedbackLinkTarget, signal?: AbortSignal,
+    progress?: (completed: number, total: number) => void) {
+    return this.request<PlaytestFrameLinkResult>('open', { file, selection }, signal, progress);
   }
 
   open(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {

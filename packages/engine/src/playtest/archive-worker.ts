@@ -1,5 +1,8 @@
 import type { default as sqlite3InitModule, OpfsSAHPoolDatabase, SAHPoolUtil } from '@sqlite.org/sqlite-wasm';
-import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, PlaytestArchiveError, isPlaytestFrameId, type PlaytestDatabase } from './archive.js';
+import {
+  MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
+  type PlaytestDatabase, type PlaytestFeedbackLinkTarget,
+} from './archive.js';
 
 type SQLite = Awaited<ReturnType<typeof sqlite3InitModule>>;
 type Scope = {
@@ -89,6 +92,86 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     }
   }
 
+  function readDatabase(pool: SAHPoolUtil, name: string) {
+    const db = new pool.OpfsSAHPoolDb(name);
+    try {
+      db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096;');
+      return db;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
+  function readArchive(db: OpfsSAHPoolDatabase) {
+    const archive = PlaytestArchive.open(database(db));
+    if (archive.header.clip) throw Error('Use the playtest CLI to verify an executable archive clip');
+    return archive;
+  }
+
+  function selectFrame(archive: PlaytestArchive, { timeline, frameId, feedbackId, recordingRunId }:
+    Pick<PlaytestFeedbackLinkTarget, 'timeline' | 'frameId'> & Partial<PlaytestFeedbackLinkTarget>) {
+    if (!isPlaytestFrameId(frameId) || frameId.startsWith('initial:')) throw Error('帧链接需要已录制帧的 ID');
+    if (recordingRunId !== undefined) {
+      if (!isPlaytestFeedbackId(feedbackId)) throw Error('分享链接缺少有效的反馈 ID');
+      if (archive.header.recordingRun.runId !== recordingRunId)
+        throw new PlaytestArchiveError('feedback_link_unavailable', '此归档的录制身份与分享链接不符，请选择匹配的试玩归档');
+    }
+    const target = archive.frameTarget(timeline, undefined, frameId);
+    const feedback = feedbackId === undefined ? undefined : archive.feedbackById(timeline, feedbackId, { frameId });
+    return { target, ...(feedback && { feedback }) };
+  }
+
+  async function findFeedbackArchive(pool: SAHPoolUtil, selection: PlaytestFeedbackLinkTarget, hint: string, id: number) {
+    const { recordingRunId, timeline, frameId, feedbackId } = selection;
+    if (typeof recordingRunId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(recordingRunId)
+      || typeof timeline !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(timeline)
+      || !isPlaytestFrameId(frameId) || frameId.startsWith('initial:') || !isPlaytestFeedbackId(feedbackId))
+      throw Error('反馈分享链接无效');
+    const names = pool.getFileNames().filter(name => validName.test(name));
+    const preferred = [current?.name, hint].filter((name): name is string => name !== undefined && names.includes(name));
+    const candidates = new Set([...preferred, ...names]);
+    let match: string | undefined;
+    let unavailable: string | undefined;
+    const select = (name: string) => {
+      if (current?.name === name) {
+        if (current.archive.header.recordingRun.runId !== recordingRunId) return false;
+        selectFrame(current.archive, selection);
+        return true;
+      }
+      const db = readDatabase(pool, name);
+      try {
+        // The header is a filter. A matching file still undergoes the normal archive and frame checks.
+        if (db.selectValue("SELECT json_extract(json,'$.recordingRun.runId') FROM header WHERE id=1") !== recordingRunId)
+          return false;
+        selectFrame(readArchive(db), selection);
+        return true;
+      } finally { db.close(); }
+    };
+    for (const name of candidates) {
+      check(id);
+      let selected = false;
+      try { selected = select(name); }
+      catch (error) {
+        if (!unavailable && error instanceof PlaytestArchiveError) {
+          if (error.code === 'frame_unavailable') unavailable = '此帧已失效或不在所选时间线';
+          if (error.code === 'feedback_unavailable') unavailable = '此反馈已失效或不在所选时间线';
+        }
+      }
+      if (selected) {
+        if (preferred.includes(name)) return name;
+        if (match !== undefined)
+          throw new PlaytestArchiveError('feedback_link_unavailable', '找到多个匹配副本，请选择并打开共享的试玩归档');
+        match = name;
+      }
+      await yieldTask();
+    }
+    check(id);
+    if (match !== undefined) return match;
+    throw new PlaytestArchiveError('feedback_link_unavailable',
+      (unavailable ? unavailable + '。' : '') + '请选择并打开包含此反馈的试玩归档');
+  }
+
   async function copyFile(sqlite: SQLite, db: OpfsSAHPoolDatabase, id: number) {
     const { capi, wasm } = sqlite;
     const directory = await exportDirectory();
@@ -149,7 +232,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     const { op, id } = request;
     check(id);
     if (op === 'list') return pool.getFileNames().filter(name => validName.test(name) && name !== staged?.name);
-    if (staged && ['create', 'open', 'reopen', 'remove'].includes(op)) throw Error('Finish or discard the staged playtest build first');
+    if (staged && ['create', 'open', 'reopen', 'reopen-feedback-link', 'remove'].includes(op))
+      throw Error('Finish or discard the staged playtest build first');
     if (op === 'remove') {
       const { name } = request;
       if (typeof name !== 'string' || !validName.test(name) || !pool.getFileNames().includes(name))
@@ -174,8 +258,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return summary(staged);
       } catch (error) { db?.close(); await discard(name); throw error; }
     }
-    if (op === 'reopen' || op === 'open') {
-      let name = request.name as string;
+    if (op === 'reopen' || op === 'open' || op === 'reopen-feedback-link') {
+      let name = op === 'reopen-feedback-link' ? await findFeedbackArchive(pool, request.selection, request.name, id) : request.name as string;
       if (op === 'open') {
         const { file } = request as { file?: File };
         if (!(file instanceof File) || file.size < 512 || file.size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest file exceeds budget or is empty');
@@ -201,25 +285,19 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       } else if (!validName.test(name) || !pool.getFileNames().includes(name)) throw Error('Unknown local playtest archive');
       const select = (target: OpenArchive) => {
         if (request.selection === undefined) return summary(target);
-        const { timeline, frameId, feedbackId } = request.selection;
-        if (!isPlaytestFrameId(frameId) || frameId.startsWith('initial:')) throw Error('帧链接需要已录制帧的 ID');
-        const frame = target.archive.frameTarget(timeline, undefined, frameId);
-        const feedback = feedbackId === undefined ? undefined : target.archive.feedbackById(timeline, feedbackId, { frameId });
-        return { summary: summary(target), target: frame, ...(feedback && { feedback }) };
+        return { summary: summary(target), ...selectFrame(target.archive, request.selection) };
       };
       if (current?.name === name) return select(current);
       // Validate the staged database before publishing it as current.
       let db: OpfsSAHPoolDatabase | undefined;
       try {
-        db = new pool.OpfsSAHPoolDb(name);
-        db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096;');
-        const archive = PlaytestArchive.open(database(db));
-        if (archive.header.clip) throw Error('Use the playtest CLI to verify an executable archive clip');
+        db = readDatabase(pool, name);
+        const archive = readArchive(db);
+        const opened = { name, db, archive };
+        const result = select(opened);
         db.exec('PRAGMA query_only=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;');
         db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(db.selectValue('PRAGMA page_size'))));
         if (op === 'open') await removeEntry(staging, name.slice(1));
-        const opened = { name, db, archive };
-        const result = select(opened);
         check(id);
         switchArchive(opened);
         return result;

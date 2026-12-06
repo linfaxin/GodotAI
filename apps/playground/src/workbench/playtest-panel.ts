@@ -1,5 +1,5 @@
-import { BrowserPlaytestStore, type PlaytestArchiveSummary } from '@godot-js/engine/playtest/browser-store';
-import { PLAYTEST_EXTENSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFrameId, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
+import { BrowserPlaytestStore, type PlaytestArchiveSummary, type PlaytestFrameLinkResult } from '@godot-js/engine/playtest/browser-store';
+import { PLAYTEST_EXTENSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
@@ -120,6 +120,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let observationPage: { archiveId: string; path: string; step: number; frameId?: string; payload: Record<string, unknown>;
     items: unknown[]; next: number | null } | undefined;
   let feedbackPage: (FrameAnchor & { archiveId: string; path: string; items: PlaytestFeedback[]; next: number | null }) | undefined;
+  let feedbackLinkImport: { hash: string; target: PlaytestFeedbackLinkTarget } | undefined;
   let preparedClip: PlaytestExcerpt | undefined;
   let downloadUrl: string | undefined;
 
@@ -167,7 +168,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     moreFeedback.disabled = busy;
     feedbackControl.disabled = busy;
     prepareReplay.disabled = busy;
-    copyFeedbackLink.disabled = busy || !feedbackPage?.items[feedbackControl.selectedIndex]?.frameId || !feedbackPage.step;
+    const selectedFeedback = feedbackPage?.items[feedbackControl.selectedIndex];
+    copyFeedbackLink.disabled = busy || !selectedFeedback?.frameId || !selectedFeedback.step;
+    copyFeedbackLink.textContent = selectedFeedback?.feedbackId ? '复制反馈分享链接' : '复制本地反馈帧链接';
     const canAttach = !!preparedClip && readyForImage(preparedClip);
     attachImage.disabled = busy || !canAttach;
     imageHint.hidden = !preparedClip || canAttach;
@@ -626,8 +629,15 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-open', async signal => {
     const file = get<HTMLInputElement>('playtest-file').files?.[0];
     if (!file) throw Error('请先选择试玩文件');
+    const progress = (done: number, total: number) => label('导入中 ' + Math.floor(done * 100 / total) + '%');
+    if (feedbackLinkImport?.hash === location.hash) {
+      if (recording || continuation) throw Error('请先完成当前试玩操作');
+      const result = await archive().importFeedbackLink(file, feedbackLinkImport.target, signal, progress);
+      feedbackLinkImport = undefined;
+      return showFrameLink(result, signal);
+    }
     await closeRun();
-    update(await archive().open(file, signal, (done, total) => label('导入中 ' + Math.floor(done * 100 / total) + '%')), 'original');
+    update(await archive().open(file, signal, progress), 'original');
     label('归档已打开');
   });
   const local = get<HTMLSelectElement>('playtest-local');
@@ -880,9 +890,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     await readTarget(source, { timeline: page.path, step: item.step, frameId: item.frameId }, signal);
     const url = new URL(location.href);
     url.hash = new URLSearchParams({ 'playtest-archive': source.id, timeline: page.path, frameId: item.frameId,
-      ...(item.feedbackId === undefined ? {} : { feedbackId: item.feedbackId }) }).toString();
+      ...(item.feedbackId === undefined ? {} : {
+        recordingRunId: source.header.recordingRun.runId, feedbackId: item.feedbackId,
+      }) }).toString();
     await navigator.clipboard.writeText(url.href);
-    label('已复制本地反馈帧链接');
+    label(item.feedbackId ? '已复制反馈分享链接' : '已复制本地反馈帧链接');
   });
   bind('playtest-replay-attach', async signal => {
     const clip = preparedClip;
@@ -988,25 +1000,42 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const anchor = await readTarget(source, selectedPosition(), signal);
     return seekArchive(source, item, anchor, signal);
   });
+  async function showFrameLink({ summary: document, target, feedback }: PlaytestFrameLinkResult, signal: AbortSignal) {
+    const item = document.paths.find(path => path.id === target.timeline)!;
+    update(document, item.id);
+    frameIdControl.value = target.frameId ?? '';
+    signal.throwIfAborted();
+    const parkedAtTarget = await seekArchive(document, item, target, signal);
+    if (parkedAtTarget && feedback) {
+      showReplayFeedback(document, target, [feedback], null);
+      await prepareReplayExcerpt(signal);
+    }
+  }
+
   async function openFrameLink() {
-    if (!location.hash.startsWith('#playtest-archive=')) return;
+    const hash = location.hash;
+    if (feedbackLinkImport?.hash !== hash) feedbackLinkImport = undefined;
+    if (!hash.startsWith('#playtest-archive=')) return;
     if (!dialog.open) dialog.showModal();
     if (pending || recording || continuation) { label('请先完成当前试玩操作'); return; }
-    const link = new URLSearchParams(location.hash.slice(1));
+    const link = new URLSearchParams(hash.slice(1));
     await runOperation('playtest-seek', async signal => {
       const id = link.get('playtest-archive'), timeline = link.get('timeline'), frameId = link.get('frameId');
       if (!id || !timeline || !isPlaytestFrameId(frameId)) throw Error('本地反馈帧链接无效');
-      const { summary: document, target, feedback } = await archive().reopenFrame(id, timeline, frameId, signal,
-        link.get('feedbackId') ?? undefined);
-      const item = document.paths.find(path => path.id === target.timeline)!;
-      update(document, item.id);
-      frameIdControl.value = frameId;
-      signal.throwIfAborted();
-      const parkedAtTarget = await seekArchive(document, item, target, signal);
-      if (parkedAtTarget && feedback) {
-        showReplayFeedback(document, target, [feedback], null);
-        await prepareReplayExcerpt(signal);
+      const recordingRunId = link.get('recordingRunId'), feedbackId = link.get('feedbackId');
+      if (recordingRunId === null) return showFrameLink(await archive().reopenFrame(id, timeline, frameId, signal,
+        feedbackId ?? undefined), signal);
+      if (!isPlaytestFeedbackId(feedbackId)) throw Error('反馈分享链接无效');
+      const target = { recordingRunId, timeline, frameId, feedbackId };
+      let result: PlaytestFrameLinkResult;
+      try { result = await archive().reopenFeedbackLink(id, target, signal); }
+      catch (error) {
+        if (location.hash === hash && error instanceof PlaytestArchiveError && error.code === 'feedback_link_unavailable')
+          feedbackLinkImport = { hash, target };
+        throw error;
       }
+      feedbackLinkImport = undefined;
+      await showFrameLink(result, signal);
     });
   }
   bind('playtest-restore', async signal => {
