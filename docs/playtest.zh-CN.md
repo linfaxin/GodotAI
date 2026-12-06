@@ -99,7 +99,11 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 `frame query` 和 `frame diff` 从 SQLite 读取已提交的 Store，运行资产缺失时也可以查询。可用 `--step 0` 或 `--from 0` 引用初始状态。省略 `--field` 时读取整个 Store，指定字段时使用 JSON Pointer，例如 `/players/0/score`。`query` 的 `found` 区分缺失字段和显式的 `null`。`diff` 返回新增、删除和变更的路径，默认比较同一条时间线，跨分支比较时用 `--from-timeline` 指定起点的时间线，用 `--timeline` 指定终点的时间线。
 
+新提交的帧带有稳定的 `frameId`。可以在 Playground 的帧记录或 CLI 的 `frame evidence` 回执中读取它。`frame query`、`frame evidence` 和 `bundle-replay` 支持 `--frame-id`，`frame diff` 支持 `--from-frame-id` 和 `--to-frame-id`。同时指定步号和 ID 时，两者须指向所选时间线上的同一帧。重录后旧 ID 会返回 `frame_unavailable`。跨分支继承的前缀和导出的可执行片段保留原帧 ID。此前没有保存 ID 的帧仍可按步号查阅。
+
 `frame plan` 在同一次读取中执行 1–32 项 Store 查询或比较，按输入顺序返回 `results`。每项回执有自己的 `ok`，字段、位置或帧有问题时返回该项错误，并继续处理其余任务。CLI 的退出状态表示计划能否执行，检查单项是否成功时读取对应的 `ok`。Playground Agent 可将同一数组作为 `read_playtest_store_plan({ archiveId, tasks })` 的 `tasks`，归档 ID 从 `get_playtest_archive` 获取。只读计划可以查询 v1 完整帧和 v2 增量归档，无需启动游戏。
+
+批量计划和 Playground API 的帧选择接受 `{ timeline, step }` 或 `{ timeline, frameId }`，也可同时提供步号和 ID 来校验位置。新保存的反馈携带对应的帧 ID。打开或导出回放时会核对反馈是否仍指向原帧。
 
 ```json
 [

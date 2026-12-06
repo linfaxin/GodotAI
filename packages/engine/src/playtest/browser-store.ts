@@ -1,7 +1,7 @@
 import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
   type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection,
   type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
-import type { PlaytestFramePosition } from './frame-selection.js';
+import type { PlaytestFrameSelector } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
 
@@ -122,11 +122,11 @@ export class BrowserPlaytestStore {
     return this.request<PlaytestFrame[]>('frames', { path, first, last });
   }
 
-  frameEvidence(expectedArchiveId: string, timeline: string, step: number, signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['frameEvidence']>>('frame-evidence', { expectedArchiveId, timeline, step }, signal);
+  frameEvidence(expectedArchiveId: string, timeline: string, step: number | undefined, signal?: AbortSignal, frameId?: string) {
+    return this.request<ReturnType<PlaytestArchive['frameEvidence']>>('frame-evidence', { expectedArchiveId, timeline, step, frameId }, signal);
   }
 
-  frameDiff(expectedArchiveId: string, from: PlaytestFramePosition, to: PlaytestFramePosition, field = '', signal?: AbortSignal) {
+  frameDiff(expectedArchiveId: string, from: PlaytestFrameSelector, to: PlaytestFrameSelector, field = '', signal?: AbortSignal) {
     return this.request<ReturnType<PlaytestArchive['diffFrames']>>('frame-diff', { expectedArchiveId, from, to, field }, signal);
   }
 
@@ -146,8 +146,8 @@ export class BrowserPlaytestStore {
     return this.request<ReturnType<PlaytestArchive['observations']>>('observations', { path, step });
   }
 
-  observationsAt(expectedArchiveId: string, timeline: string, step: number, beforeId: number | null = null, signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['observationsAt']>>('observations-at', { expectedArchiveId, timeline, step, beforeId }, signal);
+  observationsAt(expectedArchiveId: string, timeline: string, step: number, beforeId: number | null = null, signal?: AbortSignal, frameId?: string) {
+    return this.request<ReturnType<PlaytestArchive['observationsAt']>>('observations-at', { expectedArchiveId, timeline, step, beforeId, frameId }, signal);
   }
 
   requireExecution(expectedArchiveId: string, signal?: AbortSignal) {
@@ -158,8 +158,8 @@ export class BrowserPlaytestStore {
 
   asset(path: string, signal?: AbortSignal) { return this.request<PlaytestAsset>('asset', { path }, signal); }
 
-  note(path: string, step: number, kind: string, data: unknown) {
-    return this.request<void>('observe', { path, step, kind, data });
+  note(path: string, step: number, kind: string, data: unknown, selection?: { expectedArchiveId: string; frameId?: string }) {
+    return this.request<void>('observe', { path, step, kind, data, ...selection });
   }
 
   export(signal?: AbortSignal, progress?: (completed: number, total: number) => void) {

@@ -1,5 +1,5 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary } from '@godot-js/engine/playtest/browser-store';
-import { PLAYTEST_EXTENSION, PLAYTEST_STORE_DELTA_VERSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
+import { PLAYTEST_EXTENSION, PLAYTEST_STORE_DELTA_VERSION, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFrameSelector, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
@@ -109,7 +109,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let verified: { id: string; path: string; through: number } | undefined;
   let verifiedCandidate: { build: PlaytestBuildRun; baseline: PlaytestHeader['initial']; contract: PlaytestHeader['contract'];
     result: { source: { archiveId: string }; [field: string]: unknown } } | undefined;
-  let observationPage: { archiveId: string; path: string; step: number; payload: Record<string, unknown>;
+  let observationPage: { archiveId: string; path: string; step: number; frameId?: string; payload: Record<string, unknown>;
     items: unknown[]; next: number | null } | undefined;
   let feedbackPage: { archiveId: string; path: string; step: number; items: PlaytestFeedback[]; next: number | null } | undefined;
   let preparedClip: PlaytestExcerpt | undefined;
@@ -674,20 +674,20 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   });
   bind('playtest-read', async () => {
     const source = summary!, { id: path } = selected(), step = boundary(true);
-    const { frame, timeline, ownerPath, observations, nextObservationId } = await archive().frameEvidence(source.id, path, step);
+    const { frame, frameId, timeline, ownerPath, observations, nextObservationId } = await archive().frameEvidence(source.id, path, step);
     const { buildKey, artifactId, releaseId } = source.header;
     const field = stateField.value.trim();
     const value = field ? readPlaytestStoreField(frame.store, field) : undefined;
-    const payload = { ...frame, archiveId: source.id, build: { buildKey, artifactId, releaseId }, timeline, ownerPath,
+    const payload = { ...frame, frameId, archiveId: source.id, build: { buildKey, artifactId, releaseId }, timeline, ownerPath,
       ...(field && { projection: { field, found: value !== undefined, value } }) };
-    observationPage = { archiveId: source.id, path, step, payload, items: observations, next: nextObservationId };
+    observationPage = { archiveId: source.id, path, step, frameId, payload, items: observations, next: nextObservationId };
     show({ ...payload, observations, nextObservationId });
     label('正在查看第 ' + step + ' 步的记录');
   });
   bind('playtest-observations-more', async signal => {
     const page = observationPage;
     if (!page?.next) return;
-    const { items, next } = await archive().observationsAt(page.archiveId, page.path, page.step, page.next, signal);
+    const { items, next } = await archive().observationsAt(page.archiveId, page.path, page.step, page.next, signal, page.frameId);
     if (observationPage !== page) return;
     page.items.push(...items);
     page.next = next;
@@ -703,7 +703,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-note', async () => {
     const field = get<HTMLInputElement>('playtest-feedback');
     if (!field.value.trim()) throw Error('请先填写反馈');
-    await archive().note(selected().id, boundary(true), 'feedback', { text: field.value.trim() });
+    const source = summary!, path = selected().id, step = boundary(true), page = observationPage;
+    const frameId = page?.archiveId === source.id && page.path === path && page.step === step ? page.frameId : undefined;
+    await archive().note(path, step, 'feedback', { text: field.value.trim() }, { expectedArchiveId: source.id, frameId });
     field.value = '';
     clearReplaySelection();
     label('已保存该帧反馈');
@@ -720,7 +722,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (current.id !== source.id) throw Error('当前归档已切换');
     const item = current.paths.find(timeline => timeline.id === path);
     if (!item) throw Error('分支尚未提交，没有可绑定的录制步');
-    await archive().note(path, item.through, 'feedback', { text: field.value.trim() });
+    await archive().note(path, item.through, 'feedback', { text: field.value.trim() }, { expectedArchiveId: source.id });
     field.value = '';
     update(current, path);
     stepControl.value = String(item.through);
@@ -1079,13 +1081,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   refreshReplayControls();
   return {
     context: archiveContext,
-    async frame(input: { archiveId: string; timeline: string; step: number }, signal?: AbortSignal) {
+    async frame(input: { archiveId: string } & PlaytestFrameSelector, signal?: AbortSignal) {
       const current = archiveContext();
       if (!current || current.archiveId !== input.archiveId) return undefined;
       return { archiveId: input.archiveId, build: current.build,
-        ...await archive().frameEvidence(input.archiveId, input.timeline, input.step, signal) };
+        ...await archive().frameEvidence(input.archiveId, input.timeline, input.step, signal, input.frameId) };
     },
-    async diff(input: { archiveId: string; from: { timeline: string; step: number }; to: { timeline: string; step: number }; field?: string }, signal?: AbortSignal) {
+    async diff(input: { archiveId: string; from: PlaytestFrameSelector; to: PlaytestFrameSelector; field?: string }, signal?: AbortSignal) {
       if (summary?.id !== input.archiveId) return undefined;
       return archive().frameDiff(input.archiveId, input.from, input.to, input.field, signal);
     },

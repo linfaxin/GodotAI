@@ -113,6 +113,10 @@ try {
     try { return await check(archive); }
     finally { close(); }
   };
+  const browserFrame = position => page.evaluate(position => {
+    const api = globalThis.godotPlayground;
+    return api.read_playtest_frame({ archiveId: api.get_playtest_archive().result.archiveId, timeline: 'original', ...position });
+  }, position);
   const play = async settled => {
     const requests = await page.evaluate(() => {
       globalThis.continuations.dropNext = true;
@@ -132,6 +136,10 @@ try {
   await page.goto(origin(editor));
   await workbenchReady();
   await open(original);
+  const retained = (await browserFrame({ step: cut })).result.frameId;
+  const replacedId = (await browserFrame({ step: cut + 1 })).result.frameId;
+  assert.equal(typeof retained, 'string');
+  assert.equal(typeof replacedId, 'string');
   await continueHere();
   await panel();
   await click('cancel');
@@ -147,6 +155,19 @@ try {
   const replaced = await play('已续写当前时间线');
   assert.equal(replaced.timeline, 'original');
   assert.equal(replaced.keptBranch, false);
+  assert.equal((await browserFrame({ frameId: retained })).result.step, cut);
+  assert.equal((await browserFrame({ frameId: replacedId })).error.code, 'not_found');
+  const newId = (await browserFrame({ step: cut + 1 })).result.frameId;
+  assert.notEqual(newId, replacedId);
+  await control('step').fill(String(cut + 1));
+  await click('read');
+  await status('正在查看第 ' + (cut + 1) + ' 步的记录');
+  assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
+  await control('feedback').fill('New frame feedback');
+  await click('note');
+  await status('已保存该帧反馈');
+  await click('replay-open');
+  await status('回放页面已准备好');
   const replacedFile = await download('replaced');
   await read(replacedFile, archive => {
     assert.deepEqual(archive.paths().map(item => item.id), ['original']);
@@ -154,13 +175,19 @@ try {
     assert.equal(archive.paths()[0].through, replaced.committedThrough);
     assert.equal(archive.frames('original', cut + 1, cut + 1)[0].store.rider.contact, null);
     const notes = archive.observations('original');
-    assert.deepEqual(notes.filter(note => note.kind === 'feedback').map(note => note.data.text), ['retained feedback']);
+    assert.deepEqual(notes.filter(note => note.kind === 'feedback').map(note => note.data.text), ['retained feedback', 'New frame feedback']);
+    assert.equal(archive.feedbackAt('original', cut + 1, null).items[0].frameId, newId);
+    assert.equal(notes.find(note => note.data.text === 'New frame feedback').data.frameId, newId);
     const replace = notes.filter(note => note.kind === 'head-replace');
     assert.equal(replace.length, 1);
     assert.equal(replace[0].step, cut);
     assert.equal(replace[0].data.restoredFrom, cut);
   });
   assert.equal(command('verify', replacedFile).through, replaced.committedThrough);
+  assert.equal(command('frame', 'query', replacedFile, '--frame-id', retained).step, cut);
+  assert.equal(command('frame', 'evidence', replacedFile, '--frame-id', newId).step, cut + 1);
+  assert.throws(() => command('frame', 'query', replacedFile, '--frame-id', replacedId),
+    error => JSON.parse(error.stderr).code === 'frame_unavailable');
   console.log('Replaced exclusive suffix after losing the write receipt', { through: replaced.committedThrough });
 
   await open(shared);
@@ -204,7 +231,7 @@ try {
   }
   Object.assign(result, { cancelledBeforeInput: true, replacedThrough: replaced.committedThrough,
     automaticBranch: branched.timeline, branchThrough: branched.committedThrough, receiptsRecovered: traces.lost,
-    reopenedTimelinesVerified: 3 });
+    reopenedTimelinesVerified: 3, frameIdentity: { retained, replaced: replacedId, current: newId, feedbackVerified: true } });
 } finally {
   await browser?.close();
   await Promise.all([editor, preview].map(server => new Promise(resolve => server.close(resolve))));

@@ -78,6 +78,11 @@ test('an executable clip reanchors Store deltas and preserves absolute branch co
     assert.deepEqual(opened.frames('original', 2, 6), source.frames('branch', 2, 6));
     assert.deepEqual(opened.clipCheckpoint(), source.frames('branch', 2, 2)[0]);
     assert.equal(opened.frameEvidence('original', 5).sourceOwnerPath, 'branch');
+    const branchId = source.frameEvidence('branch', 5).frameId;
+    assert.equal(opened.frameEvidence('original', undefined, branchId).step, 5);
+    assert.equal(opened.feedbackAt('original', 5, null).items[0].frameId, branchId);
+    assert.throws(() => opened.frameEvidence('original', undefined, source.frameEvidence('branch', 1).frameId),
+      { code: 'frame_unavailable' });
     assert.equal(opened.feedbackAt('original', 2, null).items[0].text, 'Inherited feedback');
     assert.deepEqual(opened.feedbackAt('original', 5, null).items.map(note => note.text), ['Branch feedback']);
     assert.throws(() => opened.queryFrame('original', 0, ''), /committed prefix/);
@@ -125,6 +130,8 @@ test('a clip may retain and verify the input prefix without exposing it as the s
 
 function writeExperimentalFrames(sqlite) {
   sqlite.exec(`
+    DROP TABLE frame_ids;
+    UPDATE observations SET json=json_remove(json,'$.frameId') WHERE kind='feedback';
     ALTER TABLE frames RENAME TO v1_frames;
     CREATE TABLE frames (path TEXT NOT NULL REFERENCES paths(id), step INTEGER NOT NULL, json TEXT NOT NULL,
       store_kind TEXT NOT NULL, store_json TEXT NOT NULL, PRIMARY KEY(path, step));
@@ -225,7 +232,9 @@ test('existing v2 full frames and branch-local deltas decode to the same frames 
     assert.equal(clip.originalRunId, header.recordingRun.runId);
     await assert.rejects(reopened.rangeExcerpt('child', 32, 36), /committed prefix/);
     await assert.rejects(reopened.rangeExcerpt('child', 35, 34), /excerpt range/);
-    assert.deepEqual(reopened.feedbackAt('child', 34, null), v1.feedbackAt('child', 34, null));
+    assert.equal(reopened.frameEvidence('child', 34).frameId, undefined);
+    const { frameId: _modernId, ...feedback } = v1.feedbackAt('child', 34, null).items[0];
+    assert.deepEqual(reopened.feedbackAt('child', 34, null), { items: [feedback], next: null });
     const at = { timeline: 'child', step: 34 };
     const from = { timeline: 'original', step: 34 };
     const tasks = [
@@ -247,6 +256,8 @@ test('existing v2 full frames and branch-local deltas decode to the same frames 
       archive.finish('new', 'complete');
     }
     assert.equal(second.prepare("SELECT store_kind FROM frames WHERE path='original' AND step=65").get().store_kind, 'full');
+    assert.equal(reopened.frameEvidence('child', 34).frameId, undefined);
+    assert.equal(typeof reopened.frameEvidence('original', 65).frameId, 'string');
     assert.equal(await reopened.timelineDigest('original', 65), await v1.timelineDigest('original', 65));
     assert.equal(await reopened.timelineDigest('new', 36), await v1.timelineDigest('new', 36));
   } finally { first.close(); second.close(); }
@@ -470,6 +481,54 @@ test('browser continuation chooses and commits a timeline with its first frame a
     assert.deepEqual(archive.continueAndAppendFirst(newHead, 'head-continuation', 6, newFrame(7), origin),
       { path: 'original', through: 7 });
     assert.equal(archive.observations('original').at(-1).kind, 'head-append');
+  } finally { sqlite.close(); }
+});
+
+test('frame identities match shared history and reject references to an identical rerecorded step', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const archive = PlaytestArchive.create(adapt(sqlite), header, 2);
+    archive.append('original', [1, 2, 3, 4, 5].map(step => frame(step)));
+    archive.finish('original', 'complete');
+    archive.forkAndAppendFirst('sibling', 'original', 3, frame(4));
+    archive.finish('sibling', 'complete');
+    archive.addObservation('sibling', 3, 'feedback', { text: 'Shared frame, separate feedback' });
+    archive.addObservation('original', 4, 'feedback', { text: 'Replaced' });
+    const before = archive.frameEvidence('original', 4);
+    const digest = await archive.timelineDigest('original', 4);
+    const siblingId = archive.frameEvidence('sibling', 4).frameId;
+    const sharedId = archive.frameEvidence('original', 3).frameId;
+    const rootId = archive.frameEvidence('original', 0).frameId;
+    const oldFeedback = archive.feedbackAt('original', 4, null).items[0];
+    assert.equal(oldFeedback.frameId, before.frameId);
+    assert.equal(archive.feedbackAt('sibling', 3, null).items[0].frameId, sharedId);
+    assert.equal(archive.frameEvidence('sibling', undefined, rootId).step, 0);
+    assert.equal(archive.frameEvidence('sibling', undefined, sharedId).ownerPath, 'original');
+    assert.notEqual(siblingId, before.frameId);
+    assert.throws(() => archive.frameEvidence('original', undefined, siblingId), { code: 'frame_unavailable' });
+    assert.throws(() => archive.frameEvidence('original', 4, sharedId), { code: 'frame_unavailable' });
+
+    const head = archive.paths().find(path => path.id === 'original');
+    archive.continueAndAppendFirst(head, 'unused-fallback', 3, before.frame, { run: header.recordingRun, captureId: 1 });
+    const reopened = PlaytestArchive.open(adapt(sqlite));
+    const current = reopened.frameEvidence('original', 4);
+    assert.deepEqual(current.frame, before.frame);
+    assert.equal(await reopened.timelineDigest('original', 4), digest);
+    assert.notEqual(current.frameId, before.frameId);
+    assert.equal(reopened.frameEvidence('sibling', 4).frameId, siblingId);
+    assert.throws(() => reopened.queryFrame('original', 4, '/count', before.frameId), { code: 'frame_unavailable' });
+    assert.throws(() => reopened.addObservation('original', 4, 'feedback', { text: 'Stale' }, before.frameId), { code: 'frame_unavailable' });
+    await assert.rejects(reopened.excerpt({ path: 'original', feedback: oldFeedback, before: 0, after: 0 }), { code: 'frame_unavailable' });
+    const plan = reopened.storePlan([
+      { op: 'query', at: { timeline: 'original', step: 4 }, field: '/count' },
+      { op: 'query', at: { timeline: 'original', step: 4, frameId: before.frameId }, field: '/count' },
+      { op: 'query', at: { timeline: 'sibling', frameId: sharedId }, field: '/count' },
+      { op: 'diff', from: { timeline: 'original', frameId: sharedId }, to: { timeline: 'original', frameId: current.frameId }, field: '/count' },
+    ]).results;
+    assert.equal(plan[0].value, 4);
+    assert.equal(plan[1].error.code, 'frame_unavailable');
+    assert.equal(plan[2].value, 3);
+    assert.deepEqual(plan[3].changes, [{ path: '/count', kind: 'changed', before: 3, after: 4 }]);
   } finally { sqlite.close(); }
 });
 

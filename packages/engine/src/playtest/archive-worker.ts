@@ -245,7 +245,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
-    if (['feedback-at', 'excerpt', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at', 'require-execution'].includes(op)
+    if ((['feedback-at', 'excerpt', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at', 'require-execution'].includes(op)
+      || op === 'observe' && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
       throw Error('Playtest archive changed during recording');
@@ -260,11 +261,11 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'continue-and-append-first': return archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame, request.origin);
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
       case 'frames': return archive.frames(request.path, request.first, request.last);
-      case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step);
+      case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step, request.frameId);
       case 'frame-diff': return archive.diffFrames(request.from, request.to, request.field);
       case 'store-plan': return archive.storePlan(request.tasks);
       case 'observations': return archive.observations(request.path, 0, request.step);
-      case 'observations-at': return archive.observationsAt(request.timeline, request.step, request.beforeId);
+      case 'observations-at': return archive.observationsAt(request.timeline, request.step, request.beforeId, request.frameId);
       case 'feedback-at': return archive.feedbackAt(request.path, request.step, request.beforeId);
       case 'excerpt': return archive.excerpt(request.selection, async () => { await yieldTask(); check(id); });
       case 'asset': {
@@ -272,7 +273,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         check(id);
         return asset;
       }
-      case 'observe': return archive.addObservation(request.path, request.step, request.kind, request.data);
+      case 'observe': return archive.addObservation(request.path, request.step, request.kind, request.data, request.frameId);
       case 'require-execution': {
         if (!current.executionVerified) {
           await archive.validateExecution({ check: () => check(id), yieldPage: yieldTask });

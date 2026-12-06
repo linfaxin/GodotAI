@@ -5,7 +5,7 @@ import type {
   createDebugRecorder, DebugBuild, DebugCheck, DebugRun, DebugContext, DebugExit, ReadRunEventsOptions,
 } from './debug-api';
 import type {WorkerRunIdentity} from '@godot-js/engine/browser/dedicated/worker-protocol';
-import {MAX_PLAYTEST_STORE_TASKS, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
+import {MAX_PLAYTEST_STORE_TASKS, PlaytestArchiveError, isPlaytestFrameId, type PlaytestFrameSelector, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import type {createPlaytestPanel} from './workbench/playtest-panel';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -532,14 +532,19 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     actions.summerCall?.(input, signal, selected) ??
     Promise.resolve({ok: false, error: {code: 'unsupported', message: 'Summer adapter is unavailable', retry: 'no', details: {godotai: {compatibility: {input: 'subset', semantics: 'partial', payload: 'godotai-typed-v1', summerNativeFixture: false}}}}}));
 
-  const validPosition = (input: {timeline?: unknown; step?: unknown} | undefined) => !!input && isId(input.timeline) && isRevision(input.step);
+  const validPosition = (input: {timeline?: unknown; step?: unknown; frameId?: unknown} | undefined) => !!input && isId(input.timeline)
+    && (input.frameId === undefined ? isRevision(input.step)
+      : isPlaytestFrameId(input.frameId) && (input.step === undefined || isRevision(input.step)));
   async function archivedEvidence<T>(read: () => Promise<T | undefined> | undefined, signal?: AbortSignal) {
     try {
       signal?.throwIfAborted();
       const result = await read();
       signal?.throwIfAborted();
       return result === undefined ? fail('not_found', '请先打开指定的试玩归档') : ok(result);
-    } catch (error) { return fail(signal?.aborted ? 'cancelled' : 'invalid_input', error instanceof Error ? error.message : String(error)); }
+    } catch (error) {
+      const code = signal?.aborted ? 'cancelled' : error instanceof PlaytestArchiveError && error.code === 'frame_unavailable' ? 'not_found' : 'invalid_input';
+      return fail(code, error instanceof Error ? error.message : String(error));
+    }
   }
 
   const api = Object.freeze({
@@ -573,10 +578,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       const context = actions.playtestArchive?.()?.context();
       return context ? ok(context) : fail('not_ready', '尚未打开试玩归档');
     }),
-    read_playtest_frame: tool('read_playtest_frame', async (input: {archiveId: string; timeline: string; step: number}, signal?: AbortSignal) =>
-      !validPosition(input) || !isId(input?.archiveId) ? fail('invalid_input', '需要归档、时间线和步号')
+    read_playtest_frame: tool('read_playtest_frame', async (input: {archiveId: string} & PlaytestFrameSelector, signal?: AbortSignal) =>
+      !validPosition(input) || !isId(input?.archiveId) ? fail('invalid_input', '需要归档、时间线及步号或帧 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.frame(input, signal), signal)),
-    diff_playtest_frames: tool('diff_playtest_frames', async (input: {archiveId: string; from: {timeline: string; step: number}; to: {timeline: string; step: number}; field?: string}, signal?: AbortSignal) =>
+    diff_playtest_frames: tool('diff_playtest_frames', async (input: {archiveId: string; from: PlaytestFrameSelector; to: PlaytestFrameSelector; field?: string}, signal?: AbortSignal) =>
       !isId(input?.archiveId) || !validPosition(input.from) || !validPosition(input.to)
         || input.field !== undefined && (typeof input.field !== 'string' || input.field.length > 512)
         ? fail('invalid_input', '需要归档及有效的起始和目标位置')
