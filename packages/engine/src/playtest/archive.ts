@@ -25,7 +25,7 @@ export const PLAYTEST_ASSET_BYTES = 110 * 1024 * 1024;
 export const MAX_PLAYTEST_EXCERPT_POSITIONS = 600;
 export const MAX_PLAYTEST_EXCERPT_BYTES = 8 * 1024 * 1024;
 export const MAX_PLAYTEST_STORE_TASKS = 32;
-const maxAppendFrames = 64;
+export const MAX_PLAYTEST_APPEND_FRAMES = 64;
 
 export type PlaytestStoreTask =
   | { op: 'query'; at: PlaytestFrameSelector; field?: string }
@@ -412,7 +412,7 @@ export function verifyPlaytestHeader(data: unknown): asserts data is PlaytestHea
     if (clipReplayStart(value.clip) > 0 && value.contract.checkpointVersion !== 1) throw Error('Playtest clip requires a checkpoint contract');
   }
   if (value.retentionSteps !== undefined && (value.clip !== undefined || !supportsPlaytestRetention(value.contract)
-    || !Number.isSafeInteger(value.retentionSteps) || value.retentionSteps < maxAppendFrames || value.retentionSteps > MAX_PLAYTEST_STEPS))
+    || !Number.isSafeInteger(value.retentionSteps) || value.retentionSteps < MAX_PLAYTEST_APPEND_FRAMES || value.retentionSteps > MAX_PLAYTEST_STEPS))
     throw Error('Rolling retention requires a valid window and independently replayable checkpoints');
 }
 
@@ -450,6 +450,11 @@ export class PlaytestArchive {
   get schemaVersion() { return this.version; }
   get hasRollingRetention() { return this.version >= PLAYTEST_ROLLING_VERSION; }
 
+  /** Use only with an SQLite backup created from this open archive's connection. */
+  openBackup(db: PlaytestDatabase) {
+    return new PlaytestArchive(db, this.header, this.version, this.openedWithFrameIds, this.storeDeltas);
+  }
+
   private get stepLimit() {
     return this.hasRollingRetention || this.header.clip ? Number.MAX_SAFE_INTEGER : MAX_PLAYTEST_STEPS;
   }
@@ -457,7 +462,7 @@ export class PlaytestArchive {
   continuationWindow(override?: number) {
     const steps = override === undefined ? this.header.retentionSteps ?? 0 : override;
     if (steps === 0) return steps;
-    if (!Number.isSafeInteger(steps) || steps < maxAppendFrames || steps > MAX_PLAYTEST_STEPS)
+    if (!Number.isSafeInteger(steps) || steps < MAX_PLAYTEST_APPEND_FRAMES || steps > MAX_PLAYTEST_STEPS)
       throw Error('Invalid playtest retention window');
     if (this.header.clip || !supportsPlaytestRetention(this.header.contract))
       throw Error('Rolling retention requires independently replayable checkpoints');
@@ -1431,7 +1436,7 @@ export class PlaytestArchive {
   }
 
   private appendFrames(path: string, frames: readonly PlaytestFrame[], closedHead = false, frameIds?: readonly (string | undefined)[]) {
-    if (!Array.isArray(frames) || !frames.length || frames.length > maxAppendFrames) throw Error('Invalid playtest batch');
+    if (!Array.isArray(frames) || !frames.length || frames.length > MAX_PLAYTEST_APPEND_FRAMES) throw Error('Invalid playtest batch');
     const first = frames[0]?.step;
     const last = first + frames.length - 1;
     if (!Number.isSafeInteger(first) || first < 1 || last > this.stepLimit) throw Error('Invalid playtest batch frame');

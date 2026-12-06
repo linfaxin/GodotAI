@@ -1,4 +1,5 @@
 import { playtestBytes, playtestJSON, type PlaytestFrame } from './game.js';
+import { MAX_PLAYTEST_APPEND_FRAMES } from './archive.js';
 
 export interface PlaytestRecordingResult {
   reason: string;
@@ -82,7 +83,8 @@ export class PlaytestRecording {
     }
     const initial = !!this.writer.appendInitial && this.committedThrough === this.cut;
     if (!initial && !this.terminal && this.queue.length < 8 && performance.now() - this.queuedAt < 50) return;
-    const batch = this.queue.splice(0, initial ? 1 : 8);
+    // Keep the normal flush threshold and amortize commits when a delayed write leaves a backlog.
+    const batch = this.queue.splice(0, initial ? 1 : MAX_PLAYTEST_APPEND_FRAMES);
     this.active = batch.length;
     void this.write(batch, initial);
   }

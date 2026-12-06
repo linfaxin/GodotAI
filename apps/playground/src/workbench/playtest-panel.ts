@@ -2043,6 +2043,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   async function exportFullArchive(archiveId: string, signal?: AbortSignal) {
+    if (recording) {
+      const snapshot = await shareRecording(archiveId, selection => archive().exportLiveSnapshot(archiveId, selection, signal));
+      return snapshot && { schema: 'godotai.playtest.archive-export/1' as const, archiveId, ...snapshot };
+    }
     return hostReplay(archiveId, async (source, operationSignal) => {
       const current = parked?.archiveId === source.id && active && session ? parked : undefined;
       const playhead = current ? { timeline: current.path, step: current.step, frameId: current.frameId } : null;
@@ -2113,25 +2117,30 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }, signal);
   }
 
-  async function exportLiveCaptureShare(input: { archiveId: string } & PlaytestLiveCaptureShareSelection, signal?: AbortSignal) {
-    const { archiveId, recentSteps, replayPrefix } = input;
+  async function shareRecording<T>(archiveId: string, share: (selection: { timeline: string; firstCaptureStep: number }) => Promise<T>) {
     if (summary?.id !== archiveId) return undefined;
     const target = recordingTarget;
     const timeline = target?.path();
     if (!recording || recording.stopping || !target || !timeline)
       throw new PlaytestArchiveError('not_ready', '当前录制尚未提交可分享的帧');
     if (pending || continuation || liveSharing) throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
-    if (captureAssets?.archiveId !== archiveId)
-      throw new PlaytestArchiveError('not_ready', '当前录制的快照资产不可用');
     liveSharing = true;
     refreshLiveShareControls();
     try {
-      return await archive().exportLiveCaptureShare(archiveId,
-        { timeline, firstCaptureStep: target.firstCaptureStep, recentSteps, replayPrefix }, captureAssets.assets, signal);
+      return await share({ timeline, firstCaptureStep: target.firstCaptureStep });
     } finally {
       liveSharing = false;
       refreshLiveShareControls();
     }
+  }
+
+  async function exportLiveCaptureShare(input: { archiveId: string } & PlaytestLiveCaptureShareSelection, signal?: AbortSignal) {
+    const { archiveId, recentSteps, replayPrefix } = input;
+    return shareRecording(archiveId, selection => {
+      if (captureAssets?.archiveId !== archiveId)
+        throw new PlaytestArchiveError('not_ready', '当前录制的快照资产不可用');
+      return archive().exportLiveCaptureShare(archiveId, { ...selection, recentSteps, replayPrefix }, captureAssets.assets, signal);
+    });
   }
 
   refreshReplayControls();

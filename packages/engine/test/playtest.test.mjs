@@ -577,9 +577,14 @@ test('only checkpoint restore can rebuild the simulation from immutable native o
 test('slow durable writer drains only the already accepted consecutive prefix', async () => {
   let unblock;
   const wait = new Promise(resolve => { unblock = resolve; });
-  const committed = [];
+  const committed = [], batchSizes = [];
   const writer = new PlaytestRecording({
-    async append(_path, batch) { if (!committed.length) await wait; committed.push(...batch); return { through: batch.at(-1).step }; },
+    async append(_path, batch) {
+      if (!committed.length) await wait;
+      batchSizes.push(batch.length);
+      committed.push(...batch);
+      return { through: batch.at(-1).step };
+    },
     async finish() {},
   }, 'original');
   for (let step = 1; step <= 120; step++) writer.frame(frame(step));
@@ -587,6 +592,7 @@ test('slow durable writer drains only the already accepted consecutive prefix', 
   const result = await writer.result;
   assert.equal(result.reason, 'queue-capacity');
   assert.equal(result.firstMissing, 97);
+  assert.deepEqual(batchSizes, [8, 64, 24]);
   assert.deepEqual(committed.map(frame => frame.step), Array.from({ length: 96 }, (_, index) => index + 1));
 });
 

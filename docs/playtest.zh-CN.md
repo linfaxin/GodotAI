@@ -87,13 +87,15 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 续播默认使用 `1×`。新版驱动接受 `0.25–4×` 的 `rate`，改变真实时间内推进的帧数，每个逻辑步仍使用固定的 60 Hz 物理步长。`get_playtest_replay_rate({archiveId})` 返回最近一次续播的 `replayId`、`rate` 和 `supported`。开始续播前，`replayId` 和 `supported` 为 `null`。播放中可以调用 `set_playtest_replay_rate({archiveId, replayId, rate}, signal?)`，驱动确认后，状态订阅和续播回执会报告生效倍率。旧驱动可用 `1×` 续播，其他倍率返回 `unsupported`。暂停使用 `pause_playtest_replay`。
 
-各时间线独立裁剪，其他路线仍引用的帧和观测会保留到最后一个引用过期。滚动归档首次裁剪分支时升级为 v5，支持独立检查点的完整归档开启滚动续录时升级为 v6，并沿用已有帧的编码。回放从所选时间线的最早检查点开始，原步号和帧 ID 保持有效。快照分享期间暂缓裁剪，分享文件仍为 v3。候选验证和从开局核验需要含有完整前缀的时间线。
+各时间线独立裁剪，其他路线仍引用的帧和观测会保留到最后一个引用过期。滚动归档首次裁剪分支时升级为 v5，支持独立检查点的完整归档开启滚动续录时升级为 v6，并沿用已有帧的编码。回放从所选时间线的最早检查点开始，原步号和帧 ID 保持有效。导出录制中的 v3 片段时暂缓裁剪。候选验证和从开局核验需要含有完整前缀的时间线。
 
 新版试玩驱动可在滚动模式或已有裁剪起点上跨过第 36,000 步，分享、回放、查询和接管继续使用原步号。从开局完整录制最多保留 36,000 步。归档仍运行录制时的构建，使用旧驱动的录制沿用当时的步数上限。跨过旧上限的片段需要新版播放器。
 
 `export_playtest_capture_clip({archiveId, timeline, from, to, replayPrefix?}, signal?)` 可导出还没有反馈的已提交区间。起点和终点均可用 `{step}` 或 `{frameId}`，同时提供时会核对它们指向同一帧。回执 `godotai.playtest.capture-share/1` 返回可独立读取的 v3 `File`、原录制身份和精确区间。片段保留区间内已有的观测和反馈。
 
-完整归档可通过 `export_playtest_archive({archiveId}, signal?)` 导出。`godotai.playtest.archive-export/1` 回执返回 `.godotrecord` `File` 和全部时间线，文件保留帧、反馈、项目和录制运行资产。有回放停帧时，文件内的 `playhead` 记录时间线、绝对步号及可用的帧 ID。没有停帧时，`playhead` 为 `null`。导出使用已提交的归档，录制或续播期间返回 `busy`。
+完整归档可通过 `export_playtest_archive({archiveId}, signal?)` 导出。`godotai.playtest.archive-export/1` 回执返回 `.godotrecord` `File` 和全部时间线，文件保留帧、反馈、项目和录制运行资产。有回放停帧时，文件内的 `playhead` 记录时间线、绝对步号及可用的帧 ID。空闲归档没有停帧时，`playhead` 为 `null`。正在续播时返回 `busy`。
+
+录制中调用同一接口时，归档 Worker 在线复制数据库，以副本里的已提交末帧作为当前录制时间线的 `playhead`，并在副本中结束该时间线的录制。备份和文件生成期间，原录制可继续输入、提交和滚动裁剪。接管后尚无新提交帧时返回 `not_ready`，同一归档已有导出时返回 `busy`。
 
 将文件交给 `open_playtest_archive({file}, signal?)` 可在宿主中打开完整归档。`godotai.playtest.archive-open/1` 回执给出新的本地归档 ID、原录制身份和时间线。文件带有 `playhead` 时，会重新核验到该位置，返回 `verification` 和新预览的 `parked`。核验失败时，导入后的归档仍可读取，`parked` 为 `null`。面板的「打开归档」也会恢复文件保存的停帧。没有 `playhead` 的旧归档仍可打开，随后可用 `seek_playtest_frame` 定位。
 

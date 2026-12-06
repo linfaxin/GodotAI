@@ -71,7 +71,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   type OpenArchive = { name: string; db: OpfsSAHPoolDatabase; archive: PlaytestArchive; executionVerified?: boolean };
   let current: OpenArchive | undefined;
   let staged: OpenArchive | undefined;
-  let liveExport: { id: number; done: Promise<void> } | undefined;
+  let liveExport: { id: number; pinsFrames: boolean; done: Promise<void>; snapshotName?: string } | undefined;
 
   const post = (id: number, value: unknown) => scope.postMessage({ id, value });
   const progress = (id: number, completed: number, total: number) => scope.postMessage({ id, progress: { completed, total } });
@@ -186,8 +186,36 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       (unavailable ? unavailable + '。' : '') + '请选择并打开包含此反馈的试玩归档');
   }
 
-  async function copyFile(sqlite: SQLite, db: Database, id: number, filename?: string) {
+  async function readFileChunks(sqlite: SQLite, db: Database, id: number, consume: (bytes: Uint8Array<ArrayBuffer>, offset: number) => void) {
     const { capi, wasm } = sqlite;
+    const size = Number(db.selectValue('PRAGMA page_count')) * Number(db.selectValue('PRAGMA page_size'));
+    if (!Number.isSafeInteger(size) || size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest file exceeds budget');
+    const pointer = wasm.allocPtr(1);
+    let buffer: number | undefined;
+    try {
+      buffer = wasm.alloc(chunkSize);
+      const result = capi.sqlite3_file_control(db.pointer!, 'main', capi.SQLITE_FCNTL_FILE_POINTER, pointer);
+      if (result !== capi.SQLITE_OK) throw Error('Unable to read committed playtest file');
+      const nativeFile = new capi.sqlite3_file(wasm.peekPtr(pointer));
+      const methods = new capi.sqlite3_io_methods(nativeFile.$pMethods);
+      const read = wasm.functionEntry((methods as unknown as { $xRead: number }).$xRead);
+      if (!read) throw Error('Playtest file reader unavailable');
+      for (let offset = 0; offset < size; offset += chunkSize) {
+        check(id);
+        const amount = Math.min(chunkSize, size - offset);
+        if (read(nativeFile.pointer, buffer, amount, BigInt(offset)) !== capi.SQLITE_OK) throw Error('Unable to read playtest file');
+        consume(wasm.heap8u().subarray(buffer, buffer + amount) as Uint8Array<ArrayBuffer>, offset);
+        if (offset % (4 * 1024 * 1024) === 0) {
+          progress(id, offset + amount, size);
+          await yieldTask();
+        }
+      }
+      check(id);
+      return size;
+    } finally { if (buffer !== undefined) wasm.dealloc(buffer); wasm.dealloc(pointer); }
+  }
+
+  async function copyFile(sqlite: SQLite, db: Database, id: number, filename?: string) {
     const directory = await exportDirectory();
     const name = crypto.randomUUID() + PLAYTEST_EXTENSION;
     const file = await directory.getFileHandle(name, { create: true });
@@ -201,34 +229,12 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     });
     let completed = false;
     try {
-      const size = Number(db.selectValue('PRAGMA page_count')) * Number(db.selectValue('PRAGMA page_size'));
-      if (!Number.isSafeInteger(size) || size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest file exceeds budget');
-      const pointer = wasm.allocPtr(1);
-      let buffer: number | undefined;
-      try {
-        buffer = wasm.alloc(chunkSize);
-        const result = capi.sqlite3_file_control(db.pointer!, 'main', capi.SQLITE_FCNTL_FILE_POINTER, pointer);
-        if (result !== capi.SQLITE_OK) throw Error('Unable to read committed playtest file');
-        const nativeFile = new capi.sqlite3_file(wasm.peekPtr(pointer));
-        const methods = new capi.sqlite3_io_methods(nativeFile.$pMethods);
-        const read = wasm.functionEntry((methods as unknown as { $xRead: number }).$xRead);
-        if (!read) throw Error('Playtest file reader unavailable');
-        for (let offset = 0; offset < size; offset += chunkSize) {
-          check(id);
-          const amount = Math.min(chunkSize, size - offset);
-          if (read(nativeFile.pointer, buffer, amount, BigInt(offset)) !== capi.SQLITE_OK
-            || handle.write(wasm.heap8u().subarray(buffer, buffer + amount), { at: offset }) !== amount)
-            throw Error('Unable to copy playtest file');
-          if (offset % (4 * 1024 * 1024) === 0) {
-            progress(id, offset + amount, size);
-            await yieldTask();
-          }
-        }
-        check(id);
-        handle.flush();
-        completed = true;
-        progress(id, size, size);
-      } finally { if (buffer !== undefined) wasm.dealloc(buffer); wasm.dealloc(pointer); }
+      const size = await readFileChunks(sqlite, db, id, (bytes, offset) => {
+        if (handle.write(bytes, { at: offset }) !== bytes.byteLength) throw Error('Unable to copy playtest file');
+      });
+      handle.flush();
+      completed = true;
+      progress(id, size, size);
     } finally {
       handle.close();
       if (!completed) await directory.removeEntry(name);
@@ -244,6 +250,14 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     }
     setTimeout(() => { void removeExport(name).catch(() => {}); }, exportLifetime);
     return file.getFile();
+  }
+
+  async function materializeSnapshot(sqlite: SQLite, db: Database, id: number, filename: string) {
+    // Each Blob owns its bytes. Live exports can avoid writing and syncing a second OPFS file.
+    const chunks: Blob[] = [];
+    const size = await readFileChunks(sqlite, db, id, bytes => { chunks.push(new Blob([bytes])); });
+    progress(id, size, size);
+    return new File(chunks, filename, { type: 'application/octet-stream' });
   }
 
   async function backupDatabase(sqlite: SQLite, source: Database, destination: Database, id: number) {
@@ -271,9 +285,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     check(id);
     if (liveExport && liveExport.id !== id && ['create', 'open', 'reopen', 'reopen-feedback-link', 'remove', 'complete-build',
       'discard-build', 'fork-and-append-first', 'continue-and-append-first', 'export', 'export-snapshot', 'export-feedback-clip',
-      'export-feedback-share', 'export-capture-share', 'export-live-capture-share', 'prepare-live-assets'].includes(op))
+      'export-feedback-share', 'export-capture-share', 'export-live-capture-share', 'export-live-snapshot', 'prepare-live-assets'].includes(op))
       throw new PlaytestArchiveError('busy', '正在导出录制快照');
-    if (op === 'list') return pool.getFileNames().filter(name => validName.test(name) && name !== staged?.name);
+    if (op === 'list') return pool.getFileNames().filter(name => validName.test(name) && name !== staged?.name && name !== liveExport?.snapshotName);
     if (staged && ['create', 'open', 'reopen', 'reopen-feedback-link', 'remove'].includes(op))
       throw Error('Finish or discard the staged playtest build first');
     if (op === 'remove') {
@@ -402,12 +416,12 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     if (!current) throw Error('Open a playtest archive first');
     if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
       'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share',
-      'export-live-capture-share', 'export-snapshot', 'prepare-live-assets'].includes(op)
+      'export-live-capture-share', 'export-snapshot', 'export-live-snapshot', 'prepare-live-assets'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
       throw Error('Playtest archive changed during recording');
-    const { archive, db } = current;
+    const { archive, db, executionVerified } = current;
     async function exportClip(timeline: string, first: number, last: number, replayPrefix: boolean | undefined,
       feedbackTarget: PlaytestClipFeedbackTarget | null, lastObservationId?: number) {
       const options = { check: () => check(id), yieldPage: yieldTask };
@@ -447,12 +461,12 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'summary': return summary(current);
       case 'project': return archive.project();
       case 'append': {
-        const receipt = archive.append(request.path, request.frames, liveExport ? 0 : request.window);
+        const receipt = archive.append(request.path, request.frames, liveExport?.pinsFrames ? 0 : request.window);
         return archive.hasRollingRetention ? { ...receipt, rolling: { schemaVersion: archive.schemaVersion,
           path: archive.paths().find(path => path.id === request.path)! } } : receipt;
       }
       case 'finish': {
-        if (request.window && liveExport) await liveExport.done;
+        if (request.window && liveExport?.pinsFrames) await liveExport.done;
         return archive.finish(request.path, request.state, request.window);
       }
       case 'fork-and-append-first': {
@@ -499,25 +513,46 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return assets;
       }
       case 'export': return copyFile(sqlite, db, id);
-      case 'export-snapshot': {
+      case 'export-snapshot':
+      case 'export-live-snapshot': {
         if (archive.header.clip) throw new PlaytestArchiveError('invalid_archive', '需要完整试玩归档');
+        const options = { check: () => check(id), yieldPage: yieldTask };
+        const live: { timeline: string; firstCaptureStep: number } | undefined = op === 'export-live-snapshot' ? request.selection : undefined;
+        if (live) {
+          const { timeline, firstCaptureStep } = live;
+          const path = archive.paths().find(path => path.id === timeline);
+          if (!Number.isSafeInteger(firstCaptureStep) || firstCaptureStep < 1 || path?.state !== 'recording' || path.through < firstCaptureStep)
+            throw new PlaytestArchiveError('not_ready', '当前录制尚未提交可导出的帧');
+        } else await archive.validatePortable(options);
         const selection: PlaytestFramePosition | null = request.playhead;
-        const position = selection && archive.frameTarget(selection.timeline, selection.step, selection.frameId);
-        const playhead = position ? { timeline: position.timeline, step: position.step, frameId: position.frameId } : null;
-        await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask });
-        const details = { schemaVersion: archive.schemaVersion, recordingRunId: archive.header.recordingRun.runId,
-          paths: archive.paths(), playhead };
+        const details = (copy: PlaytestArchive, playhead: PlaytestFramePosition | null) => ({
+          schemaVersion: copy.schemaVersion, recordingRunId: copy.header.recordingRun.runId,
+          paths: copy.paths(), playhead });
         const filename = 'playtest' + PLAYTEST_EXTENSION;
-        if (!playhead) return { ...details, file: await copyFile(sqlite, db, id, filename) };
+        if (!live && !selection) return { ...details(archive, null), file: await copyFile(sqlite, db, id, filename) };
         await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
         const name = makeName();
+        if (liveExport?.id === id) liveExport.snapshotName = name;
         await staging.getFileHandle(name.slice(1), { create: true });
         let snapshot: OpfsSAHPoolDatabase | undefined;
         try {
           snapshot = openDatabase(pool, name);
+          // This private copy can be discarded on interruption. Only the recording uses durable commits.
+          if (live) snapshot.exec('PRAGMA synchronous=OFF');
           await backupDatabase(sqlite, db, snapshot, id);
-          PlaytestArchive.open(database(snapshot)).setExportedPlayhead(playhead);
-          return { ...details, file: await copyFile(sqlite, snapshot, id, filename) };
+          const copy = live ? archive.openBackup(database(snapshot)) : PlaytestArchive.open(database(snapshot));
+          // SQLite incorporates writes on the source connection while the backup is in progress.
+          // Choose the playhead from the backed-up database so it describes exactly those commits.
+          const target = live ? copy.frameTarget(live.timeline, copy.paths().find(path => path.id === live.timeline)!.through)
+            : copy.frameTarget(selection!.timeline, selection!.step, selection!.frameId);
+          const playhead = { timeline: target.timeline, step: target.step, frameId: target.frameId };
+          if (live) {
+            copy.finish(live.timeline, 'complete');
+            await copy.validatePortable({ ...options, assetsAlreadyVerified: executionVerified });
+          }
+          copy.setExportedPlayhead(playhead);
+          const file = live ? await materializeSnapshot(sqlite, snapshot, id, filename) : await copyFile(sqlite, snapshot, id, filename);
+          return { ...details(copy, playhead), file };
         } finally {
           try { snapshot?.close(); } finally { await discard(name); }
         }
@@ -590,9 +625,10 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     if (pending.size >= 32) { scope.postMessage({ id: data.id, error: 'Playtest archive queue is full' }); return; }
     pending.add(data.id);
     queue = queue.then(() => {
-      if (data.op !== 'export-live-capture-share' || liveExport) return respond(data);
-      // Keep the selected prefix readable while later appends continue on the durable archive.
-      liveExport = { id: data.id, done: respond(data).finally(() => { liveExport = undefined; }) };
+      const pinsFrames = data.op === 'export-live-capture-share';
+      if (liveExport || !pinsFrames && data.op !== 'export-live-snapshot') return respond(data);
+      // Only clip extraction reads a fixed range from the source. Full exports use SQLite online backup.
+      liveExport = { id: data.id, pinsFrames, done: respond(data).finally(() => { liveExport = undefined; }) };
     });
   };
 }

@@ -81,7 +81,7 @@ export class BrowserPlaytestStore {
     return new Promise<T>((resolve, reject) => {
       const cancel = () => { if (!this.closed) this.worker.postMessage({ op: 'cancel', target: id }); };
       const timer = setTimeout(() => {
-        if (op === 'export-live-capture-share') {
+        if (op === 'export-live-capture-share' || op === 'export-live-snapshot') {
           cancel();
           finish({ id, error: '等待录制快照导出超时' });
           return;
@@ -273,5 +273,9 @@ export class BrowserPlaytestStore {
 
   exportSnapshot(expectedArchiveId: string, playhead: PlaytestFramePosition | null, signal?: AbortSignal) {
     return this.request<PlaytestArchiveSnapshot>('export-snapshot', { expectedArchiveId, playhead }, signal);
+  }
+
+  exportLiveSnapshot(expectedArchiveId: string, selection: { timeline: string; firstCaptureStep: number }, signal?: AbortSignal) {
+    return this.request<PlaytestArchiveSnapshot>('export-live-snapshot', { expectedArchiveId, selection }, signal);
   }
 }

@@ -16,9 +16,40 @@ const branchWindowSteps = rolling && process.argv.includes('--override-window') 
 await mkdir(output, { recursive: true });
 const editor = createStaticServer(site), preview = createStaticServer(site);
 const origin = server => 'http://127.0.0.1:' + server.address().port;
+const instrumentedWorker = rolling ? `(() => {
+  const timer = globalThis.setTimeout.bind(globalThis);
+  const send = globalThis.postMessage.bind(globalThis);
+  let nextStage, snapshotId, heldEncoding, release;
+  globalThis.addEventListener('message', ({data}) => {
+    if (data?.snapshotTest === 'arm') { nextStage = 'backup'; heldEncoding = false; }
+    if (data?.op === 'export-live-snapshot' && nextStage === 'backup') snapshotId = data.id;
+    if (data?.snapshotTest === 'release') release?.();
+  });
+  globalThis.postMessage = (data, ...args) => {
+    if (snapshotId !== undefined && data?.id === snapshotId && data.progress && !heldEncoding) {
+      nextStage = 'encoding';
+      heldEncoding = true;
+    }
+    return send(data, ...args);
+  };
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (nextStage && delay === 0) {
+      const stage = nextStage;
+      nextStage = undefined;
+      release = () => timer(callback, delay, ...args);
+      send({snapshotTest: stage});
+      return 0;
+    }
+    return timer(callback, delay, ...args);
+  };
+})();\n` + await readFile(path.join(site, 'playtest-archive.worker.js'), 'utf8') : null;
 const serve = editor.listeners('request')[0];
 editor.removeAllListeners('request');
 editor.on('request', (request, response) => {
+  if (instrumentedWorker && request.url === '/playtest-archive.worker.js') {
+    response.writeHead(200, {'Content-Type': 'text/javascript', 'Cross-Origin-Embedder-Policy': 'require-corp'}).end(instrumentedWorker);
+    return;
+  }
   if (request.url !== '/preview-config.json') return serve(request, response);
   response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(preview) }));
 });
@@ -37,6 +68,11 @@ try {
         if (!new URL(url, location.href).pathname.endsWith('/playtest-archive.worker.js')) return;
         this.operations = new Map();
         this.addEventListener('message', ({data}) => {
+          if (data.snapshotTest === 'backup' || data.snapshotTest === 'encoding') {
+            globalThis.fullSnapshotStage = data.snapshotTest;
+            globalThis.releaseFullSnapshot = () => NativeWorker.prototype.postMessage.call(this, {snapshotTest: 'release'});
+            return;
+          }
           if (data.progress || !this.operations.has(data.id)) return;
           const op = this.operations.get(data.id);
           this.operations.delete(data.id);
@@ -50,6 +86,10 @@ try {
         });
       }
       postMessage(message, ...transfer) {
+        if (this.operations && message.op === 'export-live-snapshot' && globalThis.holdFullSnapshot) {
+          globalThis.holdFullSnapshot = false;
+          super.postMessage({snapshotTest: 'arm'});
+        }
         if (this.operations && (message.op === 'append' || message.op === 'finish' || message.op === 'export-live-capture-share')) {
           this.operations.set(message.id, message.op);
           globalThis.liveCaptureWire.push({id: message.id, op: message.op, kind: 'request', at: performance.now(),
@@ -119,6 +159,8 @@ try {
   };
   const empty = await player.evaluate(archiveId => globalThis.godotPlayground.export_playtest_live_capture_clip({archiveId}), archiveId);
   assert.equal(empty.error?.code, 'not_ready', JSON.stringify(empty));
+  const emptyFull = await player.evaluate(archiveId => globalThis.godotPlayground.export_playtest_archive({archiveId}), archiveId);
+  assert.equal(emptyFull.error?.code, 'not_ready', JSON.stringify(emptyFull));
 
   const previewFrame = await player.locator('#preview iframe').elementHandle();
   await player.locator('#preview iframe').contentFrame().locator('canvas').focus();
@@ -167,6 +209,81 @@ try {
   assert.equal(bytes.length, snapshot.size);
   const digest = data => createHash('sha256').update(data).digest('hex');
   const frozenDigest = digest(bytes);
+
+  let liveFullSnapshot;
+  if (rolling) {
+    await waitForCommit(windowSteps + 8);
+    await player.evaluate(archiveId => {
+      globalThis.holdFullSnapshot = true;
+      globalThis.fullSnapshot = globalThis.godotPlayground.export_playtest_archive({archiveId}).then(reply => {
+        globalThis.fullSnapshotDone = reply.ok ? {ok: true, playhead: reply.result.playhead} : reply;
+        return reply;
+      });
+    }, archiveId);
+    async function waitForSnapshotStage(stage) {
+      const result = await player.waitForFunction(stage => globalThis.fullSnapshotDone
+        ?? (globalThis.fullSnapshotStage === stage ? stage : null), stage, {timeout: 30_000});
+      assert.equal(await result.jsonValue(), stage, 'Live snapshot settled before ' + stage);
+    }
+    const recordingContext = () => player.evaluate(timeline => {
+      const {capture, paths} = globalThis.godotPlayground.get_playtest_archive().result;
+      return {capture, path: paths.find(path => path.id === timeline)};
+    }, 'original');
+    const releaseSnapshot = () => player.evaluate(() => globalThis.releaseFullSnapshot());
+    await waitForSnapshotStage('backup');
+    let duringBackup;
+    try {
+      const before = await recordingContext();
+      await waitForCommit(before.path.through + 8);
+      duringBackup = await recordingContext();
+    } finally { await releaseSnapshot(); }
+    await waitForSnapshotStage('encoding');
+    let during;
+    try {
+      const busy = await player.evaluate(archiveId => globalThis.godotPlayground.export_playtest_archive({archiveId}), archiveId);
+      assert.equal(busy.error?.code, 'busy', JSON.stringify(busy));
+      const before = await recordingContext();
+      await waitForCommit(before.path.through + 8);
+      during = await recordingContext();
+    } finally { await releaseSnapshot(); }
+    const frozen = await player.evaluate(async () => {
+      const reply = await globalThis.fullSnapshot;
+      if (!reply.ok) throw Error(JSON.stringify(reply));
+      const {file, ...receipt} = reply.result;
+      return {receipt, name: file.name, url: URL.createObjectURL(file)};
+    });
+    const {playhead, paths} = frozen.receipt;
+    const frozenPath = paths.find(path => path.id === 'original');
+    assert.equal(frozen.receipt.schema, 'godotai.playtest.archive-export/1');
+    assert.equal(playhead.timeline, 'original');
+    assert.equal(playhead.step, frozenPath.through);
+    assert.equal(frozenPath.state, 'complete');
+    assert(playhead.step >= duringBackup.path.through, 'The backed-up database includes commits made during the online copy');
+    assert.equal(during.path.state, 'recording');
+    assert(during.path.through > playhead.step);
+    assert(during.path.retainedFrom > frozenPath.retainedFrom, 'The source keeps trimming while the File is being created');
+    assert(during.capture);
+    const filename = path.join(output, 'live-full-snapshot.godotrecord');
+    const downloading = player.waitForEvent('download');
+    await player.evaluate(({url, name}) => {
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = name;
+      anchor.click();
+    }, frozen);
+    await (await downloading).saveAs(filename);
+    await player.evaluate(url => URL.revokeObjectURL(url), frozen.url);
+    const saved = await readPlaytestArchive(filename);
+    try {
+      assert.deepEqual(saved.archive.paths(), paths);
+      assert.equal(saved.archive.header.clip, undefined);
+      assert.equal(saved.archive.exportedPlayhead().frameId, playhead.frameId);
+      assert.equal(saved.archive.visibleStartFor(playhead.timeline), frozenPath.retainedFrom);
+      assert.throws(() => saved.archive.frameTarget(playhead.timeline, playhead.step + 1), /exceeds the committed prefix/);
+    } finally { saved.close(); }
+    liveFullSnapshot = {filename, ...frozen.receipt, sourceDuringBackup: duringBackup.path, sourceDuringExport: during.path,
+      digest: digest(await readFile(filename))};
+  }
 
   await waitForCommit(rolling ? windowSteps * 2 + 30 : windowSteps + 20);
   const canvas = player.locator('#preview iframe').contentFrame().locator('canvas');
@@ -306,6 +423,8 @@ try {
     assert.equal(rollingBranchShare.timeline, branchRange.timeline);
     assert.equal(rollingBranchShare.range.last - rollingBranchShare.range.first + 1, branchWindowSteps);
     assert(rollingBranchShare.range.first > cut + 1);
+
+
   }
   const branchFinish = await finishCapture({dropReceipt: true});
   const branchCapture = branchFinish.recording;
@@ -383,9 +502,21 @@ try {
   assert.deepEqual(playerReplay.result.parked, {step: playerRange.last, frameId: playerRange.lastFrameId});
   assert.equal(playerReplay.result.verification.outcome, 'suffix-verified');
   assert.equal(playerReplay.result.verification.verifiedThrough, playerRange.last);
+  if (liveFullSnapshot) {
+    assert.equal(digest(await readFile(liveFullSnapshot.filename)), liveFullSnapshot.digest);
+    await control(recipient, 'file').setInputFiles(liveFullSnapshot.filename);
+    const opened = await recipient.evaluate(() => globalThis.godotPlayground.open_playtest_archive({
+      file: document.getElementById('playtest-file').files[0],
+    }));
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.deepEqual(opened.result.playhead, liveFullSnapshot.playhead);
+    assert.equal(opened.result.parked.frameId, liveFullSnapshot.playhead.frameId);
+    assert.equal(opened.result.verification.outcome, 'suffix-verified');
+    liveFullSnapshot.reopened = opened.result.parked;
+  }
   const report = {snapshot: snapshot.receipt, continuedDuringExport, finalCapture, branchRange, replay: replay.result, frozenDigest,
     hostFinish: {root: rootFinish, emptyBranch: emptyBranchFinish, branch: branchFinish, recoveredFinishReceipt: true},
-    playerShare: {range: playerRange, resumedKeyboardInput: true, replay: playerReplay.result}, ...(rollingResult && { rolling: rollingResult })};
+    playerShare: {range: playerRange, resumedKeyboardInput: true, replay: playerReplay.result}, ...(rollingResult && { rolling: rollingResult }), liveFullSnapshot};
   await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report));
 } finally {
