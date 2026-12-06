@@ -64,7 +64,9 @@ test('CLI feedback paginates inherited frames and writes atomically to main or t
     sharedId = archive.frameTarget('original', 2).frameId;
     retiredId = archive.frameTarget('original', 3).frameId;
     siblingId = archive.frameTarget('branch', 3).frameId;
-    for (let index = 1; index <= 65; index++) archive.addObservation('original', 2, 'feedback', { text: String(index) });
+    archive.addFeedback('original', 2, '1', sharedId, 'review:oldest');
+    archive.addFeedback('original', 3, 'After fork', retiredId, 'review:outside');
+    for (let index = 2; index <= 65; index++) archive.addObservation('original', 2, 'feedback', { text: String(index) });
   } finally { writer.close(); }
   const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
   const run = promisify(execFile);
@@ -87,6 +89,14 @@ test('CLI feedback paginates inherited frames and writes atomically to main or t
   const tail = await feedback('list', main, ...selected, '--before-id', String(page.next));
   assert.deepEqual(tail.items.map(note => note.text), ['2', '1']);
   assert.equal(tail.next, null);
+  const { archive, close } = await readPlaytestArchive(main, { stateOnly: true });
+  try {
+    assert.deepEqual(archive.feedbackById('branch', 'review:oldest', { frameId: sharedId }), tail.items[1]);
+    assert.throws(() => archive.feedbackById('branch', 'review:outside'), { code: 'feedback_unavailable' });
+    assert.throws(() => archive.feedbackById('branch', 'review:oldest', { frameId: siblingId }), { code: 'frame_unavailable' });
+    await assert.rejects(archive.excerpt({ path: 'branch', feedback: { ...tail.items[1], feedbackId: 'review:wrong' },
+      before: 0, after: 0 }), { code: 'feedback_unavailable' });
+  } finally { close(); }
   const edited = '修订分支反馈';
   await reject('feedback_conflict', 'add', main, ...selected, ...stable, '--text', edited);
   await reject('feedback_conflict', 'add', main, '--frame-id', sharedId, ...stable, '--text', text);

@@ -44,6 +44,7 @@ const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 type FrameAnchor = Pick<PlaytestFrameTarget, 'step' | 'frameId'>;
 const unavailableFrame = (error: unknown) => error instanceof PlaytestArchiveError && error.code === 'frame_unavailable';
 const operationError = (error: unknown) => unavailableFrame(error) ? '此帧已失效或不在所选时间线'
+  : error instanceof PlaytestArchiveError && error.code === 'feedback_unavailable' ? '此反馈已失效或不在所选时间线'
   : error instanceof Error ? error.message : String(error);
 
 async function fetchBytes(url: URL, signal?: AbortSignal) {
@@ -752,8 +753,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const frameId = position.frameId ?? (page?.archiveId === source.id && page.path === position.timeline && page.step === position.step
       ? page.frameId : undefined);
     const target = await readTarget(source, frameId ? { ...position, frameId } : position, signal, true);
-    await archive().note(target.timeline, target.step, 'feedback', { text: field.value.trim() },
-      { expectedArchiveId: source.id, frameId: target.frameId });
+    await archive().addFeedback(source.id, target, field.value.trim(), signal);
     stepControl.value = String(target.step);
     field.value = '';
     clearReplaySelection();
@@ -771,7 +771,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (current.id !== source.id) throw Error('当前归档已切换');
     const item = current.paths.find(timeline => timeline.id === path);
     if (!item) throw Error('分支尚未提交，没有可绑定的录制步');
-    await archive().note(path, item.through, 'feedback', { text: field.value.trim() }, { expectedArchiveId: source.id });
+    await archive().addFeedback(source.id, { timeline: path, step: item.through }, field.value.trim());
     field.value = '';
     update(current, path);
     stepControl.value = String(item.through);
@@ -846,6 +846,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     await prepareReplayFile(clip, signal);
   }
 
+  function showReplayFeedback(source: PlaytestArchiveSummary, { timeline, step, frameId }: { timeline: string } & FrameAnchor,
+    items: PlaytestFeedback[], next: number | null) {
+    feedbackPage = { archiveId: source.id, path: timeline, step, frameId, items, next };
+    feedbackControl.replaceChildren(...items.map(item => new Option(item.ownerPath + ' · ' + item.text.slice(0, 120))));
+  }
+
   bind('playtest-replay-open', async signal => {
     const source = replayReady();
     const { timeline: path, step, frameId } = await readTarget(source, selectedPosition(true), signal, true);
@@ -854,8 +860,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const result = await archive().feedbackAt(source.id, path, step, null, signal, frameId);
     signal.throwIfAborted();
     if (!result.items.length) { label('此步没有已保存的反馈'); return; }
-    feedbackPage = { archiveId: source.id, path, step, frameId, ...result };
-    for (const item of result.items) feedbackControl.add(new Option(item.ownerPath + ' · ' + item.text.slice(0, 120)));
+    showReplayFeedback(source, { timeline: path, step, frameId }, result.items, result.next);
     await prepareReplayExcerpt(signal);
   });
   bind('playtest-replay-feedback-more', async signal => {
@@ -874,7 +879,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (!page || page.archiveId !== source.id || !item?.frameId || item.step === 0) throw Error('请先选择已录制帧的反馈');
     await readTarget(source, { timeline: page.path, step: item.step, frameId: item.frameId }, signal);
     const url = new URL(location.href);
-    url.hash = new URLSearchParams({ 'playtest-archive': source.id, timeline: page.path, frameId: item.frameId }).toString();
+    url.hash = new URLSearchParams({ 'playtest-archive': source.id, timeline: page.path, frameId: item.frameId,
+      ...(item.feedbackId === undefined ? {} : { feedbackId: item.feedbackId }) }).toString();
     await navigator.clipboard.writeText(url.href);
     label('已复制本地反馈帧链接');
   });
@@ -990,12 +996,17 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     await runOperation('playtest-seek', async signal => {
       const id = link.get('playtest-archive'), timeline = link.get('timeline'), frameId = link.get('frameId');
       if (!id || !timeline || !isPlaytestFrameId(frameId)) throw Error('本地反馈帧链接无效');
-      const { summary: document, target } = await archive().reopenFrame(id, timeline, frameId, signal);
+      const { summary: document, target, feedback } = await archive().reopenFrame(id, timeline, frameId, signal,
+        link.get('feedbackId') ?? undefined);
       const item = document.paths.find(path => path.id === target.timeline)!;
       update(document, item.id);
       frameIdControl.value = frameId;
       signal.throwIfAborted();
-      await seekArchive(document, item, target, signal);
+      const parkedAtTarget = await seekArchive(document, item, target, signal);
+      if (parkedAtTarget && feedback) {
+        showReplayFeedback(document, target, [feedback], null);
+        await prepareReplayExcerpt(signal);
+      }
     });
   }
   bind('playtest-restore', async signal => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -180,7 +180,13 @@ try {
   await click('replay-open');
   await status('回放页面已准备好');
   const currentLink = await copyLink();
-  assert.equal(new URLSearchParams(new URL(currentLink).hash.slice(1)).get('frameId'), newId);
+  const currentLinkParams = new URLSearchParams(new URL(currentLink).hash.slice(1));
+  assert.equal(currentLinkParams.get('frameId'), newId);
+  const feedbackId = currentLinkParams.get('feedbackId');
+  assert(feedbackId);
+  await control('feedback').fill('Newer feedback on the same frame');
+  await click('note');
+  await status('已保存该帧反馈');
   const replacedFile = await download('replaced');
   await read(replacedFile, archive => {
     assert.deepEqual(archive.paths().map(item => item.id), ['original']);
@@ -188,9 +194,12 @@ try {
     assert.equal(archive.paths()[0].through, replaced.committedThrough);
     assert.equal(archive.frames('original', cut + 1, cut + 1)[0].store.rider.contact, null);
     const notes = archive.observations('original');
-    assert.deepEqual(notes.filter(note => note.kind === 'feedback').map(note => note.data.text), ['retained feedback', 'New frame feedback']);
+    assert.deepEqual(notes.filter(note => note.kind === 'feedback').map(note => note.data.text),
+      ['retained feedback', 'New frame feedback', 'Newer feedback on the same frame']);
     assert.equal(archive.feedbackAt('original', cut + 1, null).items[0].frameId, newId);
-    assert.equal(notes.find(note => note.data.text === 'New frame feedback').data.frameId, newId);
+    const selected = archive.feedbackById('original', feedbackId);
+    assert.equal(selected.frameId, newId);
+    assert.equal(selected.text, 'New frame feedback');
     const replace = notes.filter(note => note.kind === 'head-replace');
     assert.equal(replace.length, 1);
     assert.equal(replace[0].step, cut);
@@ -201,6 +210,18 @@ try {
   assert.equal(command('frame', 'evidence', replacedFile, '--frame-id', newId).step, cut + 1);
   assert.throws(() => command('frame', 'query', replacedFile, '--frame-id', replacedId),
     error => JSON.parse(error.stderr).code === 'frame_unavailable');
+  const destination = path.join(out, 'selected-feedback');
+  const bundle = command('bundle-replay', replacedFile, '--feedback-id', feedbackId,
+    '--preview-base', origin(preview), '--out', destination, '--before', '0', '--after', '0');
+  const bundled = JSON.parse(await readFile(path.join(bundle.player, 'clip.json'), 'utf8'));
+  assert.equal(bundled.range.anchor, cut + 1);
+  assert.equal(bundled.feedback.feedbackId, feedbackId);
+  assert.equal(bundled.feedback.text, 'New frame feedback');
+  assert.equal(bundle.feedbackId, feedbackId);
+  const mismatched = path.join(out, 'mismatched-feedback');
+  assert.throws(() => command('bundle-replay', replacedFile, '--feedback-id', feedbackId, '--step', String(cut),
+    '--preview-base', origin(preview), '--out', mismatched), error => JSON.parse(error.stderr).code === 'frame_unavailable');
+  await assert.rejects(stat(mismatched), { code: 'ENOENT' });
   console.log('Replaced exclusive suffix after losing the write receipt', { through: replaced.committedThrough });
 
   await control('step').fill('1');
@@ -222,9 +243,20 @@ try {
     assert(await previewFrame.evaluate(frame => frame === document.querySelector('#preview iframe')));
     assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
   }
+  currentLinkParams.set('feedbackId', 'missing');
+  await page.evaluate(hash => { location.hash = hash; }, currentLinkParams.toString());
+  await status('此反馈已失效或不在所选时间线');
+  assert(await previewFrame.evaluate(frame => frame === document.querySelector('#preview iframe')));
   await page.evaluate(url => { location.hash = new URL(url).hash; }, currentLink);
+  await status('回放页面已准备好');
+  assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
+  assert.match(await control('replay-summary').textContent(), /New frame feedback$/);
+  currentLinkParams.delete('feedbackId');
+  await page.evaluate(hash => { location.hash = hash; }, currentLinkParams.toString());
   await status('已核验并停在第 ' + (cut + 1) + ' 步');
   assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
+  result.selectedFeedback = { feedbackId, bundleAnchor: bundled.range.anchor, localLink: true,
+    missingFeedbackRejected: true, frameOnlyLinkStillOpens: true };
   await page.evaluate(() => history.replaceState(history.state, '', location.pathname + location.search));
   console.log('Rejected retired playback targets and reopened the live feedback target', { step: cut + 1 });
 
@@ -274,8 +306,9 @@ try {
   }
   await page.evaluate(url => history.replaceState(history.state, '', url), currentLink);
   await page.reload();
-  await status('已核验并停在第 ' + (cut + 1) + ' 步');
+  await status('回放页面已准备好');
   assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
+  assert.match(await control('replay-summary').textContent(), /New frame feedback$/);
   Object.assign(result, { cancelledBeforeInput: true, replacedThrough: replaced.committedThrough,
     automaticBranch: branched.timeline, branchThrough: branched.committedThrough, receiptsRecovered: traces.lost,
     reopenedTimelinesVerified: 3, frameIdentity: { retained, replaced: replacedId, current: newId, feedbackVerified: true },

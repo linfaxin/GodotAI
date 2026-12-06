@@ -38,7 +38,7 @@ export interface PlaytestFeedback {
 
 export interface PlaytestExcerptSelection {
   path: string;
-  feedback: Pick<PlaytestFeedback, 'ownerPath' | 'id' | 'frameId'>;
+  feedback: Pick<PlaytestFeedback, 'ownerPath' | 'id' | 'frameId' | 'feedbackId'>;
   before: number;
   after: number;
 }
@@ -881,6 +881,27 @@ export class PlaytestArchive {
     return { items, next: rows.length > items.length ? items.at(-1)!.id : null };
   }
 
+  feedbackById(timeline: string, feedbackId: string, selection: Partial<Pick<PlaytestFramePosition, 'step' | 'frameId'>> = {}) {
+    const row = this.feedbackRow(feedbackId);
+    const chain = this.chain(timeline);
+    const owner = chain.findIndex(path => path.id === row?.path);
+    if (!row || owner < 0 || typeof row.step !== 'number'
+      || row.step < (this.header.clip?.first ?? 0) || row.step > this.prefixEnd(chain, owner))
+      throw new PlaytestArchiveError('feedback_unavailable', 'Feedback ID is unavailable on the selected timeline');
+    if (selection.step !== undefined && selection.step !== row.step)
+      throw new PlaytestArchiveError('frame_unavailable', 'Feedback ID does not match the selected step');
+    if (selection.frameId !== undefined) this.resolvePosition({ timeline, step: row.step, frameId: selection.frameId });
+    return this.readFeedback(row, this.idAt(this.frameAt(chain, row.step).ownerPath, row.step));
+  }
+
+  private feedbackRow(feedbackId: string) {
+    if (typeof feedbackId !== 'string' || !feedbackIdPattern.test(feedbackId)) throw Error('Invalid playtest feedback ID');
+    const rows = this.db.all(
+      "SELECT id,path,step,json FROM observations WHERE kind='feedback' AND json_extract(json,'$.feedbackId')=? LIMIT 2", feedbackId);
+    if (rows.length > 1) throw new PlaytestArchiveError('invalid_archive', 'Duplicate playtest feedback ID');
+    return rows[0];
+  }
+
   observationsAt(path: string, step: number, beforeId: number | null, frameId?: string) {
     const position = this.resolvePosition({ timeline: path, step, frameId });
     return this.observationPage(this.chain(path), position.step, beforeId);
@@ -921,6 +942,8 @@ export class PlaytestArchive {
     this.requireStep(chain, step);
     if (step > this.prefixEnd(chain, owner)) throw Error('所选反馈位于分叉点之后');
     const note = this.readFeedback(rows[0], this.idAt(this.frameAt(chain, step).ownerPath, step));
+    if (feedback.feedbackId !== undefined && note.feedbackId !== feedback.feedbackId)
+      throw new PlaytestArchiveError('feedback_unavailable', 'The selected feedback ID has changed');
     const first = Math.max(this.header.clip?.first ?? 0, note.step - before);
     const last = note.step + Math.min(after, selected.through - note.step);
     return this.collectExcerpt(chain, { ...this.describeExcerpt(selected, first, last, note.step), feedback: note }, yieldPage);
@@ -1312,13 +1335,9 @@ export class PlaytestArchive {
     frameId?: string; feedbackId: string; operation: 'add' | 'update';
   }) {
     if (typeof text !== 'string' || !text.trim()) throw Error('Expected nonempty playtest feedback');
-    if (typeof feedbackId !== 'string' || !feedbackIdPattern.test(feedbackId)) throw Error('Invalid playtest feedback ID');
     return transaction(this.db, () => {
       const target = this.frameTarget(timeline, step, frameId);
-      const rows = this.db.all(
-        "SELECT id,path,step,json FROM observations WHERE kind='feedback' AND json_extract(json,'$.feedbackId')=? LIMIT 2", feedbackId);
-      if (rows.length > 1) throw new PlaytestArchiveError('invalid_archive', 'Duplicate playtest feedback ID');
-      const existing = rows[0];
+      const existing = this.feedbackRow(feedbackId);
       if (existing) {
         if (existing.path !== timeline || existing.step !== target.step)
           throw new PlaytestArchiveError('feedback_conflict', 'Feedback ID belongs to another timeline or step');

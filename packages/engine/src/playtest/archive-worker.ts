@@ -201,9 +201,11 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       } else if (!validName.test(name) || !pool.getFileNames().includes(name)) throw Error('Unknown local playtest archive');
       const select = (target: OpenArchive) => {
         if (request.selection === undefined) return summary(target);
-        const { timeline, frameId } = request.selection;
+        const { timeline, frameId, feedbackId } = request.selection;
         if (!isPlaytestFrameId(frameId) || frameId.startsWith('initial:')) throw Error('帧链接需要已录制帧的 ID');
-        return { summary: summary(target), target: target.archive.frameTarget(timeline, undefined, frameId) };
+        const frame = target.archive.frameTarget(timeline, undefined, frameId);
+        const feedback = feedbackId === undefined ? undefined : target.archive.feedbackById(timeline, feedbackId, { frameId });
+        return { summary: summary(target), target: frame, ...(feedback && { feedback }) };
       };
       if (current?.name === name) return select(current);
       // Validate the staged database before publishing it as current.
@@ -253,7 +255,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
-    if ((['feedback-at', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at', 'require-execution'].includes(op)
+    if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at', 'require-execution'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
@@ -276,6 +278,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'observations': return archive.observations(request.path, 0, request.step);
       case 'observations-at': return archive.observationsAt(request.timeline, request.step, request.beforeId, request.frameId);
       case 'feedback-at': return archive.feedbackAt(request.path, request.step, request.beforeId, request.frameId);
+      case 'add-feedback': return archive.addFeedback(request.timeline, request.step, request.text, request.frameId);
       case 'excerpt': return archive.excerpt(request.selection, async () => { await yieldTask(); check(id); });
       case 'asset': {
         const asset = await archive.asset(request.path);

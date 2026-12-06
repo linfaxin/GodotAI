@@ -1,5 +1,5 @@
 import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
-  type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection, type PlaytestFrameTarget,
+  type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection, type PlaytestFeedback, type PlaytestFrameTarget,
   type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
 import type { PlaytestFrameSelector } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
@@ -88,9 +88,9 @@ export class BrowserPlaytestStore {
 
   reopen(name: string) { return this.request<PlaytestArchiveSummary>('reopen', { name }); }
 
-  reopenFrame(name: string, timeline: string, frameId: string, signal?: AbortSignal) {
-    return this.request<{ summary: PlaytestArchiveSummary; target: PlaytestFrameTarget }>('reopen',
-      { name, selection: { timeline, frameId } }, signal);
+  reopenFrame(name: string, timeline: string, frameId: string, signal?: AbortSignal, feedbackId?: string) {
+    return this.request<{ summary: PlaytestArchiveSummary; target: PlaytestFrameTarget; feedback?: PlaytestFeedback }>('reopen',
+      { name, selection: { timeline, frameId, feedbackId } }, signal);
   }
 
   open(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
@@ -146,6 +146,10 @@ export class BrowserPlaytestStore {
 
   feedbackAt(expectedArchiveId: string, path: string, step: number, beforeId: number | null, signal?: AbortSignal, frameId?: string) {
     return this.request<ReturnType<PlaytestArchive['feedbackAt']>>('feedback-at', { expectedArchiveId, path, step, beforeId, frameId }, signal);
+  }
+
+  addFeedback(expectedArchiveId: string, { timeline, step, frameId }: PlaytestFrameSelector, text: string, signal?: AbortSignal) {
+    return this.request<PlaytestFeedback>('add-feedback', { expectedArchiveId, timeline, step, frameId, text }, signal);
   }
 
   excerpt(expectedArchiveId: string, selection: PlaytestExcerptSelection, signal?: AbortSignal) {
