@@ -1,5 +1,5 @@
 import type { default as sqlite3InitModule, OpfsSAHPoolDatabase, SAHPoolUtil } from '@sqlite.org/sqlite-wasm';
-import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, PlaytestArchiveError, type PlaytestDatabase } from './archive.js';
+import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, PlaytestArchiveError, isPlaytestFrameId, type PlaytestDatabase } from './archive.js';
 
 type SQLite = Awaited<ReturnType<typeof sqlite3InitModule>>;
 type Scope = {
@@ -199,7 +199,13 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           if (total !== file.size) throw Error('Incomplete playtest file');
         } catch (error) { await discard(name); throw error; }
       } else if (!validName.test(name) || !pool.getFileNames().includes(name)) throw Error('Unknown local playtest archive');
-      if (current?.name === name) return summary(current);
+      const select = (target: OpenArchive) => {
+        if (request.selection === undefined) return summary(target);
+        const { timeline, frameId } = request.selection;
+        if (!isPlaytestFrameId(frameId) || frameId.startsWith('initial:')) throw Error('帧链接需要已录制帧的 ID');
+        return { summary: summary(target), target: target.archive.frameTarget(timeline, undefined, frameId) };
+      };
+      if (current?.name === name) return select(current);
       // Validate the staged database before publishing it as current.
       let db: OpfsSAHPoolDatabase | undefined;
       try {
@@ -211,8 +217,10 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(db.selectValue('PRAGMA page_size'))));
         if (op === 'open') await removeEntry(staging, name.slice(1));
         const opened = { name, db, archive };
+        const result = select(opened);
+        check(id);
         switchArchive(opened);
-        return summary(opened);
+        return result;
       } catch (error) {
         db?.close();
         if (op === 'open') await discard(name);
@@ -245,8 +253,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
-    if ((['feedback-at', 'excerpt', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at', 'require-execution'].includes(op)
-      || op === 'observe' && request.expectedArchiveId !== undefined)
+    if ((['feedback-at', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at', 'require-execution'].includes(op)
+      || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
       throw Error('Playtest archive changed during recording');
@@ -257,16 +265,17 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'project': return archive.project();
       case 'append': return archive.append(request.path, request.frames);
       case 'finish': return archive.finish(request.path, request.state);
-      case 'fork-and-append-first': return archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame, request.origin);
-      case 'continue-and-append-first': return archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame, request.origin);
+      case 'fork-and-append-first': return archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame, request.origin, request.frameId);
+      case 'continue-and-append-first': return archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame, request.origin, request.frameId);
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
-      case 'frames': return archive.frames(request.path, request.first, request.last);
+      case 'frames': return archive.frames(request.path, request.first, request.last, request.anchor);
+      case 'frame-target': return archive.frameTarget(request.timeline, request.step, request.frameId);
       case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step, request.frameId);
       case 'frame-diff': return archive.diffFrames(request.from, request.to, request.field);
       case 'store-plan': return archive.storePlan(request.tasks);
       case 'observations': return archive.observations(request.path, 0, request.step);
       case 'observations-at': return archive.observationsAt(request.timeline, request.step, request.beforeId, request.frameId);
-      case 'feedback-at': return archive.feedbackAt(request.path, request.step, request.beforeId);
+      case 'feedback-at': return archive.feedbackAt(request.path, request.step, request.beforeId, request.frameId);
       case 'excerpt': return archive.excerpt(request.selection, async () => { await yieldTask(); check(id); });
       case 'asset': {
         const asset = await archive.asset(request.path);

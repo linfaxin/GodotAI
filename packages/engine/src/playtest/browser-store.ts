@@ -1,5 +1,5 @@
 import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
-  type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection,
+  type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection, type PlaytestFrameTarget,
   type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
 import type { PlaytestFrameSelector } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
@@ -88,6 +88,11 @@ export class BrowserPlaytestStore {
 
   reopen(name: string) { return this.request<PlaytestArchiveSummary>('reopen', { name }); }
 
+  reopenFrame(name: string, timeline: string, frameId: string, signal?: AbortSignal) {
+    return this.request<{ summary: PlaytestArchiveSummary; target: PlaytestFrameTarget }>('reopen',
+      { name, selection: { timeline, frameId } }, signal);
+  }
+
   open(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
     return this.request<PlaytestArchiveSummary>('open', { file }, signal, progress);
   }
@@ -104,22 +109,27 @@ export class BrowserPlaytestStore {
     return this.request<void>('finish', { path, state, expectedArchiveId });
   }
 
-  forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame, origin?: PlaytestBranchOrigin) {
-    return this.request<{ through: number }>('fork-and-append-first', { expectedArchiveId, path, parent, cut, frame, origin });
+  forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame,
+    origin?: PlaytestBranchOrigin, frameId?: string) {
+    return this.request<{ through: number }>('fork-and-append-first', { expectedArchiveId, path, parent, cut, frame, origin, frameId });
   }
 
   continueAndAppendFirst(expectedArchiveId: string, head: PlaytestPath, fallback: string, step: number,
-    frame: PlaytestFrame, origin: PlaytestBranchOrigin) {
+    frame: PlaytestFrame, origin: PlaytestBranchOrigin, frameId?: string) {
     return this.request<{ path: string; through: number }>('continue-and-append-first',
-      { expectedArchiveId, head, fallback, step, frame, origin });
+      { expectedArchiveId, head, fallback, step, frame, origin, frameId });
   }
 
   timelineDigest(path: string, through: number) {
     return this.request<string>('timeline-digest', { path, through });
   }
 
-  frames(path: string, first: number, last: number) {
-    return this.request<PlaytestFrame[]>('frames', { path, first, last });
+  frames(path: string, first: number, last: number, selection?: { expectedArchiveId: string; anchor: { step: number; frameId?: string } }) {
+    return this.request<PlaytestFrame[]>('frames', { path, first, last, ...selection });
+  }
+
+  frameTarget(expectedArchiveId: string, position: PlaytestFrameSelector, signal?: AbortSignal) {
+    return this.request<PlaytestFrameTarget>('frame-target', { expectedArchiveId, ...position }, signal);
   }
 
   frameEvidence(expectedArchiveId: string, timeline: string, step: number | undefined, signal?: AbortSignal, frameId?: string) {
@@ -134,8 +144,8 @@ export class BrowserPlaytestStore {
     return this.request<ReturnType<PlaytestArchive['storePlan']>>('store-plan', { expectedArchiveId, tasks }, signal);
   }
 
-  feedbackAt(expectedArchiveId: string, path: string, step: number, beforeId: number | null, signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['feedbackAt']>>('feedback-at', { expectedArchiveId, path, step, beforeId }, signal);
+  feedbackAt(expectedArchiveId: string, path: string, step: number, beforeId: number | null, signal?: AbortSignal, frameId?: string) {
+    return this.request<ReturnType<PlaytestArchive['feedbackAt']>>('feedback-at', { expectedArchiveId, path, step, beforeId, frameId }, signal);
   }
 
   excerpt(expectedArchiveId: string, selection: PlaytestExcerptSelection, signal?: AbortSignal) {

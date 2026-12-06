@@ -52,6 +52,7 @@ try {
   browser = await launchBrowser({ headless: true,
     args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: origin(editor) });
   await page.addInitScript(() => {
     globalThis.continuations = { requests: [], dropNext: false, lost: 0 };
     const drops = new WeakMap();
@@ -59,7 +60,7 @@ try {
     const listen = Worker.prototype.addEventListener;
     Worker.prototype.postMessage = function (message, ...rest) {
       if (message?.op === 'continue-and-append-first') {
-        globalThis.continuations.requests.push({ archive: message.expectedArchiveId, fallback: message.fallback });
+        globalThis.continuations.requests.push({ archive: message.expectedArchiveId, fallback: message.fallback, frameId: message.frameId });
         if (globalThis.continuations.dropNext) {
           drops.set(this, message.id);
           globalThis.continuations.dropNext = false;
@@ -92,6 +93,11 @@ try {
     await control('file').setInputFiles(file);
     await click('open');
     await status('归档已打开');
+  };
+  const copyLink = async () => {
+    await click('feedback-link');
+    await status('已复制本地反馈帧链接');
+    return page.evaluate(() => navigator.clipboard.readText());
   };
   const continueHere = async () => {
     await panel();
@@ -140,6 +146,11 @@ try {
   const replacedId = (await browserFrame({ step: cut + 1 })).result.frameId;
   assert.equal(typeof retained, 'string');
   assert.equal(typeof replacedId, 'string');
+  await control('step').fill(String(cut + 1));
+  await click('replay-open');
+  await status('回放页面已准备好');
+  const retiredLink = await copyLink();
+  assert.equal(new URLSearchParams(new URL(retiredLink).hash.slice(1)).get('frameId'), replacedId);
   await continueHere();
   await panel();
   await click('cancel');
@@ -168,6 +179,8 @@ try {
   await status('已保存该帧反馈');
   await click('replay-open');
   await status('回放页面已准备好');
+  const currentLink = await copyLink();
+  assert.equal(new URLSearchParams(new URL(currentLink).hash.slice(1)).get('frameId'), newId);
   const replacedFile = await download('replaced');
   await read(replacedFile, archive => {
     assert.deepEqual(archive.paths().map(item => item.id), ['original']);
@@ -190,6 +203,31 @@ try {
     error => JSON.parse(error.stderr).code === 'frame_unavailable');
   console.log('Replaced exclusive suffix after losing the write receipt', { through: replaced.committedThrough });
 
+  await control('step').fill('1');
+  await control('frame-id').fill(newId);
+  await click('restore');
+  await status('已恢复第 ' + (cut + 1) + ' 步');
+  assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
+  assert.equal(await control('step').inputValue(), String(cut + 1));
+  await page.waitForFunction(() => !document.getElementById('playtest-seek').disabled);
+  const previewFrame = await page.locator('#preview iframe').elementHandle();
+  await page.evaluate(url => { location.hash = new URL(url).hash; }, retiredLink);
+  await status('此帧已失效或不在所选时间线');
+  assert(await previewFrame.evaluate(frame => frame === document.querySelector('#preview iframe')));
+  for (const action of ['seek', 'restore']) {
+    await control('frame-id').fill(replacedId);
+    await click(action);
+    await status('此帧已失效或不在所选时间线');
+    await page.waitForFunction(action => !document.getElementById('playtest-' + action).disabled, action);
+    assert(await previewFrame.evaluate(frame => frame === document.querySelector('#preview iframe')));
+    assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
+  }
+  await page.evaluate(url => { location.hash = new URL(url).hash; }, currentLink);
+  await status('已核验并停在第 ' + (cut + 1) + ' 步');
+  assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
+  await page.evaluate(() => history.replaceState(history.state, '', location.pathname + location.search));
+  console.log('Rejected retired playback targets and reopened the live feedback target', { step: cut + 1 });
+
   await open(shared);
   await continueHere();
   const branched = await play('已保留原路线并建立分支');
@@ -201,6 +239,7 @@ try {
   assert.equal(traces.requests.length, 4);
   assert.deepEqual(traces.requests[0], traces.requests[1]);
   assert.deepEqual(traces.requests[2], traces.requests[3]);
+  assert(traces.requests.every(request => request.frameId === retained));
   assert.equal(traces.requests[2].fallback, branched.timeline);
   const keeperDigest = await read(shared, archive => archive.timelineDigest('keeper', keeper.committedThrough));
   await read(exported, async archive => {
@@ -223,15 +262,25 @@ try {
   await status('已打开最后一次提交的数据');
   for (const [timeline, last] of [['original', previousHead], ['keeper', keeper.committedThrough],
     [branched.timeline, branched.committedThrough]]) {
+    const frameId = await read(exported, archive => archive.frameTarget(timeline, last).frameId);
     await control('path').selectOption(timeline);
     await control('step').fill(String(last));
     await click('seek');
-    await status('原记录已核验到末尾');
-    assert.equal(JSON.parse(await control('evidence').textContent()).step, last);
+    await page.waitForFunction(({ last, frameId }) => {
+      const evidence = JSON.parse(document.querySelector('#playtest-evidence').textContent || '{}');
+      return evidence.step === last && evidence.frameId === frameId
+        && document.querySelector('#playtest-status').textContent.includes('原记录已核验到末尾');
+    }, { last, frameId }, { timeout: 60_000 });
   }
+  await page.evaluate(url => history.replaceState(history.state, '', url), currentLink);
+  await page.reload();
+  await status('已核验并停在第 ' + (cut + 1) + ' 步');
+  assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
   Object.assign(result, { cancelledBeforeInput: true, replacedThrough: replaced.committedThrough,
     automaticBranch: branched.timeline, branchThrough: branched.committedThrough, receiptsRecovered: traces.lost,
-    reopenedTimelinesVerified: 3, frameIdentity: { retained, replaced: replacedId, current: newId, feedbackVerified: true } });
+    reopenedTimelinesVerified: 3, frameIdentity: { retained, replaced: replacedId, current: newId, feedbackVerified: true },
+    frameNavigation: { restoredById: cut + 1, soughtFromFeedbackLink: cut + 1, openedLinkOnStartup: true,
+      retiredTargetsPreservedPreview: true, takeoversGuarded: true } });
 } finally {
   await browser?.close();
   await Promise.all([editor, preview].map(server => new Promise(resolve => server.close(resolve))));

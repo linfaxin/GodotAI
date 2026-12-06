@@ -187,6 +187,7 @@
   <div class="playtest-controls">
     <label>时间线 <select id="playtest-path"></select></label>
     <label>物理步 <input id="playtest-step" type="number" value="1" min="0"></label>
+    <label>帧 ID <input id="playtest-frame-id" type="text" placeholder="可选" maxlength="88" spellcheck="false"></label>
     <button id="playtest-read" data-playtest-operation type="button">查看该步</button>
     <button id="playtest-view" data-playtest-operation type="button">浏览原画面</button>
     <button id="playtest-restore" data-playtest-operation type="button" hidden>恢复到该步</button>
@@ -226,6 +227,7 @@
     </div>
     <div class="playtest-controls">
       <a id="playtest-replay-download" download="playtest-replay.html" hidden>下载回放 HTML</a>
+      <button id="playtest-feedback-link" data-playtest-operation type="button">复制本地反馈帧链接</button>
       <button id="playtest-replay-attach" data-playtest-operation type="button">附上当前预览截图</button>
       <span id="playtest-replay-image-hint" hidden>快进到反馈步后可附图</span>
     </div>

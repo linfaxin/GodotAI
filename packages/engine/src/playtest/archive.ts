@@ -117,10 +117,12 @@ export interface PlaytestObservation {
   kind: string;
   data: unknown;
 }
-export interface PlaytestFrameEvidence extends PlaytestFramePosition {
+export interface PlaytestFrameTarget extends PlaytestFramePosition {
   ownerPath: string;
-  sourceOwnerPath?: string;
   frame: PlaytestFrame | (PlaytestState & { step: 0 });
+}
+export interface PlaytestFrameEvidence extends PlaytestFrameTarget {
+  sourceOwnerPath?: string;
   observations: PlaytestObservation[];
   nextObservationId: number | null;
 }
@@ -563,7 +565,7 @@ export class PlaytestArchive {
     });
   }
 
-  forkAndAppendFirst(id: string, parent: string, cut: number, frame: PlaytestFrame, origin?: PlaytestBranchOrigin) {
+  forkAndAppendFirst(id: string, parent: string, cut: number, frame: PlaytestFrame, origin?: PlaytestBranchOrigin, frameId?: string) {
     this.requireContinuable();
     if (typeof id !== 'string' || !pathPattern.test(id) || id === 'original'
       || typeof parent !== 'string' || !pathPattern.test(parent) || id === parent
@@ -572,7 +574,10 @@ export class PlaytestArchive {
     const json = this.validatedFrameJSON(frame, first);
     if (origin !== undefined && !validBranchOrigin(origin, cut, this.header.contract))
       throw Error('Invalid playtest branch capture identity');
-    return transaction(this.db, () => this.writeFirstBranchFrame(id, parent, cut, json, origin && playtestJSON(branchOriginData(origin))));
+    return transaction(this.db, () => {
+      if (frameId !== undefined) this.resolvePosition({ timeline: parent, step: cut, frameId });
+      return this.writeFirstBranchFrame(id, parent, cut, json, origin && playtestJSON(branchOriginData(origin)));
+    });
   }
 
   private writeFirstBranchFrame(id: string, parent: string, cut: number, json: string, originJSON?: string) {
@@ -596,7 +601,8 @@ export class PlaytestArchive {
     return { through: first };
   }
 
-  frames(path: string, first: number, last: number): PlaytestFrame[] {
+  frames(path: string, first: number, last: number, anchor?: Pick<PlaytestFramePosition, 'step' | 'frameId'>): PlaytestFrame[] {
+    if (anchor?.frameId !== undefined) this.resolvePosition({ timeline: path, step: anchor.step, frameId: anchor.frameId });
     return this.readFrames(path, first, last, this.header.clip?.first ?? 0);
   }
 
@@ -649,15 +655,18 @@ export class PlaytestArchive {
     return { timeline, step, frameId };
   }
 
-  frameEvidence(timeline: string, step: number | undefined, frameId?: string): PlaytestFrameEvidence {
+  frameTarget(timeline: string, step: number | undefined, frameId?: string): PlaytestFrameTarget {
     const position = this.resolvePosition({ timeline, step, frameId });
-    const chain = this.chain(timeline);
-    const { ownerPath, frame } = this.frameAt(chain, position.step);
+    const { ownerPath, frame } = this.frameAt(this.chain(timeline), position.step);
     const id = this.idAt(ownerPath, position.step);
-    const { items, next } = this.observationPage(chain, position.step, null);
-    const sourceOwnerPath = this.sourceOwnerPath(position.step);
-    return { ...position, ...(id === undefined ? {} : { frameId: id }), ownerPath,
-      ...(sourceOwnerPath && { sourceOwnerPath }), frame, observations: items, nextObservationId: next };
+    return { ...position, ...(id === undefined ? {} : { frameId: id }), ownerPath, frame };
+  }
+
+  frameEvidence(timeline: string, step: number | undefined, frameId?: string): PlaytestFrameEvidence {
+    const target = this.frameTarget(timeline, step, frameId);
+    const { items, next } = this.observationsAt(timeline, target.step, null);
+    const sourceOwnerPath = this.sourceOwnerPath(target.step);
+    return { ...target, ...(sourceOwnerPath && { sourceOwnerPath }), observations: items, nextObservationId: next };
   }
 
   queryFrame(timeline: string, step: number | undefined, field: string, frameId?: string) {
@@ -804,7 +813,8 @@ export class PlaytestArchive {
     return { ownerPath: row.path, id: row.id, step: row.step, text: data.text, ...(frameId === undefined ? {} : { frameId }) };
   }
 
-  feedbackAt(path: string, step: number, beforeId: number | null) {
+  feedbackAt(path: string, step: number, beforeId: number | null, frameId?: string) {
+    if (frameId !== undefined) this.resolvePosition({ timeline: path, step, frameId });
     const chain = this.chain(path);
     const rows = this.observationRows(chain, step, beforeId, 'feedback');
     const id = rows.length ? this.idAt(this.frameAt(chain, step).ownerPath, step) : undefined;
@@ -1040,7 +1050,8 @@ export class PlaytestArchive {
   }
 
   /** Decide where to record and commit the first frame together on the browser's exclusive archive handle. */
-  continueAndAppendFirst(expected: PlaytestPath, fallback: string, from: number, frame: PlaytestFrame, origin: PlaytestBranchOrigin) {
+  continueAndAppendFirst(expected: PlaytestPath, fallback: string, from: number, frame: PlaytestFrame, origin: PlaytestBranchOrigin,
+    frameId?: string) {
     this.requireContinuable();
     const { id, through: head } = expected;
     if (typeof id !== 'string' || !pathPattern.test(id) || typeof fallback !== 'string' || !pathPattern.test(fallback)
@@ -1056,6 +1067,7 @@ export class PlaytestArchive {
     const receipt = { ...capture, continuationId: fallback, previousHead: head, from, through: first };
     const receiptJSON = playtestObservationJSON(receipt);
     return transaction(this.db, () => {
+      if (frameId !== undefined) this.resolvePosition({ timeline: id, step: from, frameId });
       const paths = this.paths();
       const current = paths.find(path => path.id === id);
       const saved = this.db.one(`SELECT json FROM observations WHERE path=? AND step=? AND kind=?

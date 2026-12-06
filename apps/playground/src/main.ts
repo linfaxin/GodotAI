@@ -698,7 +698,9 @@ async function start(){
  const restored=await restore(),shared=await importShared();
  select(demos.find(d=>d.id===(shared??new URL(location.href).searchParams.get('project')??restored))??demos[0],false,!shared);
  if(shared)await save(()=>{const url=new URL(location.href);url.hash='';history.replaceState(history.state,'',url.href);});
- await prepareRuntime(true);
+ await prepareRuntime(!location.hash.startsWith('#playtest-archive='));
+ window.addEventListener('hashchange',()=>{void playtestPanel.openFrameLink();});
+ await playtestPanel.openFrameLink();
 }
 start().catch(error=>{
  const {release,preview}=debugRecorder.api.getContext().result;

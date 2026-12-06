@@ -517,6 +517,15 @@ test('frame identities match shared history and reject references to an identica
     assert.notEqual(current.frameId, before.frameId);
     assert.equal(reopened.frameEvidence('sibling', 4).frameId, siblingId);
     assert.throws(() => reopened.queryFrame('original', 4, '/count', before.frameId), { code: 'frame_unavailable' });
+    assert.throws(() => reopened.frames('original', 1, 2, { step: 4, frameId: before.frameId }), { code: 'frame_unavailable' });
+    assert.throws(() => reopened.forkAndAppendFirst('invalid', 'original', 4, frame(5), undefined, before.frameId),
+      { code: 'frame_unavailable' });
+    reopened.finish('original', 'complete');
+    const currentHead = reopened.paths().find(path => path.id === 'original');
+    assert.throws(() => reopened.continueAndAppendFirst(currentHead, 'invalid', 4, frame(5),
+      { run: header.recordingRun, captureId: 2 }, before.frameId), { code: 'frame_unavailable' });
+    assert.deepEqual(reopened.paths().map(path => [path.id, path.through]), [['original', 4], ['sibling', 4]]);
+    assert.deepEqual(reopened.frames('original', 4, 4, { step: 4, frameId: current.frameId }), [current.frame]);
     assert.throws(() => reopened.addObservation('original', 4, 'feedback', { text: 'Stale' }, before.frameId), { code: 'frame_unavailable' });
     await assert.rejects(reopened.excerpt({ path: 'original', feedback: oldFeedback, before: 0, after: 0 }), { code: 'frame_unavailable' });
     const plan = reopened.storePlan([
