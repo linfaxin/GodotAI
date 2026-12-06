@@ -552,6 +552,9 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     const file = value?.file;
     return file instanceof File ? {file: {name: file.name, byteLength: file.size}, startAt: value?.startAt} : {omitted: true};
   }
+  function summarizeImage<T extends {bytes: ArrayBuffer}>({bytes, ...metadata}: T) {
+    return {...metadata, byteLength: bytes.byteLength};
+  }
   async function archivedEvidence<T>(read: () => Promise<T | undefined> | undefined, signal?: AbortSignal) {
     try {
       signal?.throwIfAborted();
@@ -589,8 +592,7 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       return runner?.gameProbe({runId, ...query, timeoutMs}, signal) ?? gameProbeError('unsupported');
     }, result => {
       if (!result.ok || !result.result.image) return result;
-      const {bytes, ...metadata} = result.result.image;
-      return ok({...result.result, image: {...metadata, byteLength: bytes.byteLength}});
+      return ok({...result.result, image: summarizeImage(result.result.image)});
     }),
     summer_call: (input: unknown, signal?: AbortSignal) => summerCall(input, signal),
     run_game_input_script: tool('run_game_input_script', (input: InputScriptInput, signal?: AbortSignal) =>
@@ -626,6 +628,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     read_playtest_frame: tool('read_playtest_frame', async (input: {archiveId: string} & PlaytestFrameSelector, signal?: AbortSignal) =>
       !validPosition(input) || !isId(input?.archiveId) ? fail('invalid_input', '需要归档、时间线及步号或帧 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.frame(input, signal), signal)),
+    read_playtest_render_evidence: tool('read_playtest_render_evidence', async (input: PlaytestReplayInput & {runId: string}, signal?: AbortSignal) =>
+      !validRecordedPosition(input) || !isId(input.runId) ? fail('invalid_input', '需要归档、时间线、录制帧及停帧运行 ID')
+        : archivedEvidence(() => actions.playtestArchive?.()?.readRenderEvidence(input, signal), signal), result =>
+      result.ok ? ok({...result.result, image: summarizeImage(result.result.image)}) : result),
     diff_playtest_frames: tool('diff_playtest_frames', async (input: {archiveId: string; from: PlaytestFrameSelector; to: PlaytestFrameSelector; field?: string}, signal?: AbortSignal) =>
       !isId(input?.archiveId) || !validPosition(input.from) || !validPosition(input.to)
         || input.field !== undefined && (typeof input.field !== 'string' || input.field.length > 512)

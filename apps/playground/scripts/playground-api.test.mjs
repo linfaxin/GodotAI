@@ -163,6 +163,35 @@ test('live capture snapshots validate the rolling window and report a capture wi
   assert.deepEqual(unwrap(trace.at(-1).result), {...payload, file: {name: file.name, byteLength: file.size}});
 });
 
+test('Store render evidence validates parked coordinates and keeps PNG bytes out of the tool trace', async () => {
+  const bytes = Uint8Array.of(137, 80, 78, 71).buffer;
+  const image = {bytes, mimeType: 'image/png', width: 160, height: 90};
+  const receipt = {schema: 'godotai.playtest.render-evidence/1', step: 12, image};
+  const calls = [], trace = [];
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async readRenderEvidence(input, signal) {
+        calls.push({input, signal});
+        if (input.archiveId === 'missing') return undefined;
+        if (input.runId === 'stale') throw new PlaytestArchiveError('not_ready', 'Frame moved');
+        return receipt;
+      },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  const input = {archiveId: 'archive', timeline: 'original', step: 12, runId: 'parked-run'};
+  for (const invalid of [{step: 0}, {step: undefined}, {frameId: 'bad'}, {timeline: ''}, {runId: ''}])
+    assert.equal((await api.read_playtest_render_evidence({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.read_playtest_render_evidence(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.read_playtest_render_evidence({...input, archiveId: 'missing'})).error.code, 'not_found');
+  assert.equal((await api.read_playtest_render_evidence({...input, runId: 'stale'})).error.code, 'not_ready');
+  const signal = new AbortController().signal;
+  assert.equal(unwrap(await api.read_playtest_render_evidence(input, signal)).image.bytes, bytes);
+  assert.deepEqual(calls.at(-1), {input, signal});
+  assert.deepEqual(unwrap(trace.at(-1).result).image, {mimeType: 'image/png', width: 160, height: 90, byteLength: 4});
+});
+
 test('Store continuation validates the source and preserves the durable receipt after caller abort', async () => {
   const receipt = {schema: 'godotai.playtest.continuation/1', timeline: 'branch', range: {first: 2, last: 8}};
   const controller = new AbortController(), calls = [];

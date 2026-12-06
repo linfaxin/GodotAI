@@ -162,7 +162,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let liveSharing = false;
   let captureId: number | undefined;
   let pending: { id: string; abort: AbortController; dismiss: boolean } | undefined;
-  let parked: (FrameAnchor & { archiveId: string; path: string; clock: PlaytestFrame['clock']; checkpoint?: number; renderSerial?: number }) | undefined;
+  type ParkedFrame = FrameAnchor & { archiveId: string; path: string; clock: PlaytestFrame['clock']; checkpoint?: number }
+    & Pick<PlaytestSessionEvent, 'renderSerial' | 'geometryEpoch'>;
+  let parked: ParkedFrame | undefined;
   type ViewTarget = { path: string } & FrameAnchor;
   let viewing: { owner: PlaytestSession; initial: PlaytestHeader['initial']; target?: ViewTarget; drawing?: Promise<void> } | undefined;
   let continuation: { abort: AbortController; done: Promise<void> } | undefined;
@@ -348,7 +350,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   function pausedReplay() {
     if (!parked || !session || !active || summary?.id !== parked.archiveId)
       throw new PlaytestArchiveError('not_ready', '请先恢复或快进到指定帧');
-    return { ...parked, owner: session, run: active, source: summary };
+    return { ...parked, anchor: parked, owner: session, run: active, source: summary };
   }
   function pausedSelection() {
     const current = pausedReplay();
@@ -675,7 +677,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         try { await archive().frameTarget(source.id, { timeline: item.id, step: target, frameId }, signal); }
         catch (error) { if (active === run) await stopPreview(); throw error; }
       }
-      showParked(source, item, frame, !!terminal.sourceEnd, active === run, checkpoint, terminal.renderSerial, frameId);
+      showParked(source, item, frame, !!terminal.sourceEnd, active === run, checkpoint, terminal, frameId);
     }
     else await stopPreview();
 
@@ -743,10 +745,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   function showParked(source: PlaytestArchiveSummary, item: { id: string; through: number }, frame: PlaytestFrame, sourceEnd: boolean,
-    canContinue: boolean, checkpoint?: number, renderSerial?: number, frameId?: string) {
+    canContinue: boolean, checkpoint: number | undefined, { renderSerial, geometryEpoch }: Pick<PlaytestSessionEvent, 'renderSerial' | 'geometryEpoch'>,
+    frameId?: string) {
     if (canContinue) {
       if (pathControl.value !== item.id || Number(stepControl.value) !== frame.step) clearReplaySelection();
-      parked = { archiveId: source.id, path: item.id, step: frame.step, frameId, clock: frame.clock, checkpoint, renderSerial };
+      parked = { archiveId: source.id, path: item.id, step: frame.step, frameId, clock: frame.clock, checkpoint, renderSerial, geometryEpoch };
       pathControl.value = item.id;
       stepControl.max = String(item.through);
       stepControl.value = String(frame.step);
@@ -1246,29 +1249,54 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       label('已下载回放片段。也可手动复制选中的反馈分享链接。');
     }
   });
-  bind('playtest-replay-attach', async signal => {
-    const clip = preparedClip;
-    if (!clip || !readyForImage(clip)) throw Error('请先快进到反馈步');
-    const { source, owner, run, step, clock, renderSerial } = pausedSelection();
-    label('正在采集当前预览画面…');
-    const query = { props: source.header.contract.probes, screenshot: true, maxDimension: 960, timeoutMs: 6000 };
+  async function captureParkedRender(paused: ReturnType<typeof pausedReplay>, signal?: AbortSignal, includeTree = false) {
+    const { source, owner, run, path, step, frameId, clock, renderSerial, geometryEpoch, anchor } = paused;
+    const checkCurrent = () => {
+      signal?.throwIfAborted();
+      if (summary?.id !== source.id || parked !== anchor || session !== owner || active !== run)
+        throw new PlaytestArchiveError('not_ready', '指定的回放停帧已不可用');
+    };
+    checkCurrent();
+    const query = { props: source.header.contract.probes, ...(includeTree && { tree: { depth: 4 } }), screenshot: true, maxDimension: 960, timeoutMs: 6000 };
     let capture = await run.probe(query, signal);
     // The preview may still be retiring a just-cancelled screenshot.
     for (let retry = 0; !capture.ok && capture.error.code === 'busy' && retry < 10; retry++) {
       await delay(50);
-      signal.throwIfAborted();
+      checkCurrent();
       capture = await run.probe(query, signal);
     }
-    signal.throwIfAborted();
-    if (!capture.ok) throw Error('无法附带画面：' + capture.error.code + '。可继续下载已准备的回放。');
+    checkCurrent();
+    if (!capture.ok) {
+      const { code } = capture.error;
+      if (code === 'cancelled') throw new DOMException('操作已取消', 'AbortError');
+      throw new PlaytestArchiveError(code === 'busy' || code === 'unsupported' ? code : 'not_ready', '无法读取停帧画面 · ' + code);
+    }
     const probe = capture.result;
-    const position = await owner.send('describe');
-    if (session !== owner || active !== run || position.mode !== 'parked' || position.step !== step || probe.mode !== 'rendered'
-      || probe.releaseId !== source.header.releaseId || probe.run.runId !== run.runId
+    const position = await owner.send('describe').catch(() => undefined);
+    checkCurrent();
+    if (position?.mode !== 'parked' || position.step !== step || probe.mode !== 'rendered'
+      || probe.releaseId !== source.header.releaseId || probe.run.runId !== run.runId || probe.run.workerId !== run.identity.workerId
+      || probe.run.runConfigurationHash !== run.identity.runConfigurationHash || probe.image.geometry.epoch < (geometryEpoch ?? 0)
       || (renderSerial === undefined ? probe.frame.iteration < clock.iteration || probe.frame.renderSerial <= clock.rendersBeforeStep
         : probe.frame.renderSerial < renderSerial))
-      throw Error('截图与当前停住的试玩步不匹配');
-    await prepareReplayFile(clip, signal, { step, runId: run.runId, iteration: probe.frame.iteration,
+      throw new PlaytestArchiveError('not_ready', '画面与指定的回放停帧不匹配');
+    await archive().frameTarget(source.id, { timeline: path, step, frameId }, signal).catch(error => {
+      checkCurrent();
+      throw error;
+    });
+    checkCurrent();
+    return probe;
+  }
+  bind('playtest-replay-attach', async signal => {
+    const clip = preparedClip;
+    if (!clip || !readyForImage(clip)) throw Error('请先快进到反馈步');
+    const paused = pausedSelection();
+    label('正在采集当前预览画面…');
+    const probe = await captureParkedRender(paused, signal).catch(error => {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error;
+      throw Error('无法附带画面 · ' + operationError(error) + '。可继续下载已准备的回放。');
+    });
+    await prepareReplayFile(clip, signal, { step: paused.step, runId: paused.run.runId, iteration: probe.frame.iteration,
       renderSerial: probe.frame.renderSerial, properties: probe.properties, width: probe.image.width,
       height: probe.image.height, png: probe.image.bytes });
   });
@@ -1432,7 +1460,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         return !!(await seekArchive(source, item, anchor, signal)).position;
       }
       if (frameId !== undefined) await readTarget(source, { timeline: item.id, step, frameId }, signal);
-      showParked(source, item, frame, false, true, step, receipt.renderSerial, frameId);
+      showParked(source, item, frame, false, true, step, receipt, frameId);
       try {
         await archive().note(item.id, step, 'checkpoint-restored', {
           run: active?.identity, buildKey: source.header.buildKey, artifactId: source.header.artifactId, releaseId: source.header.releaseId,
@@ -1748,6 +1776,16 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       || input.step !== undefined && input.step !== paused.step || input.frameId !== undefined && input.frameId !== paused.frameId)
       throw new PlaytestArchiveError('not_ready', '指定的回放停帧已不可用');
     return paused;
+  }
+
+  async function readRenderEvidence(input: PlaytestReplayInput & { runId: string }, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (summary?.id !== input.archiveId) return undefined;
+    const paused = expectReplayPosition(input);
+    const probe = await captureParkedRender(paused, signal, true);
+    const { buildKey, artifactId, releaseId } = paused.source.header;
+    return { schema: 'godotai.playtest.render-evidence/1' as const, archiveId: paused.archiveId,
+      timeline: paused.path, step: paused.step, frameId: paused.frameId, build: { buildKey, artifactId, releaseId }, ...probe };
   }
 
   function playbackReceipt({ position, verification, recovery }: ReplayResult) {
@@ -2071,6 +2109,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     getReplayState,
     subscribeReplayState,
     seekFrame,
+    readRenderEvidence,
     scrubReplay,
     resumeReplay,
     pauseReplay,
