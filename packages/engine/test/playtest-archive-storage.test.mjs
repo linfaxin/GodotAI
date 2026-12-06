@@ -55,6 +55,8 @@ async function createPortableFixture(db, version) {
 test('an executable clip reanchors Store deltas and preserves absolute branch coordinates', async () => {
   const input = new DatabaseSync(':memory:');
   const output = new DatabaseSync(':memory:');
+  const fromFirst = new DatabaseSync(':memory:');
+  const recut = new DatabaseSync(':memory:');
   try {
     const source = await createPortableFixture(adapt(input), 2);
     source.append('original', Array.from({ length: 8 }, (_, index) => frame(index + 1)));
@@ -80,9 +82,45 @@ test('an executable clip reanchors Store deltas and preserves absolute branch co
     assert.deepEqual(opened.feedbackAt('original', 5, null).items.map(note => note.text), ['Branch feedback']);
     assert.throws(() => opened.queryFrame('original', 0, ''), /committed prefix/);
     assert.throws(() => opened.fork('another', 'original', 5), { code: 'clip_read_only' });
+    await assert.rejects(opened.extractClip(adapt(recut), 'original', 4, 6, { replayPrefix: true }), { code: 'prefix_unavailable' });
+    await source.extractClip(adapt(fromFirst), 'branch', 1, 6);
+    await PlaytestArchive.open(adapt(fromFirst)).extractClip(adapt(recut), 'original', 4, 6, { replayPrefix: true });
+    assert.deepEqual(PlaytestArchive.open(adapt(recut)).replayFrames('original', 1, 6), source.frames('branch', 1, 6));
     output.exec("UPDATE paths SET through=7 WHERE id='original'");
     assert.throws(() => PlaytestArchive.open(adapt(output)), /declared range/);
-  } finally { input.close(); output.close(); }
+  } finally { input.close(); output.close(); fromFirst.close(); recut.close(); }
+});
+
+test('a clip may retain and verify the input prefix without exposing it as the selected range', async () => {
+  const input = new DatabaseSync(':memory:');
+  const output = new DatabaseSync(':memory:');
+  const recut = new DatabaseSync(':memory:');
+  try {
+    const source = await createPortableFixture(adapt(input), 1);
+    source.append('original', Array.from({ length: 6 }, (_, index) => frame(index + 1)));
+    source.addObservation('original', 2, 'feedback', { text: 'Outside selected range' });
+    source.addObservation('original', 4, 'feedback', { text: 'Inside selected range' });
+    input.exec("UPDATE frames SET json=json_remove(json,'$.checkpoint') WHERE step=4");
+    await assert.rejects(source.extractClip(adapt(output), 'original', 4, 6), { code: 'checkpoint_unavailable' });
+    await source.extractClip(adapt(output), 'original', 4, 6, { replayPrefix: true });
+    const archive = PlaytestArchive.open(adapt(output));
+    await archive.validatePortable();
+    assert.equal(archive.header.clip.replayPrefix, true);
+    assert.equal(archive.replayStart, 0);
+    assert.equal(archive.clipCheckpoint(), undefined);
+    assert.throws(() => archive.frames('original', 1, 3), /committed prefix/);
+    assert.deepEqual(archive.frames('original', 4, 6), source.frames('original', 4, 6));
+    assert.deepEqual(archive.replayFrames('original', 1, 6), source.frames('original', 1, 6));
+    assert.deepEqual(archive.observations('original').map(entry => entry.step), [4]);
+    const digest = await archive.timelineDigest('original', 6);
+    output.exec("UPDATE frames SET json=json_set(json,'$.native.x',99) WHERE step=1");
+    assert.notEqual(await archive.timelineDigest('original', 6), digest);
+
+    await archive.extractClip(adapt(recut), 'original', 5, 6, { replayPrefix: true });
+    const smaller = PlaytestArchive.open(adapt(recut));
+    assert.throws(() => smaller.queryFrame('original', 4, ''), /committed prefix/);
+    assert.deepEqual(smaller.replayFrames('original', 1, 6), archive.replayFrames('original', 1, 6));
+  } finally { input.close(); output.close(); recut.close(); }
 });
 
 function writeExperimentalFrames(sqlite) {

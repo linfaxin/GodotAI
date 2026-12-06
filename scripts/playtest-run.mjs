@@ -474,7 +474,7 @@ export async function verifyPlaytest(archive, preview, { timeline = 'original', 
     throw Error('Candidate verification requires the full source timeline, a declared target assertion and a valid preserved prefix');
   if (candidateMode !== 'regression' && candidateMode !== 'repair') throw Error('Candidate mode must be regression or repair');
   const checkpoint = archive.clipCheckpoint();
-  const readFrames = (first, last) => archive.frames(timeline, first, last);
+  const readFrames = (first, last) => archive.replayFrames(timeline, first, last);
   const execute = (root, input, options) => withPreview(root, { ...input, readFrames }, async (page, run) => {
     if (checkpoint && (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial)))
       throw Error('Initial state differs from the playtest archive');
@@ -490,12 +490,12 @@ export async function verifyPlaytest(archive, preview, { timeline = 'original', 
   const verified = original.event.step === through && (original.event.kind === 'parked'
     || (original.event.kind === 'ack' && original.event.command === 'restore-checkpoint' && original.restoredFrom === through));
   const digestThrough = header.clip
-    ? (verified ? through : Math.max(first, Math.min(through, original.event.verifiedThrough ?? 0)))
+    ? (verified ? through : Math.max(archive.replayStart, Math.min(through, original.event.verifiedThrough ?? 0)))
     : Math.min(through, original.event.step ?? original.event.verifiedThrough ?? 0);
   const sourceTimelineSha256 = await archive.timelineDigest(timeline, digestThrough);
   const source = { schemaVersion: archive.schemaVersion, path: timeline, digestThrough, sha256: sourceTimelineSha256,
     buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, recordingRun: header.recordingRun,
-    ...(header.clip && { digestFrom: first, clip: header.clip }) };
+    ...(header.clip && { digestFrom: archive.replayStart, clip: header.clip }) };
   const report = { ok: verified, sourceTimelineSha256, timeline, through, source, original };
   if (!verified || !candidate) return report;
   const build = await readBuild(candidate, site, entry);

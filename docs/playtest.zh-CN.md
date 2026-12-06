@@ -123,6 +123,16 @@ node scripts/playtest-archive.mjs frame evidence trial.godotrecord --step 12
 
 片段的线性时间线名为 `original`，步号沿用输入档。`inspect` 的 `header.clip` 包含来源时间线和各帧区间的归属，`frame evidence` 用 `sourceOwnerPath` 返回指定帧的原归属。`verify` 回执的 `source.digestFrom` 标出覆盖起点，非零步恢复回执还会给出 `original.restoredFrom`。缺少首帧检查点会返回 `checkpoint_unavailable`，后缀偏离会返回 `E_PLAYTEST_CLIP_VERIFICATION` 并报告首处偏离。v3 片段通过 CLI 查询和验证。Playground 打开、分支续录和候选比较使用源档。
 
+对于依赖先前物理步骤的场景，可以显式加入 `--replay-prefix`。例如已有原生 `CharacterBody2D` 录制的检查点只恢复了姿态，需要原输入来重建接地缓存。
+
+```sh
+node scripts/playtest-archive.mjs extract run.godotrecord --replay-prefix \
+  --from 38 --to 113 --out grounded.godotrecord
+node scripts/playtest-archive.mjs verify grounded.godotrecord
+```
+
+此模式从第 0 步重跑到区间末尾，`source.digestFrom` 为 `0`。首帧可以缺少检查点。文件包含裁剪起点之前的输入和状态，常规帧查询、观测和展示只覆盖所选区间。来源若是从非零检查点开始并已裁去前缀的片段，命令返回 `prefix_unavailable`，需要使用仍含原始输入的归档。只要前缀或选段出现偏离，命令就不会发布文件。
+
 候选通过后，用「保存候选归档」保存验证时的固定构建、工程快照及验证证据。如果原归档仍保存在本地，可以用「打开本次验证的原归档」回到验证使用的时间线。「试玩此归档版本」可运行已保存构建，「打开项目副本」可继续编辑。
 
 `materialize` 在新目录恢复归档中按摘要校验的预览资源、PCK 和项目快照。独立消费者在受信的匹配预览地址使用 `prepareWorkerRelease`，再用 `@godot-js/project-tools/browser` 的 `prepareArchivedPlaytest` 核验并装载归档 PCK。已启动的运行可以用 `@godot-js/engine/playtest/session` 按帧窗口投递归档数据。

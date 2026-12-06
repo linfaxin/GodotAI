@@ -544,6 +544,40 @@ try {
   assert(!(await commands()).some(command => command.command === 'takeover'));
   assert.equal(await input('path').locator('option').count(), 1);
   check('目标帧可以绘制但原生前缀不符时拒绝接管', { target: nativeCut, mismatch: 1 });
+
+  const cliPath = new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname;
+  const runCli = (...args) => spawnSync(process.execPath, [cliPath, ...args], { encoding: 'utf8', timeout: 120_000 });
+  const physicsClip = path.join(output, 'native-floor-clip.godotrecord');
+  const range = ['--from', String(nativeCut), '--to', String(nativeThrough), '--replay-prefix'];
+  const extracted = runCli('extract', nativeRecording, ...range, '--out', physicsClip);
+  assert.equal(extracted.status, 0, extracted.error?.message ?? extracted.stderr);
+  const receipt = JSON.parse(extracted.stdout);
+  assert.equal(receipt.clip.first, nativeCut);
+  assert.equal(receipt.clip.replayPrefix, true);
+  assert.equal(receipt.verifiedThrough, nativeThrough);
+  const verified = runCli('verify', physicsClip);
+  assert.equal(verified.status, 0, verified.error?.message ?? verified.stderr);
+  const result = JSON.parse(verified.stdout);
+  assert.equal(result.source.digestFrom, 0);
+  assert.equal(result.through, nativeThrough);
+  assert.equal(result.sourceTimelineSha256, receipt.timelineSha256);
+  const extractedClip = await readPlaytestArchive(physicsClip);
+  try {
+    assert.throws(() => extractedClip.archive.frames('original', nativeCut - 1, nativeCut - 1), /committed prefix/);
+    const [following] = extractedClip.archive.frames('original', nativeCut + 1, nativeCut + 1);
+    assert.deepEqual(following.store.body, continuous.store.body);
+    assert.deepEqual(following.native, continuous.native);
+  } finally { extractedClip.close(); }
+
+  const rejectedClip = path.join(output, 'native-floor-unpublished.godotrecord');
+  const rejected = runCli('extract', damagedPrefix, ...range, '--out', rejectedClip);
+  assert.equal(rejected.status, 1, rejected.error?.message ?? rejected.stdout);
+  const error = JSON.parse(rejected.stderr);
+  assert.equal(error.code, 'E_PLAYTEST_CLIP_VERIFICATION');
+  assert.equal(error.diagnostics.original.event.step, 1);
+  assert.equal(error.diagnostics.source.digestThrough, 0);
+  await assert.rejects(stat(rejectedClip), { code: 'ENOENT' });
+  check('可执行片段用原输入重建接地状态，前缀偏离时拒绝发布', { from: nativeCut, verifiedThrough: nativeThrough, prefixMismatch: 1 });
   assert.deepEqual(errors, []);
 } finally {
   report.errors = errors;

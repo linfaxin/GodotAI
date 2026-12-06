@@ -80,6 +80,7 @@ export interface PlaytestClipSource {
   timeline: string;
   first: number;
   last: number;
+  replayPrefix?: true;
   owners: { path: string; first: number; last: number }[];
 }
 
@@ -176,7 +177,7 @@ function validRunIdentity(value: PlaytestRunIdentity | undefined) {
 }
 
 export class PlaytestArchiveError extends Error {
-  constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset' | 'checkpoint_unavailable' | 'clip_read_only', message: string) {
+  constructor(readonly code: 'invalid_archive' | 'invalid_identity' | 'missing_asset' | 'corrupt_asset' | 'checkpoint_unavailable' | 'prefix_unavailable' | 'clip_read_only', message: string) {
     super(message);
   }
 }
@@ -249,6 +250,7 @@ function verifyClipSource(clip: PlaytestClipSource) {
   if (!clip || typeof clip.timeline !== 'string' || !pathPattern.test(clip.timeline)
     || !Number.isSafeInteger(clip.first) || !Number.isSafeInteger(clip.last) || clip.first < 0
     || clip.last < Math.max(clip.first, 1) || clip.last > MAX_PLAYTEST_STEPS
+    || (clip.replayPrefix !== undefined && (clip.replayPrefix !== true || clip.first === 0))
     || !Array.isArray(clip.owners) || !clip.owners.length || clip.owners.length > 128)
     throw Error('Invalid playtest clip range');
   let next = clip.first;
@@ -259,6 +261,10 @@ function verifyClipSource(clip: PlaytestClipSource) {
     next = owner.last + 1;
   }
   if (next !== clip.last + 1) throw Error('Playtest clip ownership has a gap');
+}
+
+function clipReplayStart(clip?: PlaytestClipSource) {
+  return clip?.replayPrefix ? 0 : clip?.first ?? 0;
 }
 
 export function verifyPlaytestHeader(data: unknown): asserts data is PlaytestHeader {
@@ -276,7 +282,7 @@ export function verifyPlaytestHeader(data: unknown): asserts data is PlaytestHea
     throw Error('Invalid playtest header');
   if (value.clip !== undefined) {
     verifyClipSource(value.clip);
-    if (value.clip.first > 0 && value.contract.checkpointVersion !== 1) throw Error('Playtest clip requires a checkpoint contract');
+    if (clipReplayStart(value.clip) > 0 && value.contract.checkpointVersion !== 1) throw Error('Playtest clip requires a checkpoint contract');
   }
 }
 
@@ -296,12 +302,15 @@ export class PlaytestArchive {
   private constructor(private readonly db: PlaytestDatabase, readonly header: PlaytestHeader,
     readonly schemaVersion: PlaytestArchiveVersion) {}
 
+  /** The execution start may precede the clip's visible range. */
+  get replayStart() { return clipReplayStart(this.header.clip); }
+
   static create(db: PlaytestDatabase, header: PlaytestHeader, schemaVersion: PlaytestArchiveVersion = PLAYTEST_SCHEMA_VERSION) {
     verifyPlaytestHeader(header);
     if (schemaVersion !== PLAYTEST_SCHEMA_VERSION && schemaVersion !== PLAYTEST_STORE_DELTA_VERSION && schemaVersion !== PLAYTEST_CLIP_VERSION)
       throw Error('Unsupported playtest archive version');
     if ((schemaVersion === PLAYTEST_CLIP_VERSION) !== (header.clip !== undefined)) throw Error('Playtest clip version differs from its header');
-    const cut = Math.max(0, (header.clip?.first ?? 0) - 1);
+    const cut = Math.max(0, clipReplayStart(header.clip) - 1);
     const json = JSON.stringify(header);
     if (playtestBytes(json) > metadataBytes) throw Error('Playtest metadata exceeds budget');
     transaction(db, () => {
@@ -492,7 +501,7 @@ export class PlaytestArchive {
       seen.add(current.id);
       chain.push(current);
       if (current.parent === null) {
-        const cut = Math.max(0, (this.header.clip?.first ?? 0) - 1);
+        const cut = Math.max(0, this.replayStart - 1);
         if (current.id !== 'original' || current.cut !== cut) throw Error('Invalid original timeline');
         break;
       }
@@ -551,11 +560,19 @@ export class PlaytestArchive {
   }
 
   frames(path: string, first: number, last: number): PlaytestFrame[] {
+    return this.readFrames(path, first, last, this.header.clip?.first ?? 0);
+  }
+
+  replayFrames(path: string, first: number, last: number): PlaytestFrame[] {
+    return this.readFrames(path, first, last, this.replayStart);
+  }
+
+  private readFrames(path: string, first: number, last: number, start: number) {
     if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last - first >= 128)
       throw Error('Invalid playtest frame range');
     const chain = this.chain(path);
-    this.requireStep(chain, first);
-    this.requireStep(chain, last);
+    this.requireStep(chain, first, start);
+    this.requireStep(chain, last, start);
     return this.ownedFrames(chain, first, last).map(({ frame }) => frame);
   }
 
@@ -617,8 +634,8 @@ export class PlaytestArchive {
     return Math.min(chain[index].through, ...chain.slice(index + 1).map(path => path.cut));
   }
 
-  private requireStep(chain: PlaytestPath[], step: number) {
-    if (!Number.isSafeInteger(step) || step < (this.header.clip?.first ?? 0) || step > chain.at(-1)!.through)
+  private requireStep(chain: PlaytestPath[], step: number, start = this.header.clip?.first ?? 0) {
+    if (!Number.isSafeInteger(step) || step < start || step > chain.at(-1)!.through)
       throw Error('Playtest range exceeds the committed prefix');
   }
 
@@ -781,30 +798,33 @@ export class PlaytestArchive {
   }
 
   clipCheckpoint() {
-    const first = this.header.clip?.first;
+    const first = this.replayStart;
     return first ? this.checkpointAt('original', first) : undefined;
   }
 
   /** Copy a committed window into a private, empty database before publication. */
-  async extractClip(db: PlaytestDatabase, path: string, first: number, last: number) {
+  async extractClip(db: PlaytestDatabase, path: string, first: number, last: number, { replayPrefix = false } = {}) {
     const chain = this.chain(path);
     this.requireStep(chain, first);
     this.requireStep(chain, last);
     if (last < Math.max(first, 1)) throw Error('An executable playtest clip requires a recorded frame');
-    if (first > 0) this.checkpointAt(path, first);
+    if (replayPrefix && this.replayStart > 1)
+      throw new PlaytestArchiveError('prefix_unavailable', 'Playtest input has no replay prefix; extract from its source archive');
+    if (first > 0 && !replayPrefix) this.checkpointAt(path, first);
     const source = this.header.clip;
     const ownership = source?.owners ?? chain.map((owner, index) => ({
       path: owner.id, first: index === 0 ? 0 : owner.cut + 1, last: this.prefixEnd(chain, index),
     }));
     const owners = ownership.map(owner => ({ path: owner.path, first: Math.max(first, owner.first), last: Math.min(last, owner.last) }))
       .filter(owner => owner.first <= owner.last);
-    const clip = { timeline: source?.timeline ?? path, first, last, owners };
+    const clip: PlaytestClipSource = { timeline: source?.timeline ?? path, first, last, owners,
+      ...(replayPrefix && first > 0 && { replayPrefix: true }) };
     const copy = PlaytestArchive.create(db, { ...this.header, clip }, PLAYTEST_CLIP_VERSION);
     const project = this.project();
     if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
     copy.setProject(project);
-    for (let start = Math.max(1, first); start <= last; start += 32)
-      copy.append('original', this.frames(path, start, Math.min(last, start + 31)));
+    for (let start = Math.max(1, copy.replayStart); start <= last; start += 32)
+      copy.append('original', this.replayFrames(path, start, Math.min(last, start + 31)));
     this.copyClipObservations(db, chain, first, last);
     await this.validateExecution({ assetsAlreadyVerified: true, onAsset: asset => copy.addAsset(asset) });
     copy.finish('original', 'complete');
@@ -860,7 +880,7 @@ export class PlaytestArchive {
 
   private validatedFrameJSON(frame: unknown, step: number) {
     if (!validPlaytestFrame(frame, this.header.contract, step)) throw Error('Invalid playtest batch frame');
-    if (this.header.contract.checkpointVersion === 1 && !validPlaytestCheckpointFields(frame, this.header.contract))
+    if (this.header.contract.checkpointVersion === 1 && !this.header.clip?.replayPrefix && !validPlaytestCheckpointFields(frame, this.header.contract))
       throw Error('Invalid playtest batch checkpoint');
     const json = playtestJSON(frame);
     if (playtestBytes(json) > MAX_FRAME_BYTES) throw Error('Playtest frame exceeds budget');
@@ -985,12 +1005,12 @@ export class PlaytestArchive {
   }
 
   async timelineDigest(path: string, through: number, check: () => void = () => {}) {
-    this.requireStep(this.chain(path), through);
+    this.requireStep(this.chain(path), through, this.replayStart);
     const digest = (value: unknown) => playtestDigest(new TextEncoder().encode(playtestJSON(value)));
     const chunks: string[] = [];
-    for (let first = Math.max(1, this.header.clip?.first ?? 0); first <= through; first += 32) {
+    for (let first = Math.max(1, this.replayStart); first <= through; first += 32) {
       check();
-      chunks.push(await digest(this.frames(path, first, Math.min(through, first + 31))));
+      chunks.push(await digest(this.replayFrames(path, first, Math.min(through, first + 31))));
     }
     check();
     return digest({ header: this.header, path, through, chunks });
