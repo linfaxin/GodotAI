@@ -1,6 +1,7 @@
 import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
   type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection, type PlaytestFeedback, type PlaytestFrameTarget,
   type PlaytestFeedbackClipSelection, type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
+  type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress,
   type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
 import type { PlaytestFrameSelector } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
@@ -121,6 +122,10 @@ export class BrowserPlaytestStore {
       'open', { file, openSharedFeedback: true, requireSharedFeedback: true }, signal, progress);
   }
 
+  openCaptureClip(file: File, startAt?: PlaytestClipAddress, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
+    return this.request<PlaytestFrameLinkResult>('open', { file, openCaptureClip: true, startAt }, signal, progress);
+  }
+
   summary() { return this.request<PlaytestArchiveSummary>('summary'); }
 
   project() { return this.request<string | null>('project'); }
@@ -195,6 +200,10 @@ export class BrowserPlaytestStore {
 
   exportFeedbackShare(expectedArchiveId: string, selection: PlaytestFeedbackShareSelection, signal?: AbortSignal) {
     return this.request<PlaytestFeedbackShare>('export-feedback-share', { expectedArchiveId, selection }, signal);
+  }
+
+  exportCaptureShare(expectedArchiveId: string, selection: PlaytestCaptureShareSelection, signal?: AbortSignal) {
+    return this.request<PlaytestCaptureShare>('export-capture-share', { expectedArchiveId, selection }, signal);
   }
 
   observations(path: string, step: number) {

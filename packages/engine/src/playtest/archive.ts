@@ -72,6 +72,20 @@ export interface PlaytestFeedbackShare {
   replayPrefix: boolean;
 }
 
+export type PlaytestClipAddress = { step: number; frameId?: string } | { step?: undefined; frameId: string };
+
+export interface PlaytestCaptureShareSelection {
+  timeline: string;
+  from: PlaytestClipAddress;
+  to: PlaytestClipAddress;
+  replayPrefix?: boolean;
+}
+
+export interface PlaytestCaptureShare extends Omit<PlaytestFeedbackShare, 'schema' | 'feedback'> {
+  schema: 'godotai.playtest.capture-share/1';
+  range: { first: number; last: number; firstFrameId?: string; lastFrameId?: string };
+}
+
 export interface PlaytestExcerptSelection {
   path: string;
   feedback: Pick<PlaytestFeedback, 'ownerPath' | 'id' | 'frameId' | 'feedbackId'>;
@@ -1027,7 +1041,7 @@ export class PlaytestArchive {
   /** Copy a committed window into a private, empty database before publication. */
   async extractClip(db: PlaytestDatabase, path: string, first: number, last: number,
     { replayPrefix = false, feedbackTarget, check = () => {}, yieldPage = () => {} }:
-    { replayPrefix?: boolean; feedbackTarget?: PlaytestClipFeedbackTarget;
+    { replayPrefix?: boolean; feedbackTarget?: PlaytestClipFeedbackTarget | null;
       check?: () => void; yieldPage?: () => void | Promise<void> } = {}) {
     check();
     const chain = this.chain(path);
@@ -1039,7 +1053,9 @@ export class PlaytestArchive {
     if (first > 0 && !replayPrefix) this.checkpointAt(path, first);
     const source = this.header.clip;
     const inherited = source?.feedbackTarget;
-    const target = feedbackTarget ?? (inherited && inherited.step >= first && inherited.step <= last ? inherited : undefined);
+    const target = feedbackTarget === undefined
+      ? inherited && inherited.step >= first && inherited.step <= last ? inherited : undefined
+      : feedbackTarget;
     if (target) this.feedbackById(path, target.feedbackId, target);
     const ownership = source?.owners ?? chain.map((owner, index) => ({
       path: owner.id, first: index === 0 ? 0 : owner.cut + 1, last: this.prefixEnd(chain, index),

@@ -109,6 +109,33 @@ test('opening a feedback clip forwards its File while recording only file metada
   assert.deepEqual(trace.at(-1).input, {file: {name: file.name, byteLength: file.size}});
 });
 
+test('capture sharing accepts absolute frame addresses and keeps file bytes out of diagnostics', async () => {
+  const file = new File([new Uint8Array(512)], 'playtest-2-3.godotrecord');
+  const frameId = '63d60765-280c-4360-8601-b353b90a3ee5';
+  const input = {archiveId: 'archive', timeline: 'candidate', from: {frameId}, to: {step: 3}};
+  const payload = {schema: 'godotai.playtest.capture-share/1', file, timeline: 'candidate', range: {first: 2, last: 3}};
+  const receipt = {schema: 'godotai.playtest.capture-replay/1', parked: {step: 3}, verification: {outcome: 'suffix-verified'}};
+  const calls = [], trace = [];
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async exportCaptureShare(input, signal) { calls.push({input, signal}); return payload; },
+      async openCaptureClip(file, startAt, signal) { calls.push({file, startAt, signal}); return receipt; },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  assert.equal((await api.export_playtest_capture_clip({...input, from: {frameId: 'bad'}})).error.code, 'invalid_input');
+  assert.equal((await api.open_playtest_capture_clip({file, startAt: {step: 0}})).error.code, 'invalid_input');
+  assert.equal((await api.open_playtest_capture_clip({file}, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  const signal = new AbortController().signal;
+  assert.equal(unwrap(await api.export_playtest_capture_clip(input, signal)).file, file);
+  assert.deepEqual(unwrap(trace.at(-1).result), {...payload, file: {name: file.name, byteLength: file.size}});
+  const startAt = {step: 3};
+  assert.deepEqual(unwrap(await api.open_playtest_capture_clip({file, startAt}, signal)), receipt);
+  assert.deepEqual(trace.at(-1).input, {file: {name: file.name, byteLength: file.size}, startAt});
+  assert.deepEqual(calls, [{input, signal}, {file, startAt, signal}]);
+});
+
 test('Summer project context reports the active run and its observed capabilities', () => {
   let observation = {supported: null, ready: false};
   const {agent, api, recorder, start} = fixture(undefined, {observationState: () => observation});

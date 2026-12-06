@@ -1,5 +1,5 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary, type PlaytestFrameLinkResult } from '@godot-js/engine/playtest/browser-store';
-import type { PlaytestFeedbackShareSelection } from '@godot-js/engine/playtest/archive';
+import type { PlaytestCaptureShareSelection, PlaytestClipAddress, PlaytestFeedbackShareSelection } from '@godot-js/engine/playtest/archive';
 import { PLAYTEST_EXTENSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
@@ -1336,6 +1336,57 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       : '候选证据不足 · ' + reason;
     label(outcomeLabel + (evidenceSaveError ? ' · 证据未保存' : ''));
   });
+  function requireIdlePlaytest() {
+    if (pending || recording || continuation)
+      throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
+  }
+
+  function clipAddress(address: PlaytestClipAddress): PlaytestClipAddress {
+    return address.step === undefined ? { frameId: address.frameId } : { step: address.step, frameId: address.frameId };
+  }
+
+  async function exportSharedClip<T>(archiveId: string, exportClip: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal) {
+    if (summary?.id !== archiveId) return undefined;
+    requireIdlePlaytest();
+    return performOperation('playtest-replay-export-clip', async operationSignal => {
+      try {
+        const result = await exportClip(operationSignal);
+        operationSignal.throwIfAborted();
+        return result;
+      } catch (error) {
+        if (operationSignal.aborted) throw new DOMException('操作已取消', 'AbortError');
+        throw error;
+      }
+    }, signal);
+  }
+
+  async function openSharedClip<T extends PlaytestFrameLinkResult>(
+    open: (signal: AbortSignal, progress: (done: number, total: number) => void) => Promise<T>, signal?: AbortSignal) {
+    requireIdlePlaytest();
+    return performOperation('playtest-replay-open-clip', async operationSignal => {
+      let document: PlaytestArchiveSummary | undefined;
+      try {
+        const imported = await open(operationSignal, (done, total) => label('导入中 ' + Math.floor(done * 100 / total) + '%'));
+        document = imported.summary;
+        const { position, verification } = await showFrameLink(imported, operationSignal, { preparePage: false });
+        operationSignal.throwIfAborted();
+        const clip = document.header.clip!;
+        return { imported, clip, receipt: {
+          archiveId: document.id, recordingRunId: document.header.recordingRun.runId, timeline: clip.timeline,
+          range: { first: clip.first, last: clip.last }, replayPrefix: clip.replayPrefix === true, parked: position, verification,
+        } };
+      } catch (error) {
+        if (operationSignal.aborted) {
+          if (document && summary?.id === document.id) await stopPreview().catch(() => {});
+          label('操作已取消');
+          throw new DOMException('操作已取消', 'AbortError');
+        }
+        label(operationError(error));
+        throw error;
+      }
+    }, signal);
+  }
+
   refreshReplayControls();
   return {
     context: archiveContext,
@@ -1358,48 +1409,24 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     },
     async exportFeedbackShare(input: { archiveId: string } & PlaytestFeedbackShareSelection, signal?: AbortSignal) {
       const { archiveId, timeline, feedbackId, before, after, step, frameId, replayPrefix } = input;
-      if (summary?.id !== archiveId) return undefined;
-      if (pending || recording || continuation)
-        throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
-      return performOperation('playtest-replay-export-feedback', async operationSignal => {
-        try {
-          const result = await archive().exportFeedbackShare(archiveId, { timeline, feedbackId, before, after, step, frameId, replayPrefix }, operationSignal);
-          operationSignal.throwIfAborted();
-          return result;
-        } catch (error) {
-          if (operationSignal.aborted) throw new DOMException('操作已取消', 'AbortError');
-          throw error;
-        }
-      }, signal);
+      return exportSharedClip(archiveId, operationSignal =>
+        archive().exportFeedbackShare(archiveId, { timeline, feedbackId, before, after, step, frameId, replayPrefix }, operationSignal), signal);
+    },
+    async exportCaptureShare(input: { archiveId: string } & PlaytestCaptureShareSelection, signal?: AbortSignal) {
+      const { archiveId, timeline, from, to, replayPrefix } = input;
+      return exportSharedClip(archiveId, operationSignal =>
+        archive().exportCaptureShare(archiveId, { timeline, from: clipAddress(from), to: clipAddress(to), replayPrefix }, operationSignal), signal);
     },
     async openFeedbackClip(file: File, signal?: AbortSignal) {
-      if (pending || recording || continuation)
-        throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
-      return performOperation('playtest-replay-open-feedback-clip', async operationSignal => {
-        let document: PlaytestArchiveSummary | undefined;
-        try {
-          const result = await archive().openFeedbackClip(file, operationSignal,
-            (done, total) => label('导入中 ' + Math.floor(done * 100 / total) + '%'));
-          document = result.summary;
-          const { position, verification } = await showFrameLink(result, operationSignal, { preparePage: false });
-          operationSignal.throwIfAborted();
-          const { timeline, first, last, feedbackTarget, replayPrefix } = document.header.clip!;
-          return {
-            schema: 'godotai.playtest.feedback-replay/1' as const,
-            archiveId: document.id, recordingRunId: document.header.recordingRun.runId, timeline,
-            feedback: { ...feedbackTarget!, text: result.feedback.text }, range: { first, last }, replayPrefix: replayPrefix === true,
-            parked: position, verification,
-          };
-        } catch (error) {
-          if (operationSignal.aborted) {
-            if (document && summary?.id === document.id) await stopPreview().catch(() => {});
-            label('操作已取消');
-            throw new DOMException('操作已取消', 'AbortError');
-          }
-          label(operationError(error));
-          throw error;
-        }
-      }, signal);
+      const { imported, clip, receipt } = await openSharedClip(
+        (operationSignal, progress) => archive().openFeedbackClip(file, operationSignal, progress), signal);
+      return { schema: 'godotai.playtest.feedback-replay/1' as const, ...receipt,
+        feedback: { ...clip.feedbackTarget!, text: imported.feedback.text } };
+    },
+    async openCaptureClip(file: File, startAt?: PlaytestClipAddress, signal?: AbortSignal) {
+      const { receipt } = await openSharedClip(
+        (operationSignal, progress) => archive().openCaptureClip(file, startAt && clipAddress(startAt), operationSignal, progress), signal);
+      return { schema: 'godotai.playtest.capture-replay/1' as const, ...receipt };
     },
   };
 }

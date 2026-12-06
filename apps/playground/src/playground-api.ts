@@ -6,7 +6,8 @@ import type {
 } from './debug-api';
 import type {WorkerRunIdentity} from '@godot-js/engine/browser/dedicated/worker-protocol';
 import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
-  type PlaytestFeedbackShareSelection, type PlaytestFrameSelector, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
+  type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
+  type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import type {createPlaytestPanel} from './workbench/playtest-panel';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -533,9 +534,20 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     actions.summerCall?.(input, signal, selected) ??
     Promise.resolve({ok: false, error: {code: 'unsupported', message: 'Summer adapter is unavailable', retry: 'no', details: {godotai: {compatibility: {input: 'subset', semantics: 'partial', payload: 'godotai-typed-v1', summerNativeFixture: false}}}}}));
 
-  const validPosition = (input: {timeline?: unknown; step?: unknown; frameId?: unknown} | undefined) => !!input && isId(input.timeline)
-    && (input.frameId === undefined ? isRevision(input.step)
-      : isPlaytestFrameId(input.frameId) && (input.step === undefined || isRevision(input.step)));
+  const validAddress = (input: {step?: unknown; frameId?: unknown} | undefined) => !!input
+    && (input.frameId === undefined ? isRevision(input.step) : isPlaytestFrameId(input.frameId) && (input.step === undefined || isRevision(input.step)));
+  const validPosition = (input: {timeline?: unknown; step?: unknown; frameId?: unknown} | undefined) => isId(input?.timeline) && validAddress(input);
+  const validClipFile = (file: unknown): file is File => file instanceof File && file.size >= 512 && file.size <= MAX_PLAYTEST_FILE_BYTES;
+  function summarizeClipExport<T extends {file: File}>(reply: ToolError | {ok: true; result: T}) {
+    if (!reply.ok) return reply;
+    const {file, ...metadata} = reply.result;
+    return ok({...metadata, file: {name: file.name, byteLength: file.size}});
+  }
+  function summarizeClipInput(input: unknown) {
+    const value = input as {file?: unknown; startAt?: PlaytestClipAddress} | undefined;
+    const file = value?.file;
+    return file instanceof File ? {file: {name: file.name, byteLength: file.size}, startAt: value?.startAt} : {omitted: true};
+  }
   async function archivedEvidence<T>(read: () => Promise<T | undefined> | undefined, signal?: AbortSignal) {
     try {
       signal?.throwIfAborted();
@@ -603,23 +615,32 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
           || input.replayPrefix !== undefined && typeof input.replayPrefix !== 'boolean')
           return fail('invalid_input', '需要归档 ID、时间线、反馈 ID 及有效的前后步数');
         return archivedEvidence(() => actions.playtestArchive?.()?.exportFeedbackShare(input, signal), signal);
-      }, result => {
-        if (!result.ok) return result;
-        const {file, ...metadata} = result.result;
-        return ok({...metadata, file: {name: file.name, byteLength: file.size}});
-      }),
+      }, summarizeClipExport),
+    export_playtest_capture_clip: tool('export_playtest_capture_clip',
+      async (input: {archiveId: string} & PlaytestCaptureShareSelection, signal?: AbortSignal) => {
+        if (!isId(input?.archiveId) || !isId(input.timeline) || !validAddress(input.from) || !validAddress(input.to)
+          || input.replayPrefix !== undefined && typeof input.replayPrefix !== 'boolean')
+          return fail('invalid_input', '需要归档 ID、时间线及有效的起止帧');
+        return archivedEvidence(() => actions.playtestArchive?.()?.exportCaptureShare(input, signal), signal);
+      }, summarizeClipExport),
     open_playtest_feedback_clip: tool('open_playtest_feedback_clip',
       async (input: {file: File}, signal?: AbortSignal) => {
         const file = input?.file;
-        if (!(file instanceof File) || file.size < 512 || file.size > MAX_PLAYTEST_FILE_BYTES)
+        if (!validClipFile(file))
           return fail('invalid_input', '需要有效大小的试玩 File');
         const archive = actions.playtestArchive?.();
         if (!archive) return fail('not_ready', '试玩归档尚未就绪');
         return archivedEvidence(() => archive.openFeedbackClip(file, signal), signal);
-      }, undefined, input => {
-        const file = (input as {file?: unknown} | undefined)?.file;
-        return file instanceof File ? {file: {name: file.name, byteLength: file.size}} : {omitted: true};
-      }),
+      }, undefined, summarizeClipInput),
+    open_playtest_capture_clip: tool('open_playtest_capture_clip',
+      async (input: {file: File; startAt?: PlaytestClipAddress}, signal?: AbortSignal) => {
+        const {file, startAt} = input ?? {};
+        if (!validClipFile(file) || startAt !== undefined && (!validAddress(startAt) || startAt.step === 0 || startAt.frameId?.startsWith('initial:')))
+          return fail('invalid_input', '需要有效大小的试玩 File 和可选的录制帧位置');
+        const archive = actions.playtestArchive?.();
+        if (!archive) return fail('not_ready', '试玩归档尚未就绪');
+        return archivedEvidence(() => archive.openCaptureClip(file, startAt, signal), signal);
+      }, undefined, summarizeClipInput),
     get_project_context: tool('get_project_context', getProjectContext),
     check: tool('check', async (input: ProjectInput) => {
       const rejected = admit(input, 'check');

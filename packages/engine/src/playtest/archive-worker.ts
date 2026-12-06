@@ -3,6 +3,7 @@ import {
   MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, PlaytestArchiveError,
   isPlaytestFeedbackId, isPlaytestFrameId, type PlaytestDatabase, type PlaytestFeedbackClipSelection,
   type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
+  type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestClipFeedbackTarget,
 } from './archive.js';
 
 type SQLite = Awaited<ReturnType<typeof sqlite3InitModule>>;
@@ -303,6 +304,14 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       const select = (target: OpenArchive) => {
         if (request.selection !== undefined)
           return { summary: summary(target), ...selectFrame(target.archive, request.selection) };
+        if (request.openCaptureClip) {
+          const clip = target.archive.header.clip;
+          if (!clip) throw new PlaytestArchiveError('invalid_archive', '需要有效的 v3 试玩片段');
+          const startAt: PlaytestClipAddress = request.startAt ?? { step: Math.max(clip.first, 1) };
+          const position = target.archive.frameTarget('original', startAt.step, startAt.frameId);
+          if (position.step === 0) throw Error('请定位到第 1 步或之后');
+          return { summary: summary(target), target: position };
+        }
         if (!request.openSharedFeedback) return summary(target);
         const feedback = target.archive.header.clip?.feedbackTarget;
         if (request.requireSharedFeedback && !feedback)
@@ -317,7 +326,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         const archive = readArchive(db);
         const opened: OpenArchive = { name, db, archive };
         const result = select(opened);
-        if (request.requireSharedFeedback) {
+        if (request.requireSharedFeedback || request.openCaptureClip) {
           await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask });
           opened.executionVerified = true;
         }
@@ -360,12 +369,31 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     }
     if (!current) throw Error('Open a playtest archive first');
     if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
-      'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip', 'export-feedback-share'].includes(op)
+      'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
       throw Error('Playtest archive changed during recording');
     const { archive, db } = current;
+    async function exportClip(timeline: string, first: number, last: number, replayPrefix: boolean | undefined,
+      feedbackTarget: PlaytestClipFeedbackTarget | null) {
+      const options = { check: () => check(id), yieldPage: yieldTask };
+      await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
+      const name = makeName();
+      await staging.getFileHandle(name.slice(1), { create: true });
+      let clipDb: OpfsSAHPoolDatabase | undefined;
+      try {
+        clipDb = openDatabase(pool, name);
+        const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget });
+        await PlaytestArchive.open(database(clipDb)).validatePortable({ ...options, assetsAlreadyVerified: true });
+        const filename = op === 'export-feedback-clip' ? undefined : 'playtest-' + first + '-' + last + PLAYTEST_EXTENSION;
+        const file = await copyFile(sqlite, clipDb, id, filename);
+        return { file, recordingRunId: archive.header.recordingRun.runId, timeline: clip.timeline,
+          range: { first, last }, replayPrefix: clip.replayPrefix === true };
+      } finally {
+        try { clipDb?.close(); } finally { await discard(name); }
+      }
+    }
     switch (op) {
       case 'complete-build':
       case 'summary': return summary(current);
@@ -419,25 +447,17 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           if (last - first + 1 > MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('回放最多包含 600 个位置，请缩短区间');
         }
         const feedbackTarget = { step, frameId, feedbackId };
-        const options = { check: () => check(id), yieldPage: yieldTask };
-        await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
-        const name = makeName();
-        await staging.getFileHandle(name.slice(1), { create: true });
-        let clipDb: OpfsSAHPoolDatabase | undefined;
-        try {
-          clipDb = openDatabase(pool, name);
-          const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget });
-          await PlaytestArchive.open(database(clipDb)).validatePortable({ ...options, assetsAlreadyVerified: true });
-          if (op === 'export-feedback-clip') return await copyFile(sqlite, clipDb, id);
-          const file = await copyFile(sqlite, clipDb, id, 'playtest-' + first + '-' + last + PLAYTEST_EXTENSION);
-          return {
-            schema: 'godotai.playtest.feedback-share/1', file, recordingRunId: archive.header.recordingRun.runId,
-            timeline: clip.timeline, feedback: { ...feedbackTarget, text }, range: { first, last },
-            replayPrefix: clip.replayPrefix === true,
-          } satisfies PlaytestFeedbackShare;
-        } finally {
-          try { clipDb?.close(); } finally { await discard(name); }
-        }
+        const exported = await exportClip(timeline, first, last, replayPrefix, feedbackTarget);
+        if (op === 'export-feedback-clip') return exported.file;
+        return { schema: 'godotai.playtest.feedback-share/1', ...exported, feedback: { ...feedbackTarget, text } } satisfies PlaytestFeedbackShare;
+      }
+      case 'export-capture-share': {
+        const { timeline, from, to, replayPrefix }: PlaytestCaptureShareSelection = request.selection;
+        const first = archive.frameTarget(timeline, from.step, from.frameId);
+        const last = archive.frameTarget(timeline, to.step, to.frameId);
+        const exported = await exportClip(timeline, first.step, last.step, replayPrefix, null);
+        return { schema: 'godotai.playtest.capture-share/1', ...exported,
+          range: { ...exported.range, firstFrameId: first.frameId, lastFrameId: last.frameId } } satisfies PlaytestCaptureShare;
       }
       default: throw Error('Unknown playtest archive operation');
     }

@@ -340,17 +340,43 @@ try {
     feedback: { step: feedbackFrame.step, frameId: feedbackFrame.frameId, feedbackId: selectedFeedback.feedbackId, text: selectedFeedback.text },
     range: { first: 2, last: 5 }, replayPrefix: false,
   });
+  async function saveHostFile({url, filename, size}, target) {
+    const [download] = await Promise.all([senderPage.waitForEvent('download', { timeout: 60_000 }),
+      senderPage.evaluate(({url, filename}) => {
+        const save = document.createElement('a');
+        save.href = url;
+        save.download = filename;
+        save.click();
+      }, {url, filename})]);
+    await download.saveAs(target);
+    await senderPage.evaluate(url => URL.revokeObjectURL(url), url);
+    assert.equal((await stat(target)).size, size);
+  }
   const hostedFile = path.join(directory, 'host-shared.godotrecord');
-  const [hostDownload] = await Promise.all([senderPage.waitForEvent('download', { timeout: 60_000 }),
-    senderPage.evaluate(({ url, filename }) => {
-      const save = document.createElement('a');
-      save.href = url;
-      save.download = filename;
-      save.click();
-    }, host)]);
-  await hostDownload.saveAs(hostedFile);
-  await senderPage.evaluate(url => URL.revokeObjectURL(url), host.url);
-  assert.equal((await stat(hostedFile)).size, host.size);
+  await saveHostFile(host, hostedFile);
+
+  const capture = await senderPage.evaluate(async input => {
+    const api = globalThis.godotPlayground;
+    const wrongFrame = await api.export_playtest_capture_clip({...input, from: {...input.from, step: 3}});
+    const reversed = await api.export_playtest_capture_clip({...input, from: input.to, to: input.from});
+    const reply = await api.export_playtest_capture_clip(input);
+    if (!reply.ok) throw Error(JSON.stringify(reply.error));
+    const {file, ...receipt} = reply.result;
+    return {receipt, filename: file.name, size: file.size, url: URL.createObjectURL(file),
+      errors: [wrongFrame.error?.code, reversed.error?.code]};
+  }, {archiveId: sourceId, timeline: 'candidate', from: {frameId: startId}, to: {step: 3}});
+  assert.deepEqual(capture.errors, ['not_found', 'invalid_input']);
+  const captureEndId = listed[1].frameId;
+  assert.deepEqual(capture.receipt, {schema: 'godotai.playtest.capture-share/1', recordingRunId: sourceHeader.recordingRun.runId,
+    timeline: 'candidate', range: {first: 2, last: 3, firstFrameId: startId, lastFrameId: captureEndId}, replayPrefix: false});
+  const captureFile = path.join(directory, 'host-capture.godotrecord');
+  await saveHostFile(capture, captureFile);
+  const captureInfo = check('inspect', captureFile);
+  assert.equal(captureInfo.schemaVersion, 3);
+  assert.deepEqual(captureInfo.header.clip, {timeline: 'candidate', first: 2, last: 3,
+    owners: [{path: 'original', first: 2, last: 2}, {path: 'candidate', first: 3, last: 3}]});
+  for (const step of [2, 3]) assert.equal(check('feedback', 'list', captureFile, '--step', String(step)).items.length, 0);
+  const captureHash = await hash(captureFile);
   assert.equal(await senderId(), sourceId);
   assert(await senderPreview.evaluate(frame => frame === document.querySelector('#preview iframe')));
 
@@ -503,13 +529,55 @@ try {
   assert.equal(divergence.result.verification.outcome, 'mismatch');
   assert.equal(divergence.result.verification.verifiedThrough, 3);
   assert.equal(divergence.result.verification.reason, 'diverged');
+
+  await recipientPage.close();
+  const capturePage = await clipBrowser.newPage();
+  const capturing = controls(capturePage);
+  await capturePage.goto(origin(editorServer));
+  await capturing.get('file').setInputFiles(captureFile);
+  const receiveCapture = startAt => capturePage.evaluate(startAt => globalThis.godotPlayground.open_playtest_capture_clip(
+    {file: document.getElementById('playtest-file').files[0], startAt}), startAt);
+  const defaultCapture = await receiveCapture();
+  assert.equal(defaultCapture.ok, true, JSON.stringify(defaultCapture));
+  assert.deepEqual(defaultCapture.result.parked, {step: 2, frameId: startId});
+  const capturePreview = await capturePage.locator('#preview iframe').elementHandle();
+  assert.equal((await receiveCapture({frameId: feedbackFrame.frameId})).error?.code, 'not_found');
+  assert.equal(await capturePage.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId), defaultCapture.result.archiveId);
+  assert(await capturePreview.evaluate(frame => frame === document.querySelector('#preview iframe')));
+
+  const receivedCapture = await receiveCapture({frameId: captureEndId});
+  assert.equal(receivedCapture.ok, true, JSON.stringify(receivedCapture));
+  const openedCapture = receivedCapture.result;
+  assert.equal(openedCapture.schema, 'godotai.playtest.capture-replay/1');
+  assert.equal(openedCapture.recordingRunId, capture.receipt.recordingRunId);
+  assert.equal(openedCapture.timeline, 'candidate');
+  assert.deepEqual(openedCapture.range, {first: 2, last: 3});
+  assert.deepEqual(openedCapture.parked, {step: 3, frameId: captureEndId});
+  assert.equal(openedCapture.verification.outcome, 'suffix-verified');
+  assert.equal(openedCapture.verification.verifiedThrough, 3);
+  await capturing.get('toggle').click();
+  await capturing.get('feedback').fill('Feedback added after capture handoff');
+  await capturing.get('note').click();
+  await capturing.status('已保存该帧反馈');
+  const annotated = await capturePage.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input), {
+    archiveId: openedCapture.archiveId, timeline: 'original', frameId: captureEndId,
+  });
+  assert.equal(annotated.ok, true, JSON.stringify(annotated));
+  assert.equal(annotated.result.sourceOwnerPath, 'candidate');
+  const annotation = annotated.result.observations.find(note => note.kind === 'feedback');
+  assert.equal(annotation.data.text, 'Feedback added after capture handoff');
+  assert.equal(annotation.data.frameId, captureEndId);
+  assert.equal(await hash(captureFile), captureHash);
+
   clipSharing = { feedbackId: selectedFeedback.feedbackId, range: [2, 5], clipboardFallback: true,
     replayPrefixOptIn: true, senderPreviewPreserved: true, isolatedRecipientOpenedFileWithoutLink: true,
     invalidTargetPreservedRecipientPreview: true, explicitLinkSelectedOwnFeedback: true,
     hostExport: { filename: host.filename, size: host.size, receipt: host.receipt, errors: host.errors,
       noAutomaticDownload: true, fileReadableAfterTemporaryCleanup: true },
     hostImport: { receipt, importErrors, invalidImportsPreservedPreview: true,
-      prefixOutcome: prefixReplay.result.verification.outcome, mismatch: divergence.result.verification } };
+      prefixOutcome: prefixReplay.result.verification.outcome, mismatch: divergence.result.verification },
+    capture: { exported: capture.receipt, defaultStep: defaultCapture.result.parked.step, opened: openedCapture,
+      receivedWithoutFeedback: true, invalidStartPreservedPreview: true, annotation: annotation.data } };
 } finally {
   await clipBrowser?.close();
   await Promise.all([editorServer, previewServer].map(server => new Promise(resolve => server.close(resolve))));

@@ -148,6 +148,7 @@ test('a shared clip validates its selected feedback and carries it across a recu
   const output = new DatabaseSync(':memory:');
   const included = new DatabaseSync(':memory:');
   const excluded = new DatabaseSync(':memory:');
+  const capture = new DatabaseSync(':memory:');
   try {
     const source = await createPortableFixture(adapt(input), 2);
     source.append('original', Array.from({ length: 5 }, (_, index) => frame(index + 1)));
@@ -165,11 +166,16 @@ test('a shared clip validates its selected feedback and carries it across a recu
     await shared.extractClip(adapt(excluded), 'original', 2, 3);
     assert.equal(PlaytestArchive.open(adapt(excluded)).header.clip.feedbackTarget, undefined);
 
+    await shared.extractClip(adapt(capture), 'original', 3, 4, { feedbackTarget: null });
+    const openedCapture = PlaytestArchive.open(adapt(capture));
+    assert.equal(openedCapture.header.clip.feedbackTarget, undefined);
+    assert.equal(openedCapture.feedbackById('original', feedbackTarget.feedbackId, feedbackTarget).text, 'Feedback to share');
+
     output.exec("UPDATE header SET json=json_set(json,'$.clip.feedbackTarget.step',6)");
     assert.throws(() => PlaytestArchive.open(adapt(output)), { code: 'invalid_identity', message: /archive header/ });
     output.exec("UPDATE header SET json=json_set(json,'$.clip.feedbackTarget.step',4,'$.clip.feedbackTarget.feedbackId','share:missing')");
     assert.throws(() => PlaytestArchive.open(adapt(output)), { code: 'invalid_archive', message: /分享定位/ });
-  } finally { input.close(); output.close(); included.close(); excluded.close(); }
+  } finally { input.close(); output.close(); included.close(); excluded.close(); capture.close(); }
 });
 
 test('a clip may retain and verify the input prefix without exposing it as the selected range', async () => {
