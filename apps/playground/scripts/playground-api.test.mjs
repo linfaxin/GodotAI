@@ -3,6 +3,7 @@ import test from 'node:test';
 import {createPlaygroundApi} from '../src/playground-api.ts';
 import {createDebugRecorder, debugFailure} from '../src/debug-api.ts';
 import {PlaytestArchiveError} from '@godot-js/engine/playtest/archive';
+import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 
 const release = {releaseId: 'a'.repeat(64), engineProfile: 'full-engine-v1', descriptorSha256: 'b'.repeat(64)};
 const configuration = {executionBackend: 'worker', presentationBackend: 'direct'};
@@ -160,6 +161,31 @@ test('live capture snapshots validate the rolling window and report a capture wi
   assert.equal(unwrap(await api.export_playtest_live_capture_clip(input, signal)).file, file);
   assert.deepEqual(calls.at(-1), {input, signal});
   assert.deepEqual(unwrap(trace.at(-1).result), {...payload, file: {name: file.name, byteLength: file.size}});
+});
+
+test('Store continuation validates the source and preserves the durable receipt after caller abort', async () => {
+  const receipt = {schema: 'godotai.playtest.continuation/1', timeline: 'branch', range: {first: 2, last: 8}};
+  const controller = new AbortController(), calls = [];
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async continueFromFrame(input, signal) {
+        calls.push({input, signal});
+        if (input.archiveId === 'unknown') return undefined;
+        if (input.archiveId === 'unconfirmed') throw new PlaytestWriteUnconfirmedError('Need to reopen');
+        controller.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', timeline: 'original', step: 7, mode: 'replace', retentionSeconds: 10};
+  for (const invalid of [{step: 0}, {step: undefined}, {frameId: 'junk'}, {mode: 'truncate'}, {retentionSeconds: 15}, {retentionSeconds: '10'}])
+    assert.equal((await api.continue_playtest_from_frame({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.continue_playtest_from_frame(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.continue_playtest_from_frame({...input, archiveId: 'unknown'})).error.code, 'not_found');
+  assert.equal((await api.continue_playtest_from_frame({...input, archiveId: 'unconfirmed'})).error.code, 'write_unconfirmed');
+  assert.deepEqual(unwrap(await api.continue_playtest_from_frame(input, controller.signal)), receipt);
+  assert.deepEqual(calls.at(-1), {input, signal: controller.signal});
 });
 
 test('Summer project context reports the active run and its observed capabilities', () => {

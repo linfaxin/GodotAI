@@ -63,6 +63,7 @@ try {
         globalThis.continuations.requests.push({ archive: message.expectedArchiveId, fallback: message.fallback, frameId: message.frameId });
         if (globalThis.continuations.dropNext) {
           drops.set(this, message.id);
+          globalThis.continuationWorker = this;
           globalThis.continuations.dropNext = false;
         }
       }
@@ -92,6 +93,7 @@ try {
     await panel();
     await control('file').setInputFiles(file);
     await click('open');
+    await page.waitForFunction(() => !document.getElementById('playtest-open').disabled, undefined, { timeout: 60_000 });
     await status('归档已打开');
   };
   const copyLink = async () => {
@@ -369,6 +371,114 @@ try {
     result.portableFeedbackLink = { isolatedBrowserContext: true, importedId, differentLocalId: true,
       resolvedOnReload: true, rejectedWrongRecording: true, unmatchedImportPreservedPreview: true, ambiguousCopiesNeedSelection: true };
   } finally { await recipient.close(); }
+
+  const hostContinue = async input => page.evaluate(input => {
+    const api = globalThis.godotPlayground;
+    const { archiveId } = api.get_playtest_archive().result;
+    const controller = new AbortController();
+    const pending = { controller, reply: undefined };
+    globalThis.hostTakeover = pending;
+    void api.continue_playtest_from_frame({ archiveId, timeline: 'original', ...input }, controller.signal)
+      .then(reply => { pending.reply = reply; });
+    return archiveId;
+  }, input);
+  const hostReply = async () => (await page.waitForFunction(() => globalThis.hostTakeover.reply, undefined, { timeout: 60_000 })).jsonValue();
+  const hostReady = async text => {
+    const observed = await page.waitForFunction(text => globalThis.hostTakeover.reply
+      || !document.getElementById('playtest-dialog').open && document.getElementById('playtest-status').textContent.includes(text),
+    text, { timeout: 60_000 });
+    const ready = await observed.jsonValue();
+    assert.equal(ready, true, JSON.stringify(ready));
+  };
+  const hostInput = async () => {
+    await page.locator('#preview iframe').contentFrame().locator('canvas').focus();
+    await page.keyboard.press('Space');
+  };
+  const finishHostCapture = async (reasons = ['complete']) => {
+    await panel();
+    await click('finish');
+    await status('录制结束');
+    const details = JSON.parse(await control('evidence').textContent());
+    assert(reasons.includes(details.reason), JSON.stringify(details));
+    assert.equal(details.committedThrough, details.acceptedThrough);
+  };
+
+  await open(shared);
+  const hostArchiveId = await hostContinue({ step: cut, mode: 'replace' });
+  await hostReady('续玩已就绪');
+  const pendingHost = await page.evaluate(({ archiveId, step }) => {
+    const api = globalThis.godotPlayground;
+    return api.continue_playtest_from_frame({ archiveId, timeline: 'original', step, mode: 'fork' });
+  }, { archiveId: hostArchiveId, step: cut });
+  assert.equal(pendingHost.error.code, 'busy');
+  assert.equal(await page.evaluate(() => globalThis.hostTakeover.reply), undefined);
+  await page.evaluate(() => globalThis.hostTakeover.controller.abort());
+  assert.equal((await hostReply()).error.code, 'cancelled');
+  await status('接管已取消，预览已停止');
+  assert.equal(await page.evaluate(() => globalThis.continuations.requests.length), 0);
+
+  await hostContinue({ frameId: retained, mode: 'replace' });
+  await hostReady('续玩已就绪');
+  await page.evaluate(() => { globalThis.continuations.dropNext = true; });
+  await hostInput();
+  await page.waitForFunction(() => globalThis.continuations.lost === 1);
+  await page.evaluate(() => {
+    globalThis.hostTakeover.controller.abort();
+    globalThis.continuationWorker.dispatchEvent(new Event('messageerror'));
+  });
+  const fallback = await hostReply();
+  assert.equal(fallback.ok, true, JSON.stringify(fallback));
+  assert.deepEqual(fallback.result, { schema: 'godotai.playtest.continuation/1', archiveId: hostArchiveId,
+    runId: fallback.result.runId, source: { timeline: 'original', step: cut, frameId: retained }, mode: 'replace',
+    timeline: fallback.result.timeline, keptBranch: true, retentionSeconds: 0, range: { first: 0, last: cut + 1 } });
+  assert.equal(typeof fallback.result.runId, 'string');
+  assert.notEqual(fallback.result.timeline, 'original');
+  const hostWrites = await page.evaluate(() => globalThis.continuations.requests);
+  assert.deepEqual(hostWrites, [hostWrites[0], hostWrites[0]]);
+  assert.equal(hostWrites[0].fallback, fallback.result.timeline);
+  await finishHostCapture(['complete', 'queue-capacity']);
+  const hostFallbackFile = await download('host-fallback');
+  await read(hostFallbackFile, async archive => {
+    assert.equal(await archive.timelineDigest('original', previousHead), originalHash);
+    assert.equal(await archive.timelineDigest('keeper', keeper.committedThrough), keeperDigest);
+    assert.deepEqual(archive.paths().map(item => item.id), [fallback.result.timeline, 'keeper', 'original']);
+    assert.equal(archive.observations(fallback.result.timeline).filter(note => note.kind === 'branch-origin').length, 1);
+  });
+
+  await open(original);
+  await hostContinue({ step: cut, mode: 'replace', retentionSeconds: 0 });
+  await hostReady('续玩已就绪');
+  await hostInput();
+  const hostReplace = await hostReply();
+  assert.equal(hostReplace.ok, true, JSON.stringify(hostReplace));
+  assert.equal(hostReplace.result.timeline, 'original');
+  assert.equal(hostReplace.result.keptBranch, false);
+  assert.equal(hostReplace.result.retentionSeconds, 0);
+  assert.equal(hostReplace.result.range.last, cut + 1);
+  await finishHostCapture();
+
+  const rolling = path.join(out, 'host-rolling.godotrecord');
+  const rollingInput = path.join(out, 'rolling-input.json');
+  await writeFile(rollingInput, JSON.stringify({ steps: Array.from({ length: 5 }, () => ({ steps: 104 })) }));
+  assert.equal(command('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', rollingInput,
+    '--out', rolling, '--store-delta').committedThrough, 520);
+  await writeFile(rollingInput, JSON.stringify({ steps: [{ steps: 104 }] }));
+  const rolled = command('step', rolling, '--input', rollingInput, '--retain-seconds', '10');
+  const rollingFirst = await read(rolling, archive => archive.visibleStartFor('original'));
+  assert(rollingFirst > 0);
+  await open(rolling);
+  await hostContinue({ step: rolled.committedThrough, mode: 'fork', retentionSeconds: 30 });
+  await hostReady('分支已就绪');
+  await hostInput();
+  const hostFork = await hostReply();
+  assert.equal(hostFork.ok, true, JSON.stringify(hostFork));
+  assert.equal(hostFork.result.keptBranch, true);
+  assert.equal(hostFork.result.retentionSeconds, 30);
+  assert.deepEqual(hostFork.result.range, { first: rollingFirst, last: rolled.committedThrough + 1 });
+  await finishHostCapture();
+  result.hostContinuation = { cancelledBeforeInput: true, receiptRecoveredAfterAbort: true, replacedInPlace: true,
+    fallback: fallback.result.timeline, fork: hostFork.result.timeline, range: hostFork.result.range };
+  console.log('Verified host continuation against committed timelines', result.hostContinuation);
 
   Object.assign(result, { cancelledBeforeInput: true, replacedThrough: replaced.committedThrough,
     automaticBranch: branched.timeline, branchThrough: branched.committedThrough, receiptsRecovered: traces.lost,

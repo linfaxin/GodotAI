@@ -431,10 +431,16 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         if (request.window && liveExport) await liveExport.done;
         return archive.finish(request.path, request.state, request.window);
       }
-      case 'fork-and-append-first': return archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame,
-        request.origin, request.frameId, request.window);
-      case 'continue-and-append-first': return archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame,
-        request.origin, request.frameId, request.window);
+      case 'fork-and-append-first': {
+        const receipt = archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame,
+          request.origin, request.frameId, request.window);
+        return { ...receipt, retainedFrom: archive.visibleStartFor(request.path) };
+      }
+      case 'continue-and-append-first': {
+        const receipt = archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame,
+          request.origin, request.frameId, request.window);
+        return { ...receipt, retainedFrom: archive.visibleStartFor(receipt.path) };
+      }
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
       case 'frames': return archive.frames(request.path, request.first, request.last, request.anchor);
       case 'replay-frames': return archive.replayFrames(request.path, request.first, request.last, request.anchor);

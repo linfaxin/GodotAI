@@ -9,7 +9,8 @@ import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_ST
   type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
   type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import {MAX_PLAYTEST_STEPS} from '@godot-js/engine/playtest/game';
-import type {createPlaytestPanel} from './workbench/playtest-panel';
+import type {createPlaytestPanel, PlaytestContinuationInput} from './workbench/playtest-panel';
+import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
   type RuntimeSetInput, type RuntimeSetResult, type WaitForInput, type WorkerPreviewRunner,
@@ -18,7 +19,7 @@ import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimeProperties
 
 type Recorder = ReturnType<typeof createDebugRecorder>;
 type ErrorCode = 'invalid_input' | 'not_found' | 'invalid_cursor' | 'revision_conflict' |
-  'not_ready' | 'unsupported' | 'busy' | 'cancelled';
+  'not_ready' | 'unsupported' | 'busy' | 'cancelled' | 'write_unconfirmed';
 type ToolError = {ok: false; error: {code: ErrorCode; message: string}};
 type ProjectInput = {projectId: string; expectedEditorRevision: number};
 type DiagnosticInput = {projectId: string; editorRevision: number; checkId?: string; attemptId?: string; runId?: string; path?: string};
@@ -558,6 +559,7 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     } catch (error) {
       const archiveError = error instanceof PlaytestArchiveError ? error.code : undefined;
       const code = signal?.aborted || error instanceof DOMException && error.name === 'AbortError' ? 'cancelled'
+        : error instanceof PlaytestWriteUnconfirmedError ? 'write_unconfirmed'
         : archiveError === 'busy' || archiveError === 'not_ready' ? archiveError
         : archiveError === 'frame_unavailable' || archiveError === 'feedback_unavailable' ? 'not_found' : 'invalid_input';
       return fail(code, error instanceof Error ? error.message : String(error));
@@ -607,6 +609,14 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       !isId(input?.archiveId) || !Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > MAX_PLAYTEST_STORE_TASKS
         ? fail('invalid_input', '需要归档 ID 及 1–' + MAX_PLAYTEST_STORE_TASKS + ' 项 Store 查询或比较任务')
         : archivedEvidence(() => actions.playtestArchive?.()?.storePlan(input, signal), signal)),
+    continue_playtest_from_frame: tool('continue_playtest_from_frame', async (input: PlaytestContinuationInput, signal?: AbortSignal) => {
+      if (!validPosition(input) || !isId(input?.archiveId) || input.step === 0 || input.frameId?.startsWith('initial:')
+        || input.mode !== 'fork' && input.mode !== 'replace'
+        || input.retentionSeconds !== undefined && ![0, 10, 30, 60].includes(input.retentionSeconds))
+        return fail('invalid_input', '需要归档 ID、录制帧、接管方式及有效的保留时长');
+      if (signal?.aborted) return fail('cancelled', '操作已取消');
+      return archivedEvidence(() => actions.playtestArchive?.()?.continueFromFrame(input, signal));
+    }),
     export_playtest_feedback_clip: tool('export_playtest_feedback_clip',
       async (input: {archiveId: string} & PlaytestFeedbackShareSelection, signal?: AbortSignal) => {
         if (!isId(input?.archiveId) || !isId(input.timeline) || !isPlaytestFeedbackId(input.feedbackId)
