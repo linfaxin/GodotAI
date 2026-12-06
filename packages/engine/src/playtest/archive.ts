@@ -1293,6 +1293,18 @@ export class PlaytestArchive {
     return digest({ header: this.header, path, through, chunks });
   }
 
+  addFeedback(timeline: string, step: number | undefined, text: string, frameId?: string) {
+    if (typeof text !== 'string' || !text.trim()) throw Error('Expected nonempty playtest feedback');
+    return transaction(this.db, () => {
+      const target = this.frameTarget(timeline, step, frameId);
+      this.insertObservation(timeline, target.step, 'feedback',
+        { text, ...(target.frameId === undefined ? {} : { frameId: target.frameId }) });
+      const row = this.db.one('SELECT id,path,step,json FROM observations WHERE id=last_insert_rowid()');
+      if (!row) throw Error('Missing receipt for playtest feedback');
+      return this.readFeedback(row, target.frameId);
+    });
+  }
+
   addObservation(path: string, step: number, kind: string, data: unknown, frameId?: string) {
     if (!pathPattern.test(kind)) throw Error('Invalid playtest observation kind');
     const chain = this.chain(path);
@@ -1304,8 +1316,11 @@ export class PlaytestArchive {
       const id = this.idAt(this.frameAt(chain, step).ownerPath, step);
       data = { ...feedback, ...(id === undefined ? {} : { frameId: id }) };
     }
-    const json = playtestObservationJSON(data);
-    this.db.exec('INSERT INTO observations(path,step,kind,json) VALUES (?,?,?,?)', path, step, kind, json);
+    this.insertObservation(path, step, kind, data);
+  }
+
+  private insertObservation(path: string, step: number, kind: string, data: unknown) {
+    this.db.exec('INSERT INTO observations(path,step,kind,json) VALUES (?,?,?,?)', path, step, kind, playtestObservationJSON(data));
   }
 
   observations(path: string, after = 0, step: number | null = null) {

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -34,6 +35,15 @@ function entry(filename) {
 
 const trialError = (code, message) => Object.assign(Error(message), { code });
 const sameFile = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino;
+
+export async function resolvePlaytestWriteTarget(filename, dryRun) {
+  const resolved = await realpath(filename);
+  const directSwap = resolved.endsWith('.swp');
+  const main = directSwap ? canonicalPlaytestPath(resolved.slice(0, -4)) : resolved;
+  if (directSwap && playtestSwapPath(main) !== resolved)
+    throw trialError('E_PLAYTEST_SWAP_INVALID', 'Dry-run archive is not next to the canonical main archive: ' + resolved);
+  return { main, trialRequested: dryRun || directSwap };
+}
 
 export function hasPlaytestSwap(filename) {
   return entry(playtestSwapPath(filename)) !== undefined;

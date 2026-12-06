@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,8 +14,8 @@ import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler
 import { resolveBrowserExecutable } from './test/browser-launch.mjs';
 import { readPlaytestActions } from './playtest-action-script.mjs';
 import {
-  assertNoPlaytestSwap, canonicalPlaytestPath, dryRunOutput, hasPlaytestSwap, markPlaytestDryRun, playtestSwapPath, readPlaytestDryRun,
-  requireFreshPlaytestDryRun, withPlaytestTargetLock,
+  assertNoPlaytestSwap, dryRunOutput, hasPlaytestSwap, markPlaytestDryRun, playtestSwapPath, readPlaytestDryRun,
+  requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
 } from './playtest-dry-run.mjs';
 import { materializePlaytest, publishPlaytestCopy, publishPlaytestRecording, requireNewPlaytestOutput,
   withPlaytestArchiveCopy, writePlaytestArchive } from './playtest-record-output.mjs';
@@ -423,12 +423,7 @@ export async function branchPlaytest(source, { timeline = 'original', step, fram
 
 export async function stepPlaytest(source, { timeline = 'original', from, frameId, expectHead, input, timeout = 90_000,
   dryRun = false, replayPrefix = false }) {
-  const resolved = await realpath(source);
-  const directSwap = resolved.endsWith('.swp');
-  const main = directSwap ? canonicalPlaytestPath(resolved.slice(0, -4)) : resolved;
-  if (directSwap && playtestSwapPath(main) !== resolved)
-    throw Object.assign(Error('Dry-run archive is not next to the canonical main archive: ' + resolved), { code: 'E_PLAYTEST_SWAP_INVALID' });
-  const trialRequested = dryRun || directSwap;
+  const { main, trialRequested } = await resolvePlaytestWriteTarget(source, dryRun);
   const script = await readPlaytestActions(input);
   return withContinuationSignal('step', timeout, async signal => {
     const check = () => signal.throwIfAborted();

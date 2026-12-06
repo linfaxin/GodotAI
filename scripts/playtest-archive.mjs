@@ -10,8 +10,11 @@ import {
   MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestExcerptJSON, playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
-import { materializePlaytest, publishPlaytestArtifact, publishPlaytestClip } from './playtest-record-output.mjs';
-import { assertPlaytestDryRunSnapshot, dryRunOutput, finishPlaytestDryRun, readPlaytestDryRun } from './playtest-dry-run.mjs';
+import { materializePlaytest, publishPlaytestArtifact, publishPlaytestClip, publishPlaytestCopy, writePlaytestArchive } from './playtest-record-output.mjs';
+import {
+  assertNoPlaytestSwap, assertPlaytestDryRunSnapshot, dryRunOutput, finishPlaytestDryRun, hasPlaytestSwap, markPlaytestDryRun,
+  playtestSwapPath, readPlaytestDryRun, requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
+} from './playtest-dry-run.mjs';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 
 const withDryRun = (result, trial) => trial ? { ...result, ...dryRunOutput(trial) } : result;
@@ -161,6 +164,8 @@ node scripts/playtest-archive.mjs frame query FILE (--step N | --frame-id ID) [-
 node scripts/playtest-archive.mjs frame evidence FILE (--step N | --frame-id ID) [--timeline original] [--dry-run]
 node scripts/playtest-archive.mjs frame diff FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline original] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run]
+node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--timeline original] [--dry-run]
+node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline original] [--before-id N] [--dry-run]
 node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--replay-prefix] [--timeout MS]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--name ID] [--timeout MS]
@@ -294,6 +299,53 @@ async function readFrameCommand(operation, filename, args) {
   } finally { close(); }
 }
 
+async function addPlaytestFeedback(filename, { timeline, step, frameId, text, dryRun }) {
+  const { main, trialRequested } = await resolvePlaytestWriteTarget(filename, dryRun);
+  const save = archive => archive.addFeedback(timeline, step, text, frameId);
+  return withPlaytestTargetLock(main, async () => {
+    if (!trialRequested) {
+      assertNoPlaytestSwap(main);
+      return { ok: true, timeline, feedback: await writePlaytestArchive(main, save) };
+    }
+    if (!hasPlaytestSwap(main)) {
+      const feedback = await publishPlaytestCopy(main, playtestSwapPath(main), async (archive, db) => {
+        markPlaytestDryRun(db);
+        const note = save(archive);
+        await archive.validatePortable();
+        return note;
+      });
+      return withDryRun({ ok: true, timeline, feedback, swapCreated: true }, readPlaytestDryRun(main));
+    }
+    const trial = readPlaytestDryRun(main);
+    requireFreshPlaytestDryRun(trial);
+    const feedback = await writePlaytestArchive(trial.effectivePath, save);
+    return withDryRun({ ok: true, timeline, feedback, swapCreated: false }, trial);
+  });
+}
+
+async function playtestFeedbackCommand(operation, filename, args) {
+  if (!filename || !['add', 'list'].includes(operation)) throw Error(usage);
+  const { values } = parseArgs({ args, options: {
+    timeline: { type: 'string', default: 'original' }, 'dry-run': { type: 'boolean' },
+    step: { type: 'string' }, 'frame-id': { type: 'string' },
+    ...(operation === 'add' ? { text: { type: 'string' } } : { 'before-id': { type: 'string' } }),
+  } });
+  const { timeline, text, 'frame-id': frameId, 'dry-run': dryRun } = values;
+  const step = integerOption(values, 'step');
+  if (step === undefined && frameId === undefined) throw Error('Feedback requires --step N or --frame-id ID');
+  if (operation === 'add') {
+    if (!text?.trim()) throw Error('feedback add requires nonempty --text');
+    return addPlaytestFeedback(filename, { timeline, step, frameId, text, dryRun });
+  }
+  const beforeId = integerOption(values, 'before-id') ?? null;
+  const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun });
+  try {
+    const target = archive.frameTarget(timeline, step, frameId);
+    const notes = archive.feedbackAt(timeline, target.step, beforeId);
+    return withDryRun({ ok: true, timeline, step: target.step, frameId: target.frameId, ...notes }, trial);
+  } finally { close(); }
+}
+
 async function main([operation, filename, ...args]) {
   if (operation === 'help' || operation === '--help') { console.log(usage); return; }
   if (operation === 'recover') {
@@ -306,6 +358,10 @@ async function main([operation, filename, ...args]) {
   }
   if (operation === 'frame') {
     console.log(JSON.stringify(await readFrameCommand(filename, args[0], args.slice(1)), null, 2));
+    return;
+  }
+  if (operation === 'feedback') {
+    console.log(JSON.stringify(await playtestFeedbackCommand(filename, args[0], args.slice(1)), null, 2));
     return;
   }
   if (operation === 'extract') {

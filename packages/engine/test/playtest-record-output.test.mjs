@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, withPlaytestArchiveCopy, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
 import { finishPlaytestDryRun, markPlaytestDryRun, readPlaytestDryRun } from '../../../scripts/playtest-dry-run.mjs';
@@ -43,6 +45,83 @@ async function storeFixture(archive, { assets }) {
   archive.setProject('{}');
   for (const asset of assets) await archive.addAsset({ ...asset, bytes: Buffer.from(asset.bytes) });
 }
+
+test('CLI feedback paginates inherited frames and writes atomically to main or trial archives', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-feedback-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const main = path.join(directory, 'source.godotrecord');
+  const swap = main + '.swp';
+  const data = await fixture();
+  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data), undefined, 2);
+  const frames = [1, 2, 3].map(step => ({ ...data.frame, step }));
+  let sharedId, retiredId, siblingId;
+  try {
+    const { archive } = writer;
+    archive.append('original', frames);
+    archive.finish('original', 'complete');
+    archive.forkAndAppendFirst('branch', 'original', 2, frames[2]);
+    archive.finish('branch', 'complete');
+    sharedId = archive.frameTarget('original', 2).frameId;
+    retiredId = archive.frameTarget('original', 3).frameId;
+    siblingId = archive.frameTarget('branch', 3).frameId;
+    for (let index = 1; index <= 65; index++) archive.addObservation('original', 2, 'feedback', { text: String(index) });
+  } finally { writer.close(); }
+  const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+  const run = promisify(execFile);
+  const command = (...args) => run(process.execPath, ['--no-warnings', cli, ...args], { timeout: 10_000 });
+  const feedback = async (op, filename, ...args) => JSON.parse((await command('feedback', op, filename, ...args)).stdout);
+  const reject = (code, ...args) => assert.rejects(command('feedback', ...args), error => JSON.parse(error.stderr).code === code);
+  const selected = ['--timeline', 'branch', '--frame-id', sharedId];
+  const text = '同一前缀上的分支反馈';
+  const added = await feedback('add', main, ...selected, '--step', '2', '--text', text);
+  assert.deepEqual(added.feedback, { ownerPath: 'branch', id: added.feedback.id, step: 2, frameId: sharedId, text });
+  assert.equal((await feedback('list', main, '--step', '2')).items[0].text, '65');
+  const page = await feedback('list', main, ...selected);
+  assert.equal(page.items.length, 64);
+  assert.deepEqual(page.items[0], added.feedback);
+  const tail = await feedback('list', main, ...selected, '--before-id', String(page.next));
+  assert.deepEqual(tail.items.map(note => note.text), ['2', '1']);
+  assert.equal(tail.next, null);
+  await reject('frame_unavailable', 'add', main, '--frame-id', siblingId, '--text', 'wrong timeline');
+  await writePlaytestArchive(main, archive => {
+    const head = archive.paths().find(path => path.id === 'original');
+    archive.continueAndAppendFirst(head, 'unused', 2, frames[2], { run: data.header.recordingRun, captureId: 1 });
+    archive.finish('original', 'complete');
+  });
+  const unchanged = await readFile(main);
+  await reject('frame_unavailable', 'add', main, '--frame-id', retiredId, '--text', 'stale frame', '--dry-run');
+  await reject('frame_unavailable', 'list', main, '--frame-id', retiredId);
+  await reject('E_PLAYTEST', 'add', main, ...selected, '--text', '界'.repeat(22_000), '--dry-run');
+  await assert.rejects(stat(swap), { code: 'ENOENT' });
+  assert.deepEqual(await readFile(main), unchanged);
+
+  const trial = await feedback('add', main, ...selected, '--text', 'first trial', '--dry-run');
+  assert.equal(trial.swapCreated, true);
+  assert.equal(trial.effectivePath, swap);
+  await reject('E_PLAYTEST_SWAP_EXISTS', 'add', main, ...selected, '--text', 'blocked main');
+  const concurrent = await Promise.all([
+    feedback('add', main, ...selected, '--text', 'second trial', '--dry-run'),
+    feedback('add', swap, ...selected, '--text', 'direct trial'),
+  ]);
+  assert(concurrent.every(result => result.effectivePath === swap && !result.swapCreated));
+  assert.notEqual(concurrent[0].feedback.id, concurrent[1].feedback.id);
+  const trialList = await feedback('list', main, ...selected, '--dry-run');
+  assert.deepEqual(trialList.items.slice(0, 2).map(note => note.id).sort(),
+    concurrent.map(result => result.feedback.id).sort());
+  assert.equal((await feedback('list', main, ...selected)).items[0].text, text);
+  assert.deepEqual(await readFile(main), unchanged);
+  assert.equal((await finishPlaytestDryRun(main, 'adopt')).adopted, true);
+  assert.deepEqual(await feedback('list', main, ...selected), {
+    ok: true, timeline: 'branch', step: 2, frameId: sharedId, items: trialList.items, next: trialList.next,
+  });
+
+  await feedback('add', main, ...selected, '--text', 'new trial', '--dry-run');
+  await writePlaytestArchive(main, archive => archive.addObservation('original', 2, 'feedback', { text: 'external edit' }));
+  const staleTrial = await readFile(swap);
+  await reject('E_PLAYTEST_SWAP_STALE', 'add', main, ...selected, '--text', 'blocked trial', '--dry-run');
+  assert.equal((await feedback('list', main, ...selected, '--dry-run')).stale, true);
+  assert.deepEqual(await readFile(swap), staleTrial);
+});
 
 test('recording publication requires a portable archive and preserves an existing output', async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-output-'));

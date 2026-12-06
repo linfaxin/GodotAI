@@ -121,6 +121,18 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 `frame evidence` 同时读取指定步的实际输入、Store、断言、原生观测与反馈，回执区分当前浏览的时间线、帧和每条反馈各自所属的时间线。`observations` 列出指定时间线自身的记录。Playground 可直接比较两个位置，也可由 Agent 调用 `get_playtest_archive` 获取归档坐标，再调用 `read_playtest_frame` 或 `diff_playtest_frames`。浏览器和 CLI 都能在缺失运行资产时读取数据。帧出错时，归档列出出错的所属时间线和步号，各条时间线仍能浏览各自的连续有效前缀。启动重跑时另行校验执行资产。
 
+### 已录制帧的反馈
+
+`feedback add` 给选定帧追加一条反馈，并返回保存后的记录。`feedback list` 按记录 ID 从新到旧返回该帧最多 64 条可见反馈。将回执中的 `next` 作为下一页的 `--before-id`，为 `null` 时已读完。两条命令均接受 `--step` 或 `--frame-id`，同时传入时必须指向同一帧。重录后失效的 ID 返回 `frame_unavailable`。旧档缺少帧 ID 时可以按步号操作。
+
+```sh
+node scripts/playtest-archive.mjs feedback add run.godotrecord --timeline candidate \
+  --frame-id "$frame_id" --text "检查这一步的 Store"
+node scripts/playtest-archive.mjs feedback list run.godotrecord --timeline candidate --frame-id "$frame_id"
+```
+
+在分支上给继承帧新增反馈时，反馈归属所选分支，帧 ID 沿用原帧。写入只追加反馈。使用 `feedback add --dry-run` 时，首次写入创建旁档，后续写入复用旁档。旁档过期后仍可用 `feedback list --dry-run` 查看。采纳旁档后，反馈随其他已提交内容一起进入主档。
+
 ### 导出 Store 区间
 
 `extract` 从 v1、v2 归档或 v3 片段导出一条时间线的闭区间，无需预先保存反馈。输出 `.html` 时可以离线打开并逐步查看 Store、输入、原生观测和断言。输出 `.json` 时可用脚本读取同一份数据。
@@ -144,7 +156,7 @@ node scripts/playtest-archive.mjs verify trial.godotrecord
 node scripts/playtest-archive.mjs frame evidence trial.godotrecord --step 12
 ```
 
-片段的线性时间线名为 `original`，步号沿用输入档。`inspect` 的 `header.clip` 包含来源时间线和各帧区间的归属，`frame evidence` 用 `sourceOwnerPath` 返回指定帧的原归属。`verify` 回执的 `source.digestFrom` 标出覆盖起点，非零步恢复回执还会给出 `original.restoredFrom`。缺少首帧检查点会返回 `checkpoint_unavailable`，后缀偏离会返回 `E_PLAYTEST_CLIP_VERIFICATION` 并报告首处偏离。v3 片段通过 CLI 查询和验证。Playground 打开、分支续录和候选比较使用源档。
+片段的线性时间线名为 `original`，步号沿用输入档。`inspect` 的 `header.clip` 包含来源时间线和各帧区间的归属，`frame evidence` 用 `sourceOwnerPath` 返回指定帧的原归属。`verify` 回执的 `source.digestFrom` 标出覆盖起点，非零步恢复回执还会给出 `original.restoredFrom`。缺少首帧检查点会返回 `checkpoint_unavailable`，后缀偏离会返回 `E_PLAYTEST_CLIP_VERIFICATION` 并报告首处偏离。v3 片段可通过 CLI 查询、验证和添加反馈。Playground 打开、分支续录和候选比较使用源档。
 
 对于依赖先前物理步骤的场景，可以显式加入 `--replay-prefix`。例如已有原生 `CharacterBody2D` 录制的检查点只恢复了姿态，需要原输入来重建接地缓存。
 
