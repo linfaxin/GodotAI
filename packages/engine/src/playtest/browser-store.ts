@@ -3,7 +3,7 @@ import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion
   type PlaytestFeedbackClipSelection, type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
   type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestLiveCaptureShareSelection,
   type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
-import type { PlaytestFrameSelector } from './frame-selection.js';
+import type { PlaytestFramePosition, PlaytestFrameSelector } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
 
@@ -18,6 +18,18 @@ export interface PlaytestFrameLinkResult {
   summary: PlaytestArchiveSummary;
   target: PlaytestFrameTarget;
   feedback?: PlaytestFeedback;
+}
+export interface PlaytestArchiveOpenResult {
+  summary: PlaytestArchiveSummary;
+  target?: PlaytestFrameTarget;
+  feedback?: PlaytestFeedback;
+}
+export interface PlaytestArchiveSnapshot {
+  file: File;
+  recordingRunId: string;
+  schemaVersion: PlaytestArchiveVersion;
+  paths: PlaytestPath[];
+  playhead: PlaytestFramePosition | null;
 }
 type Result<T> = { id: number; value?: T; error?: string; unconfirmed?: boolean; code?: PlaytestArchiveError['code']; progress?: { completed: number; total: number } };
 const archiveWriteTimeout = 5_000;
@@ -128,6 +140,10 @@ export class BrowserPlaytestStore {
   openWithFeedback(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
     return this.request<PlaytestFrameLinkResult | { summary: PlaytestArchiveSummary; target?: never; feedback?: never }>(
       'open', { file, openSharedFeedback: true }, signal, progress);
+  }
+
+  openFullArchive(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
+    return this.request<PlaytestArchiveOpenResult>('open', { file, openFullArchive: true }, signal, progress);
   }
 
   openFeedbackClip(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
@@ -253,5 +269,9 @@ export class BrowserPlaytestStore {
 
   export(signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
     return this.request<File>('export', {}, signal, progress);
+  }
+
+  exportSnapshot(expectedArchiveId: string, playhead: PlaytestFramePosition | null, signal?: AbortSignal) {
+    return this.request<PlaytestArchiveSnapshot>('export-snapshot', { expectedArchiveId, playhead }, signal);
   }
 }

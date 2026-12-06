@@ -716,6 +716,32 @@ export class PlaytestArchive {
     return typeof value === 'string' ? value : null;
   }
 
+  exportedPlayhead(): PlaytestFrameTarget | undefined {
+    const table = this.db.one("SELECT type FROM sqlite_schema WHERE name='export_playhead'");
+    if (!table) return undefined;
+    const invalid = () => new PlaytestArchiveError('invalid_archive', 'Invalid playtest archive playhead');
+    if (table.type !== 'table' || this.db.all('PRAGMA table_info(export_playhead)').map(column => column.name).join(' ') !== 'id timeline step frame_id')
+      throw invalid();
+    const rows = this.db.all('SELECT id, substr(timeline,1,81) AS timeline, step, substr(frame_id,1,37) AS frameId FROM export_playhead LIMIT 2');
+    const [row] = rows;
+    if (rows.length !== 1 || row.id !== 1 || typeof row.timeline !== 'string' || !pathPattern.test(row.timeline)
+      || typeof row.step !== 'number' || !Number.isSafeInteger(row.step) || row.step < 1
+      || row.frameId !== null && (!isPlaytestFrameId(row.frameId) || row.frameId.startsWith('initial:')))
+      throw invalid();
+    const target = this.frameTarget(row.timeline, row.step, row.frameId ?? undefined);
+    if ((target.frameId ?? null) !== row.frameId) throw invalid();
+    return target;
+  }
+
+  setExportedPlayhead({ timeline, step, frameId }: PlaytestFramePosition) {
+    const target = this.frameTarget(timeline, step, frameId);
+    if (target.step === 0) throw new PlaytestArchiveError('frame_unavailable', 'Playtest archive playhead requires a recorded frame');
+    this.db.exec('CREATE TABLE export_playhead (id INTEGER PRIMARY KEY CHECK(id=1), timeline TEXT NOT NULL, step INTEGER NOT NULL, frame_id TEXT)');
+    this.db.exec('INSERT INTO export_playhead VALUES (1,?,?,?)', target.timeline, target.step, target.frameId ?? null);
+  }
+
+  clearExportedPlayhead() { this.db.exec('DROP TABLE export_playhead'); }
+
   paths(): PlaytestPath[] {
     const found = this.version >= PLAYTEST_BRANCH_RETENTION_VERSION
       ? this.db.all('SELECT id,parent,cut,state,through,first AS retainedFrom FROM paths LEFT JOIN path_retention ON path=id ORDER BY id LIMIT 129')

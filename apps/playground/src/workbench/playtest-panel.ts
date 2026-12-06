@@ -1,4 +1,4 @@
-import { BrowserPlaytestStore, type PlaytestArchiveSummary, type PlaytestFrameLinkResult } from '@godot-js/engine/playtest/browser-store';
+import { BrowserPlaytestStore, type PlaytestArchiveOpenResult, type PlaytestArchiveSummary, type PlaytestFrameLinkResult } from '@godot-js/engine/playtest/browser-store';
 import type { PlaytestArchiveVersion, PlaytestAsset, PlaytestAssetBlob, PlaytestCaptureShareSelection, PlaytestClipAddress, PlaytestFeedbackShareSelection,
   PlaytestLiveCaptureShareSelection } from '@godot-js/engine/playtest/archive';
 import { PLAYTEST_EXTENSION, PLAYTEST_ROLLING_VERSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, supportsPlaytestRetention, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
@@ -935,6 +935,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     downloadArchive(file, 'playtest');
     label('已导出试玩归档');
   });
+  async function presentArchive(imported: PlaytestArchiveOpenResult, signal: AbortSignal) {
+    if (imported.target) return showFrameLink({ ...imported, target: imported.target }, signal);
+    update(imported.summary, 'original');
+    await closeRun();
+    label('归档已打开');
+  }
   bind('playtest-open', async signal => {
     const file = get<HTMLInputElement>('playtest-file').files?.[0];
     if (!file) throw Error('请先选择试玩文件');
@@ -946,11 +952,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       return showFrameLink(result, signal);
     }
     if (recording || continuation) await closeRun();
-    const result = await archive().openWithFeedback(file, signal, progress);
-    if (result.target) return showFrameLink(result, signal);
-    update(result.summary, 'original');
-    await closeRun();
-    label('归档已打开');
+    return presentArchive(await archive().openWithFeedback(file, signal, progress), signal);
   });
   const local = get<HTMLSelectElement>('playtest-local');
   async function refreshLocalArchives() {
@@ -2040,6 +2042,35 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     return address.step === undefined ? { frameId: address.frameId } : { step: address.step, frameId: address.frameId };
   }
 
+  async function exportFullArchive(archiveId: string, signal?: AbortSignal) {
+    return hostReplay(archiveId, async (source, operationSignal) => {
+      const current = parked?.archiveId === source.id && active && session ? parked : undefined;
+      const playhead = current ? { timeline: current.path, step: current.step, frameId: current.frameId } : null;
+      const snapshot = await archive().exportSnapshot(source.id, playhead, operationSignal);
+      return { schema: 'godotai.playtest.archive-export/1' as const, archiveId: source.id, ...snapshot };
+    }, signal);
+  }
+
+  async function openFullArchive(file: File, signal?: AbortSignal) {
+    requireIdlePlaytest();
+    return performOperation('playtest-replay-open-archive', async operationSignal => {
+      try {
+        const imported = await archive().openFullArchive(file, operationSignal,
+          (done, total) => label('导入中 ' + Math.floor(done * 100 / total) + '%'));
+        const replay = await presentArchive(imported, operationSignal);
+        operationSignal.throwIfAborted();
+        const { id: archiveId, header, schemaVersion, paths } = imported.summary;
+        const playhead = imported.target && { timeline: imported.target.timeline, step: imported.target.step, frameId: imported.target.frameId };
+        return { schema: 'godotai.playtest.archive-open/1' as const, archiveId, schemaVersion, paths,
+          recordingRunId: header.recordingRun.runId, playhead: playhead ?? null,
+          parked: replay ? replayParked(replay.position, replay.verification) : null, verification: replay?.verification ?? null };
+      } catch (error) {
+        if (operationSignal.aborted) throw new DOMException('操作已取消', 'AbortError');
+        throw error;
+      }
+    }, signal);
+  }
+
   async function exportSharedClip<T>(archiveId: string, exportClip: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal) {
     if (summary?.id !== archiveId) return undefined;
     requireIdlePlaytest();
@@ -2118,6 +2149,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     continueFromFrame,
     finishCapture,
     openFrameLink,
+    exportFullArchive,
+    openFullArchive,
     async frame(input: { archiveId: string } & PlaytestFrameSelector, signal?: AbortSignal) {
       const current = archiveContext();
       if (!current || current.archiveId !== input.archiveId) return undefined;

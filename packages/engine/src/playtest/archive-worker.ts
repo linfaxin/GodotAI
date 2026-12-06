@@ -4,8 +4,9 @@ import {
   isPlaytestFeedbackId, isPlaytestFrameId, type PlaytestDatabase, type PlaytestFeedbackClipSelection,
   type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
   type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestClipFeedbackTarget,
-  type PlaytestLiveCaptureShareSelection, type PlaytestAssetBlob,
+  type PlaytestLiveCaptureShareSelection, type PlaytestAssetBlob, type PlaytestFrameTarget,
 } from './archive.js';
+import type { PlaytestFramePosition } from './frame-selection.js';
 import { MAX_PLAYTEST_STEPS } from './game.js';
 
 type SQLite = Awaited<ReturnType<typeof sqlite3InitModule>>;
@@ -245,6 +246,21 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     return file.getFile();
   }
 
+  async function backupDatabase(sqlite: SQLite, source: Database, destination: Database, id: number) {
+    const { capi } = sqlite;
+    const backup = capi.sqlite3_backup_init(destination.pointer!, 'main', source.pointer!, 'main');
+    if (!backup) throw Error('Unable to prepare playtest archive snapshot');
+    try {
+      for (;;) {
+        check(id);
+        const result = capi.sqlite3_backup_step(backup, 256);
+        if (result === capi.SQLITE_DONE) return;
+        if (result !== capi.SQLITE_OK) throw Error('Unable to copy playtest archive snapshot');
+        await yieldTask();
+      }
+    } finally { capi.sqlite3_backup_finish(backup); }
+  }
+
   async function dispatch(request: Request) {
     const { sqlite, pool, staging } = await state;
     const discard = async (name: string) => {
@@ -254,7 +270,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     const { op, id } = request;
     check(id);
     if (liveExport && liveExport.id !== id && ['create', 'open', 'reopen', 'reopen-feedback-link', 'remove', 'complete-build',
-      'discard-build', 'fork-and-append-first', 'continue-and-append-first', 'export', 'export-feedback-clip',
+      'discard-build', 'fork-and-append-first', 'continue-and-append-first', 'export', 'export-snapshot', 'export-feedback-clip',
       'export-feedback-share', 'export-capture-share', 'export-live-capture-share', 'prepare-live-assets'].includes(op))
       throw new PlaytestArchiveError('busy', '正在导出录制快照');
     if (op === 'list') return pool.getFileNames().filter(name => validName.test(name) && name !== staged?.name);
@@ -309,9 +325,13 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           if (total !== file.size) throw Error('Incomplete playtest file');
         } catch (error) { await discard(name); throw error; }
       } else if (!validName.test(name) || !pool.getFileNames().includes(name)) throw Error('Unknown local playtest archive');
-      const select = (target: OpenArchive) => {
+      const select = (target: OpenArchive, playhead?: PlaytestFrameTarget) => {
         if (request.selection !== undefined)
           return { summary: summary(target), ...selectFrame(target.archive, request.selection) };
+        if (request.openFullArchive) {
+          if (target.archive.header.clip) throw new PlaytestArchiveError('invalid_archive', '需要完整试玩归档');
+          return { summary: summary(target), target: playhead };
+        }
         if (request.openCaptureClip) {
           const clip = target.archive.header.clip;
           if (!clip) throw new PlaytestArchiveError('invalid_archive', '需要有效的 v3 试玩片段');
@@ -324,7 +344,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         const feedback = target.archive.header.clip?.feedbackTarget;
         if (request.requireSharedFeedback && !feedback)
           throw new PlaytestArchiveError('invalid_archive', '试玩文件缺少片段分享定位');
-        return { summary: summary(target), ...(feedback && selectFrame(target.archive, { ...feedback, timeline: 'original' })) };
+        return { summary: summary(target), ...(feedback ? selectFrame(target.archive, { ...feedback, timeline: 'original' })
+          : playhead && { target: playhead }) };
       };
       if (current?.name === name) return select(current);
       // Validate the staged database before publishing it as current.
@@ -333,13 +354,16 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         db = readDatabase(pool, name);
         const archive = readArchive(db);
         const opened: OpenArchive = { name, db, archive };
-        const result = select(opened);
-        if (request.requireSharedFeedback || request.openCaptureClip) {
+        const playhead = op === 'open' ? archive.exportedPlayhead() : undefined;
+        const result = select(opened, playhead);
+        if (request.requireSharedFeedback || request.openCaptureClip || request.openFullArchive) {
           await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask });
           opened.executionVerified = true;
         }
         db.exec('PRAGMA query_only=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;');
         db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(db.selectValue('PRAGMA page_size'))));
+        // The File carries its launch position. The imported database will have its own playhead.
+        if (playhead) archive.clearExportedPlayhead();
         if (op === 'open') await removeEntry(staging, name.slice(1));
         check(id);
         switchArchive(opened);
@@ -378,7 +402,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     if (!current) throw Error('Open a playtest archive first');
     if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
       'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share',
-      'export-live-capture-share', 'prepare-live-assets'].includes(op)
+      'export-live-capture-share', 'export-snapshot', 'prepare-live-assets'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
     if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
@@ -475,6 +499,29 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return assets;
       }
       case 'export': return copyFile(sqlite, db, id);
+      case 'export-snapshot': {
+        if (archive.header.clip) throw new PlaytestArchiveError('invalid_archive', '需要完整试玩归档');
+        const selection: PlaytestFramePosition | null = request.playhead;
+        const position = selection && archive.frameTarget(selection.timeline, selection.step, selection.frameId);
+        const playhead = position ? { timeline: position.timeline, step: position.step, frameId: position.frameId } : null;
+        await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask });
+        const details = { schemaVersion: archive.schemaVersion, recordingRunId: archive.header.recordingRun.runId,
+          paths: archive.paths(), playhead };
+        const filename = 'playtest' + PLAYTEST_EXTENSION;
+        if (!playhead) return { ...details, file: await copyFile(sqlite, db, id, filename) };
+        await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
+        const name = makeName();
+        await staging.getFileHandle(name.slice(1), { create: true });
+        let snapshot: OpfsSAHPoolDatabase | undefined;
+        try {
+          snapshot = openDatabase(pool, name);
+          await backupDatabase(sqlite, db, snapshot, id);
+          PlaytestArchive.open(database(snapshot)).setExportedPlayhead(playhead);
+          return { ...details, file: await copyFile(sqlite, snapshot, id, filename) };
+        } finally {
+          try { snapshot?.close(); } finally { await discard(name); }
+        }
+      }
       case 'export-feedback-clip':
       case 'export-feedback-share': {
         const selection: PlaytestFeedbackClipSelection | PlaytestFeedbackShareSelection = request.selection;

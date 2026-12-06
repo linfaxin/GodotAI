@@ -541,13 +541,13 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
   const validPosition = (input: {timeline?: unknown; step?: unknown; frameId?: unknown} | undefined) => isId(input?.timeline) && validAddress(input);
   const validRecordedPosition = (input: PlaytestReplayInput) => validPosition(input) && isId(input?.archiveId)
     && input.step !== 0 && !input.frameId?.startsWith('initial:');
-  const validClipFile = (file: unknown): file is File => file instanceof File && file.size >= 512 && file.size <= MAX_PLAYTEST_FILE_BYTES;
-  function summarizeClipExport<T extends {file: File}>(reply: ToolError | {ok: true; result: T}) {
+  const validPlaytestFile = (file: unknown): file is File => file instanceof File && file.size >= 512 && file.size <= MAX_PLAYTEST_FILE_BYTES;
+  function summarizeFileExport<T extends {file: File}>(reply: ToolError | {ok: true; result: T}) {
     if (!reply.ok) return reply;
     const {file, ...metadata} = reply.result;
     return ok({...metadata, file: {name: file.name, byteLength: file.size}});
   }
-  function summarizeClipInput(input: unknown) {
+  function summarizeFileInput(input: unknown) {
     const value = input as {file?: unknown; startAt?: PlaytestClipAddress} | undefined;
     const file = value?.file;
     return file instanceof File ? {file: {name: file.name, byteLength: file.size}, startAt: value?.startAt} : {omitted: true};
@@ -675,6 +675,16 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.finishCapture(input, signal));
     }),
+    export_playtest_archive: tool('export_playtest_archive', async (input: {archiveId: string}, signal?: AbortSignal) =>
+      !isId(input?.archiveId) ? fail('invalid_input', '需要归档 ID')
+        : archivedEvidence(() => actions.playtestArchive?.()?.exportFullArchive(input.archiveId, signal), signal), summarizeFileExport),
+    open_playtest_archive: tool('open_playtest_archive', async (input: {file: File}, signal?: AbortSignal) => {
+      const file = input?.file;
+      if (!validPlaytestFile(file)) return fail('invalid_input', '需要有效大小的试玩 File');
+      const archive = actions.playtestArchive?.();
+      if (!archive) return fail('not_ready', '试玩归档尚未就绪');
+      return archivedEvidence(() => archive.openFullArchive(file, signal), signal);
+    }, undefined, summarizeFileInput),
     export_playtest_feedback_clip: tool('export_playtest_feedback_clip',
       async (input: {archiveId: string} & PlaytestFeedbackShareSelection, signal?: AbortSignal) => {
         if (!isId(input?.archiveId) || !isId(input.timeline) || !isPlaytestFeedbackId(input.feedbackId)
@@ -684,14 +694,14 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
           || input.replayPrefix !== undefined && typeof input.replayPrefix !== 'boolean')
           return fail('invalid_input', '需要归档 ID、时间线、反馈 ID 及有效的前后步数');
         return archivedEvidence(() => actions.playtestArchive?.()?.exportFeedbackShare(input, signal), signal);
-      }, summarizeClipExport),
+      }, summarizeFileExport),
     export_playtest_capture_clip: tool('export_playtest_capture_clip',
       async (input: {archiveId: string} & PlaytestCaptureShareSelection, signal?: AbortSignal) => {
         if (!isId(input?.archiveId) || !isId(input.timeline) || !validAddress(input.from) || !validAddress(input.to)
           || input.replayPrefix !== undefined && typeof input.replayPrefix !== 'boolean')
           return fail('invalid_input', '需要归档 ID、时间线及有效的起止帧');
         return archivedEvidence(() => actions.playtestArchive?.()?.exportCaptureShare(input, signal), signal);
-      }, summarizeClipExport),
+      }, summarizeFileExport),
     export_playtest_live_capture_clip: tool('export_playtest_live_capture_clip',
       async (input: {archiveId: string} & PlaytestLiveCaptureShareSelection, signal?: AbortSignal) => {
         if (!isId(input?.archiveId)
@@ -699,25 +709,25 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
           || input.replayPrefix !== undefined && typeof input.replayPrefix !== 'boolean')
           return fail('invalid_input', '需要归档 ID 及有效的录制快照窗口');
         return archivedEvidence(() => actions.playtestArchive?.()?.exportLiveCaptureShare(input, signal), signal);
-      }, summarizeClipExport),
+      }, summarizeFileExport),
     open_playtest_feedback_clip: tool('open_playtest_feedback_clip',
       async (input: {file: File}, signal?: AbortSignal) => {
         const file = input?.file;
-        if (!validClipFile(file))
+        if (!validPlaytestFile(file))
           return fail('invalid_input', '需要有效大小的试玩 File');
         const archive = actions.playtestArchive?.();
         if (!archive) return fail('not_ready', '试玩归档尚未就绪');
         return archivedEvidence(() => archive.openFeedbackClip(file, signal), signal);
-      }, undefined, summarizeClipInput),
+      }, undefined, summarizeFileInput),
     open_playtest_capture_clip: tool('open_playtest_capture_clip',
       async (input: {file: File; startAt?: PlaytestClipAddress}, signal?: AbortSignal) => {
         const {file, startAt} = input ?? {};
-        if (!validClipFile(file) || startAt !== undefined && (!validAddress(startAt) || startAt.step === 0 || startAt.frameId?.startsWith('initial:')))
+        if (!validPlaytestFile(file) || startAt !== undefined && (!validAddress(startAt) || startAt.step === 0 || startAt.frameId?.startsWith('initial:')))
           return fail('invalid_input', '需要有效大小的试玩 File 和可选的录制帧位置');
         const archive = actions.playtestArchive?.();
         if (!archive) return fail('not_ready', '试玩归档尚未就绪');
         return archivedEvidence(() => archive.openCaptureClip(file, startAt, signal), signal);
-      }, undefined, summarizeClipInput),
+      }, undefined, summarizeFileInput),
     get_project_context: tool('get_project_context', getProjectContext),
     check: tool('check', async (input: ProjectInput) => {
       const rejected = admit(input, 'check');

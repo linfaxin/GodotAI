@@ -53,6 +53,27 @@ async function createPortableFixture(db, version, options = {}) {
   return archive;
 }
 
+test('an exported playhead refers to the retained frame on its selected timeline', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    const archive = await createPortableFixture(db, 1);
+    archive.append('original', [frame(1), frame(2)]);
+    archive.finish('original', 'complete');
+    archive.forkAndAppendFirst('fork', 'original', 1, frame(2, {...playing(2).store, count: 10}));
+    const position = archive.frameTarget('fork', 2);
+    const digest = await archive.timelineDigest('fork', 2);
+    assert.equal(archive.exportedPlayhead(), undefined);
+    archive.setExportedPlayhead(position);
+    assert.deepEqual(PlaytestArchive.open(db).exportedPlayhead(), position);
+    assert.equal(await archive.timelineDigest('fork', 2), digest);
+    db.exec('UPDATE export_playhead SET timeline=? WHERE id=1', 'original');
+    assert.throws(() => archive.exportedPlayhead(), {code: 'frame_unavailable'});
+    archive.clearExportedPlayhead();
+    assert.equal(PlaytestArchive.open(db).exportedPlayhead(), undefined);
+  } finally { sqlite.close(); }
+});
+
 test('clips use absolute steps beyond the full capture limit and bound the stored prefix separately', async () => {
   const sqlite = new DatabaseSync(':memory:');
   try {

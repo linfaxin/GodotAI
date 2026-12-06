@@ -93,6 +93,10 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 `export_playtest_capture_clip({archiveId, timeline, from, to, replayPrefix?}, signal?)` 可导出还没有反馈的已提交区间。起点和终点均可用 `{step}` 或 `{frameId}`，同时提供时会核对它们指向同一帧。回执 `godotai.playtest.capture-share/1` 返回可独立读取的 v3 `File`、原录制身份和精确区间。片段保留区间内已有的观测和反馈。
 
+完整归档可通过 `export_playtest_archive({archiveId}, signal?)` 导出。`godotai.playtest.archive-export/1` 回执返回 `.godotrecord` `File` 和全部时间线，文件保留帧、反馈、项目和录制运行资产。有回放停帧时，文件内的 `playhead` 记录时间线、绝对步号及可用的帧 ID。没有停帧时，`playhead` 为 `null`。导出使用已提交的归档，录制或续播期间返回 `busy`。
+
+将文件交给 `open_playtest_archive({file}, signal?)` 可在宿主中打开完整归档。`godotai.playtest.archive-open/1` 回执给出新的本地归档 ID、原录制身份和时间线。文件带有 `playhead` 时，会重新核验到该位置，返回 `verification` 和新预览的 `parked`。核验失败时，导入后的归档仍可读取，`parked` 为 `null`。面板的「打开归档」也会恢复文件保存的停帧。没有 `playhead` 的旧归档仍可打开，随后可用 `seek_playtest_frame` 定位。
+
 接收方调用 `open_playtest_capture_clip({file, startAt?}, signal?)`。省略 `startAt` 时停在片段内首个录制帧，也可用 `{step}` 或 `{frameId}` 指定片段内要核验的录制帧。回执 `godotai.playtest.capture-replay/1` 提供本地归档 ID、来源时间线、实际停帧与核验结果。用本地归档 ID 和 `original` 时间线查询导入的帧，或在试玩归档面板用「保存反馈」标注停帧。
 
 录制时可调用 `export_playtest_live_capture_clip({archiveId, recentSteps?, replayPrefix?}, signal?)`。默认取当前录制最近 30 秒内已提交的帧，也可用 `recentSteps` 指定步数。快照的末帧在归档 Worker 接收请求并选定区间时固定，从历史位置接管时，区间从本次录制的首个新帧起算。导出期间可继续输入、写入新帧或结束录制。没有可分享的新帧时返回 `not_ready`，同一归档 Worker 正在导出时返回 `busy`。

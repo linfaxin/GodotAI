@@ -192,6 +192,37 @@ test('Store render evidence validates parked coordinates and keeps PNG bytes out
   assert.deepEqual(unwrap(trace.at(-1).result).image, {mimeType: 'image/png', width: 160, height: 90, byteLength: 4});
 });
 
+test('full Store archive APIs carry the verified playhead and summarize File payloads in the trace', async () => {
+  const file = new File([new Uint8Array(512)], 'playtest.godotrecord');
+  const playhead = {timeline: 'fork', step: 8, frameId: '41b034e7-611b-4014-93d6-61cc09c7b124'};
+  const exported = {schema: 'godotai.playtest.archive-export/1', archiveId: 'source', file, playhead};
+  const opened = {schema: 'godotai.playtest.archive-open/1', archiveId: 'opened', playhead, parked: {...playhead, runId: 'restored'}};
+  const calls = [], trace = [], signal = new AbortController().signal;
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async exportFullArchive(archiveId, signal) {
+        calls.push({archiveId, signal});
+        if (archiveId === 'busy') throw new PlaytestArchiveError('busy', 'Capture running');
+        return archiveId === 'source' ? exported : undefined;
+      },
+      async openFullArchive(file, signal) { calls.push({file, signal}); return opened; },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  assert.equal((await api.export_playtest_archive({})).error.code, 'invalid_input');
+  assert.equal((await api.open_playtest_archive({file: new File([], file.name)})).error.code, 'invalid_input');
+  assert.equal((await api.open_playtest_archive({file}, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.export_playtest_archive({archiveId: 'missing'})).error.code, 'not_found');
+  assert.equal((await api.export_playtest_archive({archiveId: 'busy'})).error.code, 'busy');
+  assert.equal(unwrap(await api.export_playtest_archive({archiveId: 'source'}, signal)).file, file);
+  const fileInfo = {name: file.name, byteLength: file.size};
+  assert.deepEqual(unwrap(trace.at(-1).result), {...exported, file: fileInfo});
+  assert.deepEqual(unwrap(await api.open_playtest_archive({file}, signal)), opened);
+  assert.deepEqual(trace.at(-1).input.file, fileInfo);
+  assert.deepEqual(calls.slice(-2), [{archiveId: 'source', signal}, {file, signal}]);
+});
+
 test('Store continuation validates the source and preserves the durable receipt after caller abort', async () => {
   const receipt = {schema: 'godotai.playtest.continuation/1', timeline: 'branch', range: {first: 2, last: 8}};
   const controller = new AbortController(), calls = [];
