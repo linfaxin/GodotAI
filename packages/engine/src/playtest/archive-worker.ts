@@ -70,7 +70,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   type OpenArchive = { name: string; db: OpfsSAHPoolDatabase; archive: PlaytestArchive; executionVerified?: boolean };
   let current: OpenArchive | undefined;
   let staged: OpenArchive | undefined;
-  let liveExportId: number | undefined;
+  let liveExport: { id: number; done: Promise<void> } | undefined;
 
   const post = (id: number, value: unknown) => scope.postMessage({ id, value });
   const progress = (id: number, completed: number, total: number) => scope.postMessage({ id, progress: { completed, total } });
@@ -78,6 +78,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   const summary = ({ name, archive }: OpenArchive) => ({
     id: name, schemaVersion: archive.schemaVersion,
     header: archive.header, paths: archive.paths(),
+    ...(archive.header.retentionSteps !== undefined && { retainedFrom: archive.visibleStart }),
   });
   const makeName = () => '/' + crypto.randomUUID() + PLAYTEST_EXTENSION;
   function switchArchive(next: OpenArchive) {
@@ -252,7 +253,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     };
     const { op, id } = request;
     check(id);
-    if (liveExportId !== undefined && liveExportId !== id && ['create', 'open', 'reopen', 'reopen-feedback-link', 'remove', 'complete-build',
+    if (liveExport && liveExport.id !== id && ['create', 'open', 'reopen', 'reopen-feedback-link', 'remove', 'complete-build',
       'discard-build', 'fork-and-append-first', 'continue-and-append-first', 'export', 'export-feedback-clip',
       'export-feedback-share', 'export-capture-share', 'export-live-capture-share', 'prepare-live-assets'].includes(op))
       throw new PlaytestArchiveError('busy', '正在导出录制快照');
@@ -421,8 +422,16 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'complete-build':
       case 'summary': return summary(current);
       case 'project': return archive.project();
-      case 'append': return archive.append(request.path, request.frames);
-      case 'finish': return archive.finish(request.path, request.state);
+      case 'append': {
+        const keepRecent = request.keepRecent === true && archive.header.retentionSteps !== undefined;
+        const receipt = archive.append(request.path, request.frames, keepRecent && !liveExport);
+        return keepRecent ? { ...receipt, retainedFrom: archive.visibleStart } : receipt;
+      }
+      case 'finish': {
+        const keepRecent = request.keepRecent === true && archive.header.retentionSteps !== undefined;
+        if (keepRecent && liveExport) await liveExport.done;
+        return archive.finish(request.path, request.state, keepRecent);
+      }
       case 'fork-and-append-first': return archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame, request.origin, request.frameId);
       case 'continue-and-append-first': return archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame, request.origin, request.frameId);
       case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
@@ -472,7 +481,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           if (![before, after].every(value => Number.isSafeInteger(value) && value >= 0 && value < MAX_PLAYTEST_EXCERPT_POSITIONS))
             throw Error('回放选区的前后步数无效');
           const through = archive.paths().find(path => path.id === timeline)!.through;
-          first = Math.max(archive.header.clip?.first ?? 0, step - before);
+          first = Math.max(archive.visibleStart, step - before);
           last = Math.min(through, step + after);
           if (last - first + 1 > MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('回放最多包含 600 个位置，请缩短区间');
         }
@@ -494,7 +503,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           const path = archive.paths().find(path => path.id === timeline);
           if (path?.state !== 'recording' || path.through < firstCaptureStep)
             throw new PlaytestArchiveError('not_ready', '当前录制尚未提交可分享的帧');
-          selection = { timeline, from: { step: Math.max(firstCaptureStep, path.through - recentSteps + 1) },
+          selection = { timeline, from: { step: Math.max(firstCaptureStep, archive.visibleStart, path.through - recentSteps + 1) },
             to: { step: path.through }, replayPrefix };
           lastObservationId = archive.observationHead();
         } else selection = request.selection;
@@ -527,10 +536,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     if (pending.size >= 32) { scope.postMessage({ id: data.id, error: 'Playtest archive queue is full' }); return; }
     pending.add(data.id);
     queue = queue.then(() => {
-      if (data.op !== 'export-live-capture-share' || liveExportId !== undefined) return respond(data);
-      // Freeze the committed window in queue order, then let later append/finish requests run.
-      liveExportId = data.id;
-      void respond(data).finally(() => { liveExportId = undefined; });
+      if (data.op !== 'export-live-capture-share' || liveExport) return respond(data);
+      // Keep the selected prefix readable while later appends continue on the durable archive.
+      liveExport = { id: data.id, done: respond(data).finally(() => { liveExport = undefined; }) };
     });
   };
 }

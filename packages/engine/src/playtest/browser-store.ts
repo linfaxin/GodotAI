@@ -12,6 +12,7 @@ export interface PlaytestArchiveSummary {
   schemaVersion: PlaytestArchiveVersion;
   header: PlaytestHeader;
   paths: PlaytestPath[];
+  retainedFrom?: number;
 }
 export interface PlaytestFrameLinkResult {
   summary: PlaytestArchiveSummary;
@@ -19,6 +20,8 @@ export interface PlaytestFrameLinkResult {
   feedback?: PlaytestFeedback;
 }
 type Result<T> = { id: number; value?: T; error?: string; unconfirmed?: boolean; code?: PlaytestArchiveError['code']; progress?: { completed: number; total: number } };
+const archiveWriteTimeout = 5_000;
+const archiveOperationTimeout = 120_000;
 
 export class BrowserPlaytestStore {
   private sequence = 0;
@@ -54,6 +57,10 @@ export class BrowserPlaytestStore {
 
   private request<T>(op: string, fields: object = {}, signal?: AbortSignal, progress?: (completed: number, total: number) => void): Promise<T> {
     const durableReceipt = ['append', 'finish', 'fork-and-append-first', 'continue-and-append-first'].includes(op);
+    // Finishing a rolling recording can wait for the in-flight share to release its pinned frames.
+    const waitForSnapshot = op === 'finish' && 'keepRecent' in fields && fields.keepRecent === true;
+    const timeout = waitForSnapshot ? archiveOperationTimeout + archiveWriteTimeout
+      : durableReceipt ? archiveWriteTimeout : archiveOperationTimeout;
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.closed) return Promise.reject(durableReceipt ? new PlaytestWriteUnconfirmedError('Playtest archive Worker closed')
       : Error('Playtest archive Worker closed'));
@@ -68,7 +75,7 @@ export class BrowserPlaytestStore {
         }
         // Do not keep accepting writes on a transport whose last commit is unknown.
         this.close('Playtest archive Worker timed out; reopen to recover the committed prefix');
-      }, durableReceipt ? 5000 : 120_000);
+      }, timeout);
       const finish = (message: Result<unknown>) => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);
@@ -135,12 +142,12 @@ export class BrowserPlaytestStore {
 
   project() { return this.request<string | null>('project'); }
 
-  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string) {
-    return this.request<{ through: number }>('append', { path, frames, expectedArchiveId });
+  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string, keepRecent = false) {
+    return this.request<{ through: number; retainedFrom?: number }>('append', { path, frames, expectedArchiveId, keepRecent });
   }
 
-  finish(path: string, state: string, expectedArchiveId: string) {
-    return this.request<void>('finish', { path, state, expectedArchiveId });
+  finish(path: string, state: string, expectedArchiveId: string, keepRecent = false) {
+    return this.request<void>('finish', { path, state, expectedArchiveId, keepRecent });
   }
 
   forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame,

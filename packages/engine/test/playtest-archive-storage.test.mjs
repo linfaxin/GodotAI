@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
+import { PLAYTEST_ROLLING_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
 import { PlaytestCandidateComparison } from '../dist/playtest/session.js';
 
 const hash = '1'.repeat(64);
@@ -30,7 +30,7 @@ function adapt(sqlite, beforeExec) {
   };
 }
 
-async function createPortableFixture(db, version) {
+async function createPortableFixture(db, version, options = {}) {
   const encode = new TextEncoder();
   const asset = encode.encode('fixture');
   const assetHash = await playtestDigest(asset);
@@ -44,13 +44,84 @@ async function createPortableFixture(db, version) {
   const descriptorHash = await playtestDigest(release), candidateId = await playtestDigest(manifest);
   const portable = { ...header, descriptorHash, candidateId, packs: [assetHash],
     compiled: { buildKey: hash, artifactId: hash, engineReleaseId: hash, packSha256: assetHash } };
-  const archive = PlaytestArchive.create(db, portable, version);
+  const archive = PlaytestArchive.create(db, { ...portable, ...options }, version);
   archive.setProject('{}');
   await archive.addAsset({ path: 'engine-release.json', sha256: descriptorHash, bytes: release });
   await archive.addAsset({ path: 'manifest.json', sha256: candidateId, bytes: manifest });
   for (const path of [...assetPaths, `packs/${assetHash}.pck`]) await archive.addAsset({ path, sha256: assetHash, bytes: asset });
   return archive;
 }
+
+test('rolling capture bounds storage, rebases deltas atomically and preserves frames used by a branch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'godot-playtest-retention-'));
+  const filename = join(dir, 'rolling.godotrecord');
+  const sqlite = new DatabaseSync(filename);
+  const output = new DatabaseSync(':memory:');
+  try {
+    let failPrune = false;
+    const db = adapt(sqlite, sql => {
+      if (failPrune && sql.startsWith("UPDATE paths SET cut=")) throw Error('simulated commit failure');
+    });
+    assert.throws(() => PlaytestArchive.create(db, { ...header, retentionSteps: 120 }, PLAYTEST_ROLLING_VERSION), /independently replayable/);
+    const rolling = await createPortableFixture(db, PLAYTEST_ROLLING_VERSION, {
+      contract: { ...contract, checkpointTakeover: true, checkpointRetention: true }, retentionSteps: 120,
+    });
+    const append = (first, last, keepRecent = true) => {
+      for (let start = first; start <= last; start += 16)
+        rolling.append('original', Array.from({ length: Math.min(16, last - start + 1) }, (_, i) => frame(start + i)), keepRecent);
+    };
+    append(1, 120);
+    const discarded = rolling.frameTarget('original', 1).frameId;
+    const kept = rolling.frameTarget('original', 2).frameId;
+    const expiredMarker = 'discarded-retention-marker';
+    rolling.addObservation('original', 1, 'mark', { value: expiredMarker });
+    rolling.addObservation('original', 2, 'mark', { value: 'kept' });
+    assert((await readFile(filename)).includes(expiredMarker));
+    assert.equal(db.one("SELECT store_kind FROM frames WHERE path='original' AND step=2").store_kind, 'delta');
+    failPrune = true;
+    assert.throws(() => append(121, 121), /simulated commit failure/);
+    assert.equal(rolling.paths()[0].through, 120);
+    assert.equal(rolling.replayStart, 0);
+    assert.equal(rolling.frameTarget('original', undefined, discarded).step, 1);
+
+    failPrune = false;
+    append(121, 121);
+    append(121, 121); // Retrying a committed batch retains its frame identity.
+    assert.equal(rolling.replayStart, 2);
+    assert.equal(rolling.frameTarget('original', undefined, kept).step, 2);
+    assert.throws(() => rolling.frameTarget('original', undefined, discarded), { code: 'frame_unavailable' });
+    assert.deepEqual(rolling.observations('original').map(note => note.step), [2]);
+    assert(!(await readFile(filename)).includes(expiredMarker));
+    assert.equal(db.one("SELECT store_kind FROM frames WHERE path='original' AND step=2").store_kind, 'full');
+
+    append(122, 1000);
+    const pages = db.one('PRAGMA page_count').page_count;
+    append(1001, 4000);
+    assert.equal(db.one('SELECT count(*) AS count FROM frames').count, 120);
+    assert(db.one('PRAGMA page_count').page_count <= pages + 4, 'SQLite must reuse pages freed by pruning');
+
+    const reopened = PlaytestArchive.open(db);
+    await reopened.validatePortable();
+    const first = 3881;
+    assert.equal(reopened.frameList('original').fromStep, first);
+    assert.deepEqual(reopened.clipCheckpoint(), frame(first));
+    assert.deepEqual(reopened.frames('original', first, 4000), Array.from({ length: 120 }, (_, i) => frame(first + i)));
+    const branch = 'protected';
+    reopened.forkAndAppendFirst(branch, 'original', first + 2, frame(first + 3));
+    append(4001, 4040);
+    rolling.finish('original', 'complete', true);
+    assert.equal(reopened.visibleStart, first);
+    assert.equal(reopened.frameTarget(branch, first).ownerPath, 'original');
+    assert.equal(reopened.frameTarget(branch, first + 3).ownerPath, branch);
+    await assert.rejects(reopened.extractClip(adapt(output), branch, first, first + 3, { replayPrefix: true }), { code: 'prefix_unavailable' });
+    await reopened.extractClip(adapt(output), branch, first, first + 3);
+    const clip = PlaytestArchive.open(adapt(output));
+    assert.equal(clip.schemaVersion, 3);
+    assert.equal(clip.header.retentionSteps, undefined);
+    assert.equal(clip.frameTarget('original', first).frameId, reopened.frameTarget('original', first).frameId);
+    await clip.validatePortable();
+  } finally { output.close(); sqlite.close(); await rm(dir, { recursive: true, force: true }); }
+});
 
 test('frame listing pages through visible owners without reading Store values', () => {
   const sqlite = new DatabaseSync(':memory:');

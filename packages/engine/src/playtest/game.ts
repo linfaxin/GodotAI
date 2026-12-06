@@ -82,6 +82,8 @@ export interface PlaytestContract {
   checkpointVersion?: number;
   /** The project can accept new input immediately after rebuilding a checkpoint. */
   checkpointTakeover?: true;
+  /** Every recorded checkpoint can rebuild the simulation without earlier inputs. */
+  checkpointRetention?: true;
   probes?: {path: string; property: 'position' | 'global_position' | 'linear_velocity' | 'sleeping'}[];
 }
 

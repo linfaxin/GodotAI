@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
@@ -9,6 +10,8 @@ import { createStaticServer } from './serve.mjs';
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', defaultTestDirectory()));
 const output = path.resolve(option('--out', '.artifacts/playtest-live-capture'));
+const rolling = process.argv.includes('--rolling');
+const windowSteps = 600;
 await mkdir(output, { recursive: true });
 const editor = createStaticServer(site), preview = createStaticServer(site);
 const origin = server => 'http://127.0.0.1:' + server.address().port;
@@ -55,14 +58,16 @@ try {
     throw Error('Expected ' + text + ', received ' + await control(page, 'status').textContent(), {cause: error});
   });
   const waitForCommit = through => player.waitForFunction(through => globalThis.liveCaptureWire.some(event =>
-    event.op === 'append' && event.kind === 'reply' && event.through >= through), through);
+    event.op === 'append' && event.kind === 'reply' && event.through >= through), through, { timeout: 90_000 });
   await player.goto(origin(editor));
   await player.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
   assert(await control(player, 'live-share-bar').isHidden());
   await control(player, 'toggle').click();
   await control(player, 'native-template').click();
   await status(player, '模板已打开');
-  await control(player, 'store-delta').check();
+  assert.equal(await control(player, 'retention').inputValue(), '0');
+  if (rolling) await control(player, 'retention').selectOption('10');
+  else await control(player, 'store-delta').check();
   await control(player, 'record').click();
   await status(player, '正在录制。');
   assert(await control(player, 'live-share').isDisabled());
@@ -121,11 +126,12 @@ try {
   const digest = data => createHash('sha256').update(data).digest('hex');
   const frozenDigest = digest(bytes);
 
-  await waitForCommit(620);
+  await waitForCommit(rolling ? windowSteps * 2 + 30 : windowSteps + 20);
   const canvas = player.locator('#preview iframe').contentFrame().locator('canvas');
   await canvas.focus();
-  await windows.getByRole('button', {name: '10 秒'}).click();
-  assert.equal(await windows.locator('[aria-pressed=true]').textContent(), '10 秒');
+  const shareWindow = rolling ? '60 秒' : '10 秒';
+  await windows.getByRole('button', {name: shareWindow}).click();
+  assert.equal(await windows.locator('[aria-pressed=true]').textContent(), shareWindow);
   const playerDownload = player.waitForEvent('download');
   await control(player, 'live-share').click();
   assert(await player.evaluate(() => document.activeElement === document.querySelector('#preview iframe')));
@@ -136,14 +142,14 @@ try {
   await sharedDownload.saveAs(playerFile);
   const playerShareRequest = await player.evaluate(() => globalThis.liveCaptureWire.findLast(event =>
     event.op === 'export-live-capture-share' && event.kind === 'request'));
-  assert.equal(playerShareRequest.recentSteps, 600);
+  assert.equal(playerShareRequest.recentSteps, rolling ? 3600 : windowSteps);
   let playerRange;
   const openedByPlayer = await readPlaytestArchive(playerFile);
   try {
     const {archive} = openedByPlayer;
     playerRange = {first: archive.header.clip.first, last: archive.paths()[0].through,
       lastFrameId: archive.frameTarget('original', archive.paths()[0].through).frameId};
-    assert.equal(playerRange.last - playerRange.first + 1, 600);
+    assert.equal(playerRange.last - playerRange.first + 1, windowSteps);
     assert.equal(sharedDownload.suggestedFilename(), 'playtest-' + playerRange.first + '-' + playerRange.last + '.godotrecord');
   } finally { openedByPlayer.close(); }
   assert.equal(await control(player, 'live-share-status').textContent(), '已下载第 ' + playerRange.first + '–' + playerRange.last + ' 步');
@@ -159,6 +165,19 @@ try {
   }
   assert.equal(finalCapture.reason, 'complete');
   assert(finalCapture.committedThrough >= playerRange.last + 12);
+  const context = await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result);
+  let retainedFrom;
+  if (rolling) {
+    retainedFrom = finalCapture.committedThrough - windowSteps + 1;
+    assert.equal(context.schemaVersion, 4);
+    assert.equal(context.retentionSteps, windowSteps);
+    assert.equal(context.retainedFrom, retainedFrom);
+    assert.equal(context.paths[0].cut, retainedFrom - 1);
+    const expired = await player.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input), {
+      archiveId, timeline: 'original', frameId: firstFrameId,
+    });
+    assert.equal(expired.error?.code, 'not_found');
+  }
   const finalFrame = await player.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input), {
     archiveId, timeline: 'original', step: finalCapture.committedThrough,
   });
@@ -187,10 +206,11 @@ try {
   await control(player, 'recover').click();
   await status(player, '已打开最后一次提交的数据');
 
-  const cut = 12;
+  const cut = (retainedFrom ?? 0) + 12;
+  if (rolling) assert.equal(await control(player, 'step').getAttribute('min'), String(retainedFrom));
   await control(player, 'step').fill(String(cut));
-  await control(player, 'restore').click();
-  await status(player, '已恢复第 ' + cut + ' 步');
+  await control(player, rolling ? 'seek' : 'restore').click();
+  await status(player, rolling ? '已核验第 ' + (retainedFrom + 1) + '–' + cut + ' 步' : '已恢复第 ' + cut + ' 步');
   await control(player, 'takeover').click();
   await status(player, '分支已就绪');
   const unstartedBranch = await player.evaluate(archiveId =>
@@ -213,6 +233,26 @@ try {
   await control(player, 'finish').click();
   await status(player, '录制结束');
   assert.equal(JSON.parse(await control(player, 'evidence').textContent()).reason, 'complete');
+  let rollingResult;
+  if (rolling) {
+    const exported = player.waitForEvent('download');
+    await control(player, 'export').click();
+    const archivePath = path.join(output, 'rolling.godotrecord');
+    await (await exported).saveAs(archivePath);
+    const db = new DatabaseSync(archivePath, { readOnly: true });
+    try {
+      const { count, first, last } = db.prepare("SELECT count(*) AS count, min(step) AS first, max(step) AS last FROM frames WHERE path='original'").get();
+      assert.deepEqual({ count, first, last }, { count: windowSteps, first: retainedFrom, last: finalCapture.committedThrough });
+    } finally { db.close(); }
+    const reopened = await readPlaytestArchive(archivePath);
+    try {
+      const { archive } = reopened;
+      const parent = archive.frameTarget('original', cut);
+      assert.equal(archive.frameTarget(branchRange.timeline, cut).frameId, parent.frameId);
+      assert(archive.paths().find(item => item.id === branchRange.timeline).through >= cut + 8);
+    } finally { reopened.close(); }
+    rollingResult = { retainedFrom, retainedFrames: windowSteps, archivePath, resumedFromRetainedCheckpoint: true };
+  }
 
   await player.close();
   const recipient = await browser.newPage();
@@ -235,7 +275,7 @@ try {
   assert.equal(playerReplay.result.verification.outcome, 'suffix-verified');
   assert.equal(playerReplay.result.verification.verifiedThrough, playerRange.last);
   const report = {snapshot: snapshot.receipt, continuedDuringExport, finalCapture, branchRange, replay: replay.result, frozenDigest,
-    playerShare: {range: playerRange, resumedKeyboardInput: true, replay: playerReplay.result}};
+    playerShare: {range: playerRange, resumedKeyboardInput: true, replay: playerReplay.result}, ...(rollingResult && { rolling: rollingResult })};
   await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report));
 } finally {

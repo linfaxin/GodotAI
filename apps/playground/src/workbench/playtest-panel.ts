@@ -1,7 +1,7 @@
 import { BrowserPlaytestStore, type PlaytestArchiveSummary, type PlaytestFrameLinkResult } from '@godot-js/engine/playtest/browser-store';
 import type { PlaytestAsset, PlaytestAssetBlob, PlaytestCaptureShareSelection, PlaytestClipAddress, PlaytestFeedbackShareSelection,
   PlaytestLiveCaptureShareSelection } from '@godot-js/engine/playtest/archive';
-import { PLAYTEST_EXTENSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
+import { PLAYTEST_EXTENSION, PLAYTEST_ROLLING_VERSION, PLAYTEST_STORE_DELTA_VERSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
@@ -94,6 +94,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const compareStep = get<HTMLInputElement>('playtest-diff-step');
   const stateField = get<HTMLInputElement>('playtest-state-field');
   const storeDelta = get<HTMLInputElement>('playtest-store-delta');
+  const retentionWindow = get<HTMLSelectElement>('playtest-retention');
   const viewSlider = get<HTMLInputElement>('playtest-view-slider');
   const viewScrubber = get('playtest-view-scrubber');
   const feedbackControl = get<HTMLSelectElement>('playtest-replay-feedback');
@@ -191,8 +192,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     get<HTMLButtonElement>('playtest-resume').disabled = busy || !canContinue;
     get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue || !!clip;
     get<HTMLButtonElement>('playtest-continue-here').disabled = busy || !canContinue || !!clip;
-    get<HTMLButtonElement>('playtest-compare').disabled = busy || !!clip;
+    get<HTMLButtonElement>('playtest-compare').disabled = busy || !!clip || !!summary?.retainedFrom;
     get<HTMLButtonElement>('playtest-open-version').disabled = busy || !!clip;
+    retentionWindow.disabled = busy;
+    storeDelta.closest('label')!.hidden = retentionWindow.value !== '0';
     storeDelta.disabled = busy;
     get<HTMLButtonElement>('playtest-mark-current').disabled = !!pending || !recording;
     get<HTMLButtonElement>('playtest-observations-more').hidden = !observationPage?.next;
@@ -213,7 +216,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     copyFeedbackLink.textContent = selectedFeedback?.feedbackId ? '复制反馈分享链接' : '复制本地反馈帧链接';
     const shareable = !!selectedFeedback?.feedbackId && !copyFeedbackLink.disabled && !!preparedClip;
     shareClip.disabled = !shareable;
-    sharePrefixLabel.hidden = !selectedFeedback?.feedbackId || !preparedClip?.range.first
+    sharePrefixLabel.hidden = !selectedFeedback?.feedbackId || !preparedClip?.range.first || !!summary?.retainedFrom
       || !!(clip && !clip.replayPrefix && clip.first > 1);
     sharePrefix.disabled = busy;
     const canAttach = !!preparedClip && readyForImage(preparedClip);
@@ -233,11 +236,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   };
   const label = (text: string) => { status.textContent = text; };
   const show = (value: unknown) => { evidence.textContent = JSON.stringify(value, null, 2); };
+  const firstVisibleStep = (source = summary) => source?.header.clip?.first ?? source?.retainedFrom ?? 0;
   function archiveContext() {
     if (!summary) return undefined;
-    const { id: archiveId, paths, schemaVersion, header } = summary;
+    const { id: archiveId, paths, schemaVersion, header, retainedFrom } = summary;
     const { buildKey, artifactId, releaseId } = header;
-    return { archiveId, paths, schemaVersion, build: { buildKey, artifactId, releaseId }, ...(header.clip && { clip: header.clip }) };
+    return { archiveId, paths, schemaVersion, build: { buildKey, artifactId, releaseId }, ...(header.clip && { clip: header.clip }),
+      ...(retainedFrom !== undefined && { retainedFrom, retentionSteps: header.retentionSteps }) };
   }
   function selected() {
     const item = summary?.paths.find(path => path.id === pathControl.value);
@@ -247,7 +252,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   function boundary(includeInitial = false) {
     const item = selected();
     const step = stepControl.valueAsNumber;
-    const first = Math.max(includeInitial ? 0 : 1, summary?.header.clip?.first ?? 0);
+    const first = Math.max(includeInitial ? 0 : 1, firstVisibleStep());
     if (!Number.isSafeInteger(step) || step < first || step > item.through)
       throw Error('已记录范围为 ' + first + '–' + item.through);
     return step;
@@ -299,7 +304,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
   function syncStepRange() {
     const through = selected().through;
-    const first = summary?.header.clip?.first ?? 0;
+    const first = firstVisibleStep();
     stepControl.min = viewSlider.min = compareStep.min = String(first);
     stepControl.max = String(through);
     if (!Number.isSafeInteger(stepControl.valueAsNumber) || stepControl.valueAsNumber > through) stepControl.value = String(through);
@@ -357,13 +362,19 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     return next;
   }
   function beginRecording(path: string, cut: number, owner: PlaytestSession, archiveId: string,
-    parent?: { path: string; frameId?: string; restoredFrom?: number; head?: PlaytestPath }) {
+    parent?: { path: string; frameId?: string; restoredFrom?: number; head?: PlaytestPath }, keepRecent = false) {
     let storage = archive();
     let destination = parent?.head ? undefined : path;
     const recordingRun = active?.identity;
     const target = { path: () => destination, firstCaptureStep: cut + 1, hasCommitted: false,
       cancelBeforeStep: parent?.head ? cut + 1 : undefined };
-    function markCommitted<T extends { through: number }>(receipt: T) {
+    function markCommitted<T extends { through: number; retainedFrom?: number }>(receipt: T) {
+      if (recordingTarget === target && summary?.id === archiveId && receipt.retainedFrom !== undefined) {
+        const [original] = summary.paths;
+        summary = { ...summary, retainedFrom: receipt.retainedFrom, paths: [{ ...original, through: receipt.through,
+          cut: Math.max(0, receipt.retainedFrom - 1) }] };
+        if (dialog.open) syncStepRange();
+      }
       if (recordingTarget === target && !target.hasCommitted && Number.isSafeInteger(receipt.through) && receipt.through > cut) {
         target.hasCommitted = true;
         liveShareStatus.textContent = captureAssets?.archiveId === archiveId ? '' : '当前录制的分享资产不可用';
@@ -372,8 +383,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       return receipt;
     }
     const current = new PlaytestRecording({
-      append: (id, frames) => storage.append(destination ?? id, frames, archiveId).then(markCommitted),
-      finish: (id, state) => storage.finish(destination ?? id, state, archiveId),
+      append: (id, frames) => storage.append(destination ?? id, frames, archiveId, keepRecent).then(markCommitted),
+      finish: (id, state) => storage.finish(destination ?? id, state, archiveId, keepRecent),
       async reopen() {
         if (recording !== current && summary?.id !== archiveId) throw new PlaytestWriteUnconfirmedError('归档已切换，提交结果待确认');
         try {
@@ -531,13 +542,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       ...(checkpoint === undefined ? {} : { restoredFrom: checkpoint }),
       ...(frameId === undefined ? {} : { frameId }),
       build: { buildKey: source.header.buildKey, artifactId: source.header.artifactId, releaseId: source.header.releaseId },
-      source: { path: item.id, digestThrough: through, sha256: null as string | null },
+      source: { path: item.id, digestThrough: through, sha256: null as string | null,
+        ...(source.retainedFrom && { digestFrom: source.retainedFrom }) },
       ...(terminal.reason ? { reason: terminal.reason } : {}),
       ...(terminal.differences ? { differences: terminal.differences } : {}),
     };
     let evidenceSaveError: string | undefined;
     try {
-      if (through >= (source.header.clip?.first ?? 0)) {
+      if (through >= firstVisibleStep(source)) {
         const storage = archive();
         evidence.source.sha256 = await storage.timelineDigest(item.id, through);
         await storage.note(item.id, through, 'replay-result', evidence,
@@ -606,7 +618,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const bind = (id: string, operation: (signal: AbortSignal) => Promise<unknown>) => {
     get<HTMLButtonElement>(id).onclick = () => runOperation(id, operation);
   };
-  get('playtest-toggle').onclick = () => { if (!dialog.open) { refreshReplayControls(); dialog.showModal(); } };
+  get('playtest-toggle').onclick = () => {
+    if (dialog.open) return;
+    if (summary?.retainedFrom !== undefined) syncStepRange();
+    refreshReplayControls();
+    dialog.showModal();
+  };
   function dismiss() {
     if (pending && (['playtest-record', 'playtest-view', 'playtest-restore', 'playtest-seek', 'playtest-takeover', 'playtest-continue-here'].includes(pending.id)
       || pending.id.startsWith('playtest-replay-'))) {
@@ -643,8 +660,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-scroll-template', () => openTemplate('scroll-template', '再滚动原生视口。按空格键切换 Store 切片。'));
   bind('playtest-rigid-body-template', () => openTemplate('rigid-body-template', '按空格键准备，右方向键推动刚体，下方向键切换右刚体的绑定。'));
   bind('playtest-platform-template', () => openTemplate('platform-template', '按空格键开始，落上平台后再按空格跳离。'));
+  retentionWindow.onchange = refreshReplayControls;
   bind('playtest-record', async signal => {
-    const schemaVersion = storeDelta.checked ? PLAYTEST_STORE_DELTA_VERSION : undefined;
+    const seconds = Number(retentionWindow.value);
+    const schemaVersion = seconds ? PLAYTEST_ROLLING_VERSION : storeDelta.checked ? PLAYTEST_STORE_DELTA_VERSION : undefined;
     label('构建并准备录制…');
     await closeRun();
     let staged: BrowserPlaytestStore | undefined;
@@ -658,6 +677,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const declaration = await readPlaytestBaseline(next, signal, true);
       signal.throwIfAborted();
       const header = captureHeader(run, declaration.initial, declaration.contract);
+      if (seconds) {
+        if (!declaration.contract.checkpointTakeover || !declaration.contract.checkpointRetention)
+          throw Error('滚动录制需要项目声明 checkpointTakeover 和 checkpointRetention');
+        header.retentionSteps = seconds * declaration.contract.tickRate;
+      }
       const storage = archive();
       await storage.create(header, run.project, schemaVersion);
       staged = storage;
@@ -669,7 +693,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       published = { storage, id: document.id };
       if (session !== next) throw Error('录制启动时预览已停止');
       captureAssets = assets && { archiveId: document.id, assets };
-      capture = beginRecording('original', 0, next, document.id);
+      capture = beginRecording('original', 0, next, document.id, undefined, !!seconds);
       const receipt = await next.send('record');
       signal.throwIfAborted();
       if (!receipt.captureId || session !== next) throw Error('录制启动未确认');
@@ -691,7 +715,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       await closeRun();
       throw signal.aborted ? signal.reason : error;
     }
-    label('正在录制。关闭面板后试玩，结束时重新打开面板。');
+    label(seconds ? '正在录制。保留最近 ' + seconds + ' 秒。' : '正在录制。关闭面板后试玩，结束时重新打开面板。');
     dialog.close();
   });
   bind('playtest-finish', async () => { await finishRecording(); });
@@ -1134,8 +1158,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     phase: 'seek' | 'resume-recovery' | 'takeover' = 'seek') {
     const { step: target, frameId } = anchor;
     const clip = source.header.clip;
-    const checkpoint = clip ? await archive().clipCheckpoint(source.id, signal) : undefined;
-    label(checkpoint ? '正在从第 ' + checkpoint.step + ' 步恢复片段…' : '正在从起点核验至第 ' + target + ' 步…');
+    const checkpoint = clip || source.retainedFrom ? await archive().clipCheckpoint(source.id, signal) : undefined;
+    label(checkpoint ? '正在从第 ' + checkpoint.step + ' 步恢复…' : '正在从起点核验至第 ' + target + ' 步…');
     let run: PlaytestRun | undefined;
     let restoredFrom: number | undefined;
     let result: PlaytestSessionEvent;
@@ -1270,7 +1294,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const end = await readTarget(source, { timeline: path, step: item.through }, signal);
     await readTarget(source, { timeline: path, step, frameId }, signal);
     if (owner !== session) throw Error('当前预览已停止');
-    if (source.header.clip && checkpoint !== undefined && step > checkpoint)
+    if ((source.header.clip || source.retainedFrom) && checkpoint !== undefined && step > checkpoint)
       return seekArchive(source, item, end, signal, 'resume-recovery');
     const abort = new AbortController();
     const attempt = new AbortController();
@@ -1346,7 +1370,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-continue-here', signal => takeOver(signal, true));
   bind('playtest-compare', async signal => {
     const item = selected(), source = summary!;
-    if (source.header.clip) throw Error('候选验证需要打开片段的源归档');
+    if (source.header.clip || source.retainedFrom) throw Error('候选验证需要包含第 0 步的完整归档');
     if (!verified || verified.id !== source.id || verified.path !== item.id || verified.through !== item.through)
       throw Error('请先把原构建核验到所选路径末尾');
     const assertion = get<HTMLInputElement>('playtest-assertion').value.trim();

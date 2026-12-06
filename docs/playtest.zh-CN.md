@@ -57,6 +57,10 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 录制中可在预览下方选择最近 10、30 或 60 秒，再点「分享刚才」下载独立的 `.godotrecord`。默认取最近 30 秒，录制时长较短时会导出已有的已提交帧。分享后可继续试玩。选区缺少检查点时，可明确选择「包含前序输入并下载」。
 
+开始新录制前，可在「录制保留」选择完整录制或仅保留最近 10、30、60 秒。默认完整录制。选择滚动保留会创建增量存储的 v4 归档，窗口外的帧和观测会随录制删除。标明 `checkpointTakeover: true` 和 `checkpointRetention: true` 的项目须保证每个检查点都能独立重建玩法，原生 Store 试玩模板支持此模式。
+
+滚动归档沿用原步号和帧 ID，从最早保留帧的检查点继续核验。已保留的帧仍可用于创建分支。接管和续录保留所继承的历史，快照分享期间会暂缓裁剪。分享时长超过可用范围时会导出尚存的区间，分享文件仍为 v3。候选验证和从开局核验需要完整录制。
+
 `export_playtest_capture_clip({archiveId, timeline, from, to, replayPrefix?}, signal?)` 可导出还没有反馈的已提交区间。起点和终点均可用 `{step}` 或 `{frameId}`，同时提供时会核对它们指向同一帧。回执 `godotai.playtest.capture-share/1` 返回可独立读取的 v3 `File`、原录制身份和精确区间。片段保留区间内已有的观测和反馈。
 
 接收方调用 `open_playtest_capture_clip({file, startAt?}, signal?)`。省略 `startAt` 时停在片段内首个录制帧，也可用 `{step}` 或 `{frameId}` 指定片段内要核验的录制帧。回执 `godotai.playtest.capture-replay/1` 提供本地归档 ID、来源时间线、实际停帧与核验结果。用本地归档 ID 和 `original` 时间线查询导入的帧，或在试玩归档面板用「保存反馈」标注停帧。
@@ -171,7 +175,7 @@ node scripts/playtest-archive.mjs feedback list run.godotrecord --timeline candi
 
 ### 导出 Store 区间
 
-`extract` 从 v1、v2 归档或 v3 片段导出一条时间线的闭区间，无需预先保存反馈。输出 `.html` 时可以离线打开并逐步查看 Store、输入、原生观测和断言。输出 `.json` 时可用脚本读取同一份数据。
+`extract` 从 v1、v2、v4 归档或 v3 片段导出一条时间线的闭区间，无需预先保存反馈。输出 `.html` 时可以离线打开并逐步查看 Store、输入、原生观测和断言。输出 `.json` 时可用脚本读取同一份数据。
 
 区间两端可以各自用步号（`--from`、`--to`）或帧 ID（`--from-frame-id`、`--to-frame-id`）指定。同一端同时提供步号和 ID 时，两者必须指向所选时间线上的同一帧。重录后失效的 ID、其他时间线的帧和不匹配的步号会返回 `frame_unavailable`，文件不会发布。回执包含原路径的 `fromStep`、`toStep`，以及归档中可用的 `fromFrameId`、`toFrameId`。
 
@@ -250,7 +254,7 @@ node scripts/playtest-archive.mjs branch run.godotrecord --timeline original --s
 node scripts/playtest-archive.mjs verify branched.godotrecord --timeline another-run
 ```
 
-分支续录支持按键 `actions` 脚本。逐步 `steps` 脚本要求归档中的驱动支持脚本化接管。命令从只读快照复制原有时间线、反馈和运行资产，并沿用 v1 或 v2 格式。完成恢复或前缀核验、续录及最终写入后，才发布新文件。冷恢复成功时，命令回执和首个新帧的来源证据包含 `restoredFrom`。条件未满足等失败会返回非零状态。
+分支续录支持按键 `actions` 脚本。逐步 `steps` 脚本要求归档中的驱动支持脚本化接管。命令从只读快照复制原有时间线、反馈和运行资产，并沿用源归档的 v1、v2 或 v4 格式。完成恢复或前缀核验、续录及最终写入后，才发布新文件。冷恢复成功时，命令回执和首个新帧的来源证据包含 `restoredFrom`。条件未满足等失败会返回非零状态。
 
 使用 `step` 原地推进已经结束录制的时间线。默认选择 `original`，也可以指定分支。命令默认从该时间线的最后已提交步接管，使用与 `branch` 相同的检查点策略、`--replay-prefix` 选项和输入脚本。自动化可以传入 `--expect-head` 核对所读的旧 HEAD。
 
@@ -298,7 +302,7 @@ CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。�
 
 进程被强制结束时，将输出文件和同名的 `-wal` 文件保留在一起。CLI 可以读取其中已提交的前缀。使用 `node scripts/playtest-archive.mjs recover run.godotrecord --out recovered.godotrecord` 导出可从其他环境或浏览器打开的独立文件。恢复命令保留原文件，输出需要使用新文件名。若原记录未能写入结束原因，回执显示 `unfinalized-recording`。
 
-Playground 和 CLI 缺省录制 v1，可以选择 v2。分支和首帧在同一事务落盘。Playground 失去写入回执时，重开原归档并重投一次相同数据。事务核对已提交的内容，重复且一致的帧只保存一份。
+Playground 和 CLI 缺省录制 v1，可以选择 v2。Playground 的滚动录制生成 v4。分支和首帧在同一事务落盘。Playground 失去写入回执时，重开原归档并重投一次相同数据。事务核对已提交的内容，重复且一致的帧只保存一份。
 
 ## 验收
 
