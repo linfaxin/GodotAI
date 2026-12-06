@@ -272,7 +272,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     });
     return next;
   }
-  function beginRecording(path: string, cut: number, owner: PlaytestSession, archiveId: string, parent?: string) {
+  function beginRecording(path: string, cut: number, owner: PlaytestSession, archiveId: string,
+    parent?: { path: string; restoredFrom?: number }) {
     let storage = archive();
     const recordingRun = active?.identity;
     const current = new PlaytestRecording({
@@ -289,8 +290,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       ...(parent ? {
         async appendInitial(id, step, frame) {
           if (!recordingRun || captureId === undefined) throw Error('分支录制运行未确认');
-          const receipt = await storage.forkAndAppendFirst(archiveId, id, parent, step, frame,
-            { run: recordingRun, captureId });
+          const receipt = await storage.forkAndAppendFirst(archiveId, id, parent.path, step, frame,
+            { run: recordingRun, captureId, restoredFrom: parent.restoredFrom });
           void storage.summary().then(updated => {
             if (recording === current && summary?.id === archiveId && updated.id === archiveId) update(updated, path);
           }).catch(() => {});
@@ -317,7 +318,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         try {
           const updated = await storage.summary();
           if (updated.id === archiveId && summary?.id === archiveId)
-            update(updated, updated.paths.some(item => item.id === path) ? path : parent);
+            update(updated, updated.paths.some(item => item.id === path) ? path : parent?.path);
         }
         catch (error) { evidence = { ...result, archiveSummaryError: String(error) }; }
       }
@@ -943,19 +944,19 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-takeover', async signal => {
     const { path, step, source, checkpoint } = pausedSelection();
     if (step >= MAX_PLAYTEST_STEPS) throw Error('该时间线已达到录制步数上限');
-    if (checkpoint !== undefined) {
-      // The restored pose can match even when the physics solver's hidden state differs.
+    if (checkpoint !== undefined && !source.header.contract.checkpointTakeover) {
+      // A visual checkpoint can match without rebuilding enough simulation state for new input.
       const item = source.paths.find(timeline => timeline.id === path)!;
       if (!await seekArchive(source, item, step, signal, 'takeover')) return;
     }
     signal.throwIfAborted();
-    const { owner, run } = pausedSelection();
+    const { owner, run, checkpoint: restoredFrom } = pausedSelection();
     const status = await owner.send('describe');
     signal.throwIfAborted();
     if (owner !== session || summary?.id !== source.id || status.mode !== 'parked' || status.step !== step || status.recording !== 'eligible')
       throw Error('接管录制需要已就绪的玩法 Store');
     const id = 'branch-' + crypto.randomUUID();
-    const current = beginRecording(id, step, owner, source.id, path);
+    const current = beginRecording(id, step, owner, source.id, { path, restoredFrom });
     try {
       signal.throwIfAborted();
       const receipt = await owner.send('takeover');

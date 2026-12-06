@@ -74,6 +74,7 @@ export interface PlaytestRunIdentity {
 export interface PlaytestBranchOrigin {
   run: PlaytestRunIdentity;
   captureId: number;
+  restoredFrom?: number;
 }
 
 export interface PlaytestClipSource {
@@ -174,6 +175,12 @@ function validRunIdentity(value: PlaytestRunIdentity | undefined) {
   return value && typeof value.runId === 'string' && pathPattern.test(value.runId)
     && typeof value.workerId === 'string' && pathPattern.test(value.workerId)
     && typeof value.runConfigurationHash === 'string' && digestPattern.test(value.runConfigurationHash);
+}
+
+function validBranchOrigin(origin: PlaytestBranchOrigin, through: number, contract: PlaytestContract) {
+  return validRunIdentity(origin?.run) && Number.isSafeInteger(origin.captureId) && origin.captureId > 0
+    && (origin.restoredFrom === undefined || contract.checkpointTakeover === true
+      && Number.isSafeInteger(origin.restoredFrom) && origin.restoredFrom > 0 && origin.restoredFrom <= through);
 }
 
 export class PlaytestArchiveError extends Error {
@@ -534,10 +541,11 @@ export class PlaytestArchive {
       || !Number.isSafeInteger(cut) || cut < 1 || cut >= MAX_PLAYTEST_STEPS) throw Error('Invalid playtest branch');
     const first = cut + 1;
     const json = this.validatedFrameJSON(frame, first);
-    if (origin !== undefined && (!validRunIdentity(origin?.run) || !Number.isSafeInteger(origin.captureId) || origin.captureId < 1))
+    if (origin !== undefined && !validBranchOrigin(origin, cut, this.header.contract))
       throw Error('Invalid playtest branch capture identity');
     const originJSON = origin && playtestJSON({ run: { runId: origin.run.runId, workerId: origin.run.workerId,
-      runConfigurationHash: origin.run.runConfigurationHash }, captureId: origin.captureId });
+      runConfigurationHash: origin.run.runConfigurationHash }, captureId: origin.captureId,
+      ...(origin.restoredFrom === undefined ? {} : { restoredFrom: origin.restoredFrom }) });
     return transaction(this.db, () => {
       this.frames(parent, cut, cut);
       const entry = this.db.one('SELECT parent,cut,through FROM paths WHERE id=?', id);
@@ -939,7 +947,7 @@ export class PlaytestArchive {
     const { id, parent, cut, state, through: head } = expected;
     if (!Number.isSafeInteger(head) || head < 0 || state === 'recording' || !digestPattern.test(prefixSha256)
       || !Number.isSafeInteger(through) || through <= head || through > MAX_PLAYTEST_STEPS
-      || !validRunIdentity(origin?.run) || !Number.isSafeInteger(origin.captureId) || origin.captureId < 1)
+      || !validBranchOrigin(origin, head, this.header.contract))
       throw Error('Invalid playtest HEAD append');
     check();
     this.db.exec('BEGIN IMMEDIATE');
@@ -961,6 +969,7 @@ export class PlaytestArchive {
       this.db.exec("UPDATE paths SET state='complete' WHERE id=?", id);
       this.addObservation(id, head + 1, 'head-append', {
         previousHead: head, prefixSha256, run: origin.run, captureId: origin.captureId,
+        ...(origin.restoredFrom === undefined ? {} : { restoredFrom: origin.restoredFrom }),
       });
       check();
       this.db.exec('COMMIT');

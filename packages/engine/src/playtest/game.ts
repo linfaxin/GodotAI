@@ -80,6 +80,8 @@ export interface PlaytestContract {
   seed?: number;
   randomAlgorithm?: 'xorshift32-v1';
   checkpointVersion?: number;
+  /** The project can accept new input immediately after rebuilding a checkpoint. */
+  checkpointTakeover?: true;
   probes?: {path: string; property: 'position' | 'global_position' | 'linear_velocity' | 'sleeping'}[];
 }
 
@@ -141,6 +143,7 @@ export function validPlaytestContract(value: unknown): value is PlaytestContract
       || validRandomState(value.seed) && value.randomAlgorithm === 'xorshift32-v1')
     && (value.checkpointVersion === undefined || typeof value.checkpointVersion === 'number'
       && Number.isSafeInteger(value.checkpointVersion) && value.checkpointVersion > 0)
+    && (value.checkpointTakeover === undefined || value.checkpointTakeover === true && value.checkpointVersion === 1)
     && (value.probes === undefined || Array.isArray(value.probes) && value.probes.length <= 16
       && value.probes.every(probe => isObject(probe) && typeof probe.path === 'string' && probe.path.startsWith('/root/')
         && probe.path.length <= 512 && ['position', 'global_position', 'linear_velocity', 'sleeping'].includes(String(probe.property))));
@@ -605,6 +608,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       || game.store.stateVersion !== game.contract.stateVersion || game.store.seed !== game.contract.seed)
       throw Error('Invalid playtest project contract');
     if (game.contract.checkpointVersion === 1 && !game.restore) throw Error('Checkpoint-capable projects require a scene presenter');
+    if (game.contract.checkpointTakeover && typeof game.restore?.rebuild !== 'function')
+      throw Error('Checkpoint takeover requires a simulation rebuild');
   }
 
   private emit(kind: string, fields: object = {}) {

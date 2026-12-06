@@ -180,21 +180,22 @@ async function executePlaytest(operation, filename, args) {
   if (operation === 'branch') {
     const { values } = parseArgs({ args, options: {
       timeline: { type: 'string' }, step: { type: 'string' }, name: { type: 'string' },
-      input: { type: 'string' }, out: { type: 'string' }, timeout: { type: 'string' },
+      input: { type: 'string' }, out: { type: 'string' }, timeout: { type: 'string' }, 'replay-prefix': { type: 'boolean' },
     } });
     if (!values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('branch requires FILE.godotrecord --input SCRIPT.json --out NEW_FILE.godotrecord');
     const { branchPlaytest } = await import('./playtest-run.mjs');
-    return branchPlaytest(filename, { ...values, step: integerOption(values, 'step'), timeout: timeoutOption(values) });
+    return branchPlaytest(filename, { ...values, replayPrefix: values['replay-prefix'],
+      step: integerOption(values, 'step'), timeout: timeoutOption(values) });
   }
   if (operation === 'step') {
     const { values } = parseArgs({ args, options: {
       timeline: { type: 'string' }, 'expect-head': { type: 'string' },
-      input: { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' },
+      input: { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'replay-prefix': { type: 'boolean' },
     } });
     if (!values.input) throw Error('step requires FILE.godotrecord --input SCRIPT.json');
     const { stepPlaytest } = await import('./playtest-run.mjs');
-    return stepPlaytest(filename, { timeline: values.timeline, input: values.input, dryRun: values['dry-run'],
+    return stepPlaytest(filename, { timeline: values.timeline, input: values.input, dryRun: values['dry-run'], replayPrefix: values['replay-prefix'],
       expectHead: integerOption(values, 'expect-head'), timeout: timeoutOption(values) });
   }
   const { values } = parseArgs({ args, options: {

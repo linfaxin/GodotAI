@@ -45,7 +45,7 @@ export default class MovingPlatform extends Node2D {
   publish: (message: PlaytestObject) => boolean = () => false;
 
   readonly playtest = new PlaytestController({
-    contract: { version: 1, checkpointVersion: 1, stateVersion: this.store.stateVersion, tickRate: 60,
+    contract: { version: 1, checkpointVersion: 1, checkpointTakeover: true, stateVersion: this.store.stateVersion, tickRate: 60,
       actions: ['jump'], assertions: { inheritsVelocity: 'target' } },
     store: this.store,
     staged: { writeback: () => {
