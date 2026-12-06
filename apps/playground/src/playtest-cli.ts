@@ -56,17 +56,17 @@ const playtestCLI = {
       const run = await runner.run({ ...artifact, manifest: { ...manifest, releaseContext } },
         capture ? { playtestPurpose: 'capture' } : undefined);
       session = new PlaytestSession(runner, run.runId);
-      const { contract, initial, controlled, recording } = await readPlaytestBaseline(session, undefined, capture);
+      const { contract, initial, controlled, recording, rollingCapture } = await readPlaytestBaseline(session, undefined, capture);
       if (!controlled) throw Error('Playtest requires a controlled 60 Hz project on a matching Full/debug Direct release');
       const { runId, workerId, runConfigurationHash } = run;
-      return { contract, initial, recording, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
+      return { contract, initial, recording, rollingCapture, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
     } catch (error) {
       if (!recent.length) throw error;
       throw Error(String(error) + '\n' + recent.join('\n'), { cause: error });
     } finally { unsubscribe(); }
   },
 
-  async beginRecording(manual = false, branch?: { timeline: string; cut: number }) {
+  async beginRecording(manual = false, branch?: { timeline: string; cut: number }, rolling = false) {
     const append = (globalThis as typeof globalThis & {
       commitPlaytestFrames: (frames: readonly PlaytestFrame[], captureId?: number) => Promise<{ through: number }>;
     }).commitPlaytestFrames;
@@ -87,7 +87,7 @@ const playtestCLI = {
     });
     void capture.result.then(unsubscribe);
     try {
-      const receipt = await session.send(command, { manual });
+      const receipt = await session.send(command, { manual, rolling });
       if (branch && manual && receipt.manual !== true)
         throw Error('This archived build supports keyboard actions for branch recording. Use an actions script.');
       if (!receipt.captureId || manual && receipt.manual !== true || branch && manual && receipt.step !== branch.cut)

@@ -704,7 +704,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (session !== next) throw Error('录制启动时预览已停止');
       captureAssets = assets && { archiveId: document.id, assets };
       capture = beginRecording('original', 0, next, document.id, undefined, !!seconds);
-      const receipt = await next.send('record');
+      const receipt = await next.send('record', { rolling: !!seconds && declaration.rollingCapture });
       signal.throwIfAborted();
       if (!receipt.captureId || session !== next) throw Error('录制启动未确认');
       update(document, 'original');
@@ -1337,7 +1337,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   async function takeOver(signal: AbortSignal, continueHere: boolean) {
     const { path, step, frameId, source, checkpoint } = pausedSelection();
     if (source.header.clip) throw Error('接管需要打开片段的源归档');
-    if (step >= MAX_PLAYTEST_STEPS) throw Error('该时间线已达到录制步数上限');
+    const keepRecent = source.header.retentionSteps !== undefined;
+    if (step >= (keepRecent ? Number.MAX_SAFE_INTEGER : MAX_PLAYTEST_STEPS)) throw Error('该时间线已达到录制步数上限');
     const head = source.paths.find(timeline => timeline.id === path)!;
     if (checkpoint !== undefined && !source.header.contract.checkpointTakeover) {
       // A visual checkpoint can match without rebuilding enough simulation state for new input.
@@ -1361,12 +1362,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     signal.throwIfAborted();
     if (owner !== session || summary?.id !== source.id || status.mode !== 'parked' || status.step !== step || status.recording !== 'eligible')
       throw Error('接管录制需要已就绪的玩法 Store');
+    const rolling = keepRecent && status.rollingCapture === true;
+    if (!rolling && step >= MAX_PLAYTEST_STEPS) throw Error('归档中的旧试玩驱动已达到录制步数上限');
     const id = 'branch-' + crypto.randomUUID();
     const current = beginRecording(id, step, owner, source.id, { path, frameId, restoredFrom, head: continueHere ? head : undefined },
-      source.header.retentionSteps !== undefined);
+      keepRecent);
     try {
       signal.throwIfAborted();
-      const receipt = await owner.send('takeover');
+      const receipt = await owner.send('takeover', { rolling });
       if (!receipt.captureId) throw Error('接管未取得输入代次');
       signal.throwIfAborted();
     } catch {

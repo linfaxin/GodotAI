@@ -319,7 +319,9 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
   const budget = script.kind === 'manual'
     ? script.steps.reduce((total, item) => total + item.steps, 0)
     : script.actions.reduce((total, item) => total + item.holdSteps + item.waitSteps, 0);
-  if (cut + budget > MAX_PLAYTEST_STEPS) throw Error('Script exceeds the remaining playtest step budget');
+  const rollingArchive = header.retentionSteps !== undefined;
+  if (budget > (rollingArchive ? Number.MAX_SAFE_INTEGER : MAX_PLAYTEST_STEPS) - cut)
+    throw Error('Script exceeds the remaining playtest step budget');
   if (script.kind === 'manual' && script.steps.some(item => item.input?.some(edge => !header.contract.actions.includes(edge.action))))
     throw Error('Script contains an undeclared playtest action');
 
@@ -336,6 +338,9 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
       readFrames: (first, last) => archive.frames(parent.id, first, last),
       loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')),
     }, async (page, run) => {
+      const rolling = rollingArchive && run.rollingCapture === true;
+      if (!rolling && budget > MAX_PLAYTEST_STEPS - cut)
+        throw Error('Script exceeds the remaining playtest step budget of the archived driver');
       if (!cut || checkpoint) {
         if (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial))
           throw Error('Initial state or contract differs from the playtest archive');
@@ -376,9 +381,9 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
         captureId = id;
         return receipt;
       }), signal);
-      await interruptible(page.evaluate(({ manual, timeline, cut }) =>
-        globalThis.godotPlaytestCLI.beginRecording(manual, cut === 0 ? undefined : { timeline, cut }),
-        { manual: script.kind === 'manual', timeline, cut }), signal);
+      await interruptible(page.evaluate(({ manual, timeline, cut, rolling }) =>
+        globalThis.godotPlaytestCLI.beginRecording(manual, cut === 0 ? undefined : { timeline, cut }, rolling),
+        { manual: script.kind === 'manual', timeline, cut, rolling }), signal);
       const termination = await runRecordingScript(page, script, header.contract.tickRate, signal);
       const capture = await interruptible(page.evaluate(reason => globalThis.godotPlaytestCLI.endRecording(reason), termination), signal);
       if (capture?.reason !== 'complete') throw Error('Playtest continuation failed: ' + (capture?.reason ?? termination));

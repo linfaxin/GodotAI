@@ -238,7 +238,7 @@ function readStorePosition(value: unknown): PlaytestFrameSelector {
     || frameId !== undefined && !isPlaytestFrameId(frameId))
     throw Error('Expected a valid timeline and frame ID');
   if (step === undefined && frameId !== undefined) return { timeline, frameId };
-  if (typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0 || step > MAX_PLAYTEST_STEPS)
+  if (typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0)
     throw Error('Expected a valid timeline and step');
   return { timeline, step, ...(frameId === undefined ? {} : { frameId }) };
 }
@@ -370,7 +370,7 @@ export async function playtestDigest(bytes: Uint8Array): Promise<string> {
 function verifyClipSource(clip: PlaytestClipSource) {
   if (!clip || typeof clip.timeline !== 'string' || !pathPattern.test(clip.timeline)
     || !Number.isSafeInteger(clip.first) || !Number.isSafeInteger(clip.last) || clip.first < 0
-    || clip.last < Math.max(clip.first, 1) || clip.last > MAX_PLAYTEST_STEPS
+    || clip.last < Math.max(clip.first, 1) || clip.last - Math.max(1, clipReplayStart(clip)) >= MAX_PLAYTEST_STEPS
     || (clip.replayPrefix !== undefined && (clip.replayPrefix !== true || clip.first === 0))
     || !Array.isArray(clip.owners) || !clip.owners.length || clip.owners.length > 128)
     throw Error('Invalid playtest clip range');
@@ -443,6 +443,10 @@ export class PlaytestArchive {
     private version: PlaytestArchiveVersion, private readonly openedWithFrameIds: boolean) {}
 
   get schemaVersion() { return this.version; }
+
+  private get stepLimit() {
+    return this.header.retentionSteps !== undefined || this.header.clip ? Number.MAX_SAFE_INTEGER : MAX_PLAYTEST_STEPS;
+  }
 
   /** The execution start may precede the clip's visible range. */
   get replayStart() { return this.replayStartFor('original'); }
@@ -688,7 +692,7 @@ export class PlaytestArchive {
       const value = row as unknown as PlaytestPath;
       if (typeof value.id !== 'string' || !pathPattern.test(value.id) || value.parent !== null && !pathPattern.test(value.parent)
         || !Number.isSafeInteger(value.cut) || !Number.isSafeInteger(value.through) || value.cut < 0
-        || value.through < value.cut || value.through > MAX_PLAYTEST_STEPS
+        || value.through < value.cut || value.through > this.stepLimit
         || !/^[a-z-]{1,40}$/.test(value.state)) throw Error('Invalid playtest path');
       return value;
     });
@@ -788,7 +792,7 @@ export class PlaytestArchive {
     this.requireContinuable();
     if (typeof id !== 'string' || !pathPattern.test(id) || id === 'original'
       || typeof parent !== 'string' || !pathPattern.test(parent) || id === parent
-      || !Number.isSafeInteger(cut) || cut < 1 || cut >= MAX_PLAYTEST_STEPS) throw Error('Invalid playtest branch');
+      || !Number.isSafeInteger(cut) || cut < 1 || cut >= this.stepLimit) throw Error('Invalid playtest branch');
     const first = cut + 1;
     const json = this.validatedFrameJSON(frame, first);
     if (origin !== undefined && !validBranchOrigin(origin, cut, this.header.contract))
@@ -1369,7 +1373,7 @@ export class PlaytestArchive {
     if (!Array.isArray(frames) || !frames.length || frames.length > maxAppendFrames) throw Error('Invalid playtest batch');
     const first = frames[0]?.step;
     const last = first + frames.length - 1;
-    if (!Number.isSafeInteger(first) || first < 1 || last > MAX_PLAYTEST_STEPS) throw Error('Invalid playtest batch frame');
+    if (!Number.isSafeInteger(first) || first < 1 || last > this.stepLimit) throw Error('Invalid playtest batch frame');
     const timeline = this.chain(path).at(-1)!;
     if (!closedHead && last > timeline.through && timeline.state !== 'recording') throw Error('Playtest path is closed');
     if (first <= timeline.cut) throw Error('Invalid playtest batch frame');
@@ -1422,7 +1426,7 @@ export class PlaytestArchive {
     this.requireContinuable();
     const { id, through: head } = expected;
     if (typeof id !== 'string' || !pathPattern.test(id) || typeof fallback !== 'string' || !pathPattern.test(fallback)
-      || fallback === id || fallback === 'original' || !Number.isSafeInteger(from) || from < 1 || from >= MAX_PLAYTEST_STEPS
+      || fallback === id || fallback === 'original' || !Number.isSafeInteger(from) || from < 1 || from >= this.stepLimit
       || !Number.isSafeInteger(head) || from > head || !validBranchOrigin(origin, from, this.header.contract))
       throw Error('Invalid playtest continuation');
     const first = from + 1;
@@ -1518,7 +1522,7 @@ export class PlaytestArchive {
     this.requireContinuable();
     const { id, parent, cut, state, through: head } = expected;
     if (!Number.isSafeInteger(head) || head < 0 || state === 'recording' || !digestPattern.test(baseSha256)
-      || !Number.isSafeInteger(through) || through <= from || through > MAX_PLAYTEST_STEPS
+      || !Number.isSafeInteger(through) || through <= from || through > this.stepLimit
       || !validBranchOrigin(origin, from, this.header.contract))
       throw Error('Invalid playtest HEAD append');
     check();

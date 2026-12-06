@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { PLAYTEST_BRANCH_RETENTION_VERSION, PLAYTEST_ROLLING_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
+import { MAX_PLAYTEST_STEPS } from '../dist/playtest/game.js';
 import { PlaytestCandidateComparison } from '../dist/playtest/session.js';
 
 const hash = '1'.repeat(64);
@@ -51,6 +52,26 @@ async function createPortableFixture(db, version, options = {}) {
   for (const path of [...assetPaths, `packs/${assetHash}.pck`]) await archive.addAsset({ path, sha256: assetHash, bytes: asset });
   return archive;
 }
+
+test('clips use absolute steps beyond the full capture limit and bound the stored prefix separately', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    const first = MAX_PLAYTEST_STEPS - 1;
+    const last = MAX_PLAYTEST_STEPS + 2;
+    const clip = { timeline: 'original', first, last, owners: [{ path: 'original', first, last }] };
+    assert.throws(() => PlaytestArchive.create(db, { ...header, clip: { ...clip, replayPrefix: true } }, 3), /clip range/);
+    const archive = await createPortableFixture(db, 3, { clip });
+    archive.append('original', [frame(first), frame(first + 1), frame(first + 2), frame(last)]);
+    archive.finish('original', 'complete');
+    const reopened = PlaytestArchive.open(db);
+    await reopened.validatePortable();
+    assert.equal(reopened.clipCheckpoint().step, first);
+    assert.equal(reopened.frameList('original').toStep, last);
+    assert.equal(reopened.queryFrame('original', last, '/count').value, last);
+    assert.deepEqual(reopened.replayFrames('original', first + 2, last), [frame(first + 2), frame(last)]);
+  } finally { sqlite.close(); }
+});
 
 test('rolling capture bounds storage, rebases deltas atomically and preserves frames used by a branch', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'godot-playtest-retention-'));

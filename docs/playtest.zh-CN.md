@@ -61,6 +61,8 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 滚动归档的接管和续录沿用同一窗口时长，各时间线独立裁剪。首次裁剪带有分支的归档时会自动升级为 v5。窗口前移后仍保留原步号和帧 ID，回放从所选时间线的最早检查点开始。其他路线仍引用的帧和观测会保留，最后一个引用过期时才回收。快照分享期间暂缓裁剪，分享文件仍为 v3。候选验证和从开局核验需要含有完整前缀的时间线。
 
+新版试玩驱动可在滚动模式跨过第 36,000 步，分享、回放、查询和接管继续使用原步号。完整录制最多保留 36,000 步。归档仍运行录制时的构建，使用旧驱动的录制沿用当时的步数上限。跨过旧上限的片段需要新版播放器。
+
 `export_playtest_capture_clip({archiveId, timeline, from, to, replayPrefix?}, signal?)` 可导出还没有反馈的已提交区间。起点和终点均可用 `{step}` 或 `{frameId}`，同时提供时会核对它们指向同一帧。回执 `godotai.playtest.capture-share/1` 返回可独立读取的 v3 `File`、原录制身份和精确区间。片段保留区间内已有的观测和反馈。
 
 接收方调用 `open_playtest_capture_clip({file, startAt?}, signal?)`。省略 `startAt` 时停在片段内首个录制帧，也可用 `{step}` 或 `{frameId}` 指定片段内要核验的录制帧。回执 `godotai.playtest.capture-replay/1` 提供本地归档 ID、来源时间线、实际停帧与核验结果。用本地归档 ID 和 `original` 时间线查询导入的帧，或在试玩归档面板用「保存反馈」标注停帧。

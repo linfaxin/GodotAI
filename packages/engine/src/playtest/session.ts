@@ -19,6 +19,7 @@ export interface PlaytestSessionEvent {
   mode?: string;
   streaming?: boolean;
   controlled?: boolean;
+  rollingCapture?: boolean;
   recording?: 'pending' | 'eligible' | 'unsupported';
   through?: number;
   renderSerial?: number;
@@ -223,7 +224,8 @@ export class PlaytestSession {
   }
 
   async restore(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions = {}) {
-    if (!validPlaytestCheckpoint(frame) || !Number.isSafeInteger(steps) || steps < frame.step || steps > MAX_PLAYTEST_STEPS)
+    if (!validPlaytestCheckpoint(frame) || !Number.isSafeInteger(frame.step) || frame.step < 1
+      || !Number.isSafeInteger(steps) || steps < frame.step)
       throw Error('Invalid playtest checkpoint');
     options.signal?.throwIfAborted();
     const receipt = await this.show('restore-checkpoint', frame.step, { frame, steps });

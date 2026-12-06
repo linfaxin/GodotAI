@@ -9,7 +9,6 @@ import { parseArgs } from 'node:util';
 import {
   MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestExcerptJSON, playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
-import { MAX_PLAYTEST_STEPS } from '../packages/engine/dist/playtest/game.js';
 import { materializePlaytest, publishPlaytestArtifact, publishPlaytestClip, publishPlaytestCopy, writePlaytestArchive } from './playtest-record-output.mjs';
 import {
   assertNoPlaytestSwap, assertPlaytestDryRunSnapshot, dryRunOutput, finishPlaytestDryRun, hasPlaytestSwap, markPlaytestDryRun,
@@ -289,12 +288,13 @@ async function readFrameCommand(operation, filename, args) {
     }),
   } });
   const position = (timeline, key, idKey) => {
-    const value = values[key];
+    const step = integerOption(values, key);
     const frameId = values[idKey];
-    if (value === undefined && frameId !== undefined) return { timeline, frameId };
-    if (!/^\d+$/.test(value ?? '') || Number(value) > MAX_PLAYTEST_STEPS)
-      throw Error('Expected a playtest step for --' + key + ' (0–' + MAX_PLAYTEST_STEPS + ')');
-    return { timeline, step: Number(value), ...(frameId === undefined ? {} : { frameId }) };
+    if (step === undefined) {
+      if (frameId !== undefined) return { timeline, frameId };
+      throw Error('Expected --' + key + ' or --' + idKey);
+    }
+    return { timeline, step, ...(frameId === undefined ? {} : { frameId }) };
   };
   const to = position(values.timeline, isDiff ? 'to' : 'step', isDiff ? 'to-frame-id' : 'frame-id');
   const from = isDiff ? position(values['from-timeline'] ?? values.timeline, 'from', 'from-frame-id') : undefined;

@@ -27,7 +27,8 @@ export async function readPlaytestBaseline(session:PlaytestSession,signal?:Abort
    if(validPlaytestContract(status.contract)&&validPlaytestState(status.initial)){
     if(status.step!==0)throw Error('录制和重跑需要新启动的运行');
     if(status.controlled===true&&(!capture||status.recording==='eligible'))
-     return {contract:status.contract,initial:status.initial,controlled:true,recording:status.recording};
+     return {contract:status.contract,initial:status.initial,controlled:true,recording:status.recording,
+      rollingCapture:status.rollingCapture===true};
    }
   }catch(error){
    if(!(error instanceof Error)||!['baseline-unavailable','playtest-command-unavailable','Playtest command unconfirmed'].includes(error.message))throw error;
