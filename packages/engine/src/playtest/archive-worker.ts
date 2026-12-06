@@ -291,8 +291,11 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         } catch (error) { await discard(name); throw error; }
       } else if (!validName.test(name) || !pool.getFileNames().includes(name)) throw Error('Unknown local playtest archive');
       const select = (target: OpenArchive) => {
-        if (request.selection === undefined) return summary(target);
-        return { summary: summary(target), ...selectFrame(target.archive, request.selection) };
+        if (request.selection !== undefined)
+          return { summary: summary(target), ...selectFrame(target.archive, request.selection) };
+        if (!request.openSharedFeedback) return summary(target);
+        const feedback = target.archive.header.clip?.feedbackTarget;
+        return { summary: summary(target), ...(feedback && selectFrame(target.archive, { ...feedback, timeline: 'original' })) };
       };
       if (current?.name === name) return select(current);
       // Validate the staged database before publishing it as current.
@@ -384,9 +387,6 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'export': return copyFile(sqlite, db, id);
       case 'export-feedback-clip': {
         const { timeline, step, frameId, feedbackId, first, last, replayPrefix }: PlaytestFeedbackClipSelection = request.selection;
-        const feedback = archive.feedbackById(timeline, feedbackId, { step, frameId });
-        if (!feedback.frameId || feedback.frameId !== frameId || !step || first > step || last < step)
-          throw Error('回放片段必须包含所选反馈帧');
         const options = { check: () => check(id), yieldPage: yieldTask };
         await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
         const name = makeName();
@@ -394,7 +394,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         let clipDb: OpfsSAHPoolDatabase | undefined;
         try {
           clipDb = openDatabase(pool, name);
-          await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix });
+          await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix,
+            feedbackTarget: { step, frameId, feedbackId } });
           await PlaytestArchive.open(database(clipDb)).validatePortable({ ...options, assetsAlreadyVerified: true });
           return await copyFile(sqlite, clipDb, id);
         } finally {

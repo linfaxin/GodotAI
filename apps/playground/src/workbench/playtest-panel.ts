@@ -667,8 +667,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       feedbackLinkImport = undefined;
       return showFrameLink(result, signal);
     }
+    if (recording || continuation) await closeRun();
+    const result = await archive().openWithFeedback(file, signal, progress);
+    if (result.target) return showFrameLink(result, signal);
+    update(result.summary, 'original');
     await closeRun();
-    update(await archive().open(file, signal, progress), 'original');
     label('归档已打开');
   });
   const local = get<HTMLSelectElement>('playtest-local');
@@ -958,13 +961,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     downloadArchive(file, 'playtest-' + first + '-' + last);
     try {
       await navigator.clipboard.writeText(url);
-      label('已下载回放片段并复制反馈分享链接');
+      label('已下载回放片段并复制反馈分享链接。接收方可直接打开片段。');
     } catch {
       shareLinkText.value = url;
       shareLinkText.hidden = false;
       shareLinkText.focus();
       shareLinkText.select();
-      label('已下载回放片段，请复制选中的反馈分享链接');
+      label('已下载回放片段。也可手动复制选中的反馈分享链接。');
     }
   });
   bind('playtest-replay-attach', async signal => {
@@ -1096,6 +1099,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const parkedAtTarget = await seekArchive(document, item, target, signal);
     if (parkedAtTarget && feedback) {
       showReplayFeedback(document, target, [feedback], null);
+      const clip = document.header.clip;
+      if (clip?.feedbackTarget && clip.feedbackTarget.feedbackId === feedback.feedbackId) {
+        const { tickRate } = document.header.contract;
+        beforeControl.value = String((target.step - clip.first) / tickRate);
+        afterControl.value = String((clip.last - target.step) / tickRate);
+      }
       await prepareReplayExcerpt(signal);
     }
   }

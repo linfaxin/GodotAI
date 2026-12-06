@@ -143,6 +143,35 @@ test('an executable clip reanchors Store deltas and preserves absolute branch co
   } finally { input.close(); output.close(); fromFirst.close(); recut.close(); }
 });
 
+test('a shared clip validates its selected feedback and carries it across a recut that includes it', async () => {
+  const input = new DatabaseSync(':memory:');
+  const output = new DatabaseSync(':memory:');
+  const included = new DatabaseSync(':memory:');
+  const excluded = new DatabaseSync(':memory:');
+  try {
+    const source = await createPortableFixture(adapt(input), 2);
+    source.append('original', Array.from({ length: 5 }, (_, index) => frame(index + 1)));
+    const { frameId } = source.frameTarget('original', 4);
+    const feedbackTarget = { step: 4, frameId, feedbackId: 'share:clip' };
+    source.addFeedback('original', 4, 'Feedback to share', frameId, feedbackTarget.feedbackId);
+    source.addFeedback('original', 4, 'Newer feedback', frameId, 'share:newer');
+    await source.extractClip(adapt(output), 'original', 2, 5, { feedbackTarget });
+    const shared = PlaytestArchive.open(adapt(output));
+    assert.deepEqual(shared.header.clip.feedbackTarget, feedbackTarget);
+    assert.equal(shared.feedbackById('original', feedbackTarget.feedbackId, feedbackTarget).text, 'Feedback to share');
+
+    await shared.extractClip(adapt(included), 'original', 3, 4);
+    assert.deepEqual(PlaytestArchive.open(adapt(included)).header.clip.feedbackTarget, feedbackTarget);
+    await shared.extractClip(adapt(excluded), 'original', 2, 3);
+    assert.equal(PlaytestArchive.open(adapt(excluded)).header.clip.feedbackTarget, undefined);
+
+    output.exec("UPDATE header SET json=json_set(json,'$.clip.feedbackTarget.step',6)");
+    assert.throws(() => PlaytestArchive.open(adapt(output)), { code: 'invalid_identity', message: /archive header/ });
+    output.exec("UPDATE header SET json=json_set(json,'$.clip.feedbackTarget.step',4,'$.clip.feedbackTarget.feedbackId','share:missing')");
+    assert.throws(() => PlaytestArchive.open(adapt(output)), { code: 'invalid_archive', message: /分享定位/ });
+  } finally { input.close(); output.close(); included.close(); excluded.close(); }
+});
+
 test('a clip may retain and verify the input prefix without exposing it as the selected range', async () => {
   const input = new DatabaseSync(':memory:');
   const output = new DatabaseSync(':memory:');

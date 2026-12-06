@@ -43,8 +43,12 @@ export interface PlaytestFeedbackLinkTarget {
   feedbackId: string;
 }
 
-export interface PlaytestFeedbackClipSelection extends Pick<PlaytestFeedbackLinkTarget, 'timeline' | 'frameId' | 'feedbackId'> {
+export interface PlaytestClipFeedbackTarget extends Pick<PlaytestFeedbackLinkTarget, 'frameId' | 'feedbackId'> {
   step: number;
+}
+
+export interface PlaytestFeedbackClipSelection extends PlaytestClipFeedbackTarget {
+  timeline: string;
   first: number;
   last: number;
   replayPrefix: boolean;
@@ -100,6 +104,7 @@ export interface PlaytestClipSource {
   first: number;
   last: number;
   replayPrefix?: true;
+  feedbackTarget?: PlaytestClipFeedbackTarget;
   owners: { path: string; first: number; last: number }[];
 }
 
@@ -317,6 +322,11 @@ function verifyClipSource(clip: PlaytestClipSource) {
     next = owner.last + 1;
   }
   if (next !== clip.last + 1) throw Error('Playtest clip ownership has a gap');
+  const target = clip.feedbackTarget;
+  if (target !== undefined && (!target || !Number.isSafeInteger(target.step) || target.step < Math.max(1, clip.first)
+    || target.step > clip.last || !isPlaytestFrameId(target.frameId) || target.frameId.startsWith('initial:')
+    || !isPlaytestFeedbackId(target.feedbackId)))
+    throw Error('Invalid playtest clip feedback target');
 }
 
 function clipReplayStart(clip?: PlaytestClipSource) {
@@ -437,6 +447,11 @@ export class PlaytestArchive {
       || db.one('SELECT 1 FROM observations WHERE step<? LIMIT 1', header.clip.first)))
       throw new PlaytestArchiveError('invalid_archive', 'Playtest clip does not match its declared range');
     for (const entry of paths) archive.chain(entry.id, paths);
+    const target = header.clip?.feedbackTarget;
+    if (target) {
+      try { archive.feedbackById('original', target.feedbackId, target); }
+      catch { throw new PlaytestArchiveError('invalid_archive', '回放片段的分享定位与反馈记录不匹配'); }
+    }
     return archive;
   }
 
@@ -993,8 +1008,9 @@ export class PlaytestArchive {
 
   /** Copy a committed window into a private, empty database before publication. */
   async extractClip(db: PlaytestDatabase, path: string, first: number, last: number,
-    { replayPrefix = false, check = () => {}, yieldPage = () => {} }:
-    { replayPrefix?: boolean; check?: () => void; yieldPage?: () => void | Promise<void> } = {}) {
+    { replayPrefix = false, feedbackTarget, check = () => {}, yieldPage = () => {} }:
+    { replayPrefix?: boolean; feedbackTarget?: PlaytestClipFeedbackTarget;
+      check?: () => void; yieldPage?: () => void | Promise<void> } = {}) {
     check();
     const chain = this.chain(path);
     this.requireStep(chain, first);
@@ -1004,13 +1020,16 @@ export class PlaytestArchive {
       throw new PlaytestArchiveError('prefix_unavailable', 'Playtest input has no replay prefix; extract from its source archive');
     if (first > 0 && !replayPrefix) this.checkpointAt(path, first);
     const source = this.header.clip;
+    const inherited = source?.feedbackTarget;
+    const target = feedbackTarget ?? (inherited && inherited.step >= first && inherited.step <= last ? inherited : undefined);
+    if (target) this.feedbackById(path, target.feedbackId, target);
     const ownership = source?.owners ?? chain.map((owner, index) => ({
       path: owner.id, first: index === 0 ? 0 : owner.cut + 1, last: this.prefixEnd(chain, index),
     }));
     const owners = ownership.map(owner => ({ path: owner.path, first: Math.max(first, owner.first), last: Math.min(last, owner.last) }))
       .filter(owner => owner.first <= owner.last);
     const clip: PlaytestClipSource = { timeline: source?.timeline ?? path, first, last, owners,
-      ...(replayPrefix && first > 0 && { replayPrefix: true }) };
+      ...(replayPrefix && first > 0 && { replayPrefix: true }), ...(target && { feedbackTarget: target }) };
     const copy = PlaytestArchive.create(db, { ...this.header, clip }, PLAYTEST_CLIP_VERSION);
     const project = this.project();
     if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
