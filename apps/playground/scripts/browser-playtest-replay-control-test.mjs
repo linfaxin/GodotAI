@@ -10,6 +10,7 @@ import { createStaticServer } from './serve.mjs';
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', defaultTestDirectory()));
 const out = path.resolve(option('--out', '.artifacts/playtest-replay-control'));
+// This fixture must predate both native replay pause and periodic progress.
 const legacy = option('--legacy-archive', undefined);
 const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
 const command = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 120_000 }));
@@ -73,23 +74,24 @@ try {
   function resumeInput({ archiveId, timeline, parked }) {
     return { archiveId, timeline, ...parked };
   }
-  async function pauseDuringResume(start) {
-    const { pause, resume, stale } = await page.evaluate(async input => {
+  async function pauseDuringResume(start, legacyDriver = false) {
+    const { pause, resume, stale, states } = await page.evaluate(async input => {
       const api = globalThis.godotPlayground;
-      const status = document.getElementById('playtest-status');
-      let pause, stale;
-      const observer = new MutationObserver(() => {
-        const through = /^已核验 (\d+) \/ /.exec(status.textContent)?.[1];
-        const replayId = api.get_playtest_archive().result.replay?.replayId;
-        if (pause || !replayId || Number(through) < 32 || through === undefined) return;
+      const states = [];
+      let pause, stale, requested = false;
+      const subscription = api.subscribe_playtest_replay_state({ archiveId: input.archiveId }, state => {
+        states.push(state);
+        if (requested || !state || !['playing', 'buffering'].includes(state.status) || (state.verifiedThrough ?? 0) < 32) return;
+        requested = true;
+        const { replayId } = state;
         stale = api.pause_playtest_replay({ archiveId: input.archiveId, replayId: 'stale-replay' });
         pause = api.pause_playtest_replay({ archiveId: input.archiveId, replayId });
       });
-      observer.observe(status, { childList: true });
+      if (!subscription.ok) throw Error(JSON.stringify(subscription));
       try {
         const resume = await api.resume_playtest_replay(input);
-        return { resume, pause: await pause, stale: await stale };
-      } finally { observer.disconnect(); }
+        return { resume, pause: await pause, stale: await stale, states };
+      } finally { subscription.result.unsubscribe(); }
     }, resumeInput(start));
     assert.equal(stale?.error?.code, 'not_ready', JSON.stringify({ resume, pause, stale }));
     const result = unwrap(pause), resumed = unwrap(resume);
@@ -99,12 +101,23 @@ try {
     assert.deepEqual(result.parked, resumed.parked);
     assert.equal(result.verification.verifiedThrough, result.parked.step);
     assert(result.parked.step > start.parked.step && result.parked.step < resumed.target.step);
+    const latest = states.at(-1);
+    assert(states.some(state => state?.replayId === result.replayId && state.status === 'pausing'));
+    if (legacyDriver) {
+      const intermediate = states.filter(state => state?.replayId === result.replayId
+        && state.status === 'playing' && state.verifiedThrough > start.parked.step && state.verifiedThrough < 40);
+      assert.deepEqual(intermediate, []);
+      assert(states.some(state => state?.replayId === result.replayId && state.status === 'buffering' && state.verifiedThrough === 40));
+    }
+    assert.equal(latest.status, 'paused');
+    assert.deepEqual(latest.parked, result.parked);
     assert.equal((await call('pause_playtest_replay', { archiveId: result.archiveId, replayId: result.replayId })).error.code, 'not_ready');
     return result;
   }
   const move = (start, delta) => call('step_playtest_replay', { ...resumeInput(start), delta });
 
   const position = { archiveId: (await open(source)).archiveId, timeline: 'original' };
+  assert.equal(unwrap(await call('get_playtest_replay_state', { archiveId: position.archiveId })), null);
   const byStep = unwrap(await call('seek_playtest_frame', { ...position, step: 7 }));
   assert.equal(byStep.parked.step, 7);
   const nextFrame = unwrap(await call('read_playtest_frame', { ...position, step: 8 }));
@@ -116,7 +129,40 @@ try {
   assert.equal((await call('resume_playtest_replay', { ...resumeInput(byId), step: 9 })).error.code, 'not_ready');
   assert.equal((await call('seek_playtest_frame', { ...position, step: 9, frameId: nextFrame.frameId })).error.code, 'not_found');
 
-  const resumed = unwrap(await call('resume_playtest_replay', resumeInput(byId)));
+  const observed = await page.evaluate(async input => {
+    const api = globalThis.godotPlayground, address = { archiveId: input.archiveId };
+    const states = globalThis.observedReplayStates = [];
+    const controller = new AbortController();
+    let abortedCount = 0, unsubscribedCount = 0;
+    const subscription = api.subscribe_playtest_replay_state(address, state => states.push(state));
+    const faulty = api.subscribe_playtest_replay_state(address, () => { throw new Error('test subscriber'); });
+    const aborted = api.subscribe_playtest_replay_state(address, () => { abortedCount++; }, controller.signal);
+    const unsubscribed = api.subscribe_playtest_replay_state(address, () => { unsubscribedCount++; });
+    for (const result of [subscription, faulty, aborted, unsubscribed]) if (!result.ok) throw Error(JSON.stringify(result));
+    controller.abort();
+    unsubscribed.result.unsubscribe();
+    try {
+      const resume = await api.resume_playtest_replay(input);
+      const latest = api.get_playtest_replay_state(address);
+      return { resume, latest, states, abortedCount, unsubscribedCount,
+        frozen: Object.isFrozen(latest.result) && Object.isFrozen(latest.result.parked) };
+    } finally { faulty.result.unsubscribe(); }
+  }, resumeInput(byId));
+  const resumed = unwrap(observed.resume);
+  const latest = unwrap(observed.latest);
+  assert.equal(observed.states[0], null);
+  assert.equal(observed.states[1].status, 'preparing');
+  assert(observed.states.some(state => state?.status === 'buffering'));
+  assert(observed.states.some(state => state?.status === 'playing' && state.verifiedThrough > 8 && state.verifiedThrough < 40));
+  assert.deepEqual(observed.states.at(-1), latest);
+  assert.equal(latest.status, 'ended');
+  assert.equal(latest.fromStep, 8);
+  assert.equal(latest.targetStep, last);
+  assert.equal(latest.verifiedThrough, last);
+  assert.deepEqual(latest.parked, resumed.parked);
+  assert.equal(observed.abortedCount, 1);
+  assert.equal(observed.unsubscribedCount, 1);
+  assert.equal(observed.frozen, true);
   assert.deepEqual(resumed.from, byId.parked);
   assert.equal(resumed.parked.runId, byId.parked.runId);
   assert.equal(resumed.parked.step, last);
@@ -154,8 +200,11 @@ try {
   }, resumeInput(abortFrom));
   assert.equal(cancelled.error?.code, 'cancelled', JSON.stringify(cancelled));
   assert.equal((await call('resume_playtest_replay', resumeInput(abortFrom))).error.code, 'not_ready');
+  assert.equal(unwrap(await call('get_playtest_replay_state', { archiveId: position.archiveId })).status, 'cancelled');
 
   const mismatchPosition = { ...position, archiveId: (await open(damaged)).archiveId };
+  assert.equal(await page.evaluate(() => globalThis.observedReplayStates.at(-1)), null);
+  const notificationsBeforeMismatch = await page.evaluate(() => globalThis.observedReplayStates.length);
   const beforeMismatch = unwrap(await call('seek_playtest_frame', { ...mismatchPosition, step: 8 }));
   const mismatch = unwrap(await call('resume_playtest_replay', resumeInput(beforeMismatch)));
   assert.equal(mismatch.parked, null);
@@ -163,6 +212,10 @@ try {
   assert.equal(mismatch.verification.verifiedThrough, mismatchAt - 1);
   assert.equal(mismatch.verification.input.observedThrough, mismatchAt);
   assert(mismatch.verification.differences.includes('assertions'));
+  const failedState = unwrap(await call('get_playtest_replay_state', { archiveId: mismatchPosition.archiveId }));
+  assert.equal(failedState.status, 'failed');
+  assert.equal(failedState.verifiedThrough, mismatchAt - 1);
+  assert.equal(await page.evaluate(() => globalThis.observedReplayStates.length), notificationsBeforeMismatch);
   assert.equal(unwrap(await call('seek_playtest_frame', { ...mismatchPosition, step: mismatchAt })).parked, null);
 
   const window = await open(rolling);
@@ -186,13 +239,13 @@ try {
   if (legacy) {
     const archived = { ...position, archiveId: (await open(legacy)).archiveId };
     const legacyFrom = unwrap(await call('seek_playtest_frame', { ...archived, step: 8 }));
-    legacyPause = await pauseDuringResume(legacyFrom);
+    legacyPause = await pauseDuringResume(legacyFrom, true);
     assert.notEqual(legacyPause.parked.runId, legacyFrom.parked.runId);
     const legacyResume = unwrap(await call('resume_playtest_replay', resumeInput(legacyPause)));
     assert.equal(legacyResume.parked.step, legacyResume.target.step);
   }
 
-  const result = { byStep, byId, resumed, paused, previous, next, atStart, atEnd,
+  const result = { byStep, byId, resumed, replayStates: observed.states, failedState, paused, previous, next, atStart, atEnd,
     cancellation: cancelled.error.code, mismatch, suffix, retainedReplay, legacyPause };
   await writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2) + '\n');
   console.log(JSON.stringify(result));

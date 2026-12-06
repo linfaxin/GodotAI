@@ -219,6 +219,34 @@ test('Store replay controls validate coordinates and preserve verification outco
   assert.deepEqual(calls.slice(-2), [{input, signal}, {input: resume, signal}]);
 });
 
+test('Store replay state validates archive access and subscription callbacks', () => {
+  const calls = [], controller = new AbortController(), unsubscribe = () => {};
+  const active = {archiveId: 'playing', status: 'playing', verifiedThrough: 16};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      getReplayState(archiveId) { return archiveId === 'playing' ? active : archiveId === 'opened' ? null : undefined; },
+      subscribeReplayState(archiveId, observer, signal) {
+        calls.push({archiveId, observer, signal});
+        if (archiveId === 'missing') return undefined;
+        observer(active);
+        return unsubscribe;
+      },
+    }),
+  });
+  assert.equal(api.get_playtest_replay_state({}).error.code, 'invalid_input');
+  assert.equal(api.get_playtest_replay_state({archiveId: 'missing'}).error.code, 'not_found');
+  assert.equal(unwrap(api.get_playtest_replay_state({archiveId: 'opened'})), null);
+  assert.deepEqual(unwrap(api.get_playtest_replay_state({archiveId: 'playing'})), active);
+  const observed = [], observer = state => observed.push(state);
+  assert.equal(api.subscribe_playtest_replay_state({archiveId: 'playing'}, null).error.code, 'invalid_input');
+  assert.equal(api.subscribe_playtest_replay_state({archiveId: 'playing'}, observer, AbortSignal.abort()).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal(api.subscribe_playtest_replay_state({archiveId: 'missing'}, observer).error.code, 'not_found');
+  assert.equal(unwrap(api.subscribe_playtest_replay_state({archiveId: 'playing'}, observer, controller.signal)).unsubscribe, unsubscribe);
+  assert.deepEqual(calls.at(-1), {archiveId: 'playing', observer, signal: controller.signal});
+  assert.deepEqual(observed, [active]);
+});
+
 test('Store pause and single-step validate playback identity and direction', async () => {
   const calls = [], signal = new AbortController().signal;
   const pause = {paused: true, parked: {step: 8, runId: 'parked-run'}};

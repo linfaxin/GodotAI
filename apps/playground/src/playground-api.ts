@@ -9,7 +9,7 @@ import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_ST
   type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
   type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import {MAX_PLAYTEST_STEPS} from '@godot-js/engine/playtest/game';
-import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestContinuationInput, PlaytestReplayInput} from './workbench/playtest-panel';
+import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestContinuationInput, PlaytestReplayInput, PlaytestReplayObserver} from './workbench/playtest-panel';
 import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -599,6 +599,18 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       const context = actions.playtestArchive?.()?.context();
       return context ? ok(context) : fail('not_ready', '尚未打开试玩归档');
     }),
+    get_playtest_replay_state: tool('get_playtest_replay_state', (input: {archiveId: string}) => {
+      if (!isId(input?.archiveId)) return fail('invalid_input', '需要归档 ID');
+      const state = actions.playtestArchive?.()?.getReplayState(input.archiveId);
+      return state === undefined ? fail('not_found', '请先打开指定的试玩归档') : ok(state);
+    }),
+    subscribe_playtest_replay_state: tool('subscribe_playtest_replay_state',
+      (input: {archiveId: string}, observer: PlaytestReplayObserver, signal?: AbortSignal) => {
+        if (!isId(input?.archiveId) || typeof observer !== 'function') return fail('invalid_input', '需要归档 ID 和状态回调');
+        if (signal?.aborted) return fail('cancelled', '操作已取消');
+        const unsubscribe = actions.playtestArchive?.()?.subscribeReplayState(input.archiveId, observer, signal);
+        return unsubscribe ? ok({unsubscribe}) : fail('not_found', '请先打开指定的试玩归档');
+      }, result => result.ok ? ok({subscribed: true}) : result),
     read_playtest_frame: tool('read_playtest_frame', async (input: {archiveId: string} & PlaytestFrameSelector, signal?: AbortSignal) =>
       !validPosition(input) || !isId(input?.archiveId) ? fail('invalid_input', '需要归档、时间线及步号或帧 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.frame(input, signal), signal)),

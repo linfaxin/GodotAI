@@ -77,6 +77,10 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 宿主可调用 `step_playtest_replay({archiveId, timeline, runId, step?, frameId?, delta}, signal?)`，在已核验停帧上向前或向后移动一个录制帧。`delta` 为 `1` 或 `-1`。单步重放到相邻帧并返回新停帧，下一次操作须使用回执里的坐标和运行 ID。到达首尾边界时留在当前帧，并返回 `moved: false`。
 
+`get_playtest_replay_state({archiveId})` 返回当前归档最近一次宿主续播的状态。`result` 包含 `replayId`、时间线、运行 ID、起始步 `fromStep`、目标步 `targetStep` 和已核验的末步 `verifiedThrough`。`status` 依次用 `preparing`、`playing`、`buffering`、`pausing`、`paused`、`ended`、`failed` 和 `cancelled` 表示准备、播放、缓冲、正在暂停、已暂停、到达末尾、失败和取消。暂停和到达末尾时，`parked` 给出可用于下一次操作的停帧。重建预览时，`runId` 和 `verifiedThrough` 可以暂时为 `null`。归档还没有宿主续播时，`result` 为 `null`。
+
+`subscribe_playtest_replay_state({archiveId}, callback, signal?)` 立即把当前快照交给回调，此后推送状态和核验进度。新版驱动每隔八个已核验步报告一次，旧驱动按输入窗口报告，结束回执给出精确步号。调用返回 `result.unsubscribe()`，也可以通过 `AbortSignal` 取消订阅。切换归档时，原订阅收到 `null` 后结束。
+
 各时间线独立裁剪，其他路线仍引用的帧和观测会保留到最后一个引用过期。滚动归档首次裁剪分支时升级为 v5，支持独立检查点的完整归档开启滚动续录时升级为 v6，并沿用已有帧的编码。回放从所选时间线的最早检查点开始，原步号和帧 ID 保持有效。快照分享期间暂缓裁剪，分享文件仍为 v3。候选验证和从开局核验需要含有完整前缀的时间线。
 
 新版试玩驱动可在滚动模式或已有裁剪起点上跨过第 36,000 步，分享、回放、查询和接管继续使用原步号。从开局完整录制最多保留 36,000 步。归档仍运行录制时的构建，使用旧驱动的录制沿用当时的步数上限。跨过旧上限的片段需要新版播放器。

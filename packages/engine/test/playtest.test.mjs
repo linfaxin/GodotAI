@@ -610,8 +610,11 @@ test('windowed replay seeks without loading the suffix and continues past the pr
     command: data => controller.command(data),
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   }, runId);
-  const parked = [];
-  session.subscribe(event => { if (event.kind === 'parked') parked.push(event); });
+  const parked = [], progress = [];
+  session.subscribe(event => {
+    if (event.kind === 'parked') parked.push(event);
+    if (event.kind === 'replay-progress') progress.push(event.verifiedThrough);
+  });
   const end = 1000;
   let releaseRefill;
   const refill = new Promise(resolve => { releaseRefill = resolve; });
@@ -638,6 +641,7 @@ test('windowed replay seeks without loading the suffix and continues past the pr
     assert.equal(parked[1]?.step, 2);
     assert.equal(parked[1]?.reason, 'paused');
     assert.equal(paused, true);
+    assert.deepEqual(progress, []);
     await session.send('resume');
     for (let loop = 0; loop < end + 40 && !parked[2]; loop++) {
       if (paused) await new Promise(resolve => setImmediate(resolve));
@@ -645,6 +649,7 @@ test('windowed replay seeks without loading the suffix and continues past the pr
     }
     assert.equal(parked[2]?.step, end);
     assert.equal(parked[2]?.sourceEnd, true);
+    assert.deepEqual(progress, Array.from({ length: end / 8 - 1 }, (_, index) => (index + 1) * 8));
     assert(reads.every(([first, last]) => last - first < 32));
   } finally { releaseRefill(); session.close(); }
 });

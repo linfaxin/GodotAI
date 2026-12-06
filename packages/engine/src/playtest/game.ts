@@ -1113,6 +1113,11 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       }
       if (differences.length) { this.fail('diverged', differences); return; }
       this.verifiedThrough = this.step;
+      // Progress is advisory. Paused and terminal events still carry the exact boundary.
+      if (this.step % 8 === 0 && this.step < this.target && !this.pauseReplay) {
+        try { this.emit('replay-progress', { verifiedThrough: this.verifiedThrough }); }
+        catch { /* An unavailable observer must not interrupt verified input replay. */ }
+      }
     }
     if (this.step >= this.target || this.pauseReplay) {
       const paused = this.pauseReplay;

@@ -45,7 +45,15 @@ const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 
 type FrameAnchor = Pick<PlaytestFrameTarget, 'step' | 'frameId'>;
 type ReplayPhase = 'seek' | 'resume' | 'resume-recovery' | 'takeover' | 'pause' | 'step';
-type ReplayPause = { signal: AbortSignal; from: number };
+type ReplayStatus = 'preparing' | 'playing' | 'buffering' | 'pausing' | 'paused' | 'ended' | 'failed' | 'cancelled';
+export type PlaytestReplayState = Readonly<{
+  archiveId: string; replayId: string; timeline: string; status: ReplayStatus;
+  runId: string | null; fromStep: number; targetStep: number; verifiedThrough: number | null;
+  parked: Readonly<FrameAnchor & { runId: string }> | null; reason?: string;
+}>;
+export type PlaytestReplayObserver = (state: PlaytestReplayState | null) => void;
+type ReplayProgress = Partial<Pick<PlaytestReplayState, 'status' | 'runId' | 'verifiedThrough'>>;
+type ReplayControl = { signal?: AbortSignal; from: number; report: (change: ReplayProgress) => void };
 export type PlaytestReplayInput = { archiveId: string } & PlaytestFrameSelector;
 export type PlaytestContinuationInput = { archiveId: string; mode: 'fork' | 'replace'; retentionSeconds?: 0 | 10 | 30 | 60 } & PlaytestFrameSelector;
 export type PlaytestCaptureIdentity = { archiveId: string; runId: string; captureId: number };
@@ -157,7 +165,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let continuation: { abort: AbortController; done: Promise<void> } | undefined;
   type ReplayVerification = Awaited<ReturnType<typeof finishReplay>>;
   type ReplayResult = { position: FrameAnchor | null; verification: ReplayVerification; recovery?: ReplayVerification };
-  let hostPlayback: { archiveId: string; replayId: string; timeline: string; pause: AbortController; done: Promise<ReplayResult> } | undefined;
+  let hostPlayback: { archiveId: string; replayId: string; timeline: string; pause: AbortController;
+    done: Promise<ReplayResult>; report: (change: ReplayProgress) => void } | undefined;
+  let replayState: PlaytestReplayState | null = null;
+  const replayObservers = new Set<{ observer: PlaytestReplayObserver; unsubscribe: () => void }>();
   let verified: { id: string; path: string; through: number } | undefined;
   let verifiedCandidate: { build: PlaytestBuildRun; baseline: PlaytestHeader['initial']; contract: PlaytestHeader['contract'];
     result: { source: { archiveId: string }; [field: string]: unknown } } | undefined;
@@ -274,6 +285,32 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       ...(replay && { replay }),
       ...(retainedFrom !== undefined && { retainedFrom, retentionSteps: header.retentionSteps ?? 0 }) };
   }
+
+  function notifyReplayObserver(observer: PlaytestReplayObserver, snapshot: PlaytestReplayState | null) {
+    try { observer(snapshot); } catch { /* Observers cannot interrupt replay. */ }
+  }
+  function publishReplayState(snapshot: PlaytestReplayState) {
+    replayState = Object.freeze(snapshot);
+    for (const entry of [...replayObservers]) {
+      if (replayState !== snapshot) break;
+      if (replayObservers.has(entry)) notifyReplayObserver(entry.observer, snapshot);
+    }
+  }
+  function getReplayState(archiveId: string) {
+    if (summary?.id === archiveId) return replayState;
+  }
+  function subscribeReplayState(archiveId: string, observer: PlaytestReplayObserver, signal?: AbortSignal) {
+    const snapshot = getReplayState(archiveId);
+    if (snapshot === undefined) return undefined;
+    const entry = { observer, unsubscribe: () => {
+      replayObservers.delete(entry);
+      signal?.removeEventListener('abort', entry.unsubscribe);
+    } };
+    replayObservers.add(entry);
+    signal?.addEventListener('abort', entry.unsubscribe, { once: true });
+    notifyReplayObserver(observer, snapshot);
+    return entry.unsubscribe;
+  }
   function selected() {
     const item = summary?.paths.find(path => path.id === pathControl.value);
     if (!item) throw Error('请先打开或录制归档');
@@ -317,7 +354,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
   function update(next?: PlaytestArchiveSummary, selectedId = pathControl.value) {
     if (captureAssets?.archiveId !== next?.id) captureAssets = undefined;
-    if (summary?.id !== next?.id) {
+    const changedArchive = summary?.id !== next?.id;
+    if (changedArchive) {
       evidence.textContent = '';
       frameIdControl.value = '';
       continuationRetention.value = 'default';
@@ -325,6 +363,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (verifiedCandidate?.result.source.archiveId !== next?.id) verifiedCandidate = undefined;
     observationPage = undefined;
     summary = next;
+    if (changedArchive) {
+      replayState = null;
+      for (const entry of [...replayObservers]) {
+        if (!replayObservers.has(entry)) continue;
+        entry.unsubscribe();
+        notifyReplayObserver(entry.observer, null);
+      }
+    }
     const retentionSteps = next?.header.retentionSteps;
     continuationRetention.options[0].textContent = retentionSteps === undefined ? '沿用归档默认（全部）'
       : '沿用归档默认（' + retentionSteps / next!.header.contract.tickRate + ' 秒）';
@@ -538,7 +584,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     return listen(await bindings.startArchive(header, { descriptorBytes, siteManifestBytes },
       sha => loadAsset('packs/' + sha + '.pck'), signal));
   }
-  function waitParked(owner: PlaytestSession, signal: AbortSignal): Promise<PlaytestSessionEvent> {
+  function waitParked(owner: PlaytestSession, signal: AbortSignal,
+    progress?: (event: PlaytestSessionEvent) => void): Promise<PlaytestSessionEvent> {
     const unavailable = (reason: string): PlaytestSessionEvent => ({
       channel: PLAYTEST_CHANNEL, kind: 'unavailable', reason,
     });
@@ -558,7 +605,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       };
       const cancel = () => finish(unavailable('cancelled'));
       const unbind = owner.subscribe(event => {
-        if (event.kind === 'source-needed') { through = event.verifiedThrough ?? through; restart(); }
+        if (event.kind === 'source-needed' || event.kind === 'replay-progress') {
+          through = event.verifiedThrough ?? through;
+          restart();
+          progress?.(event);
+        }
+        if (event.kind === 'ack' && event.command === 'source-ready') progress?.(event);
         if (event.kind === 'parked' || event.kind === 'replay-ended' || event.kind === 'run-exited') finish(event);
       });
       signal.addEventListener('abort', cancel, { once: true });
@@ -571,18 +623,22 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   async function playbackTerminal(owner: PlaytestSession, signal: AbortSignal,
-    start: () => Promise<unknown>, pause?: ReplayPause) {
+    start: () => Promise<unknown>, control?: ReplayControl) {
     const attempt = new AbortController();
-    const terminal = waitParked(owner, AbortSignal.any([signal, attempt.signal]));
+    let buffering = false;
+    const terminal = waitParked(owner, AbortSignal.any([signal, attempt.signal]), control && (event => {
+      buffering = event.kind === 'source-needed';
+      control.report({ status: buffering ? 'buffering' : 'playing', verifiedThrough: event.verifiedThrough });
+    }));
     let fallback: PlaytestSessionEvent | undefined;
     const requestPause = () => {
-      if (!pause || attempt.signal.aborted || signal.aborted) return;
+      if (!control?.signal || attempt.signal.aborted || signal.aborted) return;
       void owner.send('pause-replay').catch(async () => {
         if (attempt.signal.aborted || signal.aborted) return;
         const status = await owner.send('describe').catch(() => undefined);
         if (attempt.signal.aborted || signal.aborted) return;
         // Older drivers may report a step that is still settling. Rebuild only the confirmed prefix.
-        const step = status?.step === undefined || !Number.isSafeInteger(status.step) ? pause.from
+        const step = status?.step === undefined || !Number.isSafeInteger(status.step) ? control.from
           : status.mode === 'buffering' || status.mode === 'parked' ? status.step : status.step - 1;
         fallback = { channel: PLAYTEST_CHANNEL, kind: 'pause-rebuild', step };
         attempt.abort();
@@ -590,13 +646,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     };
     try {
       await start();
-      pause?.signal.addEventListener('abort', requestPause, { once: true });
-      if (pause?.signal.aborted) requestPause();
+      control?.report({ status: buffering ? 'buffering' : 'playing' });
+      control?.signal?.addEventListener('abort', requestPause, { once: true });
+      if (control?.signal?.aborted) requestPause();
       const result = await terminal;
       return fallback ?? result;
     } finally {
       attempt.abort();
-      pause?.signal.removeEventListener('abort', requestPause);
+      control?.signal?.removeEventListener('abort', requestPause);
     }
   }
 
@@ -617,7 +674,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const outcome: 'verified' | 'suffix-verified' | 'mismatch' | 'insufficient-evidence' = frame
       ? checkpoint === undefined ? 'verified' : 'suffix-verified'
       : terminal.reason === 'diverged' ? 'mismatch' : 'insufficient-evidence';
-    const verifiedThrough = frame?.step ?? Math.max(terminal.verifiedThrough ?? 0, checkpoint ?? first - 1);
+    const verifiedThrough = frame?.step ?? Math.max(terminal.verifiedThrough ?? 0, checkpoint ?? 0, first - 1);
     const through = Math.min(item.through, terminal.step ?? verifiedThrough);
     const digestFrom = retainedStart(source, item.id);
     const evidence = {
@@ -651,14 +708,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
   async function settleReplay(source: PlaytestArchiveSummary, item: { id: string; through: number }, run: PlaytestRun | undefined,
     first: number, anchor: FrameAnchor, phase: ReplayPhase, terminal: PlaytestSessionEvent,
-    signal: AbortSignal, checkpoint?: number, pause?: ReplayPause): Promise<ReplayResult> {
-    if (pause && (terminal.kind === 'pause-rebuild' || terminal.kind === 'parked' && terminal.reason === 'paused')) {
-      const step = Math.max(pause.from, Math.min(anchor.step, terminal.step ?? pause.from));
+    signal: AbortSignal, checkpoint?: number, control?: ReplayControl): Promise<ReplayResult> {
+    if (control?.signal && (terminal.kind === 'pause-rebuild' || terminal.kind === 'parked' && terminal.reason === 'paused')) {
+      const step = Math.max(control.from, Math.min(anchor.step, terminal.step ?? control.from));
       try { anchor = await readTarget(source, { timeline: item.id, step }, signal); }
       catch (error) { if (active === run) await stopPreview(); throw error; }
       phase = 'pause';
       if (terminal.kind === 'pause-rebuild' || terminal.step !== step)
-        return seekArchive(source, item, anchor, signal, phase);
+        return seekArchive(source, item, anchor, signal, phase, { ...control, signal: undefined });
     }
     const verification = await finishReplay(source, item, run, first, anchor, phase, terminal, signal, checkpoint);
     const position = run && active === run && isParkedAt(source, item.id, anchor)
@@ -1256,9 +1313,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }
   });
   async function seekArchive(source: PlaytestArchiveSummary, item: { id: string; through: number }, anchor: FrameAnchor, signal: AbortSignal,
-    phase: ReplayPhase = 'seek', pause?: ReplayPause): Promise<ReplayResult> {
+    phase: ReplayPhase = 'seek', control?: ReplayControl): Promise<ReplayResult> {
     const { step: target, frameId } = anchor;
     const clip = source.header.clip;
+    control?.report({ status: 'preparing', runId: null, verifiedThrough: null });
     const checkpoint = clip || retainedStart(source, item.id) ? await archive().clipCheckpoint(source.id, signal, item.id) : undefined;
     label(checkpoint ? '正在从第 ' + checkpoint.step + ' 步恢复…' : '正在从起点核验至第 ' + target + ' 步…');
     let run: PlaytestRun | undefined;
@@ -1269,6 +1327,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         () => readTarget(source, { timeline: item.id, step: target, frameId }, signal));
       run = active!;
       await checkArchiveRun(source, next, signal);
+      control?.report({ runId: run.runId });
       const read = clip ? (first: number, last: number) =>
         archive().replayFrames(item.id, first, last, { expectedArchiveId: source.id, anchor }) : readSource(source, item.id, anchor);
       const options = { signal, progress: (step: number, end: number) => label('已核验 ' + step + ' / ' + end + ' 步') };
@@ -1277,13 +1336,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         const atCheckpoint = target === checkpoint.step;
         const receipt = await next.restore(checkpoint, atCheckpoint ? item.through : target, read, options);
         restoredFrom = checkpoint.step;
+        control?.report({ verifiedThrough: checkpoint.step });
         if (atCheckpoint) result = { ...receipt, kind: 'parked', frame: checkpoint, sourceEnd: target === item.through };
         else {
-          result = await playbackTerminal(next, signal, () => next.send('resume'), pause);
+          result = await playbackTerminal(next, signal, () => next.send('resume'), control);
           if (result.kind === 'parked') result = { ...result, sourceEnd: result.step === item.through };
         }
       } else {
-        result = await playbackTerminal(next, signal, () => next.prepare(source.header, item.through, target, read, options), pause);
+        result = await playbackTerminal(next, signal, () => next.prepare(source.header, item.through, target, read, options), control);
       }
     } catch (error) {
       if (!run && unavailableFrame(error)) throw error;
@@ -1291,7 +1351,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         reason: signal.aborted ? 'cancelled' : operationError(error) };
     }
     return settleReplay(source, item, run, restoredFrom === undefined ? 1 : Math.min(target, restoredFrom + 1),
-      anchor, phase, result, signal, restoredFrom, pause);
+      anchor, phase, result, signal, restoredFrom, control);
   }
   bind('playtest-seek', async signal => {
     const source = summary!, item = selected();
@@ -1395,22 +1455,22 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     return { item, end, rebuild: !!(source.header.clip || retainedStart(source, path)) && checkpoint !== undefined && step > checkpoint };
   }
   async function resumeArchive({ step, source, owner, run, checkpoint }: ReturnType<typeof pausedReplay>,
-    { item, end, rebuild }: Awaited<ReturnType<typeof resumeTarget>>, signal: AbortSignal, pause?: ReplayPause): Promise<ReplayResult> {
+    { item, end, rebuild }: Awaited<ReturnType<typeof resumeTarget>>, signal: AbortSignal, control?: ReplayControl): Promise<ReplayResult> {
     signal.throwIfAborted();
-    if (rebuild) return seekArchive(source, item, end, signal, 'resume-recovery', pause);
+    if (rebuild) return seekArchive(source, item, end, signal, 'resume-recovery', control);
     parked = undefined;
     label('正在继续原输入');
     dialog.close();
     let result: PlaytestSessionEvent;
     try {
-      result = await playbackTerminal(owner, signal, () => owner.send('resume'), pause);
+      result = await playbackTerminal(owner, signal, () => owner.send('resume'), control);
     } catch (error) {
       result = { channel: PLAYTEST_CHANNEL, kind: 'unavailable', reason: String(error) };
     }
-    const playback = await settleReplay(source, item, run, step + 1, end, 'resume', result, signal, checkpoint, pause);
+    const playback = await settleReplay(source, item, run, step + 1, end, 'resume', result, signal, checkpoint, control);
     if (!source.header.clip && checkpoint !== undefined && result.kind === 'replay-ended' && result.reason === 'diverged'
       && !signal.aborted && summary?.id === source.id) {
-      const recovery = await seekArchive(source, item, end, signal, 'resume-recovery', pause);
+      const recovery = await seekArchive(source, item, end, signal, 'resume-recovery', control);
       if (recovery.position?.step === item.through) label('检查点续跑不一致 · 已从起点重新核验至第 ' + item.through + ' 步');
       return { position: recovery.position, verification: playback.verification, recovery: recovery.verification };
     }
@@ -1626,15 +1686,46 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const paused = expectReplayPosition(input);
       const target = await resumeTarget(paused, operationSignal);
       const replayId = crypto.randomUUID(), pause = new AbortController();
-      const done = resumeArchive(paused, target, operationSignal, { signal: pause.signal, from: paused.step });
-      const playback = { archiveId: source.id, replayId, timeline: paused.path, pause, done };
+      const current = () => replayState?.replayId === replayId && summary?.id === source.id ? replayState : null;
+      const report = (change: ReplayProgress) => {
+        const previous = current();
+        if (!previous) return;
+        const status = pause.signal.aborted ? 'pausing' : change.status ?? previous.status;
+        const runId = change.runId === undefined ? previous.runId : change.runId;
+        let verifiedThrough = previous.verifiedThrough;
+        if (change.verifiedThrough === null) verifiedThrough = null;
+        else if (change.verifiedThrough !== undefined && Number.isSafeInteger(change.verifiedThrough)
+          && change.verifiedThrough >= 0 && change.verifiedThrough <= target.end.step)
+          verifiedThrough = Math.max(verifiedThrough ?? 0, change.verifiedThrough);
+        if (previous.status !== status || previous.runId !== runId || previous.verifiedThrough !== verifiedThrough)
+          publishReplayState({ ...previous, status, runId, verifiedThrough });
+      };
+      const done = Promise.resolve().then(() => resumeArchive(paused, target, operationSignal, { signal: pause.signal, from: paused.step, report }));
+      const playback = { archiveId: source.id, replayId, timeline: paused.path, pause, done, report };
       hostPlayback = playback;
+      publishReplayState({ archiveId: source.id, replayId, timeline: paused.path, runId: paused.run.runId,
+        status: 'preparing', fromStep: paused.step, targetStep: target.end.step, verifiedThrough: paused.step, parked: null });
+      let terminal: PlaytestReplayState | undefined;
       try {
+        const replay = await done;
+        operationSignal.throwIfAborted();
+        const receipt = playbackReceipt(replay);
+        const verification = replay.recovery ?? replay.verification;
+        const previous = current();
+        if (previous) terminal = { ...previous, status: receipt.parked ? (receipt.paused ? 'paused' : 'ended') : 'failed',
+          runId: verification.run?.runId ?? previous.runId, verifiedThrough: verification.verifiedThrough,
+          parked: receipt.parked && Object.freeze({ ...receipt.parked }), ...(verification.reason && { reason: verification.reason }) };
         return { schema: 'godotai.playtest.replay-resume/1' as const, archiveId: source.id, replayId, timeline: paused.path,
           from: { step: paused.step, frameId: paused.frameId, runId: paused.run.runId },
-          target: { step: target.end.step, frameId: target.end.frameId }, ...playbackReceipt(await done) };
+          target: { step: target.end.step, frameId: target.end.frameId }, ...receipt };
+      } catch (error) {
+        const previous = current();
+        const cancelled = operationSignal.aborted;
+        if (previous) terminal = { ...previous, status: cancelled ? 'cancelled' : 'failed', reason: cancelled ? 'cancelled' : operationError(error) };
+        throw error;
       } finally {
         if (hostPlayback === playback) hostPlayback = undefined;
+        if (terminal && current()) publishReplayState(terminal);
       }
     }, signal);
   }
@@ -1646,6 +1737,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       throw new PlaytestArchiveError('not_ready', '指定的续播已不可用');
     if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError');
     playback.pause.abort();
+    playback.report({ status: 'pausing' });
     return { schema: 'godotai.playtest.replay-pause/1' as const, archiveId, replayId, timeline: playback.timeline,
       ...playbackReceipt(await playback.done) };
   }
@@ -1843,6 +1935,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   refreshReplayControls();
   return {
     context: archiveContext,
+    getReplayState,
+    subscribeReplayState,
     seekFrame,
     resumeReplay,
     pauseReplay,
