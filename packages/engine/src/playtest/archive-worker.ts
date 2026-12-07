@@ -385,7 +385,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         db.exec('PRAGMA query_only=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;');
         db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(db.selectValue('PRAGMA page_size'))));
         // The File carries its launch position. The imported database will have its own playhead.
-        if (playhead) archive.clearExportedPlayhead();
+        if (op === 'open') archive.clearExportedPlayhead();
         if (op === 'open') await removeEntry(staging, name.slice(1));
         check(id);
         switchArchive(opened);

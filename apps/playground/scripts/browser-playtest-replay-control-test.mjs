@@ -312,7 +312,7 @@ try {
   const scrubFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 8 }));
   const duringPlayback = await page.evaluate(async input => {
     const api = globalThis.godotPlayground, { archiveId, timeline } = input;
-    let queued, exact, stepped;
+    let queued, exact, stepped, followUp;
     const subscription = api.subscribe_playtest_replay_state({ archiveId }, state => {
       if (!queued && state?.status === 'playing' && state.verifiedThrough >= 16)
         queued = [20, 5].map(step => api.scrub_playtest_replay({ archiveId, timeline, step }));
@@ -321,12 +321,14 @@ try {
         exact = api.seek_playtest_frame({ ...address, step: 5 });
         stepped = api.step_playtest_replay({ ...address, delta: 2 });
       }
+      if (queued && !followUp && state?.status === 'paused' && state.parked?.step === 5)
+        followUp = api.scrub_playtest_replay({ archiveId, timeline, step: 12 });
     });
     if (!subscription.ok) throw Error(JSON.stringify(subscription));
     try {
       const replay = await api.resume_playtest_replay({ ...input, rate: 0.5 });
       if (!queued || !stepped) throw Error('Playback did not expose the scrub and pause');
-      return { replay, scrubbed: await Promise.all(queued), exact: await exact, stepped: await stepped,
+      return { replay, scrubbed: await Promise.all(queued), exact: await exact, stepped: await stepped, followUp: await followUp,
         latest: api.get_playtest_replay_state({ archiveId }) };
     } finally { subscription.result.unsubscribe(); }
   }, resumeInput(scrubFrom));
@@ -340,7 +342,8 @@ try {
   assert.equal(duringPlayback.stepped.error.code, 'busy');
   assert.equal(duringPlayback.exact.error.code, 'busy');
   assert.deepEqual(unwrap(duringPlayback.latest).parked, finalScrub.parked);
-  assert.equal(JSON.parse(await control('evidence').textContent()).step, 5);
+  assert.equal(unwrap(duringPlayback.followUp).parked.step, 12);
+  assert.equal(JSON.parse(await control('evidence').textContent()).step, 12);
 
   const activeSeekFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 8 }));
   const activeSeek = await seekDuringResume(activeSeekFrom, { frameId: byStep.parked.frameId }, { checkAddresses: true });

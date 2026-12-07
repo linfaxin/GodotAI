@@ -121,7 +121,9 @@ test('an exported playhead refers to the retained frame on its selected timeline
     assert.deepEqual(PlaytestArchive.open(db).exportedPlayhead(), position);
     assert.equal(await archive.timelineDigest('fork', 2), digest);
     db.exec('UPDATE export_playhead SET timeline=? WHERE id=1', 'original');
-    assert.throws(() => archive.exportedPlayhead(), {code: 'frame_unavailable'});
+    assert.equal(archive.exportedPlayhead(), undefined);
+    db.exec('UPDATE export_playhead SET step=0 WHERE id=1');
+    assert.throws(() => archive.exportedPlayhead(), {code: 'invalid_archive'});
     archive.clearExportedPlayhead();
     assert.equal(PlaytestArchive.open(db).exportedPlayhead(), undefined);
   } finally { sqlite.close(); }
@@ -220,6 +222,7 @@ test('rolling capture bounds storage, rebases deltas atomically and preserves fr
     append(1, 120);
     const discarded = rolling.frameTarget('original', 1).frameId;
     const kept = rolling.frameTarget('original', 2).frameId;
+    rolling.setExportedPlayhead({ timeline: 'original', step: 1 });
     const expiredMarker = 'discarded-retention-marker';
     rolling.addObservation('original', 1, 'mark', { value: expiredMarker });
     rolling.addObservation('original', 2, 'mark', { value: 'kept' });
@@ -230,11 +233,13 @@ test('rolling capture bounds storage, rebases deltas atomically and preserves fr
     assert.equal(rolling.paths()[0].through, 120);
     assert.equal(rolling.replayStart, 0);
     assert.equal(rolling.frameTarget('original', undefined, discarded).step, 1);
+    assert.equal(rolling.exportedPlayhead().frameId, discarded);
 
     failPrune = false;
     append(121, 121);
     append(121, 121); // Retrying a committed batch retains its frame identity.
     assert.equal(rolling.replayStart, 2);
+    assert.equal(db.one("SELECT name FROM sqlite_schema WHERE name='export_playhead'"), undefined);
     assert.equal(rolling.frameTarget('original', undefined, kept).step, 2);
     assert.throws(() => rolling.frameTarget('original', undefined, discarded), { code: 'frame_unavailable' });
     assert.deepEqual(rolling.observations('original').map(note => note.step), [2]);
@@ -255,12 +260,14 @@ test('rolling capture bounds storage, rebases deltas atomically and preserves fr
     assert.deepEqual(reopened.frames('original', first, 4000), Array.from({ length: 120 }, (_, i) => frame(first + i)));
     const branch = 'protected';
     reopened.forkAndAppendFirst(branch, 'original', first + 2, frame(first + 3));
+    reopened.setExportedPlayhead({ timeline: branch, step: first });
     append(4001, 4040);
     rolling.finish('original', 'complete', true);
     const updated = PlaytestArchive.open(db);
     assert.equal(updated.schemaVersion, PLAYTEST_BRANCH_RETENTION_VERSION);
     assert.equal(updated.visibleStart, 3921);
     assert.equal(updated.visibleStartFor(branch), first);
+    assert.equal(updated.exportedPlayhead().step, first);
     assert.equal(updated.frameTarget(branch, first).ownerPath, 'original');
     assert.equal(updated.frameTarget(branch, first + 3).ownerPath, branch);
     assert.equal(db.one("SELECT count(*) AS count FROM frames WHERE path='original'").count, 123);

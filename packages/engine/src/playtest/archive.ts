@@ -742,7 +742,7 @@ export class PlaytestArchive {
     return typeof value === 'string' ? value : null;
   }
 
-  exportedPlayhead(): PlaytestFrameTarget | undefined {
+  private savedPlayhead(): PlaytestFramePosition | undefined {
     const table = this.db.one("SELECT type FROM sqlite_schema WHERE name='export_playhead'");
     if (!table) return undefined;
     const invalid = () => new PlaytestArchiveError('invalid_archive', 'Invalid playtest archive playhead');
@@ -754,9 +754,21 @@ export class PlaytestArchive {
       || typeof row.step !== 'number' || !Number.isSafeInteger(row.step) || row.step < 1
       || row.frameId !== null && (!isPlaytestFrameId(row.frameId) || row.frameId.startsWith('initial:')))
       throw invalid();
-    const target = this.frameTarget(row.timeline, row.step, row.frameId ?? undefined);
-    if ((target.frameId ?? null) !== row.frameId) throw invalid();
-    return target;
+    return { timeline: row.timeline, step: row.step, frameId: row.frameId ?? undefined };
+  }
+
+  exportedPlayhead(): PlaytestFrameTarget | undefined {
+    const saved = this.savedPlayhead();
+    if (!saved) return undefined;
+    const path = this.paths().find(path => path.id === saved.timeline);
+    if (!path || saved.step > path.through || saved.step < (this.header.clip?.first ?? path.retainedFrom ?? 0)) return undefined;
+    try {
+      const target = this.frameTarget(saved.timeline, saved.step, saved.frameId);
+      return target.frameId === saved.frameId ? target : undefined;
+    } catch (error) {
+      if (error instanceof PlaytestArchiveError && error.code === 'frame_unavailable') return undefined;
+      throw error;
+    }
   }
 
   setExportedPlayhead({ timeline, step, frameId }: PlaytestFramePosition) {
@@ -766,7 +778,7 @@ export class PlaytestArchive {
     this.db.exec('INSERT INTO export_playhead VALUES (1,?,?,?)', target.timeline, target.step, target.frameId ?? null);
   }
 
-  clearExportedPlayhead() { this.db.exec('DROP TABLE export_playhead'); }
+  clearExportedPlayhead() { this.db.exec('DROP TABLE IF EXISTS export_playhead'); }
 
   branchState() {
     const paths = this.paths();
@@ -818,7 +830,7 @@ export class PlaytestArchive {
       if (plan.through !== expected.through || plan.frameId !== expected.frameId
         || plan.frames !== expected.frames || plan.observations !== expected.observations)
         throw new PlaytestArchiveError('not_ready', 'Playtest branch changed after planning deletion');
-      if (this.exportedPlayhead()?.timeline === plan.timeline) this.clearExportedPlayhead();
+      if (this.savedPlayhead()?.timeline === plan.timeline) this.clearExportedPlayhead();
       if (this.hasFrameIds()) this.db.exec('DELETE FROM frame_ids WHERE path=?', plan.timeline);
       if (this.version >= PLAYTEST_BRANCH_RETENTION_VERSION) {
         const paths = this.paths();
@@ -1507,6 +1519,8 @@ export class PlaytestArchive {
     if (first <= Math.max(previous, 1)) return;
     const [{ frame, ownerPath }] = this.ownedFrames(chain, first, first);
     if (!validPlaytestCheckpoint(frame, this.header.contract)) return;
+    const saved = this.savedPlayhead();
+    if (saved?.timeline === path && saved.step < first) this.clearExportedPlayhead();
     // The new root must be readable even after its Store delta base is gone.
     if (this.storeDeltas)
       this.db.exec("UPDATE frames SET store_kind='full',store_json=? WHERE path=? AND step=?", playtestJSON(this.encodedState(frame)), ownerPath, first);
@@ -1586,6 +1600,8 @@ export class PlaytestArchive {
   }
 
   private trimSuffix(path: string, from: number) {
+    const saved = this.savedPlayhead();
+    if (saved?.timeline === path && saved.step > from) this.clearExportedPlayhead();
     if (this.hasFrameIds()) this.db.exec('DELETE FROM frame_ids WHERE path=? AND step>?', path, from);
     this.db.exec('DELETE FROM frames WHERE path=? AND step>?', path, from);
     this.db.exec('DELETE FROM observations WHERE path=? AND step>?', path, from);

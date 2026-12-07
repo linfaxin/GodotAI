@@ -339,6 +339,7 @@ test('historical continuation replaces only an exclusive suffix and rolls back f
     writer.archive.addObservation('original', from, 'feedback', { text: 'keep' });
     writer.archive.addObservation('original', from + 1, 'feedback', { text: 'replace' });
     writer.archive.addObservation('keeper', from + 1, 'feedback', { text: 'child' });
+    writer.archive.setExportedPlayhead({ timeline: 'original', step: oldHead });
   } finally { writer.close(); }
 
   let copyIndex = 0;
@@ -389,6 +390,7 @@ test('historical continuation replaces only an exclusive suffix and rolls back f
   const reopened = await readPlaytestArchive(filename);
   try {
     const { archive } = reopened;
+    assert.equal(archive.exportedPlayhead(), undefined);
     assert.deepEqual(archive.frames('original', 1, oldHead), [...original.slice(0, from), ...read(from + 1, oldHead)]);
     assert.deepEqual(archive.frames('keeper', from, from + 1), [frame(from), frame(from + 1, 2)]);
     const [retained, replacement] = archive.observations('original');

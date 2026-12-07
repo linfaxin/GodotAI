@@ -1987,17 +1987,23 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const latest = () => Array.from(requests).at(-1);
       replayPositioning = abort;
       const done = Promise.resolve().then(async () => {
-        if (playback) await waitForReplayPause(playback, abort.signal);
-        const receipt = await hostReplay(source.id, async (current, operationSignal) => {
-          for (let request = latest(); request; request = latest()) {
-            const result = await parkReplay(current, request, 'seek', operationSignal);
-            const next = latest();
-            if (next?.timeline === request.timeline && next.step === request.step) return result;
-          }
-        }, abort.signal, abort);
+        let receipt: PositionReceipt | undefined;
+        try {
+          if (playback) await waitForReplayPause(playback, abort.signal);
+          receipt = await hostReplay(source.id, async (current, operationSignal) => {
+            for (let request = latest(); request; request = latest()) {
+              const result = await parkReplay(current, request, 'seek', operationSignal);
+              const next = latest();
+              if (next?.timeline === request.timeline && next.step === request.step) return result;
+            }
+          }, abort.signal, abort);
+        } finally {
+          replayPositioning = undefined;
+          scrubBatch = undefined;
+        }
         if (receipt) reportPosition(receipt, playback);
         return receipt;
-      }).finally(() => { replayPositioning = undefined; scrubBatch = undefined; });
+      });
       scrubBatch = { archiveId: source.id, pending: requests, done };
     }
     const batch = scrubBatch;
