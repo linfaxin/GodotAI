@@ -81,7 +81,9 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 宿主可调用 `stop_playtest_replay({archiveId, timeline, replayId?}, signal?)` 停止指定时间线的续播并复位。播放中会先停稳，再核验该时间线当前保留的第一个录制帧。完整归档回到第 1 步，滚动归档和片段回到所选时间线保留的首帧。已暂停或空闲时也可直接复位。提供 `replayId` 时，它必须匹配该时间线最近一次宿主续播。`godotai.playtest.replay-stop/1` 回执给出 `target`、`verification` 和实际 `parked`。再次回放或单步时使用新的停帧坐标和运行 ID。等待停稳时取消会保留实际暂停位置。录制或其他定位进行中返回 `busy`。
 
-宿主可调用 `step_playtest_replay({archiveId, timeline, runId, step?, frameId?, delta}, signal?)`，在已核验停帧上向前或向后移动一个录制帧。`delta` 为 `1` 或 `-1`。单步重放到相邻帧并返回新停帧，下一次操作须使用回执里的坐标和运行 ID。到达首尾边界时留在当前帧，并返回 `moved: false`。
+宿主可调用 `step_playtest_replay({archiveId, timeline, runId, step?, frameId?, delta}, signal?)`，从已核验停帧向前或向后移动指定帧数。`delta` 是非零安全整数，每次请求的目标限制在时间线保留的首尾帧之间。连续调用可以使用同一个起始停帧地址和运行 ID。在当前批次完成前，新请求在最新排队目标上累加，未取消的请求都会收到同一份最终回执。取消会移除该请求的目标，后来已接收的目标保持原来的坐标。
+
+`godotai.playtest.replay-step/1` 的 `from` 是该批次的起始停帧，`target` 和 `parked` 给出最终目标和实际停帧。越界后仍留在原停帧时，回执返回 `moved: false`，可以继续使用当前运行 ID。如果中间目标已完成重放，回到起始步也会给出新运行 ID。发起下一批次时使用上一份回执里的 `parked`。
 
 `get_playtest_replay_state({archiveId})` 返回当前归档最近一次宿主续播的状态。`result` 包含 `replayId`、时间线、运行 ID、起始步 `fromStep`、目标步 `targetStep` 和已核验的末步 `verifiedThrough`。`status` 用 `preparing`、`playing`、`buffering`、`pausing`、`paused`、`stopped`、`ended`、`failed` 和 `cancelled` 表示准备、播放、缓冲、正在暂停、已暂停、已复位、到达末尾、失败和取消。暂停、复位或到达末尾时，`parked` 给出可用于下一次操作的停帧。重建预览时，`runId` 和 `verifiedThrough` 可以暂时为 `null`。归档还没有宿主续播时，`result` 为 `null`。
 

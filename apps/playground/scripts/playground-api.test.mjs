@@ -359,7 +359,7 @@ test('Store replay rates validate input and acknowledge archived driver capabili
   assert.deepEqual(calls.slice(-2), [set, resume]);
 });
 
-test('Store pause and single-step validate playback identity and direction', async () => {
+test('Store pause and relative stepping validate playback identity and frame deltas', async () => {
   const calls = [], signal = new AbortController().signal;
   const pause = {paused: true, parked: {step: 8, runId: 'parked-run'}};
   const step = {moved: false, parked: pause.parked};
@@ -380,13 +380,15 @@ test('Store pause and single-step validate playback identity and direction', asy
   const input = {archiveId: 'opened', timeline: 'original', runId: 'parked-run', step: 8, delta: 1};
   assert.equal((await api.pause_playtest_replay({archiveId: playback.archiveId})).error.code, 'invalid_input');
   assert.equal((await api.pause_playtest_replay(playback, AbortSignal.abort())).error.code, 'cancelled');
-  for (const delta of [undefined, 0, 2, -2, 0.5, '1'])
+  for (const delta of [undefined, 0, 0.5, -1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, '1'])
     assert.equal((await api.step_playtest_replay({...input, delta})).error.code, 'invalid_input');
+  assert.equal((await api.step_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
   assert.equal(calls.length, 0);
   assert.equal((await api.pause_playtest_replay({...playback, replayId: 'stale'})).error.code, 'not_ready');
   assert.deepEqual(unwrap(await api.pause_playtest_replay(playback, signal)), pause);
-  assert.deepEqual(unwrap(await api.step_playtest_replay(input, signal)), step);
-  assert.deepEqual(calls.slice(-2), [{input: playback, signal}, {input, signal}]);
+  const jumps = [1, -2, 8, Number.MAX_SAFE_INTEGER].map(delta => ({...input, delta}));
+  for (const jump of jumps) assert.deepEqual(unwrap(await api.step_playtest_replay(jump, signal)), step);
+  assert.deepEqual(calls.slice(1), [playback, ...jumps].map(input => ({input, signal})));
 });
 
 test('Store stop resets a named timeline with an optional playback identity', async () => {

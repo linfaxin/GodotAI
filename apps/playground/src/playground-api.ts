@@ -9,7 +9,7 @@ import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_ST
   type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
   type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import {MAX_PLAYTEST_STEPS, isPlaytestReplayRate} from '@godot-js/engine/playtest/game';
-import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestContinuationInput, PlaytestReplayInput, PlaytestReplayObserver, PlaytestScrubInput, PlaytestStopReplayInput} from './workbench/playtest-panel';
+import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestContinuationInput, PlaytestReplayInput, PlaytestReplayObserver, PlaytestScrubInput, PlaytestStepReplayInput, PlaytestStopReplayInput} from './workbench/playtest-panel';
 import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -661,9 +661,9 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       !isId(input?.archiveId) || !isId(input.timeline) || input.replayId !== undefined && !isId(input.replayId)
         ? fail('invalid_input', '需要归档 ID、时间线及有效的续播 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.stopReplay(input, signal), signal)),
-    step_playtest_replay: tool('step_playtest_replay', async (input: PlaytestReplayInput & {runId: string; delta: -1 | 1}, signal?: AbortSignal) =>
-      !validRecordedPosition(input) || !isId(input.runId) || input.delta !== -1 && input.delta !== 1
-        ? fail('invalid_input', '需要归档、时间线、停帧地址、运行 ID 及单步方向')
+    step_playtest_replay: tool('step_playtest_replay', async (input: PlaytestStepReplayInput, signal?: AbortSignal) =>
+      !validRecordedPosition(input) || !isId(input.runId) || !Number.isSafeInteger(input.delta) || input.delta === 0
+        ? fail('invalid_input', '需要归档、时间线、停帧地址、运行 ID 及非零整数步数')
         : archivedEvidence(() => actions.playtestArchive?.()?.stepReplay(input, signal), signal)),
     continue_playtest_from_frame: tool('continue_playtest_from_frame', async (input: PlaytestContinuationInput, signal?: AbortSignal) => {
       if (!validRecordedPosition(input)

@@ -179,6 +179,60 @@ try {
   assert.equal(atEnd.moved, false);
   assert.deepEqual(atEnd.parked, resumed.parked);
 
+  const jumped = unwrap(await move(resumed, -12));
+  assert.equal(jumped.parked.step, last - 12);
+  assert.equal(jumped.verification.phase, 'step');
+  const stepBurst = await page.evaluate(async input => {
+    const api = globalThis.godotPlayground, middleAbort = new AbortController(), tailAbort = new AbortController();
+    const first = api.step_playtest_replay({ ...input, delta: 20 });
+    const middle = api.step_playtest_replay({ ...input, delta: -9 }, middleAbort.signal);
+    const final = api.step_playtest_replay({ ...input, delta: 2 });
+    const tail = api.step_playtest_replay({ ...input, delta: 6 }, tailAbort.signal);
+    const stale = api.step_playtest_replay({ ...input, runId: 'stale-run', delta: 1 });
+    const scrub = api.scrub_playtest_replay({ archiveId: input.archiveId, timeline: input.timeline, step: 25 });
+    middleAbort.abort();
+    tailAbort.abort();
+    return { steps: await Promise.all([first, final]), cancelled: await Promise.all([middle, tail]), stale: await stale, scrub: await scrub };
+  }, resumeInput(jumped));
+  const accumulated = unwrap(stepBurst.steps[0]);
+  assert.deepEqual(accumulated.from, jumped.parked);
+  assert.equal(accumulated.target.step, last - 7);
+  assert.equal(accumulated.parked.frameId, unwrap(await call('read_playtest_frame', { ...position, step: last - 7 })).frameId);
+  assert.equal(accumulated.verification.verifiedThrough, last - 7);
+  for (const reply of stepBurst.steps) assert.deepEqual(reply, stepBurst.steps[0]);
+  for (const reply of stepBurst.cancelled) assert.equal(reply.error.code, 'cancelled');
+  assert.equal(stepBurst.stale.error.code, 'not_ready');
+  assert.equal(stepBurst.scrub.error.code, 'busy');
+  assert.equal((await move(jumped, 1)).error.code, 'not_ready');
+
+  const reverseFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 8 }));
+  const reversing = await page.evaluate(async input => {
+    const api = globalThis.godotPlayground, status = document.getElementById('playtest-status');
+    const starts = [];
+    let queued;
+    const observer = new MutationObserver(() => {
+      const match = /正在从起点核验至第 (\d+) 步/.exec(status.textContent);
+      if (!match) return;
+      starts.push(Number(match[1]));
+      if (!queued && starts.at(-1) === 16)
+        queued = [-5, -3].map(delta => api.step_playtest_replay({ ...input, delta }));
+    });
+    observer.observe(status, { childList: true });
+    try {
+      const first = await api.step_playtest_replay({ ...input, delta: 8 });
+      if (!queued) throw Error('Step did not start a seek before settling');
+      return { starts, first, queued: await Promise.all(queued) };
+    } finally { observer.disconnect(); }
+  }, resumeInput(reverseFrom));
+  assert.deepEqual(reversing.starts, [16, 8]);
+  const reversed = unwrap(reversing.first);
+  assert.equal(reversed.moved, false);
+  assert.equal(reversed.parked.step, 8);
+  assert.equal(reversed.parked.frameId, reverseFrom.parked.frameId);
+  assert.notEqual(reversed.parked.runId, reverseFrom.parked.runId);
+  assert.equal(reversed.verification.verifiedThrough, 8);
+  for (const reply of reversing.queued) assert.deepEqual(reply, reversing.first);
+
   const burst = await page.evaluate(async address => {
     const api = globalThis.godotPlayground, abort = new AbortController();
     const requests = [11, 19, 8.6].map(step => api.scrub_playtest_replay({ ...address, step }));
@@ -372,6 +426,9 @@ try {
   assert.equal(retainedReplay.verification.verifiedThrough, rollingEnd);
   assert.equal(retainedReplay.parked.step, rollingEnd);
   assert.notEqual(retainedReplay.parked.runId, suffix.parked.runId);
+  const retainedJump = unwrap(await move(retainedReplay, -Number.MAX_SAFE_INTEGER));
+  assert.equal(retainedJump.parked.step, window.retainedFrom);
+  assert.equal(retainedJump.verification.restoredFrom, window.retainedFrom);
   const retentionStart = unwrap(await call('scrub_playtest_replay', { ...retained, step: -100 }));
   assert.equal(retentionStart.parked.step, window.retainedFrom);
   assert.equal(retentionStart.verification.restoredFrom, window.retainedFrom);
@@ -398,6 +455,7 @@ try {
 
   const result = { byStep, byId, resumed, replayStates: observed.states, failedState, paused, previous, next, atStart, atEnd,
     cancellation: cancelled.error.code, mismatch, suffix, retainedReplay, legacyPause,
+    step: { jumped, accumulated, reversed, retainedJump },
     stop: { stopped, stoppedState, retainedReset, clipReset, cancelled: cancelledStop.stop.error.code },
     scrub: { rounded, inFlight: { starts: inFlight.starts, upper }, interrupted, finalScrub, retentionStart } };
   await writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2) + '\n');

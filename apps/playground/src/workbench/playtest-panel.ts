@@ -58,7 +58,9 @@ type ReplayControl = { signal?: AbortSignal; from: number; report: (change: Repl
   rate?: { bind: (owner: PlaytestSession) => Promise<void>; release: (owner: PlaytestSession) => void } };
 export type PlaytestReplayInput = { archiveId: string } & PlaytestFrameSelector;
 export type PlaytestScrubInput = { archiveId: string; timeline: string; step: number };
+export type PlaytestStepReplayInput = PlaytestReplayInput & { runId: string; delta: number };
 export type PlaytestStopReplayInput = { archiveId: string; timeline: string; replayId?: string };
+type ReplaySeekTarget = Pick<PlaytestScrubInput, 'timeline' | 'step'>;
 export type PlaytestContinuationInput = { archiveId: string; mode: 'fork' | 'replace'; retentionSeconds?: 0 | 10 | 30 | 60 } & PlaytestFrameSelector;
 export type PlaytestCaptureIdentity = { archiveId: string; runId: string; captureId: number };
 type FirstContinuationWrite = { path: string; through: number; retainedFrom: number; runId: string };
@@ -175,6 +177,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     done: Promise<ReplayResult>; waitForRelease: () => Promise<void>;
     report: (change: ReplayProgress) => void; changeRate: (rate: number) => Promise<void> } | undefined;
   let replayScrub: ReturnType<typeof startScrub> | undefined;
+  let replaySteps: ReturnType<typeof startSteps> | undefined;
   let replayStopping = false;
   let replayState: PlaytestReplayState | null = null;
   const replayObservers = new Set<{ observer: PlaytestReplayObserver; unsubscribe: () => void }>();
@@ -1710,22 +1713,24 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       seekReceipt(source, await readTarget(source, input, operationSignal), operationSignal), signal);
   }
 
-  function startScrub(archiveId: string) {
-    const playback = hostPlayback;
-    if (!playback) requireIdlePlaytest();
+  function startReplaySeekQueue<T>(archiveId: string, {
+    playback, prepare, seek, release,
+  }: {
+    playback?: typeof hostPlayback;
+    prepare?: (source: PlaytestArchiveSummary, signal: AbortSignal) => Promise<void>;
+    seek: (source: PlaytestArchiveSummary, target: PlaytestFrameTarget, signal: AbortSignal) => Promise<T>;
+    release: (abort: AbortController) => void;
+  }) {
     const abort = new AbortController();
-    const requests = new Set<PlaytestScrubInput>();
+    const requests = new Set<ReplaySeekTarget>();
     const latest = () => Array.from(requests).at(-1);
-    const stillWanted = (input: PlaytestScrubInput) => {
+    const stillWanted = (input: ReplaySeekTarget) => {
       const current = latest();
       return current?.timeline === input.timeline && current.step === input.step;
     };
-    const release = () => {
-      if (replayScrub?.abort === abort) replayScrub = undefined;
-    };
     const done = (async () => {
       if (playback) {
-        // Install the scrub before pausing so a pause observer can submit a newer target.
+        // Install the queue before pausing so a pause observer can submit a newer target.
         await Promise.resolve();
         abort.signal.throwIfAborted();
         if (hostPlayback === playback) requestReplayPause(playback);
@@ -1734,20 +1739,42 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       return hostReplay(archiveId, async (source, operationSignal) => {
         // Reserve the replay operation synchronously and merge targets queued in this turn.
         await Promise.resolve();
+        if (prepare) await prepare(source, operationSignal);
         for (let input = latest(); input; input = latest()) {
           operationSignal.throwIfAborted();
           const target = await readTarget(source, input, operationSignal);
           if (!stillWanted(input)) continue;
-          const result = await seekReceipt(source, target, operationSignal);
+          const result = await seek(source, target, operationSignal);
           if (stillWanted(input)) {
-            release();
+            release(abort);
             return result;
           }
         }
         operationSignal.throwIfAborted();
       }, abort.signal);
-    })().finally(release);
-    return { archiveId, requests, abort, done };
+    })().finally(() => release(abort));
+
+    function enqueue(request: ReplaySeekTarget, signal?: AbortSignal) {
+      requests.add(request);
+      return new Promise<T | undefined>((resolve, reject) => {
+        const cancel = () => {
+          requests.delete(request);
+          if (!requests.size) abort.abort();
+          reject(new DOMException('操作已取消', 'AbortError'));
+        };
+        signal?.addEventListener('abort', cancel, { once: true });
+        void done.then(resolve, reject).finally(() => signal?.removeEventListener('abort', cancel));
+      });
+    }
+    return { archiveId, abort, latest, enqueue };
+  }
+
+  function startScrub(archiveId: string) {
+    const playback = hostPlayback;
+    if (!playback) requireIdlePlaytest();
+    return startReplaySeekQueue(archiveId, { playback, seek: seekReceipt, release: abort => {
+      if (replayScrub?.abort === abort) replayScrub = undefined;
+    } });
   }
 
   async function scrubReplay(input: PlaytestScrubInput, signal?: AbortSignal) {
@@ -1762,17 +1789,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (replayScrub && (replayScrub.archiveId !== source.id || replayScrub.abort.signal.aborted))
       throw new PlaytestArchiveError('busy', '上一次拖动定位正在结束');
     const batch = replayScrub ??= startScrub(source.id);
-    const request = { ...input, step: Math.max(first, Math.min(item.through, Math.round(input.step))) };
-    batch.requests.add(request);
-    return new Promise<Awaited<typeof batch.done>>((resolve, reject) => {
-      const cancel = () => {
-        batch.requests.delete(request);
-        if (!batch.requests.size) batch.abort.abort();
-        reject(new DOMException('操作已取消', 'AbortError'));
-      };
-      signal?.addEventListener('abort', cancel, { once: true });
-      void batch.done.then(resolve, reject).finally(() => signal?.removeEventListener('abort', cancel));
-    });
+    const step = Math.max(first, Math.min(item.through, Math.round(input.step)));
+    return batch.enqueue({ timeline: item.id, step }, signal);
   }
 
   function expectReplayPosition(input: PlaytestReplayInput & { runId: string }) {
@@ -1959,21 +1977,45 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }, signal);
   }
 
-  async function stepReplay(input: PlaytestReplayInput & { runId: string; delta: -1 | 1 }, signal?: AbortSignal) {
-    return hostReplay(input.archiveId, async (source, operationSignal) => {
-      const paused = expectReplayPosition(input);
-      const item = source.paths.find(path => path.id === paused.path)!;
-      const from = { step: paused.step, frameId: paused.frameId, runId: paused.run.runId };
-      const step = Math.max(Math.max(1, firstVisibleStep(source, item.id)), Math.min(item.through, paused.step + input.delta));
-      const target = await readTarget(source, { timeline: item.id, step }, operationSignal);
-      await readTarget(source, { timeline: item.id, step: paused.step, frameId: paused.frameId }, operationSignal);
-      expectReplayPosition(input);
-      const details = { schema: 'godotai.playtest.replay-step/1' as const, archiveId: source.id, timeline: item.id, from,
-        target: { step, frameId: target.frameId } };
-      if (step === paused.step) return { ...details, moved: false, parked: from, verification: null };
-      const { position, verification } = await seekArchive(source, item, target, operationSignal, 'step');
-      return { ...details, moved: !!position, parked: replayParked(position, verification), verification };
-    }, signal);
+  function startSteps(input: PlaytestStepReplayInput) {
+    requireIdlePlaytest();
+    const paused = expectReplayPosition(input);
+    const timeline = paused.path;
+    const from = { step: paused.step, frameId: paused.frameId, runId: paused.run.runId };
+    const queue = startReplaySeekQueue(input.archiveId, {
+      async prepare(source, signal) {
+        await readTarget(source, { timeline, step: from.step, frameId: from.frameId }, signal);
+        expectReplayPosition({ archiveId: source.id, timeline, ...from });
+      },
+      async seek(source, target, signal) {
+        const item = source.paths.find(path => path.id === timeline)!;
+        const details = { schema: 'godotai.playtest.replay-step/1' as const, archiveId: source.id, timeline, from,
+          target: { step: target.step, frameId: target.frameId } };
+        if (target.step === from.step && active?.runId === from.runId && isParkedAt(source, timeline, from))
+          return { ...details, moved: false, parked: from, verification: null };
+        const { position, verification } = await seekArchive(source, item, target, signal, 'step');
+        return { ...details, moved: !!position && target.step !== from.step, parked: replayParked(position, verification), verification };
+      },
+      release: abort => { if (replaySteps?.abort === abort) replaySteps = undefined; },
+    });
+    return { ...queue, timeline, from };
+  }
+
+  async function stepReplay(input: PlaytestStepReplayInput, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const source = summary;
+    if (source?.id !== input.archiveId) return undefined;
+    if (replayScrub || replaySteps?.abort.signal.aborted) throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
+    const batch = replaySteps ??= startSteps(input);
+    const { timeline, from } = batch;
+    if (batch.archiveId !== source.id || input.timeline !== timeline || input.runId !== from.runId
+      || input.step !== undefined && input.step !== from.step || input.frameId !== undefined && input.frameId !== from.frameId)
+      throw new PlaytestArchiveError('not_ready', '指定的回放停帧已不可用');
+    const item = source.paths.find(path => path.id === timeline)!;
+    const first = Math.max(1, firstVisibleStep(source, timeline));
+    const base = batch.latest()?.step ?? from.step;
+    const step = Math.max(first, Math.min(item.through, base + input.delta));
+    return batch.enqueue({ timeline, step }, signal);
   }
 
   async function continueFromFrame(input: PlaytestContinuationInput, signal?: AbortSignal) {
