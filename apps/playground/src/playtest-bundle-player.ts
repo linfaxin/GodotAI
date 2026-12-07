@@ -1,7 +1,7 @@
 import { prepareWorkerRelease } from '@godot-js/engine/browser/release-adapter';
 import { WorkerPreviewRunner } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
-import { PLAYTEST_ROLLING_VERSION, playtestRuntimeAssets, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
+import { PLAYTEST_ROLLING_VERSION, playtestRuntimeAssets, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackShare, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
 import { BrowserPlaytestStore } from '@godot-js/engine/playtest/browser-store';
 import { validPlaytestStorage } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
@@ -14,6 +14,7 @@ interface ReplayLaunch extends Pick<PlaytestHeader, 'releaseId' | 'descriptorHas
   version: 1;
   previewBase: string;
   artifactSet?: ArtifactSetManifest;
+  onlineFeedback?: { contract: PlaytestHeader['contract'] };
 }
 
 function element<T extends HTMLElement = HTMLElement>(id: string) { return document.getElementById(id) as T; }
@@ -169,6 +170,7 @@ function setupPlayer(start: HTMLButtonElement) {
   const message = element<HTMLTextAreaElement>('player-message');
   const submit = element<HTMLButtonElement>('player-submit');
   const download = element<HTMLAnchorElement>('player-download');
+  const portable = element<HTMLButtonElement>('player-portable');
   start.onclick = async () => {
     start.disabled = true;
     viewport.inert = true;
@@ -187,8 +189,10 @@ function setupPlayer(start: HTMLButtonElement) {
         if (validPlaytestStorage(saved)) baseline = await readPlaytestBaseline(session, undefined, true, saved);
       }
       const { contract, initial, rollingCapture } = baseline;
-      const window = rollingCapture && contract.checkpointTakeover && contract.checkpointRetention ? 30 * contract.tickRate : 0;
-      const { version: _version, previewBase: _previewBase, artifactSet, ...build } = launch;
+      // Online feedback retains the initial input prefix for a candidate on a different build.
+      const window = !launch.onlineFeedback && rollingCapture && contract.checkpointTakeover && contract.checkpointRetention
+        ? 30 * contract.tickRate : 0;
+      const { version: _version, previewBase: _previewBase, onlineFeedback, artifactSet, ...build } = launch;
       const header: PlaytestHeader = { ...build, contract, initial, ...(artifactSet && { artifactSet: { ...artifactSet } }),
         recordingRun: { runId: run.runId, workerId: run.workerId, runConfigurationHash: run.runConfigurationHash },
         ...(window && { retentionSteps: window }) };
@@ -226,9 +230,26 @@ function setupPlayer(start: HTMLButtonElement) {
       form.hidden = false;
       start.hidden = true;
       viewport.inert = false;
-      status.textContent = '点击游戏开始操作。完成后填写反馈并下载试玩片段。';
+      if (onlineFeedback) submit.textContent = '提交反馈';
+      status.textContent = onlineFeedback ? '点击游戏开始操作。提交反馈会将本次试玩的输入和状态发送给游戏作者。'
+        : '点击游戏开始操作。完成后填写反馈并下载试玩片段。';
       status.dataset.state = 'playing';
       let feedback: PlaytestFeedback | undefined;
+      let reference: PlaytestFeedbackShare | undefined;
+      const downloadClip = async () => {
+        if (!feedback?.feedbackId) throw Error('未收到反馈 ID');
+        const share = await store.exportFeedbackShare(archive.id, { timeline: 'original', feedbackId: feedback.feedbackId,
+          before: Math.min(599, 10 * contract.tickRate), after: 0, replayPrefix: !window });
+        if (download.href.startsWith('blob:')) URL.revokeObjectURL(download.href);
+        download.href = URL.createObjectURL(share.file);
+        download.download = share.file.name;
+        download.hidden = false;
+      };
+      portable.onclick = async () => {
+        portable.disabled = true;
+        try { await downloadClip(); portable.hidden = true; }
+        catch (error) { status.textContent = '无法导出反馈。' + String(error); portable.disabled = false; }
+      };
       void recording.result.then(result => {
         unsubscribe();
         if (result.reason !== 'complete') status.textContent = result.committedThrough > 0
@@ -260,19 +281,33 @@ function setupPlayer(start: HTMLButtonElement) {
           feedback ??= await store.addFeedback(archive.id, { timeline: 'original', step: result.committedThrough }, message.value.trim());
           message.readOnly = true;
           if (!feedback.feedbackId) throw Error('未收到反馈 ID');
-          const share = await store.exportFeedbackShare(archive.id, { timeline: 'original', feedbackId: feedback.feedbackId,
-            before: Math.min(599, 10 * contract.tickRate), after: 0, replayPrefix: !window });
-          download.href = URL.createObjectURL(share.file);
-          download.download = share.file.name;
-          download.hidden = false;
-          status.textContent = '反馈已保存。把下载的试玩片段发给游戏作者。';
-          status.dataset.state = 'exported';
+          if (onlineFeedback) {
+            reference ??= await store.exportFeedbackReference(archive.id, { timeline: 'original', feedbackId: feedback.feedbackId,
+              before: Math.min(599, 10 * contract.tickRate), after: 0, replayPrefix: true });
+            const response = await fetch('/api/feedback/' + feedback.feedbackId, {
+              method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: reference.file,
+              credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(30_000),
+            });
+            if (!response.ok) throw Error('反馈服务器返回 ' + response.status);
+            const receipt = await response.json();
+            if (receipt.feedbackId !== reference.feedback.feedbackId || receipt.frameId !== reference.feedback.frameId
+              || receipt.step !== reference.feedback.step)
+              throw Error('反馈服务器返回了不同的帧');
+            status.textContent = '反馈已送达。编号 ' + receipt.feedbackId;
+            status.dataset.state = 'submitted';
+            portable.hidden = true;
+          } else {
+            await downloadClip();
+            status.textContent = '反馈已保存。把下载的试玩片段发给游戏作者。';
+            status.dataset.state = 'exported';
+          }
           submit.hidden = true;
           await store.remove(archive.id).catch(() => {});
           await close?.().catch(() => {});
         } catch (error) {
           submit.disabled = false;
-          status.textContent = '无法导出反馈。' + String(error);
+          if (onlineFeedback && feedback?.feedbackId) portable.hidden = false;
+          status.textContent = (onlineFeedback ? '无法提交反馈，可以重试或下载。' : '无法导出反馈。') + String(error);
         }
       };
     } catch (error) {

@@ -511,7 +511,6 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
   const through = frameId === undefined ? step ?? track?.through : archive.frameTarget(timeline, step, frameId).step;
   if (!track || !Number.isSafeInteger(through) || through < Math.max(first, 1) || through > track.through)
     throw Error('Replay step is outside the committed timeline');
-  if (candidate && header.clip) throw Error('Candidate verification requires the source archive of this clip');
   if (candidate && replayStart) throw Error('Candidate verification requires a complete playtest prefix');
   if (candidate && (through !== track.through || archive.header.contract.assertions[assertion] !== 'target'
     || !Number.isSafeInteger(preserveThrough) || preserveThrough < 0 || preserveThrough > through))

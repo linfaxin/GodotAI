@@ -266,7 +266,7 @@ node scripts/playtest-archive.mjs frame evidence trial.godotrecord --step 12
 
 带分享定位的片段可通过 `inspect` 查看 `header.clip.feedbackTarget`。再次裁剪时，新选区仍包含分享帧才会保留原定位。
 
-Playground 和 CLI 均可打开 v3 片段、回放和添加反馈。在 Playground 快进到检查点片段的中间步后，继续回放会从起始检查点重新核验到片段末尾。接管、分支续录和候选比较使用源档。
+Playground 和 CLI 均可打开 v3 片段、回放和添加反馈。在 Playground 快进到检查点片段的中间步后，继续回放会从起始检查点重新核验到片段末尾。接管和分支续录使用源档。含完整输入前缀的片段支持候选比较。
 
 对于依赖先前物理步骤的场景，可以显式加入 `--replay-prefix`。例如已有原生 `CharacterBody2D` 录制的检查点只恢复了姿态，需要原输入来重建接地缓存。
 
@@ -278,13 +278,13 @@ node scripts/playtest-archive.mjs verify grounded.godotrecord
 
 此模式从第 0 步重跑到区间末尾，`source.digestFrom` 为 `0`。首帧可以缺少检查点。文件包含裁剪起点之前的输入和状态，常规帧查询、观测和展示只覆盖所选区间。来源若是从非零检查点开始并已裁去前缀的片段，命令返回 `prefix_unavailable`，需要使用仍含原始输入的归档。只要前缀或选段出现偏离，命令就不会发布文件。
 
-候选通过后，用「保存候选归档」保存验证时的固定构建、工程快照及验证证据。如果原归档仍保存在本地，可以用「打开本次验证的原归档」回到验证使用的时间线。「试玩此归档版本」可运行已保存构建，「打开项目副本」可继续编辑。
+候选通过后，用「采纳并保存候选」保存验证过的固定构建、工程快照及验证证据。「打开本次验证的原归档」回到验证使用的时间线。「回退到原项目副本」从完整原归档恢复一个可编辑的项目副本。在线反馈只含试玩记录时，在回退前导入同一构建的完整归档，并填入其本地归档 ID。「试玩此归档版本」可运行已保存构建。
 
 `materialize` 在新目录恢复归档中按摘要校验的预览资源、PCK 和项目快照。独立消费者在受信的匹配预览地址使用 `prepareWorkerRelease`，再用 `@godot-js/project-tools/browser` 的 `prepareArchivedPlaytest` 核验并装载归档 PCK。已启动的运行可以用 `@godot-js/engine/playtest/session` 按帧窗口投递归档数据。
 
 ### 从命令行录制和验证
 
-录制前在 Playground 勾选「增量保存 Store」，或在 CLI 的 `record` 命令追加 `--store-delta`，即可输出 v2 归档。缺省使用 v1。v2 支持查看状态、恢复检查点和接管新分支。旧归档打开时沿用文件记录的格式。
+录制前在 Playground 勾选「增量保存 Store」，或在 CLI 的 `record` 命令追加 `--store-delta`，即可输出 v2 归档。声明 `storage: true` 的项目默认增量保存 Store 和宿主键值状态，其他项目缺省使用 v1。增量模式定期写入完整状态，滚动裁剪会重建保留区间的第一帧。旧归档打开时沿用文件记录的格式。读取含 `frameStateEncoding: "store-and-storage-v1"` 的新归档需要更新后的 SDK 或 CLI。
 
 需要已构建的 SDK、Chromium 和一个本地 Full/debug Direct 站点。项目输入可以是 schema 4 JSON 或 Godot 工程目录。录制目录项目时，用 `--entry` 指定绑定受控玩法 Store 的 `start` 脚本。
 
@@ -413,7 +413,9 @@ node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/ev
 node scripts/playtest-archive.mjs suite suite.json --site /path/to/full-debug-site --out regression-run
 ```
 
-每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选另行录制并通过独立重跑后，才会写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode})`，核验所选归档和编辑器中的当前候选。通过的候选可在面板中保存。
+每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选另行录制并通过独立重跑后，才会写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode})`，核验所选归档和编辑器中的当前候选。
+
+验证通过后，调用 `adopt_playtest_candidate({archiveId, artifactId, runId})`，分别传入原归档 ID 与验证回执中的候选产物 ID、运行 ID。采纳会重新比对原时间线的末步与摘要，并返回可打开的候选归档 ID。调用 `rollback_playtest_candidate({archiveId, rollbackArchiveId})` 时，`archiveId` 是采纳回执中的候选归档 ID。若验证来源是在线反馈片段，需要先用 `open_playtest_archive({file})` 导入同一构建的完整原档并取得 `rollbackArchiveId`。先导入完整原档，再打开反馈和采纳候选，能在同一工作台完成回退。
 
 ### 发布固定构建供玩家试玩
 
@@ -423,6 +425,24 @@ node scripts/playtest-archive.mjs bundle-player run.godotrecord --out player-rel
 ```
 
 先把 `preview/` 部署到指定的预览地址，再把 `player/` 部署到另一个 HTTPS 源，将玩家页链接发给试玩者。预览源需允许跨源读取运行资产，可参考 `apps/playground/scripts/serve.mjs` 的响应头配置。本机可以使用两个不同端口的回环 HTTP 地址。玩家点「开始试玩」后加载经过校验的固定构建。试玩者填写反馈、下载 `.godotrecord` 并交给作者。作者在 Playground 打开文件后可以定位到反馈帧，查看输入、状态和构建身份。
+
+为固定构建启用在线反馈时，使用 `--online-feedback` 打包，并用 `serve-player` 提供玩家页和反馈 API。
+
+```sh
+node scripts/playtest-archive.mjs bundle-player run.godotrecord --out player-release \
+  --preview-base https://preview.example.com/versions/my-build/ --include-runtime --online-feedback
+node scripts/playtest-archive.mjs serve-player --player player-release/player \
+  --preview player-release/preview --inbox /var/lib/godotai-playtest/my-build \
+  --origin https://play.example.com --editor-origin https://editor.example.com --port 4173
+```
+
+在服务端环境变量 `GODOTAI_PLAYTEST_AUTHOR_TOKEN` 设置私有作者密钥，长度为 24 至 512 个非空白可打印 ASCII 字符。服务默认监听 `127.0.0.1`，生产环境由 HTTPS 反向代理暴露玩家站点根路径。让 SQLite 收件箱位于独立持久卷，保留固定的预览发行版和 PCK。每次上传最多 24 MiB，每个收件箱最多 2,000 条及 256 MiB 反馈数据。服务只接收匹配当前发布构建的片段，同一反馈编号和内容可安全重试。
+
+玩家提交时发送输入、帧状态、反馈文字和构建引用。引擎及 PCK 资产由部署共享。发送失败时可下载便携片段。作者在「在线反馈收件箱」填写服务地址和密钥，读取反馈并打开指定原帧。服务读取时补齐资产并提供可独立执行的归档。工作台必须使用匹配的当前预览，或配置下文的历史预览地址。
+
+Agent 可通过 `list_online_playtest_feedback({origin, authorToken, before})` 分页读取，后续页使用返回的 `nextBefore`。通过 `open_online_playtest_feedback({origin, authorToken, feedbackId})` 打开反馈并取得归档 ID 与停帧回执。编辑器载入候选后，可用同一输入前缀执行验证、采纳和回退。
+
+在本机复跑在线流程时可使用 `pnpm --filter @godot-js/playground test:browser:playtest-online --site /path/to/full-debug-site --long-prefix`。测试启动独立的玩家、编辑器和预览源，并用指针存档模板验证提交重试、原帧、修复和回退。
 
 ### 归档分支与长时间线定位
 

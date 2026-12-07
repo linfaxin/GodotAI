@@ -200,6 +200,17 @@
     <button id="playtest-open-version" data-playtest-operation type="button">试玩此归档版本</button>
     <button id="playtest-open-source" data-playtest-operation type="button">打开本次验证的原归档</button>
   </div>
+  <details>
+    <summary>在线反馈收件箱</summary>
+    <div class="playtest-controls">
+      <label>反馈服务地址 <input id="playtest-inbox-origin" type="url" placeholder="https://play.example.com" spellcheck="false"></label>
+      <label>作者密钥 <input id="playtest-inbox-token" type="password" autocomplete="off" maxlength="512"></label>
+      <button id="playtest-inbox-list" data-playtest-operation type="button">读取反馈</button>
+      <button id="playtest-inbox-more" data-playtest-operation type="button" hidden>加载较早反馈</button>
+      <select id="playtest-inbox-feedback" aria-label="在线反馈"></select>
+      <button id="playtest-inbox-open" data-playtest-operation type="button">打开反馈原帧</button>
+    </div>
+  </details>
   <div class="playtest-controls">
     <label>时间线 <select id="playtest-path"></select></label>
     <button id="playtest-checkout" data-playtest-operation type="button">设为活动时间线</button>
@@ -239,7 +250,9 @@
     <label>验证方式 <select id="playtest-candidate-mode"><option value="regression">回归检查</option><option value="repair">验证修复</option></select></label>
     <label>从第 0 步保持不变到第 <input id="playtest-preserve-through" type="number" min="0" value="0"> 步</label>
     <button id="playtest-compare" data-playtest-operation type="button">验证当前候选</button>
-    <button id="playtest-save-candidate" data-playtest-operation type="button">保存候选归档</button>
+    <button id="playtest-save-candidate" data-playtest-operation type="button">采纳并保存候选</button>
+    <label>回退用的本地原归档 ID <input id="playtest-rollback-source" placeholder="从在线反馈验证时填写" maxlength="128"></label>
+    <button id="playtest-rollback-candidate" data-playtest-operation type="button">回退到原项目副本</button>
   </div>
   <section id="playtest-replay" aria-label="回放导出" hidden>
     <div class="playtest-controls">

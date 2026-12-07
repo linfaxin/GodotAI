@@ -147,9 +147,9 @@ export class BrowserPlaytestStore {
     return this.request<PlaytestArchiveOpenResult>('open', { file, openFullArchive: true }, signal, progress);
   }
 
-  openFeedbackClip(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
+  openFeedbackClip(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void, feedbackId?: string) {
     return this.request<PlaytestFrameLinkResult & { feedback: PlaytestFeedback }>(
-      'open', { file, openSharedFeedback: true, requireSharedFeedback: true }, signal, progress);
+      'open', { file, openSharedFeedback: true, requireSharedFeedback: true, feedbackId }, signal, progress);
   }
 
   openCaptureClip(file: File, startAt?: PlaytestClipAddress, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
@@ -248,6 +248,10 @@ export class BrowserPlaytestStore {
 
   exportFeedbackShare(expectedArchiveId: string, selection: PlaytestFeedbackShareSelection, signal?: AbortSignal) {
     return this.request<PlaytestFeedbackShare>('export-feedback-share', { expectedArchiveId, selection }, signal);
+  }
+
+  exportFeedbackReference(expectedArchiveId: string, selection: PlaytestFeedbackShareSelection, signal?: AbortSignal) {
+    return this.request<PlaytestFeedbackShare>('export-feedback-share', { expectedArchiveId, selection, referenceAssets: true }, signal);
   }
 
   exportCaptureShare(expectedArchiveId: string, selection: PlaytestCaptureShareSelection, signal?: AbortSignal) {

@@ -361,6 +361,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         const feedback = target.archive.header.clip?.feedbackTarget;
         if (request.requireSharedFeedback && !feedback)
           throw new PlaytestArchiveError('invalid_archive', '试玩文件缺少片段分享定位');
+        if (request.feedbackId !== undefined && feedback?.feedbackId !== request.feedbackId)
+          throw new PlaytestArchiveError('feedback_unavailable', '归档与收件箱的反馈编号不匹配');
         return { summary: summary(target), ...(feedback ? selectFrame(target.archive, { ...feedback, timeline: 'original' })
           : playhead && { target: playhead }) };
       };
@@ -426,7 +428,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       throw Error('Playtest archive changed during recording');
     const { archive, db, executionVerified } = current;
     async function exportClip(timeline: string, first: number, last: number, replayPrefix: boolean | undefined,
-      feedbackTarget: PlaytestClipFeedbackTarget | null, lastObservationId?: number) {
+      feedbackTarget: PlaytestClipFeedbackTarget | null, lastObservationId?: number, referenceAssets = false) {
       const options = { check: () => check(id), yieldPage: yieldTask };
       const name = op === 'export-live-capture-share' ? undefined : makeName();
       if (name) {
@@ -443,13 +445,15 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           clipDb.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(clipDb.selectValue('PRAGMA page_size'))));
         }
         const retained = !name ? new Map((request.assets as PlaytestAssetBlob[]).map(asset => [asset.path, asset])) : undefined;
-        const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget, lastObservationId,
+        const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget, lastObservationId, referenceAssets,
           assetReader: retained && (async path => {
             const asset = retained.get(path);
             if (!asset) throw new PlaytestArchiveError('missing_asset', 'Missing retained playtest asset ' + path);
             return { path, sha256: asset.sha256, bytes: new Uint8Array(await asset.blob.arrayBuffer()) };
           }) });
-        await PlaytestArchive.open(database(clipDb)).validatePortable({ ...options, assetsAlreadyVerified: true });
+        const output = PlaytestArchive.open(database(clipDb));
+        if (referenceAssets) await output.validateRecording(options);
+        else await output.validatePortable({ ...options, assetsAlreadyVerified: true });
         const filename = 'playtest-' + first + '-' + last + PLAYTEST_EXTENSION;
         const file = name ? await copyFile(sqlite, clipDb, id, op === 'export-feedback-clip' ? undefined : filename)
           : new File([sqlite.capi.sqlite3_js_db_export(clipDb.pointer!)], filename, { type: 'application/octet-stream' });
@@ -592,7 +596,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           if (last - first + 1 > MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('回放最多包含 600 个位置，请缩短区间');
         }
         const feedbackTarget = { step, frameId, feedbackId };
-        const exported = await exportClip(timeline, first, last, replayPrefix, feedbackTarget);
+        const exported = await exportClip(timeline, first, last, replayPrefix, feedbackTarget, undefined,
+          op === 'export-feedback-share' && request.referenceAssets === true);
         if (op === 'export-feedback-clip') return exported.file;
         return { schema: 'godotai.playtest.feedback-share/1', ...exported, feedback: { ...feedbackTarget, text } } satisfies PlaytestFeedbackShare;
       }

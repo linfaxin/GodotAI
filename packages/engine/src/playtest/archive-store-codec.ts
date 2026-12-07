@@ -55,10 +55,10 @@ export function encodePlaytestStore(store: PlaytestObject, previous?: PlaytestOb
 }
 
 /** Rebuild from the prior validated JSON, so each frame owns an independent Store. */
-export function decodePlaytestStore(kind: unknown, json: string, previousJSON?: string): PlaytestObject {
+export function decodePlaytestStore(kind: unknown, json: string, previousJSON?: string, rootDepth = 1): PlaytestObject {
   const value: unknown = JSON.parse(json);
   if (kind === 'full' && isObject(value)) {
-    validateParsedPlaytestData(value, 1);
+    validateParsedPlaytestData(value, rootDepth);
     return value;
   }
   if (kind !== 'delta' || previousJSON === undefined || !Array.isArray(value) || value.length > maxOperations)
@@ -81,7 +81,7 @@ export function decodePlaytestStore(kind: unknown, json: string, previousJSON?: 
     }
     const key = path.at(-1)!;
     if (operation[0] === 'set') {
-      validateParsedPlaytestData(operation[2], path.length + 1);
+      validateParsedPlaytestData(operation[2], path.length + rootDepth);
       Object.defineProperty(container, key, { value: operation[2], enumerable: true, writable: true, configurable: true });
     } else {
       if (!Object.hasOwn(container, key)) throw Error('Missing playtest Store value');

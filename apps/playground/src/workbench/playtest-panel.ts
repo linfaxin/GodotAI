@@ -8,6 +8,7 @@ import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
 import { readPlaytestBaseline, type PlaytestReleaseInputs } from '../playtest-preview-context';
+import { listOnlinePlaytestFeedback, readOnlinePlaytestFeedback, type PlaytestInbox } from '../playtest-online-feedback';
 import { createPlaytestReplayHtml, type PlaytestReplayImage } from './playtest-replay';
 
 export interface PlaytestRun {
@@ -224,8 +225,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let replayState: PlaytestReplayState | null = null;
   const replayObservers = new Set<{ observer: PlaytestReplayObserver; unsubscribe: () => void }>();
   let verified: { id: string; path: string; through: number } | undefined;
+  let inboxBefore: number | null = null;
+  type CandidateSource = { archiveId: string; path: string; buildKey: string; artifactId: string; releaseId: string;
+    digestThrough: number; sha256: string | null };
   let verifiedCandidate: { build: PlaytestBuildRun; baseline: PlaytestHeader['initial']; contract: PlaytestHeader['contract'];
-    result: { source: { archiveId: string }; [field: string]: unknown } } | undefined;
+    result: { source: CandidateSource; [field: string]: unknown } } | undefined;
   let observationPage: { archiveId: string; path: string; step: number; frameId?: string; payload: Record<string, unknown>;
     items: unknown[]; next: number | null } | undefined;
   let feedbackPage: (FrameAnchor & { archiveId: string; path: string; items: PlaytestFeedback[]; next: number | null }) | undefined;
@@ -279,7 +283,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     get<HTMLButtonElement>('playtest-continue-here').disabled = busy || !canContinue || !!clip;
     continuationRetentionLabel.hidden = !summary || !!clip || !supportsPlaytestRetention(summary.header.contract);
     continuationRetention.disabled = busy || !canContinue;
-    get<HTMLButtonElement>('playtest-compare').disabled = busy || !!clip || !!retainedStart();
+    get<HTMLButtonElement>('playtest-compare').disabled = busy || !summary || !includesBaseline(summary, pathControl.value);
     get<HTMLButtonElement>('playtest-open-version').disabled = busy || !!clip;
     get<HTMLButtonElement>('playtest-checkout').disabled = busy || !summary || !!clip;
     get<HTMLButtonElement>('playtest-delete-branch').disabled = busy || !summary || !!clip
@@ -291,6 +295,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     get<HTMLButtonElement>('playtest-observations-more').hidden = !observationPage?.next;
     get<HTMLButtonElement>('playtest-save-candidate').disabled = busy || !verifiedCandidate
       || verifiedCandidate.result.source.archiveId !== summary?.id;
+    get<HTMLButtonElement>('playtest-inbox-open').disabled = busy || !get<HTMLSelectElement>('playtest-inbox-feedback').value;
+    get<HTMLButtonElement>('playtest-inbox-more').hidden = inboxBefore === null;
     viewScrubber.hidden = !viewing;
     pathControl.disabled = stepControl.disabled = viewSlider.disabled = frameIdControl.disabled = !!pending;
     beforeControl.disabled = afterControl.disabled = pending?.id.startsWith('playtest-replay-') ?? false;
@@ -328,6 +334,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const show = (value: unknown) => { evidence.textContent = JSON.stringify(value, null, 2); };
   const retainedStart = (source = summary, path = pathControl.value) =>
     source?.paths.find(item => item.id === path)?.retainedFrom ?? source?.retainedFrom ?? 0;
+  const includesBaseline = (source: PlaytestArchiveSummary, path: string) =>
+    !retainedStart(source, path) && (!source.header.clip?.first || source.header.clip.replayPrefix === true);
   const firstVisibleStep = (source = summary, path = pathControl.value) => source?.header.clip?.first ?? retainedStart(source, path);
   function archiveContext() {
     if (!summary) return undefined;
@@ -813,7 +821,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       stepControl.value = String(frame.step);
       if (frameIdControl.value.trim() !== frameId) frameIdControl.value = '';
     }
-    if (checkpoint === undefined && sourceEnd && !source.header.clip) verified = { id: source.id, path: item.id, through: frame.step };
+    if (checkpoint === undefined && sourceEnd && includesBaseline(source, item.id))
+      verified = { id: source.id, path: item.id, through: frame.step };
     label(checkpoint !== undefined ? (frame.step === checkpoint ? '已恢复第 ' + frame.step + ' 步' : '已核验第 ' + (checkpoint + 1) + '–' + frame.step + ' 步')
       : !canContinue ? '已核验到第 ' + frame.step + ' 步 · 预览已停止'
       : sourceEnd ? '原记录已核验到末尾' : '已核验并停在第 ' + frame.step + ' 步');
@@ -1079,43 +1088,83 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     label('正在试玩归档中的固定构建');
     dialog.close();
   });
-  bind('playtest-save-candidate', async signal => {
+  async function saveCandidate(input: { archiveId: string; artifactId: string; runId: string }, signal: AbortSignal) {
     const candidate = verifiedCandidate;
-    if (!candidate || candidate.result.source.archiveId !== summary?.id) throw Error('请先验证候选');
+    const source = candidate?.result.source;
+    if (!candidate || !source?.sha256 || source.archiveId !== input.archiveId || source.archiveId !== summary?.id
+      || candidate.build.compiled.artifactId !== input.artifactId || candidate.build.runId !== input.runId)
+      throw new PlaytestArchiveError('not_ready', '请先验证指定的候选');
+    const storage = archive();
+    const current = await storage.summary();
+    if (current.id !== source.archiveId || current.paths.find(path => path.id === source.path)?.through !== source.digestThrough
+      || await storage.timelineDigest(source.path, source.digestThrough) !== source.sha256)
+      throw new PlaytestArchiveError('not_ready', '原时间线已改变，请重新验证候选');
     await closeRun();
     signal.throwIfAborted();
-    const storage = archive();
     await storage.create(captureHeader(candidate.build, candidate.baseline, candidate.contract), candidate.build.project);
     try {
       await storeBuild(storage, candidate.build, signal);
       const saved = await storage.completeBuild(signal, JSON.parse(playtestJSON(candidate.result)));
       update(saved, 'original');
-      label('已保存候选归档');
+      label('已保存候选归档与采纳证据');
+      return { schema: 'godotai.playtest.candidate-adoption/1' as const, archiveId: saved.id,
+        artifactId: saved.header.artifactId, buildKey: saved.header.buildKey, runId: input.runId, source };
     } catch (error) {
       await storage.discardBuild().catch(() => {});
       throw error;
     }
+  }
+  bind('playtest-save-candidate', async signal => {
+    const candidate = verifiedCandidate;
+    if (!candidate) throw Error('请先验证候选');
+    const receipt = await saveCandidate({ archiveId: candidate.result.source.archiveId,
+      artifactId: String(candidate.build.compiled.artifactId), runId: candidate.build.runId }, signal);
+    show(receipt);
   });
-  bind('playtest-open-source', async signal => {
+  async function reopenCandidateSource(archiveId: string, rollbackArchiveId: string | undefined,
+    restoreProject: boolean, signal: AbortSignal) {
     const candidate = summary;
-    if (!candidate) throw Error('请先打开已保存的候选归档');
+    if (candidate?.id !== archiveId) throw Error('请先打开已保存的候选归档');
     const storage = archive();
     const { items } = await storage.observationsAt(candidate.id, 'original', 0, null, signal);
     const saved = items.find(item => item.kind === 'saved-candidate' || item.kind === 'accepted-version');
-    type Source = { archiveId: string; buildKey: string; path: string };
     const result = saved?.kind === 'accepted-version' ? (saved.data as { report?: unknown })?.report : saved?.data;
-    const source = (result as { source?: Source } | undefined)?.source;
-    if (!source?.archiveId || source.archiveId === candidate.id) throw Error('此归档没有候选验证来源');
-    if (!(await storage.list()).includes(source.archiveId)) throw Error('本地没有保存本次验证的原归档');
+    const source = (result as { source?: CandidateSource } | undefined)?.source;
+    const originalId = rollbackArchiveId ?? source?.archiveId;
+    if (!source?.archiveId || !originalId || originalId === candidate.id) throw Error('此归档没有候选验证来源');
+    if (originalId !== source.archiveId && (!source.artifactId || !source.releaseId))
+      throw Error('原验证证据缺少构建身份');
+    if (!(await storage.list()).includes(originalId)) throw Error('本地没有保存本次验证的原归档');
     await closeRun();
     signal.throwIfAborted();
-    const original = await storage.reopen(source.archiveId);
-    if (original.header.buildKey !== source.buildKey) {
+    const original = await storage.reopen(originalId);
+    try {
+      if (original.header.buildKey !== source.buildKey || source.artifactId && original.header.artifactId !== source.artifactId
+        || source.releaseId && original.header.releaseId !== source.releaseId)
+        throw Error('原归档的构建身份不匹配');
+      if (restoreProject) {
+        const document = await storage.project();
+        if (!document || original.header.clip) throw Error('回退项目需要与反馈构建匹配的完整原归档');
+        signal.throwIfAborted();
+        await bindings.newProject(JSON.parse(document));
+      } else signal.throwIfAborted();
+    } catch (error) {
       await storage.reopen(candidate.id);
-      throw Error('原归档的构建身份不匹配');
+      throw error;
     }
-    update(original, source.path);
-    label('已打开本次验证的原归档');
+    update(original, original.paths.some(path => path.id === source.path) ? source.path : 'original');
+    label(restoreProject ? '已恢复原构建的可编辑项目副本' : '已打开本次验证的原归档');
+    return { schema: 'godotai.playtest.candidate-rollback/1' as const, archiveId: original.id, fromArchiveId: candidate.id,
+      artifactId: original.header.artifactId, buildKey: original.header.buildKey };
+  }
+  bind('playtest-open-source', async signal => {
+    if (!summary) throw Error('请先打开已保存的候选归档');
+    await reopenCandidateSource(summary.id, undefined, false, signal);
+  });
+  bind('playtest-rollback-candidate', async signal => {
+    if (!summary) throw Error('请先打开已保存的候选归档');
+    const originalId = get<HTMLInputElement>('playtest-rollback-source').value.trim() || undefined;
+    show(await reopenCandidateSource(summary.id, originalId, true, signal));
   });
   bind('playtest-read', async signal => {
     const source = summary!, position = selectedPosition(true);
@@ -1690,7 +1739,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-continue-here', signal => takeOver(signal, true));
   type CandidateOptions = { assertion: string; preserveThrough: number; mode: 'repair' | 'regression' };
   function validateCandidate(source: PlaytestArchiveSummary, item: PlaytestPath, { assertion, preserveThrough }: CandidateOptions) {
-    if (source.header.clip || retainedStart(source, item.id)) throw Error('候选验证需要包含第 0 步的完整归档');
+    if (!includesBaseline(source, item.id)) throw Error('候选验证需要从第 0 步开始的输入');
     if (source.header.contract.assertions[assertion] !== 'target') throw Error('请输入已声明的候选目标断言');
     if (!Number.isSafeInteger(preserveThrough) || preserveThrough < 0 || preserveThrough > item.through)
       throw Error('保持不变的步数超出源记录');
@@ -1710,6 +1759,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let reason: string | undefined;
     let unbind = () => {};
     try {
+      const anchor = await readTarget(source, { timeline: item.id, step: item.through }, operationSignal);
       await closeRun();
       label('正在构建和验证候选…');
       candidate = await bindings.startCurrent(operationSignal, 'verify');
@@ -1723,7 +1773,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       comparison.compareInitial(source.header.initial, declaration.initial);
       const terminal = waitParked(owner, operationSignal);
       await owner.prepare(source.header, item.through, item.through, async (first, end) => {
-        const frames = await storage.frames(item.id, first, end);
+        const selection = { expectedArchiveId: source.id, anchor };
+        const frames = source.header.clip ? await storage.replayFrames(item.id, first, end, selection)
+          : await storage.frames(item.id, first, end, selection);
         comparison.expect(frames);
         return frames;
       }, { candidate: true, signal: operationSignal, progress: (step, end) => label('正验证候选第 ' + step + ' / ' + end + ' 步') });
@@ -1753,7 +1805,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (summary?.id !== source.id || (await storage.summary()).id !== source.id) throw Error('候选验证期间已切换归档');
       sourceIdentity.sha256 = await storage.timelineDigest(item.id, item.through);
       report.sourceTimelineSha256 = sourceIdentity.sha256;
-      await storage.note(item.id, compared.through, 'candidate-result', report);
+      await storage.note(item.id, Math.max(firstVisibleStep(source, item.id), compared.through), 'candidate-result', report);
       if (!signal.aborted && compared.outcome === 'verified' && candidate && declaration) {
         verifiedCandidate = { build: candidate, baseline: declaration.initial, contract: declaration.contract, result: report };
       }
@@ -2674,6 +2726,51 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }, signal);
   }
 
+  async function openFeedbackClip(file: File | ((signal: AbortSignal) => Promise<File>), signal?: AbortSignal, feedbackId?: string) {
+    const { imported, clip, receipt } = await openSharedClip(
+      async (operationSignal, progress) => archive().openFeedbackClip(
+        typeof file === 'function' ? await file(operationSignal) : file, operationSignal, progress, feedbackId), signal);
+    return { schema: 'godotai.playtest.feedback-replay/1' as const, ...receipt,
+      feedback: { ...clip.feedbackTarget!, text: imported.feedback.text } };
+  }
+
+  function openOnlineFeedback(input: PlaytestInbox & { feedbackId: string }, signal?: AbortSignal) {
+    return openFeedbackClip(operationSignal => readOnlinePlaytestFeedback(input, operationSignal), signal, input.feedbackId);
+  }
+
+  const inboxSettings = () => ({
+    origin: get<HTMLInputElement>('playtest-inbox-origin').value.trim(),
+    authorToken: get<HTMLInputElement>('playtest-inbox-token').value,
+  });
+  const inboxFeedback = get<HTMLSelectElement>('playtest-inbox-feedback');
+  inboxFeedback.onchange = refreshReplayControls;
+  for (const id of ['playtest-inbox-origin', 'playtest-inbox-token']) {
+    get<HTMLInputElement>(id).oninput = () => {
+      inboxBefore = null;
+      inboxFeedback.replaceChildren();
+      refreshReplayControls();
+    };
+  }
+  async function loadInbox(signal: AbortSignal, before?: number) {
+    const settings = inboxSettings();
+    const { items, nextBefore } = await listOnlinePlaytestFeedback({ ...settings, before }, signal);
+    signal.throwIfAborted();
+    const current = inboxSettings();
+    if (settings.origin !== current.origin || settings.authorToken !== current.authorToken) return;
+    if (before === undefined) inboxFeedback.replaceChildren();
+    for (const item of items) inboxFeedback.add(new Option(`第 ${item.step} 步 · ${item.message}`, item.id));
+    inboxBefore = nextBefore;
+    label(inboxFeedback.length ? '已读取 ' + inboxFeedback.length + ' 条反馈' : '暂无在线反馈');
+  }
+  bind('playtest-inbox-list', signal => loadInbox(signal));
+  bind('playtest-inbox-more', signal => {
+    if (inboxBefore !== null) return loadInbox(signal, inboxBefore);
+    return Promise.resolve();
+  });
+  get('playtest-inbox-open').onclick = () => {
+    void openOnlineFeedback({ ...inboxSettings(), feedbackId: inboxFeedback.value }).catch(error => label(operationError(error)));
+  };
+
   async function shareRecording<T>(archiveId: string, share: (selection: { timeline: string; firstCaptureStep: number }) => Promise<T>) {
     if (summary?.id !== archiveId) return undefined;
     const target = recordingTarget;
@@ -2727,6 +2824,15 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     checkoutBranch,
     planBranchDeletion,
     verifyCandidate,
+    adoptCandidate(input: { archiveId: string; artifactId: string; runId: string }, signal?: AbortSignal) {
+      requireIdlePlaytest();
+      return performOperation('playtest-save-candidate', operationSignal => saveCandidate(input, operationSignal), signal);
+    },
+    rollbackCandidate(input: { archiveId: string; rollbackArchiveId?: string }, signal?: AbortSignal) {
+      requireIdlePlaytest();
+      return performOperation('playtest-rollback-candidate', operationSignal =>
+        reopenCandidateSource(input.archiveId, input.rollbackArchiveId, true, operationSignal), signal);
+    },
     deleteBranch,
     async frame(input: { archiveId: string } & PlaytestFrameSelector, signal?: AbortSignal) {
       const current = archiveContext();
@@ -2755,12 +2861,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         archive().exportCaptureShare(archiveId, { timeline, from: clipAddress(from), to: clipAddress(to), replayPrefix }, operationSignal), signal);
     },
     exportLiveCaptureShare,
-    async openFeedbackClip(file: File, signal?: AbortSignal) {
-      const { imported, clip, receipt } = await openSharedClip(
-        (operationSignal, progress) => archive().openFeedbackClip(file, operationSignal, progress), signal);
-      return { schema: 'godotai.playtest.feedback-replay/1' as const, ...receipt,
-        feedback: { ...clip.feedbackTarget!, text: imported.feedback.text } };
-    },
+    openFeedbackClip,
+    openOnlineFeedback,
     async openCaptureClip(file: File, startAt?: PlaytestClipAddress, signal?: AbortSignal) {
       const { receipt } = await openSharedClip(
         (operationSignal, progress) => archive().openCaptureClip(file, startAt && clipAddress(startAt), operationSignal, progress), signal);

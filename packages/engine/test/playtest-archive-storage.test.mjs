@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { PLAYTEST_BRANCH_RETENTION_VERSION, PLAYTEST_OPTIONAL_RETENTION_VERSION, PLAYTEST_ROLLING_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
+import { PLAYTEST_BRANCH_RETENTION_VERSION, PLAYTEST_OPTIONAL_RETENTION_VERSION, PLAYTEST_ROLLING_VERSION,
+  PLAYTEST_STORE_DELTA_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../dist/playtest/game.js';
 import { PlaytestCandidateComparison } from '../dist/playtest/session.js';
 
@@ -52,6 +53,58 @@ async function createPortableFixture(db, version, options = {}) {
   for (const path of [...assetPaths, `packs/${assetHash}.pck`]) await archive.addAsset({ path, sha256: assetHash, bytes: asset });
   return archive;
 }
+
+test('persistent storage shares the Store delta chain across capture, pruning and feedback extraction', async () => {
+  const databases = Array.from({ length: 4 }, () => new DatabaseSync(':memory:'));
+  const [fullDb, deltaDb, rollingDb, clipDb] = databases.map(db => adapt(db));
+  const storage = { level: '已完成'.repeat(480), slot: 0 };
+  const options = { contract: { ...contract, storage: true, checkpointTakeover: true, checkpointRetention: true },
+    initial: { ...header.initial, storage } };
+  const recorded = step => ({ ...frame(step), storage: { ...storage, slot: step >= 64 ? 1 : 0 } });
+  const chunk = (first, last) => Array.from({ length: last - first + 1 }, (_, index) => recorded(first + index));
+  try {
+    const legacy = await createPortableFixture(fullDb, 1, options);
+    const combined = await createPortableFixture(deltaDb, undefined, options);
+    const rolling = await createPortableFixture(rollingDb, PLAYTEST_ROLLING_VERSION, { ...options, retentionSteps: 64 });
+    assert.equal(combined.schemaVersion, PLAYTEST_STORE_DELTA_VERSION);
+    assert.equal(combined.header.frameStateEncoding, 'store-and-storage-v1');
+    for (const archive of [legacy, combined, rolling]) {
+      archive.append('original', chunk(1, 32), archive === rolling);
+      archive.append('original', chunk(33, 64), archive === rolling);
+      archive.append('original', chunk(65, 96), archive === rolling);
+      archive.finish('original', 'complete');
+    }
+    const oldBytes = fullDb.one('SELECT SUM(length(CAST(json AS BLOB))) AS bytes FROM frames').bytes;
+    const newBytes = deltaDb.one('SELECT SUM(length(CAST(json AS BLOB))+length(CAST(store_json AS BLOB))) AS bytes FROM frames').bytes;
+    assert(newBytes < oldBytes / 5, `full ${oldBytes}, incremental ${newBytes}`);
+    assert.deepEqual(PlaytestArchive.open(fullDb).frames('original', 63, 65), chunk(63, 65));
+    assert.deepEqual(PlaytestArchive.open(deltaDb).frames('original', 63, 65), chunk(63, 65));
+    const restored = PlaytestArchive.open(rollingDb);
+    const retained = restored.replayStart;
+    assert(retained > 0);
+    assert.deepEqual(restored.clipCheckpoint(), recorded(retained));
+    assert.deepEqual(restored.frames('original', retained, 96), chunk(retained, 96));
+    const fork = restored.forkAndAppendFirst('repair', 'original', 95, { ...recorded(96), storage: { ...storage, slot: 2 } });
+    assert.equal(fork.through, 96);
+    assert.equal(restored.frames('repair', 96, 96)[0].storage.slot, 2);
+
+    const { frameId } = combined.frameTarget('original', 80);
+    const { feedbackId } = combined.addFeedback('original', 80, 'where the storage changed', frameId);
+    await combined.extractClip(clipDb, 'original', 70, 80, {
+      replayPrefix: true, feedbackTarget: { feedbackId, frameId, step: 80 }, referenceAssets: true,
+    });
+    const clip = PlaytestArchive.open(clipDb);
+    await clip.validateRecording();
+    assert.deepEqual(clip.assetEntries(), []);
+    assert.deepEqual(clip.replayFrames('original', 63, 65), chunk(63, 65));
+    assert.equal(clip.feedbackById('original', feedbackId).frameId, frameId);
+    await assert.rejects(clip.validatePortable(), { code: 'missing_asset' });
+    for (const { path } of combined.assetEntries()) await clip.addAsset(await combined.asset(path));
+    await clip.validatePortable();
+  } finally {
+    for (const db of databases) db.close();
+  }
+});
 
 test('an exported playhead refers to the retained frame on its selected timeline', async () => {
   const sqlite = new DatabaseSync(':memory:');

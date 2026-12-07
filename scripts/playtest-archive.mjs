@@ -98,7 +98,8 @@ async function extractPlaytestRange(filename, args) {
 }
 
 export async function bundlePlaytestReplay(archive, { out, timeline = 'original', step, frameId, feedbackId,
-  before = 180, after = 120, previewBase, includeRuntime = false, playerCapture = false }) {
+  before = 180, after = 120, previewBase, includeRuntime = false, playerCapture = false, onlineFeedback = false }) {
+  if (onlineFeedback && !playerCapture) throw Error('Online feedback requires bundle-player');
   if (!out || !previewBase) throw Error('Choose --out NEW_DIR and --preview-base URL');
   if (!playerCapture && feedbackId === undefined && frameId === undefined && (!Number.isSafeInteger(step) || step < 0))
     throw Error('bundle-replay requires --feedback-id ID, --frame-id ID or --step N');
@@ -122,7 +123,7 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
   const { generation: _originalGeneration, ...manifest } = compiled;
   const launch = { version: 1, previewBase: root.href,
     releaseId, candidateId, descriptorHash, buildKey, artifactId, sourceRevision, packs,
-    ...(artifactSet ? { artifactSet } : {}), compiled: { ...manifest, releaseContext } };
+    ...(artifactSet ? { artifactSet } : {}), ...(onlineFeedback && { onlineFeedback: { contract: archive.header.contract } }), compiled: { ...manifest, releaseContext } };
   const application = playtestApplication;
   const directory = path.resolve(out);
   await mkdir(directory);
@@ -188,7 +189,8 @@ node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
-node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--include-runtime]
+node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--include-runtime] [--online-feedback]
+node scripts/playtest-archive.mjs serve-player --player DIR --preview DIR --inbox DIR --origin URL [--editor-origin URL] [--host HOST] [--port PORT]
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime] [--dry-run]
 node scripts/playtest-archive.mjs test TESTS.json --site DIRECTORY --out NEW_DIR
 node scripts/playtest-archive.mjs suite SUITE.json --site DIRECTORY --out NEW_DIR`;
@@ -376,6 +378,22 @@ async function playtestFeedbackCommand(operation, filename, args) {
 }
 
 async function main([operation, filename, ...args]) {
+  if (operation === 'serve-player') {
+    const { values } = parseArgs({ args: [filename, ...args].filter(value => value !== undefined), options: {
+      player: { type: 'string' }, preview: { type: 'string' }, inbox: { type: 'string' }, origin: { type: 'string' },
+      'editor-origin': { type: 'string' }, host: { type: 'string', default: '127.0.0.1' },
+      port: { type: 'string', default: '4173' },
+    } });
+    const port = integerOption(values, 'port');
+    if (!values.player || !values.preview || !values.inbox || !values.origin || port < 1 || port > 65535)
+      throw Error('serve-player requires --player DIR --preview DIR --inbox DIR --origin URL');
+    const { createPlaytestFeedbackServer } = await import('./playtest-feedback-server.mjs');
+    const server = await createPlaytestFeedbackServer({ playerDir: values.player, previewDir: values.preview, inboxDir: values.inbox,
+      publicOrigin: values.origin, editorOrigin: values['editor-origin'], authorToken: process.env.GODOTAI_PLAYTEST_AUTHOR_TOKEN });
+    await new Promise((resolve, reject) => server.once('error', reject).listen(port, values.host, resolve));
+    console.log(JSON.stringify({ player: values.origin, inbox: new URL('/api/feedback', values.origin).href }));
+    return;
+  }
   if (operation === 'help' || operation === '--help') { console.log(usage); return; }
   if (operation === 'test') {
     const { values } = parseArgs({ args, options: { site: { type: 'string' }, out: { type: 'string' } } });
@@ -450,12 +468,12 @@ async function main([operation, filename, ...args]) {
     const { values } = parseArgs({ args, options: {
       out: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' }, 'feedback-id': { type: 'string' },
       timeline: { type: 'string', default: 'original' }, before: { type: 'string' }, after: { type: 'string' },
-      'preview-base': { type: 'string' }, 'include-runtime': { type: 'boolean' }, 'dry-run': { type: 'boolean' },
+      'preview-base': { type: 'string' }, 'include-runtime': { type: 'boolean' }, 'online-feedback': { type: 'boolean' }, 'dry-run': { type: 'boolean' },
     } });
     const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
     try {
       const result = await bundlePlaytestReplay(archive, { out: values.out, timeline: values.timeline,
-        previewBase: values['preview-base'], includeRuntime: values['include-runtime'], playerCapture: operation === 'bundle-player', feedbackId: values['feedback-id'],
+        previewBase: values['preview-base'], includeRuntime: values['include-runtime'], playerCapture: operation === 'bundle-player', onlineFeedback: values['online-feedback'], feedbackId: values['feedback-id'],
         step: integerOption(values, 'step'), frameId: values['frame-id'], before: integerOption(values, 'before'),
         after: integerOption(values, 'after') });
       console.log(JSON.stringify(withDryRun(result, trial), null, 2));

@@ -164,6 +164,7 @@ export interface PlaytestHeader {
   initial: PlaytestState;
   clip?: PlaytestClipSource;
   retentionSteps?: number;
+  frameStateEncoding?: 'store-and-storage-v1';
 }
 export interface PlaytestPath {
   id: string;
@@ -228,7 +229,7 @@ const metadataBytes = 16 * 1024 * 1024;
 const maxObservationBytes = 64 * 1024;
 // Keep newly written paths cheap to seek while still reading older, longer chains.
 const storeAnchorInterval = 8;
-type StoreTail = { store: PlaytestObject; anchor: number };
+type StoreTail = { state: PlaytestObject; anchor: number };
 const createFrameIds = `CREATE TABLE IF NOT EXISTS frame_ids (
   path TEXT NOT NULL, step INTEGER NOT NULL, frame_id TEXT NOT NULL UNIQUE,
   PRIMARY KEY(path,step), FOREIGN KEY(path,step) REFERENCES frames(path,step) ON DELETE CASCADE)`;
@@ -405,6 +406,7 @@ export function verifyPlaytestHeader(data: unknown): asserts data is PlaytestHea
     || value.packs.some(hash => typeof hash !== 'string' || !digestPattern.test(hash))
     || new Set(value.packs).size !== value.packs.length || !validPlaytestContract(value.contract)
     || !validRunIdentity(value.recordingRun)
+    || value.frameStateEncoding !== undefined && (value.frameStateEncoding !== 'store-and-storage-v1' || value.contract.storage !== true)
     || !validPlaytestState(value.initial, value.contract) || playtestBytes(playtestJSON(value.initial)) > MAX_FRAME_BYTES)
     throw Error('Invalid playtest header');
   if (value.clip !== undefined) {
@@ -494,8 +496,12 @@ export class PlaytestArchive {
 
   visibleStartFor(path: string) { return this.header.clip?.first ?? this.replayStartFor(path); }
 
-  static create(db: PlaytestDatabase, header: PlaytestHeader, schemaVersion: PlaytestArchiveVersion = PLAYTEST_SCHEMA_VERSION) {
+  static create(db: PlaytestDatabase, header: PlaytestHeader, schemaVersion: PlaytestArchiveVersion =
+    header.contract?.storage ? PLAYTEST_STORE_DELTA_VERSION : PLAYTEST_SCHEMA_VERSION) {
     verifyPlaytestHeader(header);
+    if (schemaVersion !== PLAYTEST_SCHEMA_VERSION && header.contract.storage)
+      header = { ...header, frameStateEncoding: 'store-and-storage-v1' };
+    if (schemaVersion === PLAYTEST_SCHEMA_VERSION && header.frameStateEncoding) throw Error('Frame encoding requires a delta archive');
     if (schemaVersion !== PLAYTEST_SCHEMA_VERSION && schemaVersion !== PLAYTEST_STORE_DELTA_VERSION
       && schemaVersion !== PLAYTEST_CLIP_VERSION && schemaVersion !== PLAYTEST_ROLLING_VERSION
       && schemaVersion !== PLAYTEST_BRANCH_RETENTION_VERSION && schemaVersion !== PLAYTEST_OPTIONAL_RETENTION_VERSION)
@@ -557,6 +563,7 @@ export class PlaytestArchive {
       const value: unknown = JSON.parse(source);
       verifyPlaytestHeader(value);
       verifyArchiveVersion(value, version);
+      if (!storeDeltas && value.frameStateEncoding) throw Error('Frame encoding requires a delta archive');
       header = value;
     } catch { throw new PlaytestArchiveError('invalid_identity', 'Invalid playtest archive header'); }
     const frameIds = db.one("SELECT type FROM sqlite_schema WHERE name='frame_ids'");
@@ -628,6 +635,15 @@ export class PlaytestArchive {
     onAsset?: (asset: PlaytestAsset) => Promise<void>;
     yieldPage?: () => void | Promise<void>;
   } = {}) {
+    await this.validateRecording({ check, yieldPage });
+    await this.validateExecution({ check, assetsAlreadyVerified, onAsset, yieldPage });
+  }
+
+  /** Validate frame data independently of the assets that will execute it. */
+  async validateRecording({ check = () => {}, yieldPage = () => {} }: {
+    check?: () => void;
+    yieldPage?: () => void | Promise<void>;
+  } = {}) {
     const project = this.project();
     if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
     try { const parsed: unknown = JSON.parse(project); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error(); }
@@ -636,7 +652,6 @@ export class PlaytestArchive {
       for (const path of this.paths()) { check(); this.clipCheckpoint(path.id); }
     } else this.clipCheckpoint();
     await this.auditFrames({ check, yieldPage });
-    await this.validateExecution({ check, assetsAlreadyVerified, onAsset, yieldPage });
   }
 
   /** Verify assets required to execute the recorded build independently of the editable source and frame data. */
@@ -1173,7 +1188,7 @@ export class PlaytestArchive {
       CASE WHEN length(CAST(json AS BLOB))+length(CAST(store_json AS BLOB))<=? THEN store_json END AS store_json
       FROM frames WHERE path=? AND step BETWEEN (
         SELECT max(step) FROM frames WHERE path=? AND step BETWEEN ? AND ? AND store_kind='full'
-      ) AND ? ORDER BY step LIMIT ?`, MAX_FRAME_BYTES, MAX_FRAME_BYTES, path, path,
+      ) AND ? ORDER BY step LIMIT ?`, MAX_FRAME_BYTES, MAX_FRAME_BYTES + 2, path, path,
     first - MAX_PLAYTEST_STORE_DELTA_CHAIN, first, last, last - first + MAX_PLAYTEST_STORE_DELTA_CHAIN + 2);
     const anchor = rows[0]?.step;
     if (typeof anchor !== 'number') throw new InvalidPlaytestFrame(path, first);
@@ -1188,16 +1203,16 @@ export class PlaytestArchive {
         else if (step - lastFull > MAX_PLAYTEST_STORE_DELTA_CHAIN) throw Error();
         const receipt: unknown = JSON.parse(row.json);
         if (typeof receipt !== 'object' || !receipt || Array.isArray(receipt) || Object.hasOwn(receipt, 'store')) throw Error();
-        const store = decodePlaytestStore(row.store_kind, row.store_json, previousJSON);
-        const frame = { ...receipt, store };
+        const combined = this.header.frameStateEncoding === 'store-and-storage-v1';
+        const state = decodePlaytestStore(row.store_kind, row.store_json, previousJSON, combined ? 0 : 1);
+        if (combined && (Object.hasOwn(receipt, 'storage') || Object.keys(state).length !== 2
+          || !Object.hasOwn(state, 'store') || !Object.hasOwn(state, 'storage'))) throw Error();
+        const frame = combined ? { ...receipt, store: state.store, storage: state.storage } : { ...receipt, store: state };
         // A missing or unusable checkpoint can still be replayed from the start.
         if (!validPlaytestFrame(frame, this.header.contract, step)) throw Error();
         validateParsedPlaytestData(receipt);
-        // Key ordering does not change byte length. The Store JSON also seeds the next delta.
-        const storeJSON = JSON.stringify(store);
-        const size = playtestBytes(JSON.stringify(receipt)) + playtestBytes(storeJSON) + ',"store":'.length;
-        if (size > MAX_FRAME_BYTES) throw Error();
-        previousJSON = storeJSON;
+        if (playtestBytes(JSON.stringify(frame)) > MAX_FRAME_BYTES) throw Error();
+        previousJSON = JSON.stringify(state);
         if (step >= first) result.push(frame);
       } catch {
         throw new InvalidPlaytestFrame(path, step);
@@ -1329,8 +1344,9 @@ export class PlaytestArchive {
 
   /** Copy a committed window into a private, empty database before publication. */
   async extractClip(db: PlaytestDatabase, path: string, first: number, last: number,
-    { replayPrefix = false, feedbackTarget, lastObservationId, assetReader, check = () => {}, yieldPage = () => {} }:
+    { replayPrefix = false, feedbackTarget, lastObservationId, assetReader, referenceAssets = false, check = () => {}, yieldPage = () => {} }:
     { replayPrefix?: boolean; feedbackTarget?: PlaytestClipFeedbackTarget | null;
+      referenceAssets?: boolean;
       lastObservationId?: number; assetReader?: (path: string) => Promise<PlaytestAsset>;
       check?: () => void; yieldPage?: () => void | Promise<void> } = {}) {
     check();
@@ -1368,7 +1384,8 @@ export class PlaytestArchive {
       await yieldPage();
     }
     await this.copyClipObservations(db, chain, first, last, lastObservationId, check, yieldPage);
-    await this.validateExecution({ check, yieldPage, assetsAlreadyVerified: true, assetReader, onAsset: asset => copy.addAsset(asset) });
+    if (!referenceAssets) await this.validateExecution({ check, yieldPage, assetsAlreadyVerified: true, assetReader,
+      onAsset: asset => copy.addAsset(asset) });
     copy.finish('original', 'complete');
     return clip;
   }
@@ -1433,6 +1450,11 @@ export class PlaytestArchive {
     return json;
   }
 
+  private encodedState(frame: PlaytestFrame): PlaytestObject {
+    return this.header.frameStateEncoding === 'store-and-storage-v1'
+      ? { store: frame.store, storage: frame.storage! } : frame.store;
+  }
+
   private insertFrame(path: string, step: number, json: string, tail?: StoreTail, frameId: string = crypto.randomUUID()): StoreTail | undefined {
     if (!this.openedWithFrameIds) this.db.exec(createFrameIds);
     if (!this.storeDeltas) {
@@ -1441,12 +1463,15 @@ export class PlaytestArchive {
       return;
     }
     // The exact validated JSON owns the frame data. Split it without reading the caller's frame again.
-    const { store, ...receipt } = JSON.parse(json) as PlaytestFrame;
-    const previous = tail && step - tail.anchor < storeAnchorInterval ? tail.store : undefined;
-    const encoded = encodePlaytestStore(store, previous);
+    const frame = JSON.parse(json) as PlaytestFrame;
+    const state = this.encodedState(frame);
+    const { store: _store, ...receipt } = frame;
+    if (this.header.frameStateEncoding) delete receipt.storage;
+    const previous = tail && step - tail.anchor < storeAnchorInterval ? tail.state : undefined;
+    const encoded = encodePlaytestStore(state, previous);
     this.db.exec('INSERT INTO frames VALUES (?,?,?,?,?)', path, step, JSON.stringify(receipt), encoded.kind, encoded.json);
     this.db.exec('INSERT INTO frame_ids VALUES (?,?,?)', path, step, frameId);
-    return { store, anchor: encoded.kind === 'full' ? step : tail!.anchor };
+    return { state, anchor: encoded.kind === 'full' ? step : tail!.anchor };
   }
 
   append(path: string, frames: readonly PlaytestFrame[], window: number | boolean = false) {
@@ -1472,7 +1497,7 @@ export class PlaytestArchive {
     this.db.exec('PRAGMA secure_delete=ON');
     // The new root must be readable even after its Store delta base is gone.
     if (this.storeDeltas)
-      this.db.exec("UPDATE frames SET store_kind='full',store_json=? WHERE path=? AND step=?", playtestJSON(frame.store), ownerPath, first);
+      this.db.exec("UPDATE frames SET store_kind='full',store_json=? WHERE path=? AND step=?", playtestJSON(this.encodedState(frame)), ownerPath, first);
     const coverage = this.timelineCoverage(paths, path);
     const frameIds = this.hasFrameIds();
     // A descendant can still see an observation stored on an ancestor at an inherited step.
@@ -1508,7 +1533,7 @@ export class PlaytestArchive {
     let tail: StoreTail | undefined;
     if (this.storeDeltas && last > timeline.through && timeline.through > timeline.cut) {
       const base = committed.at(-1) ?? this.readOwnFrames(path, timeline.through, timeline.through)[0];
-      tail = { store: base.store, anchor: this.storeAnchor(path, timeline.through) };
+      tail = { state: this.encodedState(base), anchor: this.storeAnchor(path, timeline.through) };
     }
     for (const [index, frame] of frames.entries()) {
       const step = first + index;

@@ -1,4 +1,5 @@
 import type {LifecycleQuery, WaitLifecycleEvents} from './lifecycle-events.ts';
+import { listOnlinePlaytestFeedback, type PlaytestInbox } from './playtest-online-feedback.ts';
 import type {FacadeReply, SelectedRuntimeMethod, SummerMethodBackend} from './summer-adapter';
 import {SUMMER_OPERATION_SPECS, type SummerOperation} from './summer-operation-spec.ts';
 import type {
@@ -563,6 +564,11 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     const file = value?.file;
     return file instanceof File ? {file: {name: file.name, byteLength: file.size}, startAt: value?.startAt} : {omitted: true};
   }
+  function validInbox(input: PlaytestInbox | undefined) {
+    return typeof input?.origin === 'string' && input.origin.length <= 512
+      && typeof input.authorToken === 'string' && input.authorToken.length >= 24 && input.authorToken.length <= 512;
+  }
+  const summarizeInboxInput = () => ({ authorization: 'omitted' });
   function summarizeImage<T extends {bytes: ArrayBuffer}>({bytes, ...metadata}: T) {
     return {...metadata, byteLength: bytes.byteLength};
   }
@@ -750,6 +756,27 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
           return fail('invalid_input', '需要归档、时间线、目标断言、保持不变的步数和候选模式');
         return archivedEvidence(() => actions.playtestArchive?.()?.verifyCandidate(input.archiveId, input.timeline, input, signal), signal);
       }),
+    adopt_playtest_candidate: tool('adopt_playtest_candidate',
+      async (input: {archiveId: string; artifactId: string; runId: string}, signal?: AbortSignal) => {
+        if (!isId(input?.archiveId) || !isId(input.artifactId) || !isId(input.runId))
+          return fail('invalid_input', '需要原归档 ID、已验证的候选产物 ID 和运行 ID');
+        return archivedEvidence(() => actions.playtestArchive?.()?.adoptCandidate(input, signal));
+      }),
+    rollback_playtest_candidate: tool('rollback_playtest_candidate',
+      async (input: {archiveId: string; rollbackArchiveId?: string}, signal?: AbortSignal) => {
+        if (!isId(input?.archiveId) || input.rollbackArchiveId !== undefined && !isId(input.rollbackArchiveId))
+          return fail('invalid_input', '需要已采纳的候选归档 ID 和可选的完整原归档 ID');
+        return archivedEvidence(() => actions.playtestArchive?.()?.rollbackCandidate(input, signal));
+      }),
+    list_online_playtest_feedback: tool('list_online_playtest_feedback', async (input: PlaytestInbox & {before?: number}, signal?: AbortSignal) =>
+      !validInbox(input) ? fail('invalid_input', '需要反馈服务地址和作者密钥')
+        : archivedEvidence(() => listOnlinePlaytestFeedback(input, signal), signal), undefined, summarizeInboxInput),
+    open_online_playtest_feedback: tool('open_online_playtest_feedback',
+      async (input: PlaytestInbox & {feedbackId: string}, signal?: AbortSignal) => {
+        if (!validInbox(input) || !isPlaytestFeedbackId(input.feedbackId))
+          return fail('invalid_input', '需要反馈服务地址、作者密钥和反馈 ID');
+        return archivedEvidence(() => actions.playtestArchive?.()?.openOnlineFeedback(input, signal), signal);
+      }, undefined, summarizeInboxInput),
     export_playtest_archive: tool('export_playtest_archive', async (input: {archiveId: string}, signal?: AbortSignal) =>
       !isId(input?.archiveId) ? fail('invalid_input', '需要归档 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.exportFullArchive(input.archiveId, signal), signal), summarizeFileExport),
