@@ -655,10 +655,13 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.seekFrame(input, signal), input.capture ? undefined : signal);
     }),
-    scrub_playtest_replay: tool('scrub_playtest_replay', async (input: PlaytestScrubInput, signal?: AbortSignal) =>
-      !isId(input?.archiveId) || !isId(input.timeline) || !Number.isFinite(input.step)
-        ? fail('invalid_input', '需要归档、时间线及有限步号')
-        : archivedEvidence(() => actions.playtestArchive?.()?.scrubReplay(input, signal), signal)),
+    scrub_playtest_replay: tool('scrub_playtest_replay', async (input: PlaytestScrubInput, signal?: AbortSignal) => {
+      if (!isId(input?.archiveId) || !isId(input.timeline) || !Number.isFinite(input.step)
+        || input.capture !== undefined && !validCaptureIdentity(input.capture))
+        return fail('invalid_input', '需要归档、时间线及有限步号。提供的录制身份必须有效');
+      if (signal?.aborted) return fail('cancelled', '操作已取消');
+      return archivedEvidence(() => actions.playtestArchive?.()?.scrubReplay(input, signal), input.capture ? undefined : signal);
+    }),
     resume_playtest_replay: tool('resume_playtest_replay', async (input: PlaytestReplayInput & {runId: string; rate?: number}, signal?: AbortSignal) =>
       !validRecordedPosition(input) || !isId(input.runId) || input.rate !== undefined && !isPlaytestReplayRate(input.rate)
         ? fail('invalid_input', '需要归档、时间线、停帧运行和有效的回放倍率')

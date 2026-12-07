@@ -333,6 +333,27 @@ test('Store replay scrub accepts finite slider coordinates and preserves verifie
   assert.deepEqual(calls.at(-1), {input, signal});
 });
 
+test('Store capture scrub validates capture identity and returns the shared receipt after a late abort', async () => {
+  const abort = new AbortController(), calls = [];
+  const receipt = {schema: 'godotai.playtest.replay-seek/1', parked: {step: 23}, capture: {range: {first: 8, last: 23}}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async scrubReplay(input, signal) {
+        calls.push({input, signal});
+        abort.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', timeline: 'original', step: 99, capture: {runId: 'capture-run', captureId: 2}};
+  for (const capture of [null, {}, {runId: '', captureId: 2}, {runId: 'capture-run', captureId: 0}])
+    assert.equal((await api.scrub_playtest_replay({...input, capture})).error.code, 'invalid_input');
+  assert.equal((await api.scrub_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.deepEqual(unwrap(await api.scrub_playtest_replay(input, abort.signal)), receipt);
+  assert.deepEqual(calls, [{input, signal: abort.signal}]);
+});
+
 test('Store replay rates validate input and acknowledge archived driver capabilities', async () => {
   const calls = [];
   const active = {replayId: 'playing', rate: 0.5, rateSupported: true};

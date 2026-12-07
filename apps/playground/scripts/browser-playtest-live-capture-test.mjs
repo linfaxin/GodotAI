@@ -111,10 +111,10 @@ try {
             this.lostFinishId = message.id;
             globalThis.dropFinishReceipt = false;
           }
-          if (message.op === 'finish' && globalThis.abortCaptureSeek) {
-            const abort = globalThis.abortCaptureSeek;
-            globalThis.abortCaptureSeek = undefined;
-            abort();
+          if (message.op === 'finish' && globalThis.onCaptureFinish) {
+            const onFinish = globalThis.onCaptureFinish;
+            globalThis.onCaptureFinish = undefined;
+            onFinish();
           }
         }
         return super.postMessage(message, ...transfer);
@@ -474,24 +474,45 @@ try {
   }
   const seekWindow = rollingBranchShare ?? branchRange;
   await waitForCommit(seekWindow.range.last + 8);
-  const captureSeek = await player.evaluate(async input => {
+  const captureScrub = await player.evaluate(async ({ address, first, final }) => {
     const api = globalThis.godotPlayground;
     const capture = api.get_playtest_archive().result.capture;
-    const stale = await api.seek_playtest_frame({ ...input, capture: { ...capture, captureId: capture.captureId + 1 } });
-    const unavailable = await api.seek_playtest_frame({ ...input, step: 100_000, capture });
-    const before = await api.seek_playtest_frame({ ...input, capture }, AbortSignal.abort());
+    const input = { ...address, step: first, capture };
+    const stale = await api.scrub_playtest_replay({ ...input, capture: { ...capture, captureId: capture.captureId + 1 } });
+    const unavailable = await api.scrub_playtest_replay({ ...input, timeline: 'missing' });
+    const preStop = new AbortController();
+    const preStopDrag = api.scrub_playtest_replay(input, preStop.signal);
+    preStop.abort();
+    const before = await preStopDrag;
+    await api.read_playtest_frame({ ...address, step: first });
+    const stillRecording = api.get_playtest_archive().result.capture;
     const abort = new AbortController();
-    globalThis.abortCaptureSeek = () => abort.abort();
+    let late;
+    globalThis.onCaptureFinish = () => {
+      late = api.scrub_playtest_replay({ ...input, step: final });
+      abort.abort();
+    };
     globalThis.dropFinishReceipt = true;
-    const seek = await api.seek_playtest_frame({ ...input, capture }, abort.signal);
-    return { stale, unavailable, before, seek, abortedAfterStop: abort.signal.aborted };
-  }, {archiveId, timeline: branchRange.timeline, frameId: seekWindow.range.lastFrameId});
-  assert.equal(captureSeek.stale.error?.code, 'not_ready');
-  assert.equal(captureSeek.unavailable.error?.code, 'not_found');
-  assert.equal(captureSeek.before.error?.code, 'cancelled');
-  assert.equal(captureSeek.abortedAfterStop, true);
-  assert(captureSeek.seek.ok, JSON.stringify(captureSeek.seek));
-  const branchSeek = captureSeek.seek.result;
+    const firstDrag = api.scrub_playtest_replay({ ...input, step: first - 2.4 }, abort.signal);
+    const secondDrag = api.scrub_playtest_replay(input);
+    const removed = new AbortController();
+    const cancelledDrag = api.scrub_playtest_replay({ ...input, step: first - 6 }, removed.signal);
+    removed.abort();
+    return { stale, unavailable, before, stillRecording, capture, cancelled: await cancelledDrag,
+      replies: [await firstDrag, await secondDrag, await late], abortedAfterStop: abort.signal.aborted };
+  }, {address: {archiveId, timeline: branchRange.timeline}, first: seekWindow.range.last,
+    final: rolling ? seekWindow.range.first : 100_000});
+  assert.equal(captureScrub.stale.error?.code, 'not_ready');
+  assert.equal(captureScrub.unavailable.error?.code, 'not_found');
+  assert.equal(captureScrub.before.error?.code, 'cancelled');
+  assert.deepEqual(captureScrub.stillRecording, captureScrub.capture);
+  assert.equal(captureScrub.cancelled.error?.code, 'cancelled');
+  assert.equal(captureScrub.abortedAfterStop, true);
+  const [scrubbed, secondDrag, lateDrag] = captureScrub.replies;
+  assert(scrubbed.ok, JSON.stringify(scrubbed));
+  assert.deepEqual(secondDrag, scrubbed);
+  assert.deepEqual(lateDrag, scrubbed);
+  const branchSeek = scrubbed.result;
   const branchFinish = { ...branchSeek.capture, parked: branchSeek.parked };
   const branchCapture = branchFinish.recording;
   assert.equal(branchFinish.timeline, branchRange.timeline);
@@ -500,17 +521,19 @@ try {
   assert.equal(branchFinish.range.last, branchCapture.committedThrough);
   assert.equal(branchCapture.reason, 'complete');
   assert.equal(branchCapture.acceptedThrough, branchCapture.committedThrough);
-  assert.equal(branchFinish.parked.step, seekWindow.range.last);
-  assert(branchFinish.parked.step < branchCapture.committedThrough);
-  assert.equal(branchSeek.verification.verifiedThrough, seekWindow.range.last);
-  assert.equal(branchFinish.parked.frameId, seekWindow.range.lastFrameId);
+  const finalTarget = rolling ? branchFinish.range.first : branchFinish.range.last;
+  if (rolling) assert(finalTarget > seekWindow.range.first);
+  assert.equal(branchFinish.parked.step, finalTarget);
+  assert.equal(branchSeek.target.step, finalTarget);
+  assert.equal(branchSeek.verification.verifiedThrough, finalTarget);
+  assert.equal(branchFinish.parked.frameId, branchSeek.target.frameId);
   assert.deepEqual(await player.evaluate(() => globalThis.liveCaptureWire.filter(event => event.op === 'finish' && event.kind === 'request')
     .map(event => event.path)), [branchFinish.timeline, branchFinish.timeline]);
   const parkedFrame = await player.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input), {
     archiveId, timeline: branchFinish.timeline, frameId: branchFinish.parked.frameId,
   });
   assert.equal(parkedFrame.ok, true, JSON.stringify(parkedFrame));
-  assert.equal(parkedFrame.result.step, seekWindow.range.last);
+  assert.equal(parkedFrame.result.step, finalTarget);
   let rollingResult;
   if (rolling) {
     const branchFirst = branchCapture.committedThrough - branchWindowSteps + 1;
@@ -587,7 +610,7 @@ try {
   }
   const report = {snapshot: snapshot.receipt, continuedDuringExport, finalCapture, branchRange, replay: replay.result, frozenDigest,
     hostFinish: {root: rootFinish, emptyBranch: emptyBranchFinish, branch: branchFinish, recoveredFinishReceipt: true},
-    liveSeek: { branch: branchSeek, expired: expiredCaptureSeek },
+    liveSeek: { expired: expiredCaptureSeek }, liveScrub: { branch: branchSeek, replies: captureScrub.replies.length },
     playerShare: {range: playerRange, resumedKeyboardInput: true, replay: playerReplay.result}, ...(rollingResult && { rolling: rollingResult }), liveFullSnapshot};
   await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report));
