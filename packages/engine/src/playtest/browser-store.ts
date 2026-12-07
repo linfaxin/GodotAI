@@ -1,7 +1,9 @@
-import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset,
-  type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection,
-  type PlaytestBranchOrigin } from './archive.js';
-import type { PlaytestFramePosition } from './frame-selection.js';
+import { PlaytestArchiveError, type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset, type PlaytestAssetBlob,
+  type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection, type PlaytestFeedback, type PlaytestFrameTarget,
+  type PlaytestFeedbackClipSelection, type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
+  type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestLiveCaptureShareSelection,
+  type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
+import type { PlaytestFramePosition, PlaytestFrameSelector } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
 
@@ -10,8 +12,29 @@ export interface PlaytestArchiveSummary {
   schemaVersion: PlaytestArchiveVersion;
   header: PlaytestHeader;
   paths: PlaytestPath[];
+  retainedFrom?: number;
+  activeTimeline?: string;
+}
+export interface PlaytestFrameLinkResult {
+  summary: PlaytestArchiveSummary;
+  target: PlaytestFrameTarget;
+  feedback?: PlaytestFeedback;
+}
+export interface PlaytestArchiveOpenResult {
+  summary: PlaytestArchiveSummary;
+  target?: PlaytestFrameTarget;
+  feedback?: PlaytestFeedback;
+}
+export interface PlaytestArchiveSnapshot {
+  file: File;
+  recordingRunId: string;
+  schemaVersion: PlaytestArchiveVersion;
+  paths: PlaytestPath[];
+  playhead: PlaytestFramePosition | null;
 }
 type Result<T> = { id: number; value?: T; error?: string; unconfirmed?: boolean; code?: PlaytestArchiveError['code']; progress?: { completed: number; total: number } };
+const archiveWriteTimeout = 5_000;
+const archiveOperationTimeout = 120_000;
 
 export class BrowserPlaytestStore {
   private sequence = 0;
@@ -46,7 +69,12 @@ export class BrowserPlaytestStore {
   }
 
   private request<T>(op: string, fields: object = {}, signal?: AbortSignal, progress?: (completed: number, total: number) => void): Promise<T> {
-    const durableReceipt = ['append', 'finish', 'fork-and-append-first'].includes(op);
+    const durableReceipt = ['append', 'finish', 'fork-and-append-first', 'continue-and-append-first'].includes(op);
+    // Finishing a rolling recording can wait for the in-flight share to release its pinned frames.
+    const waitForSnapshot = op === 'finish' && 'window' in fields
+      && (fields.window === true || typeof fields.window === 'number' && fields.window > 0);
+    const timeout = waitForSnapshot ? archiveOperationTimeout + archiveWriteTimeout
+      : durableReceipt ? archiveWriteTimeout : archiveOperationTimeout;
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.closed) return Promise.reject(durableReceipt ? new PlaytestWriteUnconfirmedError('Playtest archive Worker closed')
       : Error('Playtest archive Worker closed'));
@@ -54,9 +82,14 @@ export class BrowserPlaytestStore {
     return new Promise<T>((resolve, reject) => {
       const cancel = () => { if (!this.closed) this.worker.postMessage({ op: 'cancel', target: id }); };
       const timer = setTimeout(() => {
+        if (op === 'export-live-capture-share' || op === 'export-live-snapshot') {
+          cancel();
+          finish({ id, error: '等待录制快照导出超时' });
+          return;
+        }
         // Do not keep accepting writes on a transport whose last commit is unknown.
         this.close('Playtest archive Worker timed out; reopen to recover the committed prefix');
-      }, durableReceipt ? 5000 : 120_000);
+      }, timeout);
       const finish = (message: Result<unknown>) => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);
@@ -80,6 +113,10 @@ export class BrowserPlaytestStore {
     return this.request<PlaytestArchiveSummary>('complete-build', { candidateResult }, signal);
   }
 
+  completeRecording() {
+    return this.request<PlaytestArchiveSummary>('complete-build', { recordingOnly: true });
+  }
+
   discardBuild() { return this.request<void>('discard-build'); }
 
   list() { return this.request<string[]>('list'); }
@@ -88,56 +125,164 @@ export class BrowserPlaytestStore {
 
   reopen(name: string) { return this.request<PlaytestArchiveSummary>('reopen', { name }); }
 
+  reopenFrame(name: string, timeline: string, frameId: string, signal?: AbortSignal, feedbackId?: string) {
+    return this.request<PlaytestFrameLinkResult>('reopen', { name, selection: { timeline, frameId, feedbackId } }, signal);
+  }
+
+  reopenFeedbackLink(name: string, selection: PlaytestFeedbackLinkTarget, signal?: AbortSignal) {
+    return this.request<PlaytestFrameLinkResult>('reopen-feedback-link', { name, selection }, signal);
+  }
+
+  importFeedbackLink(file: File, selection: PlaytestFeedbackLinkTarget, signal?: AbortSignal,
+    progress?: (completed: number, total: number) => void) {
+    return this.request<PlaytestFrameLinkResult>('open', { file, selection }, signal, progress);
+  }
+
   open(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
     return this.request<PlaytestArchiveSummary>('open', { file }, signal, progress);
   }
 
+  openWithFeedback(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
+    return this.request<PlaytestFrameLinkResult | { summary: PlaytestArchiveSummary; target?: never; feedback?: never }>(
+      'open', { file, openSharedFeedback: true }, signal, progress);
+  }
+
+  openFullArchive(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void,
+    expectedBuild?: { buildKey: string; artifactId: string }) {
+    return this.request<PlaytestArchiveOpenResult>('open', { file, openFullArchive: true, expectedBuild }, signal, progress);
+  }
+
+  openFeedbackClip(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void, feedbackId?: string) {
+    return this.request<PlaytestFrameLinkResult & { feedback: PlaytestFeedback }>(
+      'open', { file, openSharedFeedback: true, requireSharedFeedback: true, feedbackId }, signal, progress);
+  }
+
+  openCaptureClip(file: File, startAt?: PlaytestClipAddress, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
+    return this.request<PlaytestFrameLinkResult>('open', { file, openCaptureClip: true, startAt }, signal, progress);
+  }
+
   summary() { return this.request<PlaytestArchiveSummary>('summary'); }
+
+  branches(expectedArchiveId: string, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['branchState']>>('branches', { expectedArchiveId }, signal);
+  }
+
+  checkoutBranch(expectedArchiveId: string, timeline: string, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['checkoutBranch']>>('checkout-branch', { expectedArchiveId, timeline }, signal);
+  }
+
+  planBranchDeletion(expectedArchiveId: string, timeline: string, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['planBranchDeletion']>>('plan-branch-deletion', { expectedArchiveId, timeline }, signal);
+  }
+
+  deleteBranch(expectedArchiveId: string, plan: ReturnType<PlaytestArchive['planBranchDeletion']>, signal?: AbortSignal) {
+    return this.request<PlaytestArchiveSummary>('delete-branch', { expectedArchiveId, plan }, signal);
+  }
 
   project() { return this.request<string | null>('project'); }
 
-  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string) {
-    return this.request<{ through: number }>('append', { path, frames, expectedArchiveId });
+  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string, window: number | boolean = false) {
+    return this.request<{ through: number; rolling?: { schemaVersion: PlaytestArchiveVersion; path: PlaytestPath } }>(
+      'append', { path, frames, expectedArchiveId, window });
   }
 
-  finish(path: string, state: string, expectedArchiveId: string) {
-    return this.request<void>('finish', { path, state, expectedArchiveId });
+  finish(path: string, state: string, expectedArchiveId: string, window: number | boolean = false) {
+    return this.request<void>('finish', { path, state, expectedArchiveId, window });
   }
 
-  forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame, origin?: PlaytestBranchOrigin) {
-    return this.request<{ through: number }>('fork-and-append-first', { expectedArchiveId, path, parent, cut, frame, origin });
+  forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame,
+    origin?: PlaytestBranchOrigin, frameId?: string, window?: number) {
+    return this.request<{ through: number; retainedFrom: number }>('fork-and-append-first',
+      { expectedArchiveId, path, parent, cut, frame, origin, frameId, window });
   }
 
-  timelineDigest(path: string, through: number) {
-    return this.request<string>('timeline-digest', { path, through });
+  continueAndAppendFirst(expectedArchiveId: string, head: PlaytestPath, fallback: string, step: number,
+    frame: PlaytestFrame, origin: PlaytestBranchOrigin, frameId?: string, window?: number) {
+    return this.request<{ path: string; through: number; retainedFrom: number }>('continue-and-append-first',
+      { expectedArchiveId, head, fallback, step, frame, origin, frameId, window });
   }
 
-  frames(path: string, first: number, last: number) {
-    return this.request<PlaytestFrame[]>('frames', { path, first, last });
+  timelineDigest(path: string, through: number, range?: { from: number; expectedArchiveId: string }) {
+    return this.request<string>('timeline-digest', { path, through, ...range });
   }
 
-  frameEvidence(expectedArchiveId: string, timeline: string, step: number, signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['frameEvidence']>>('frame-evidence', { expectedArchiveId, timeline, step }, signal);
+  frames(path: string, first: number, last: number, selection?: { expectedArchiveId: string; anchor: { step: number; frameId?: string } }) {
+    return this.request<PlaytestFrame[]>('frames', { path, first, last, ...selection });
   }
 
-  frameDiff(expectedArchiveId: string, from: PlaytestFramePosition, to: PlaytestFramePosition, field = '', signal?: AbortSignal) {
+  replayFrames(path: string, first: number, last: number, selection: { expectedArchiveId: string; anchor: { step: number; frameId?: string } }) {
+    return this.request<PlaytestFrame[]>('replay-frames', { path, first, last, ...selection });
+  }
+
+  clipCheckpoint(expectedArchiveId: string, signal?: AbortSignal, timeline?: string) {
+    return this.request<PlaytestFrame | undefined>('clip-checkpoint', { expectedArchiveId, timeline }, signal);
+  }
+
+  frameTarget(expectedArchiveId: string, position: PlaytestFrameSelector, signal?: AbortSignal) {
+    return this.request<PlaytestFrameTarget>('frame-target', { expectedArchiveId, ...position }, signal);
+  }
+
+  frameEvidence(expectedArchiveId: string, timeline: string, step: number | undefined, signal?: AbortSignal, frameId?: string) {
+    return this.request<ReturnType<PlaytestArchive['frameEvidence']>>('frame-evidence', { expectedArchiveId, timeline, step, frameId }, signal);
+  }
+
+  frameDiff(expectedArchiveId: string, from: PlaytestFrameSelector, to: PlaytestFrameSelector, field = '', signal?: AbortSignal) {
     return this.request<ReturnType<PlaytestArchive['diffFrames']>>('frame-diff', { expectedArchiveId, from, to, field }, signal);
   }
 
-  feedbackAt(expectedArchiveId: string, path: string, step: number, beforeId: number | null, signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['feedbackAt']>>('feedback-at', { expectedArchiveId, path, step, beforeId }, signal);
+  storePlan(expectedArchiveId: string, tasks: readonly PlaytestStoreTask[], signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['storePlan']>>('store-plan', { expectedArchiveId, tasks }, signal);
+  }
+
+  feedbackAt(expectedArchiveId: string, path: string, step: number, beforeId: number | null, signal?: AbortSignal, frameId?: string) {
+    return this.request<ReturnType<PlaytestArchive['feedbackAt']>>('feedback-at', { expectedArchiveId, path, step, beforeId, frameId }, signal);
+  }
+
+  addFeedback(expectedArchiveId: string, { timeline, step, frameId }: PlaytestFrameSelector, text: string, signal?: AbortSignal) {
+    return this.request<PlaytestFeedback>('add-feedback', { expectedArchiveId, timeline, step, frameId, text }, signal);
   }
 
   excerpt(expectedArchiveId: string, selection: PlaytestExcerptSelection, signal?: AbortSignal) {
     return this.request<PlaytestExcerpt>('excerpt', { expectedArchiveId, selection }, signal);
   }
 
+  exportFeedbackClip(expectedArchiveId: string, selection: PlaytestFeedbackClipSelection, signal?: AbortSignal,
+    progress?: (completed: number, total: number) => void) {
+    return this.request<File>('export-feedback-clip', { expectedArchiveId, selection }, signal, progress);
+  }
+
+  exportFeedbackShare(expectedArchiveId: string, selection: PlaytestFeedbackShareSelection, signal?: AbortSignal) {
+    return this.request<PlaytestFeedbackShare>('export-feedback-share', { expectedArchiveId, selection }, signal);
+  }
+
+  exportPlayerFeedback(expectedArchiveId: string, selection: PlaytestFeedbackShareSelection, assets: PlaytestAssetBlob[]) {
+    return this.request<PlaytestFeedbackShare>('export-feedback-share', { expectedArchiveId, selection, assets });
+  }
+
+  exportFeedbackReference(expectedArchiveId: string, selection: PlaytestFeedbackShareSelection, signal?: AbortSignal) {
+    return this.request<PlaytestFeedbackShare>('export-feedback-share', { expectedArchiveId, selection, referenceAssets: true }, signal);
+  }
+
+  exportCaptureShare(expectedArchiveId: string, selection: PlaytestCaptureShareSelection, signal?: AbortSignal) {
+    return this.request<PlaytestCaptureShare>('export-capture-share', { expectedArchiveId, selection }, signal);
+  }
+
+  exportLiveCaptureShare(expectedArchiveId: string,
+    selection: PlaytestLiveCaptureShareSelection & { timeline: string; firstCaptureStep: number }, assets: readonly PlaytestAssetBlob[],
+    signal?: AbortSignal) {
+    return this.request<PlaytestCaptureShare>('export-live-capture-share', { expectedArchiveId, selection, assets }, signal);
+  }
+
+  prepareLiveAssets(expectedArchiveId: string, signal?: AbortSignal) {
+    return this.request<PlaytestAssetBlob[]>('prepare-live-assets', { expectedArchiveId }, signal);
+  }
+
   observations(path: string, step: number) {
     return this.request<ReturnType<PlaytestArchive['observations']>>('observations', { path, step });
   }
 
-  observationsAt(expectedArchiveId: string, timeline: string, step: number, beforeId: number | null = null, signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['observationsAt']>>('observations-at', { expectedArchiveId, timeline, step, beforeId }, signal);
+  observationsAt(expectedArchiveId: string, timeline: string, step: number, beforeId: number | null = null, signal?: AbortSignal, frameId?: string) {
+    return this.request<ReturnType<PlaytestArchive['observationsAt']>>('observations-at', { expectedArchiveId, timeline, step, beforeId, frameId }, signal);
   }
 
   requireExecution(expectedArchiveId: string, signal?: AbortSignal) {
@@ -148,11 +293,19 @@ export class BrowserPlaytestStore {
 
   asset(path: string, signal?: AbortSignal) { return this.request<PlaytestAsset>('asset', { path }, signal); }
 
-  note(path: string, step: number, kind: string, data: unknown) {
-    return this.request<void>('observe', { path, step, kind, data });
+  note(path: string, step: number, kind: string, data: unknown, selection?: { expectedArchiveId: string; frameId?: string }) {
+    return this.request<void>('observe', { path, step, kind, data, ...selection });
   }
 
   export(signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
     return this.request<File>('export', {}, signal, progress);
+  }
+
+  exportSnapshot(expectedArchiveId: string, playhead: PlaytestFramePosition | null, signal?: AbortSignal) {
+    return this.request<PlaytestArchiveSnapshot>('export-snapshot', { expectedArchiveId, playhead }, signal);
+  }
+
+  exportLiveSnapshot(expectedArchiveId: string, selection: { timeline: string; firstCaptureStep: number }, signal?: AbortSignal) {
+    return this.request<PlaytestArchiveSnapshot>('export-live-snapshot', { expectedArchiveId, selection }, signal);
   }
 }

@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
+import { createStaticServer } from './serve.mjs';
+
+const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
+const site = path.resolve(option('--site', defaultTestDirectory()));
+const out = path.resolve(option('--out', '.artifacts/playtest-render-evidence'));
+await mkdir(out, { recursive: true });
+const source = path.join(out, 'source.godotrecord'), inputFile = path.join(out, 'input.json');
+await writeFile(inputFile, JSON.stringify({steps: [
+  {steps: 1, input: [{action: 'right', pressed: true}]}, {steps: 20},
+  {steps: 1, input: [{action: 'right', pressed: false}, {action: 'jump', pressed: true}]}, {steps: 20},
+]}));
+const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+const recorded = JSON.parse(execFileSync(process.execPath, [cli, 'record', path.join(site, 'playtest/template.json'),
+  '--site', site, '--input', inputFile, '--out', source, '--feedback', 'Render evidence fixture'],
+  {encoding: 'utf8', timeout: 120_000}));
+assert.equal(recorded.committedThrough, 42);
+
+const editor = createStaticServer(site), preview = createStaticServer(site);
+const origin = server => 'http://127.0.0.1:' + server.address().port;
+const serve = editor.listeners('request')[0];
+editor.removeAllListeners('request');
+editor.on('request', (request, response) => {
+  if (request.url !== '/preview-config.json') return serve(request, response);
+  response.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({previewOrigin: origin(preview)}));
+});
+await Promise.all([editor, preview].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
+
+let browser;
+try {
+  browser = await launchBrowser({headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
+  const page = await browser.newPage({viewport: {width: 1440, height: 960}});
+  await page.addInitScript(() => {
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (message, ...transfer) {
+      if (globalThis.holdFrameTarget && message?.op === 'frame-target') {
+        globalThis.holdFrameTarget = false;
+        globalThis.releaseFrameTarget = () => post.call(this, message, ...transfer);
+        return;
+      }
+      return post.call(this, message, ...transfer);
+    };
+  });
+  const control = name => page.locator('#playtest-' + name);
+  const call = (method, input) => page.evaluate(({method, input}) => globalThis.godotPlayground[method](input), {method, input});
+  const unwrap = response => {
+    assert.equal(response.ok, true, JSON.stringify(response));
+    return response.result;
+  };
+  const status = (text, id = 'playtest-status') => page.waitForFunction(({text, id}) => document.getElementById(id).textContent.includes(text), {text, id});
+
+  await page.goto(origin(editor));
+  await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  await control('toggle').click();
+  await control('file').setInputFiles(source);
+  await control('open').click();
+  await status('归档已打开');
+  const {archiveId, build} = unwrap(await call('get_playtest_archive'));
+  const address = {archiveId, timeline: 'original'};
+  const first = unwrap(await call('seek_playtest_frame', {...address, step: 8}));
+  assert.equal(first.verification.outcome, 'verified');
+  const {frameId, runId} = first.parked;
+  assert(frameId);
+  const input = {...address, frameId, runId};
+  const rendered = await page.evaluate(async input => {
+    const reply = await globalThis.godotPlayground.read_playtest_render_evidence(input);
+    if (!reply.ok) throw Error(JSON.stringify(reply));
+    const {image: {bytes, ...image}, ...data} = reply.result;
+    const bitmap = await createImageBitmap(new Blob([bytes], {type: image.mimeType}));
+    try { return {data, image, decoded: {width: bitmap.width, height: bitmap.height}, byteLength: bytes.byteLength}; }
+    finally { bitmap.close(); }
+  }, input);
+  assert.equal(rendered.data.schema, 'godotai.playtest.render-evidence/1');
+  assert.equal(rendered.data.step, 8);
+  assert.equal(rendered.data.frameId, frameId);
+  assert.equal(rendered.data.run.runId, runId);
+  assert.deepEqual(rendered.data.build, build);
+  assert.deepEqual(rendered.data.frame, {iteration: rendered.image.iteration, renderSerial: rendered.image.renderSerial});
+  assert.deepEqual(rendered.decoded, {width: rendered.image.width, height: rendered.image.height});
+  assert(rendered.byteLength > 8);
+  assert.equal(rendered.data.tree.status, 'sampled');
+  const player = rendered.data.tree.nodes.find(node => node.name === 'Player');
+  assert(player);
+  const playerPosition = result => result.properties.find(item => item.path === player.path && item.property === 'position');
+  const property = playerPosition(rendered.data);
+  assert.equal(property.instanceId, player.instanceId);
+  assert.equal(property.status, 'value');
+  assert.equal((await call('read_playtest_render_evidence', {...input, runId: 'stale'})).error.code, 'not_ready');
+  assert.equal((await call('read_playtest_render_evidence', {...input, step: 9})).error.code, 'not_ready');
+  assert.equal((await call('read_playtest_render_evidence', {...input, archiveId: 'other'})).error.code, 'not_found');
+
+  await page.evaluate(input => {
+    // Hold the archive lookup after capture so changing runs tests the final identity check.
+    globalThis.holdFrameTarget = true;
+    globalThis.inFlightRender = globalThis.godotPlayground.read_playtest_render_evidence(input);
+  }, input);
+  await page.waitForFunction(() => !!globalThis.releaseFrameTarget);
+  const moved = unwrap(await call('seek_playtest_frame', {...address, step: 42}));
+  assert.equal(moved.parked.step, 42);
+  const stale = await page.evaluate(async () => {
+    globalThis.releaseFrameTarget();
+    return await globalThis.inFlightRender;
+  });
+  assert.equal(stale.error?.code, 'not_ready', JSON.stringify(stale));
+  const current = await page.evaluate(async input => {
+    const reply = await globalThis.godotPlayground.read_playtest_render_evidence(input);
+    if (!reply.ok) throw Error(JSON.stringify(reply));
+    const {image, ...data} = reply.result;
+    return data;
+  }, {...address, step: moved.parked.step, runId: moved.parked.runId});
+  assert.equal(current.frameId, moved.parked.frameId);
+  assert.equal(playerPosition(current).status, 'value');
+  assert.notDeepEqual(property.value, playerPosition(current).value);
+
+  await control('replay-open').click();
+  await status('回放页面已准备好');
+  await control('replay-attach').click();
+  await status('已附带当前核验步的画面');
+  assert(await control('replay-download').isVisible());
+  await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale}, null, 2) + '\n');
+  console.log(JSON.stringify({frame: first.parked.step, target: current.step, png: rendered.decoded, nodes: rendered.data.tree.nodes.length,
+    stale: stale.error.code, feedbackImage: true}));
+} finally {
+  await browser?.close();
+  await Promise.all([editor, preview].map(server => new Promise(resolve => server.close(resolve))));
+}

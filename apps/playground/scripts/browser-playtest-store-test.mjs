@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { launchBrowser } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
@@ -10,10 +11,13 @@ import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', 'apps/playground/dist'));
 const output = path.resolve(option('--out', '.artifacts/playtest-store'));
+const storeDelta = process.argv.includes('--store-delta');
 await mkdir(output, { recursive: true });
 const bundle = path.join(output, 'bundle');
 const original = path.join(output, 'store.godotrecord');
 const branched = path.join(output, 'branched.godotrecord');
+const cliPath = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+const runCli = (...args) => spawnSync(process.execPath, [cliPath, ...args], { encoding: 'utf8', timeout: 120_000 });
 const servers = [createStaticServer(site), createStaticServer(site), createStaticServer(path.join(bundle, 'player')), createStaticServer(path.join(bundle, 'preview'))];
 const [editor, preview, player, mirror] = servers;
 const origin = server => 'http://127.0.0.1:' + server.address().port;
@@ -123,13 +127,15 @@ try {
   const recordingElapsedMs = Math.round(performance.now() - recordingStartedAt);
   await note(anchor, text);
   await download(original);
-  let through;
+  let through, floorContact;
   {
     const { archive, close } = await readPlaytestArchive(original);
     try {
       through = archive.paths()[0].through;
+      assert.equal(archive.schemaVersion, 7);
       assert(through >= 617);
       assert.equal(archive.header.contract.checkpointVersion, 1);
+      assert.equal(archive.header.contract.stateVersion, 'store-jump-v2');
       const frames = [];
       for (let first = 1; first <= through; first += 32)
         frames.push(...archive.frames('original', first, Math.min(first + 31, through)));
@@ -137,9 +143,22 @@ try {
       assert(frames.some(frame => frame.checkpoint.timers.length));
       assert(frames.some(frame => frame.checkpoint.pending.length));
       assert.deepEqual(frames[anchor - 1].checkpoint.heldOrder, ['right', 'left']);
+      floorContact = frames.find(frame => frame.native.body.grounded);
+      assert(floorContact?.step > 1, 'the falling body must record native contact with the static floor');
+      assert(floorContact.checkpoint.heldOrder.includes('right'));
+      assert.deepEqual(floorContact.native.body, { ...floorContact.store.body, floorNormal: { x: 0, y: -1 } });
     } finally { close(); }
   }
   check('真实按键录制和检查点', { through, recordingElapsedMs, archiveBytes: (await stat(original)).size });
+  if (storeDelta) {
+    const db = new DatabaseSync(original, { readOnly: true });
+    try {
+      const counts = Object.fromEntries(db.prepare('SELECT store_kind,COUNT(*) AS count FROM frames GROUP BY store_kind')
+        .all().map(({ store_kind, count }) => [store_kind, count]));
+      assert(counts.delta > 0 && counts.full > 0);
+      check('浏览器写入全量锚点和增量 Store', counts);
+    } finally { db.close(); }
+  }
 
   await setStep(8);
   await clearCommands();
@@ -247,6 +266,12 @@ try {
   await note(anchor, '较早的分支反馈');
   await note(anchor, text);
   await download(branched);
+  if (storeDelta) {
+    const db = new DatabaseSync(branched, { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT store_kind FROM frames WHERE path=? AND step=?').get(branch, anchor + 1).store_kind, 'full');
+    } finally { db.close(); }
+  }
   {
     const { archive, close } = await readPlaytestArchive(branched);
     try {
@@ -259,7 +284,10 @@ try {
       assert.equal(archive.feedbackAt(branch, anchor, null).items[0].text, text);
       const observations = archive.observations('original', 0);
       assert(observations.some(entry => entry.kind === 'replay-result' && entry.data.outcome === 'suffix-verified'));
-      assert(!observations.some(entry => entry.kind === 'replay-result' && entry.data.outcome === 'verified'));
+      const preparation = observations.find(entry => entry.kind === 'replay-result' && entry.data.phase === 'takeover');
+      assert.equal(preparation?.data.outcome, 'verified');
+      assert.equal(preparation.data.verifiedThrough, anchor);
+      assert(!observations.some(entry => entry.kind === 'replay-result' && entry.data.outcome === 'verified' && entry.data.verifiedThrough === through));
     } finally { close(); }
   }
   await page.reload();
@@ -324,8 +352,9 @@ try {
   assert(await input('takeover').isEnabled());
   await clearCommands();
   await press('resume');
-  await status(`已核验第 ${anchor + 1}–${through} 步`);
+  await status('原记录已核验到末尾');
   assert((await commands()).every(({ command }) => ['resume', 'source', 'source-ready', 'source-failed'].includes(command)));
+  assert.equal((await commands()).find(command => command.command === 'source').first, anchor + 1);
   check('未收到接管输入便结束录制时，可直接继续原输入');
 
   const invalid = path.join(output, 'invalid-checkpoint.godotrecord');
@@ -347,9 +376,9 @@ try {
   assert((await commands()).every(command => command.command !== 'restore-checkpoint'));
   check('缺失检查点自动走匹配构建的从头核验');
 
-  const cli = spawnSync(process.execPath, [new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname,
+  const cli = runCli(
     'bundle-replay', branched, '--out', bundle, '--timeline', branch, '--step', String(anchor),
-    '--before', String(anchor), '--after', '10', '--preview-base', origin(mirror), '--include-runtime'], { encoding: 'utf8' });
+    '--before', String(anchor), '--after', '10', '--preview-base', origin(mirror), '--include-runtime');
   assert.equal(cli.status, 0, cli.stderr);
   const launch = JSON.parse(await readFile(path.join(bundle, 'player', 'launch.json')));
   const clip = JSON.parse(await readFile(path.join(bundle, 'player', 'clip.json')));
@@ -410,8 +439,188 @@ try {
   await shared.locator('details summary').click();
   assert.equal(JSON.parse(await shared.locator('#state').textContent()).step, anchor + 10);
   assert.equal(await shared.locator('#viewport').isHidden(), true);
-  assert.deepEqual(errors, []);
   check('CLI 双源发布，原画面跳转、播放、身份校验失败后仍可播放状态', { range: clip.range });
+
+  await shared.close();
+  const floorClip = path.join(output, 'store-floor-cold-clip.godotrecord');
+  const floorEnd = floorContact.step + 22;
+  const floorRange = ['--from', String(floorContact.step), '--to', String(floorEnd)];
+  const floorExtract = runCli('extract', original, ...floorRange, '--out', floorClip);
+  assert.equal(floorExtract.status, 0, floorExtract.error?.message ?? floorExtract.stderr);
+  const floorReceipt = JSON.parse(floorExtract.stdout);
+  assert.equal(floorReceipt.restoredFrom, floorContact.step);
+  assert.equal(floorReceipt.clip.replayPrefix, undefined);
+  const coldVerify = runCli('verify', floorClip);
+  assert.equal(coldVerify.status, 0, coldVerify.error?.message ?? coldVerify.stderr);
+  const coldReport = JSON.parse(coldVerify.stdout);
+  assert.equal(coldReport.original.restoredFrom, floorContact.step);
+  assert.equal(coldReport.source.digestFrom, floorContact.step);
+  assert.equal(coldReport.through, floorEnd);
+  assert.equal(coldReport.sourceTimelineSha256, floorReceipt.timelineSha256);
+  const recorded = await readPlaytestArchive(original, { stateOnly: true });
+  try {
+    const [end] = recorded.archive.frames('original', floorEnd, floorEnd);
+    assert.deepEqual(coldReport.original.event.frame.store, end.store);
+    assert.deepEqual(coldReport.original.event.frame.native, end.native);
+    assert.deepEqual(coldReport.original.event.frame.held, end.held);
+  } finally { recorded.close(); }
+  check('正式 Store 模板从接地帧冷恢复并核验原生观测和后续输入', { restoredFrom: floorContact.step, verifiedThrough: floorEnd });
+
+  const wrongContact = path.join(output, 'store-floor-wrong-contact.godotrecord');
+  const rejectedContact = path.join(output, 'store-floor-unpublished.godotrecord');
+  await copyFile(original, wrongContact);
+  const contactDatabase = new DatabaseSync(wrongContact);
+  try {
+    contactDatabase.prepare("UPDATE frames SET json=json_set(json,'$.native.body.floorNormal.y',1) WHERE path='original' AND step=?").run(floorContact.step);
+  } finally { contactDatabase.close(); }
+  const wrongFloor = runCli('extract', wrongContact, ...floorRange, '--out', rejectedContact);
+  assert.equal(wrongFloor.status, 1, wrongFloor.error?.message ?? wrongFloor.stdout);
+  assert.match(wrongFloor.stderr, /checkpoint-failed/);
+  await assert.rejects(stat(rejectedContact), { code: 'ENOENT' });
+  check('落体地面法线无法回读时拒绝发布冷恢复片段', { step: floorContact.step });
+
+  // Reproduce an older project that only restored the public pose. Its next input
+  // is sensitive to the native floor contact that move_and_slide() cached.
+  if (await input('dialog').evaluate(dialog => dialog.open)) await press('close');
+  const nativeProject = JSON.parse(await readFile(path.join(site, 'playtest', 'store-template.json'), 'utf8'));
+  const filename = '/src/Player.ts';
+  for (const [before, after] of [
+    ['      rebuild: state => this.rebuildBody(state.body),\n', ''],
+    ['      const floorNormal = body.grounded ? this.body.get_floor_normal() : null;\n', ''],
+    ['body: { ...body, floorNormal: floorNormal ? { x: floorNormal.x, y: floorNormal.y } : null },', 'body: { x: body.x, y: body.y },'],
+    ['this.body.velocity = new Vector2(0, Math.min(720, previous.body.vy + 980 * delta));',
+      `const onFloor = this.body.is_on_floor();
+      this.body.velocity = new Vector2(onFloor ? 70 : 0, onFloor ? 40 : Math.min(720, previous.body.vy + 980 * delta));`],
+  ]) {
+    assert(nativeProject.files[filename].includes(before));
+    nativeProject.files[filename] = nativeProject.files[filename].replace(before, after);
+  }
+  const previousProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
+  await page.locator('#import').setInputFiles({ name: 'native-floor-cache.json', mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(nativeProject)) });
+  await page.waitForFunction(previous => globalThis.godotPlayground.get_project_context().result.projectId !== previous
+    && !document.querySelector('#run').disabled, previousProject);
+  await panel();
+  await press('record');
+  await status('正在录制。', 90_000);
+  await canvas.focus();
+  await page.keyboard.press('Space', { delay: 70 });
+  await stepAtLeast(105);
+  await panel();
+  await press('finish');
+  await status('录制结束');
+  const nativeRecording = path.join(output, 'native-floor-cache.godotrecord');
+  await download(nativeRecording);
+  const native = await readPlaytestArchive(nativeRecording);
+  let nativeCut, nativeThrough, continuous;
+  try {
+    nativeThrough = native.archive.paths().find(timeline => timeline.id === 'original').through;
+    const settled = native.archive.frames('original', 1, Math.min(100, nativeThrough - 1))
+      .find(frame => frame.store.body.grounded && frame.store.body.vx > 0);
+    assert(settled, 'the continuous body must move using its settled floor contact');
+    nativeCut = settled.step;
+    [continuous] = native.archive.frames('original', nativeCut + 1, nativeCut + 1);
+    assert(continuous.store.body.x > settled.store.body.x);
+  } finally { native.close(); }
+  await setStep(nativeCut);
+  await press('restore');
+  await status('已恢复第 ' + nativeCut);
+  assert.equal((await evidence()).restoredFrom, nativeCut);
+  await clearCommands();
+  await press('resume');
+  await status('检查点续跑不一致 · 已从起点重新核验至第 ' + nativeThrough + ' 步', 90_000);
+  assert((await commands()).some(command => command.command === 'resume'));
+  assert((await commands()).some(command => command.command === 'source' && command.first === 1));
+  await panel();
+  await setStep(nativeCut);
+  await press('restore');
+  await status('已恢复第 ' + nativeCut);
+  await clearCommands();
+  await press('takeover');
+  await status('分支已就绪');
+  const rebuild = (await commands()).map(command => command.command);
+  assert(rebuild.indexOf('seek') >= 0 && rebuild.indexOf('seek') < rebuild.indexOf('takeover'));
+  await canvas.focus();
+  await page.keyboard.press('ArrowLeft', { delay: 100 });
+  await page.waitForFunction(cut => globalThis.__playgroundWorkbench.inspect().events.some(event =>
+    event.kind === 'started-branch' && event.step === cut), nativeCut);
+  await panel();
+  await press('finish');
+  await status('录制结束');
+  const recoveredBranch = path.join(output, 'native-floor-recovered-branch.godotrecord');
+  await download(recoveredBranch);
+  const reopened = await readPlaytestArchive(recoveredBranch);
+  try {
+    const recovered = reopened.archive.paths().find(timeline => timeline.parent === 'original');
+    assert.equal(recovered.cut, nativeCut);
+    const [branchedFirst] = reopened.archive.frames(recovered.id, nativeCut + 1, nativeCut + 1);
+    assert.deepEqual(branchedFirst.store.body, continuous.store.body);
+    assert.deepEqual(branchedFirst.native.body, continuous.native.body);
+    assert(branchedFirst.input.some(edge => edge.action === 'left' && edge.pressed));
+    const reports = reopened.archive.observations('original', 0).filter(entry => entry.kind === 'replay-result').map(entry => entry.data);
+    const failed = reports.find(entry => entry.phase === 'resume' && entry.outcome === 'mismatch');
+    const repaired = reports.find(entry => entry.phase === 'resume-recovery');
+    const prepared = reports.find(entry => entry.phase === 'takeover');
+    const origin = reopened.archive.observations(recovered.id, 0).find(entry => entry.kind === 'branch-origin');
+    assert.equal(failed.input.observedThrough, nativeCut + 1);
+    assert(failed.differences.includes('native'));
+    assert.equal(repaired.outcome, 'verified');
+    assert.equal(repaired.verifiedThrough, nativeThrough);
+    assert.notEqual(repaired.run.runId, failed.run.runId);
+    assert.equal(prepared.verifiedThrough, nativeCut);
+    assert.equal(origin.data.run.runId, prepared.run.runId);
+  } finally { reopened.close(); }
+  check('原生接地缓存导致首步不符时重建现场，并用核验后的实际轨迹接管', { cut: nativeCut, mismatch: nativeCut + 1, recoveredThrough: nativeThrough });
+
+  const damagedPrefix = path.join(output, 'native-floor-mismatching-prefix.godotrecord');
+  await writeFile(damagedPrefix, await readFile(nativeRecording));
+  const modified = new DatabaseSync(damagedPrefix);
+  try { modified.exec("UPDATE frames SET json=json_set(json,'$.native.body.x',-999) WHERE path='original' AND step=1"); }
+  finally { modified.close(); }
+  await importFile(damagedPrefix);
+  await setStep(nativeCut);
+  await press('restore');
+  await status('已恢复第 ' + nativeCut);
+  await clearCommands();
+  await press('takeover');
+  await status('重跑停止 · diverged');
+  assert.equal((await evidence()).input.observedThrough, 1);
+  assert(!(await commands()).some(command => command.command === 'takeover'));
+  assert.equal(await input('path').locator('option').count(), 1);
+  check('目标帧可以绘制但原生前缀不符时拒绝接管', { target: nativeCut, mismatch: 1 });
+
+  const physicsClip = path.join(output, 'native-floor-clip.godotrecord');
+  const range = ['--from', String(nativeCut), '--to', String(nativeThrough), '--replay-prefix'];
+  const extracted = runCli('extract', nativeRecording, ...range, '--out', physicsClip);
+  assert.equal(extracted.status, 0, extracted.error?.message ?? extracted.stderr);
+  const receipt = JSON.parse(extracted.stdout);
+  assert.equal(receipt.clip.first, nativeCut);
+  assert.equal(receipt.clip.replayPrefix, true);
+  assert.equal(receipt.verifiedThrough, nativeThrough);
+  const verified = runCli('verify', physicsClip);
+  assert.equal(verified.status, 0, verified.error?.message ?? verified.stderr);
+  const result = JSON.parse(verified.stdout);
+  assert.equal(result.source.digestFrom, 0);
+  assert.equal(result.through, nativeThrough);
+  assert.equal(result.sourceTimelineSha256, receipt.timelineSha256);
+  const extractedClip = await readPlaytestArchive(physicsClip);
+  try {
+    assert.throws(() => extractedClip.archive.frames('original', nativeCut - 1, nativeCut - 1), /committed prefix/);
+    const [following] = extractedClip.archive.frames('original', nativeCut + 1, nativeCut + 1);
+    assert.deepEqual(following.store.body, continuous.store.body);
+    assert.deepEqual(following.native, continuous.native);
+  } finally { extractedClip.close(); }
+
+  const rejectedClip = path.join(output, 'native-floor-unpublished.godotrecord');
+  const rejected = runCli('extract', damagedPrefix, ...range, '--out', rejectedClip);
+  assert.equal(rejected.status, 1, rejected.error?.message ?? rejected.stdout);
+  const error = JSON.parse(rejected.stderr);
+  assert.equal(error.code, 'E_PLAYTEST_CLIP_VERIFICATION');
+  assert.equal(error.diagnostics.original.event.step, 1);
+  assert.equal(error.diagnostics.source.digestThrough, 0);
+  await assert.rejects(stat(rejectedClip), { code: 'ENOENT' });
+  check('可执行片段用原输入重建接地状态，前缀偏离时拒绝发布', { from: nativeCut, verifiedThrough: nativeThrough, prefixMismatch: 1 });
+  assert.deepEqual(errors, []);
 } finally {
   report.errors = errors;
   await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');

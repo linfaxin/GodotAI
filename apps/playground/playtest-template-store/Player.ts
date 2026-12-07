@@ -26,10 +26,11 @@ function validState(state: Readonly<PlaytestObject>): state is JumpState {
 }
 
 export default class Player extends CharacterBody2D {
-  private readonly store = new ControlledPlaytestStore<JumpState>('store-jump-v1', {
+  private readonly store = new ControlledPlaytestStore<JumpState>('store-jump-v2', {
     player: pose(64, 232, true), body: pose(350, 50, false), dropActive: false, zoneInside: false,
     entered: 0, jumps: 0, jumpHeld: false, score: 0, reachedTarget: false,
   }, 27931);
+  private readonly bodyScope = this.store.createScope(state => state.body);
   readonly reader = this.store.reader;
   private readonly motion = new PhysicsTestMotionParameters2D();
   private readonly contact = new PhysicsTestMotionResult2D();
@@ -49,13 +50,25 @@ export default class Player extends CharacterBody2D {
     store: this.store,
     staged: { apply: state => this.present(state) },
     pause: paused => { const tree = this.get_tree(); if (tree) tree.paused = paused; },
-    observe: state => ({
-      native: { player: { x: this.position.x, y: this.position.y }, body: { x: this.body.position.x, y: this.body.position.y }, rewardExists: !!this.reward },
-      assertions: { reachedTarget: state.reachedTarget, checkpoint: state.entered > 0 },
-    }),
+    observe: state => {
+      const body = this.sampleBody();
+      const floorNormal = body.grounded ? this.body.get_floor_normal() : null;
+      return {
+        native: {
+          player: { x: this.position.x, y: this.position.y },
+          body: { ...body, floorNormal: floorNormal ? { x: floorNormal.x, y: floorNormal.y } : null },
+          rewardExists: !!this.reward,
+        },
+        assertions: { reachedTarget: state.reachedTarget, checkpoint: state.entered > 0 },
+      };
+    },
     advance: (step, input, held, delta) => this.advance(step, input, held, delta),
     publish: message => this.publish(message),
-    restore: { validate: validState, present: state => { this.present(state as JumpState); return this.presentReact(); } },
+    restore: {
+      validate: validState,
+      rebuild: state => this.rebuildBody(state.body),
+      present: state => { this.present(state); return this.presentReact(); },
+    },
   });
 
   _ready() {
@@ -114,6 +127,21 @@ export default class Player extends CharacterBody2D {
     return { x: vertical.x, y: vertical.y, vx: horizontal.hit ? 0 : vx, vy: vertical.hit ? 0 : vy, grounded: vertical.grounded };
   }
 
+  private sampleBody(): Pose {
+    const { position, velocity } = this.body;
+    return { x: position.x, y: position.y, vx: velocity.x, vy: velocity.y, grounded: this.body.is_on_floor() };
+  }
+
+  private rebuildBody({ x, y, vx, vy, grounded }: Readonly<Pose>) {
+    this.body.position = new Vector2(x, y);
+    this.body.velocity = new Vector2(vx, vy);
+    // The template has a single fixed floor. Snapping rebuilds the solver contact;
+    // a checkpoint is usable only if the body still has the exact recorded pose.
+    if (grounded) this.body.apply_floor_snap();
+    const restored = this.sampleBody();
+    return restored.x === x && restored.y === y && restored.vx === vx && restored.vy === vy && restored.grounded === grounded;
+  }
+
   private advance(step: number, input: PlaytestInput[], held: ReadonlySet<string>, delta: number) {
     const previous = this.store.value;
     const next = { ...previous };
@@ -132,12 +160,18 @@ export default class Player extends CharacterBody2D {
     const vx = (Number(held.has('right')) - Number(held.has('left'))) * 300;
     const vy = jump ? -342 : Math.min(720, previous.player.vy + 1080 * delta);
     next.player = this.move(this, previous.player, vx, vy, delta);
-    if (next.dropActive) next.body = this.move(this.body, previous.body, 0, Math.min(720, previous.body.vy + 980 * delta), delta);
+    if (next.dropActive) {
+      this.body.velocity = new Vector2(0, Math.min(720, previous.body.vy + 980 * delta));
+      this.body.move_and_slide();
+      next.body = this.sampleBody();
+    }
     this.area.transform = transform(next.body.x, next.body.y);
     next.zoneInside = !this.get_world_2d()!.direct_space_state!.intersect_shape(this.area, 1).is_empty();
     if (next.zoneInside && !previous.zoneInside) this.store.enqueue('checkpoint-entered', 1, 'native');
     next.reachedTarget ||= next.player.y < 160;
-    this.store.commit(next);
+    const { body, ...gameplay } = next;
+    if (body !== previous.body) this.bodyScope.writeback(body, { expectedTarget: previous.body });
+    this.store.update(draft => { Object.assign(draft, gameplay); });
   }
 
   private present({ player, body, score }: Readonly<JumpState>) {

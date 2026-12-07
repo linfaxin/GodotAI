@@ -26,7 +26,18 @@
   <div id="api-console-pane" hidden></div>
 </section>
 <div id="panel-resizer" class="resize-handle panel-resizer" role="separator" tabindex="0" aria-label="调整编辑器与预览宽度" aria-orientation="vertical" aria-valuemin="28" aria-valuemax="72" aria-valuenow="52" title="拖动调整宽度，双击恢复默认"><span></span></div>
-<section id="preview-panel" class="preview-panel" aria-label="Godot 场景预览"><div class="panel-toolbar"><div class="preview-heading"><span class="status-dot" id="run-dot"></span><strong>场景预览</strong><span class="preview-tech">Godot · WebGL2</span></div><div class="preview-tools"><span id="fps">— FPS</span><span id="preview-size">640 × 360</span><button id="focus-preview" class="icon-button" title="专注预览 · Esc 返回" aria-label="专注预览" aria-pressed="false"><svg class="icon"><use href="#i-expand"/></svg></button></div></div><div id="preview-body" class="preview-body"><div id="preview-placeholder" role="status" aria-live="polite"><div class="preview-symbol"><svg class="icon"><use href="#i-play"/></svg><span class="loading-ring"></span></div><h1>正在准备场景</h1><p>运行环境就绪后，自动启动当前项目。</p><p class="hint">首次加载需要下载编译器与引擎，请稍候。</p><progress id="progress" max="1" value="0"></progress><a id="preview-login" class="button" target="_blank" rel="noopener noreferrer" hidden>登录预览站点</a></div><div id="preview"></div></div><div class="preview-status"><span id="status">正在加载编译器和类型声明…</span><button id="playtest-toggle" type="button" class="text-button">试玩归档</button><span id="build-info"><span id="telemetry"></span></span></div></section>
+<section id="preview-panel" class="preview-panel" aria-label="Godot 场景预览"><div class="panel-toolbar"><div class="preview-heading"><span class="status-dot" id="run-dot"></span><strong>场景预览</strong><span class="preview-tech">Godot · WebGL2</span></div><div class="preview-tools"><span id="fps">— FPS</span><span id="preview-size">640 × 360</span><button id="focus-preview" class="icon-button" title="专注预览 · Esc 返回" aria-label="专注预览" aria-pressed="false"><svg class="icon"><use href="#i-expand"/></svg></button></div></div><div id="preview-body" class="preview-body"><div id="preview-placeholder" role="status" aria-live="polite"><div class="preview-symbol"><svg class="icon"><use href="#i-play"/></svg><span class="loading-ring"></span></div><h1>正在准备场景</h1><p>运行环境就绪后，自动启动当前项目。</p><p class="hint">首次加载需要下载编译器与引擎，请稍候。</p><progress id="progress" max="1" value="0"></progress><a id="preview-login" class="button" target="_blank" rel="noopener noreferrer" hidden>登录预览站点</a></div><div id="preview"></div></div>
+  <div id="playtest-live-share-bar" hidden>
+    <div id="playtest-live-windows" role="group" aria-label="分享时长">
+      <button type="button" value="10" aria-pressed="false" disabled>10 秒</button>
+      <button type="button" value="30" aria-pressed="true" disabled>30 秒</button>
+      <button type="button" value="60" aria-pressed="false" disabled>60 秒</button>
+    </div>
+    <button id="playtest-live-share" type="button" disabled>分享刚才</button>
+    <button id="playtest-live-share-prefix" type="button" hidden>包含前序输入并下载</button>
+    <span id="playtest-live-share-status" role="status" aria-live="polite"></span>
+  </div>
+  <div class="preview-status"><span id="status">正在加载编译器和类型声明…</span><button id="playtest-toggle" type="button" class="text-button">试玩归档</button><span id="build-info"><span id="telemetry"></span></span></div></section>
 </div><div id="dock-resizer" class="resize-handle dock-resizer" role="separator" tabindex="0" aria-label="调整底部面板高度" aria-orientation="horizontal" aria-valuemin="120" aria-valuemax="340" aria-valuenow="178" title="拖动调整底部面板高度"><span></span></div>
 <section id="dock" class="dock" aria-label="底部输出面板"><div class="dock-toolbar"><div class="dock-tabs" role="tablist" aria-label="输出面板"><button id="problems-tab" role="tab" aria-selected="false" aria-controls="problems-panel">问题<span id="problem-count" class="count">0</span></button><button id="console-tab" role="tab" aria-selected="true" aria-controls="console-panel">控制台<span id="log-count" class="count">0</span></button><button id="debug-tab" role="tab" aria-selected="false" aria-controls="debug-panel" tabindex="-1">API 调试</button></div><div class="dock-actions"><div id="console-actions"><select id="log-filter" aria-label="筛选控制台输出"><option value="all">全部输出</option><option value="error">仅错误</option><option value="warn">警告与错误</option></select><button id="auto-scroll" class="text-button" aria-pressed="true" title="自动滚动到最新输出">跟随输出</button><button id="copy-log" class="icon-button" title="复制可见输出" aria-label="复制控制台输出"><svg class="icon"><use href="#i-copy"/></svg></button><button id="clear-log" class="text-button">清空</button></div><button id="toggle-dock" class="icon-button" title="收起面板" aria-label="收起底部面板" aria-controls="dock" aria-expanded="true"><svg class="icon"><use href="#i-chevron"/></svg></button></div></div><div id="problems-panel" class="dock-content diagnostics-panel" role="tabpanel" aria-labelledby="problems-tab" hidden><div id="diagnostics"><p class="empty">诊断将在这里显示</p></div></div><div id="console-panel" class="dock-content console-panel" role="tabpanel" aria-labelledby="console-tab"><div id="logs" role="log" aria-live="polite"><p class="empty">运行输出将在这里显示</p></div><p id="no-logs" class="empty" hidden>没有匹配的输出</p></div>
 <section id="debug-panel" class="dock-content debug-panel" role="tabpanel" aria-labelledby="debug-tab" tabindex="0" hidden>
@@ -164,6 +175,15 @@
     <button id="playtest-template" data-playtest-operation type="button">打开试玩模板</button>
     <button id="playtest-store-template" data-playtest-operation type="button">打开 Store 试玩模板</button>
     <button id="playtest-native-template" data-playtest-operation type="button">打开原生 Store 试玩模板</button>
+    <button id="playtest-joint-template" data-playtest-operation type="button">打开关节 Store 模板</button>
+    <button id="playtest-scroll-template" data-playtest-operation type="button">打开滚动 Store 模板</button>
+    <button id="playtest-rigid-body-template" data-playtest-operation type="button">打开刚体 Store 模板</button>
+    <button id="playtest-pointer-template" data-playtest-operation type="button">打开指针与存档模板</button>
+    <button id="playtest-platform-template" data-playtest-operation type="button">打开移动平台 Store 模板</button>
+    <label title="滚动录制会删除超出窗口的旧帧，需要支持检查点重建的项目">录制保留 <select id="playtest-retention">
+      <option value="0">完整录制</option><option value="10">最近 10 秒</option>
+      <option value="30">最近 30 秒</option><option value="60">最近 60 秒</option>
+    </select></label>
     <button id="playtest-record" data-playtest-operation type="button">开始录制试玩</button>
     <button id="playtest-finish" data-playtest-operation type="button">结束录制</button>
     <button id="playtest-export" data-playtest-operation type="button">导出归档</button>
@@ -179,15 +199,38 @@
     <button id="playtest-open-version" data-playtest-operation type="button">试玩此归档版本</button>
     <button id="playtest-open-source" data-playtest-operation type="button">打开本次验证的原归档</button>
   </div>
+  <details>
+    <summary>在线反馈收件箱</summary>
+    <div class="playtest-controls">
+      <label>反馈服务地址 <input id="playtest-inbox-origin" type="url" placeholder="https://play.example.com" spellcheck="false"></label>
+      <label>作者密钥 <input id="playtest-inbox-token" type="password" autocomplete="off" maxlength="512"></label>
+      <button id="playtest-inbox-list" data-playtest-operation type="button">读取反馈</button>
+      <button id="playtest-inbox-more" data-playtest-operation type="button" hidden>加载较早反馈</button>
+      <select id="playtest-inbox-feedback" aria-label="在线反馈"></select>
+      <button id="playtest-inbox-open" data-playtest-operation type="button">打开反馈原帧</button>
+      <button id="playtest-inbox-restore" data-playtest-operation type="button">恢复发布项目副本</button>
+    </div>
+  </details>
   <div class="playtest-controls">
     <label>时间线 <select id="playtest-path"></select></label>
+    <button id="playtest-checkout" data-playtest-operation type="button">设为活动时间线</button>
+    <button id="playtest-delete-branch" data-playtest-operation type="button">预览删除分支</button>
     <label>物理步 <input id="playtest-step" type="number" value="1" min="0"></label>
+    <label>帧 ID <input id="playtest-frame-id" type="text" placeholder="可选" maxlength="88" spellcheck="false"></label>
     <button id="playtest-read" data-playtest-operation type="button">查看该步</button>
     <button id="playtest-view" data-playtest-operation type="button">浏览原画面</button>
     <button id="playtest-restore" data-playtest-operation type="button" hidden>恢复到该步</button>
     <button id="playtest-seek" data-playtest-operation type="button">快进到该步</button>
     <button id="playtest-resume" data-playtest-operation type="button">继续原输入</button>
     <button id="playtest-takeover" data-playtest-operation type="button">接管分支</button>
+    <button id="playtest-continue-here" data-playtest-operation type="button"
+      title="新输入会替换独占的后续帧和反馈。共享的后续帧会保留，并建立新分支。">从这里继续（替换独占后续）</button>
+    <label id="playtest-continuation-retention-label" title="只调整本次接管或续录，缩短窗口会裁剪已过期且未被引用的帧" hidden>
+      续录保留 <select id="playtest-continuation-retention">
+        <option value="default">沿用归档默认</option><option value="0">保留全部后续</option>
+        <option value="10">最近 10 秒</option><option value="30">最近 30 秒</option><option value="60">最近 60 秒</option>
+      </select>
+    </label>
     <button id="playtest-cancel" type="button">取消操作</button>
   </div>
   <label id="playtest-view-scrubber" hidden>浏览进度 <input id="playtest-view-slider" type="range" min="0" value="0"></label>
@@ -207,7 +250,9 @@
     <label>验证方式 <select id="playtest-candidate-mode"><option value="regression">回归检查</option><option value="repair">验证修复</option></select></label>
     <label>从第 0 步保持不变到第 <input id="playtest-preserve-through" type="number" min="0" value="0"> 步</label>
     <button id="playtest-compare" data-playtest-operation type="button">验证当前候选</button>
-    <button id="playtest-save-candidate" data-playtest-operation type="button">保存候选归档</button>
+    <button id="playtest-save-candidate" data-playtest-operation type="button">采纳并保存候选</button>
+    <label>回退用的本地原归档 ID <input id="playtest-rollback-source" placeholder="从在线反馈验证时填写" maxlength="128"></label>
+    <button id="playtest-rollback-candidate" data-playtest-operation type="button">回退到原项目副本</button>
   </div>
   <section id="playtest-replay" aria-label="回放导出" hidden>
     <div class="playtest-controls">
@@ -219,6 +264,10 @@
     </div>
     <div class="playtest-controls">
       <a id="playtest-replay-download" download="playtest-replay.html" hidden>下载回放 HTML</a>
+      <button id="playtest-feedback-link" data-playtest-operation type="button">复制本地反馈帧链接</button>
+      <button id="playtest-replay-share-clip" data-playtest-operation type="button">下载片段并复制链接</button>
+      <label id="playtest-replay-share-prefix-label" hidden><input id="playtest-replay-share-prefix" type="checkbox"> 包含选区前的帧，从头重放</label>
+      <input id="playtest-replay-share-link-text" type="url" aria-label="反馈分享链接" readonly hidden>
       <button id="playtest-replay-attach" data-playtest-operation type="button">附上当前预览截图</button>
       <span id="playtest-replay-image-hint" hidden>快进到反馈步后可附图</span>
     </div>

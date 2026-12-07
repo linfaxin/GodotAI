@@ -58,8 +58,9 @@ function abi(value: unknown): asserts value is RuntimeAbi {
       value.runtimeCall !== undefined && (value.runtimeCall !== 1 || value.observation !== 1 || value.lifecycle !== 1) ||
       value.gameProbe !== undefined && (value.gameProbe !== 1 || value.observation !== 1 || value.lifecycle !== 1) ||
       value.inputScript !== undefined && (value.inputScript !== 1 || value.lifecycle !== 1) ||
+      value.playtest !== undefined && (value.playtest !== 1 || value.lifecycle !== 1) ||
       value.scriptDiagnostics !== undefined && (value.scriptDiagnostics !== 1 || value.lifecycle !== 1) ||
-      Object.keys(value).some(key => !['scriptDiagnostics', 'inputScript', 'protocolVersion', 'host', 'audio', 'presentation', 'lifecycle', 'observation', 'runtimeWrite', 'runtimeProperties', 'runtimeCall', 'gameProbe'].includes(key)))
+      Object.keys(value).some(key => !['playtest', 'scriptDiagnostics', 'inputScript', 'protocolVersion', 'host', 'audio', 'presentation', 'lifecycle', 'observation', 'runtimeWrite', 'runtimeProperties', 'runtimeCall', 'gameProbe'].includes(key)))
     fail('E_WORKER_RELEASE_ABI', 'Unsupported Worker runtime ABI');
 }
 function root(value: string): URL {
@@ -116,6 +117,8 @@ export async function prepareWorkerRelease(input: PrepareWorkerReleaseOptions): 
     fail('E_WORKER_RELEASE_ABI', 'Site/runtime/native ABI declarations differ');
   if ((descriptor.runtimeAbi.runtimeWrite || descriptor.runtimeAbi.runtimeProperties || descriptor.runtimeAbi.runtimeCall || descriptor.runtimeAbi.gameProbe || descriptor.runtimeAbi.inputScript) && (descriptor.runtimeProfile !== 'full-engine-v1' || site.engineTarget !== 'template_debug'))
     fail('E_WORKER_RELEASE_ABI', 'Runtime write requires a Full Engine debug target');
+  if (descriptor.runtimeAbi.playtest && (descriptor.runtimeProfile !== 'engine-2d-v1' || site.engineTarget !== 'template_release'))
+    fail('E_WORKER_RELEASE_ABI', 'The standalone playtest ABI requires a 2D release target');
   if (!Array.isArray(runtime.presentationBackends) || !runtime.presentationBackends.length ||
       runtime.presentationBackends.some(value => !['direct', 'bitmap'].includes(String(value))) ||
       new Set(runtime.presentationBackends).size !== runtime.presentationBackends.length || !runtime.presentationBackends.includes(presentation) ||

@@ -19,6 +19,11 @@ let runner: WorkerPreviewRunner | undefined;
 let session: PlaytestSession;
 let recorder: PlaytestRecording | undefined;
 
+const commitFrames = (frames: readonly PlaytestFrame[], captureId?: number) =>
+  (globalThis as typeof globalThis & {
+    commitPlaytestFrames: (batch: readonly PlaytestFrame[], id?: number) => Promise<{ through: number }>;
+  }).commitPlaytestFrames(frames, captureId);
+
 const playtestCLI = {
   async open(root: string, archived: boolean, capture = false) {
     const [descriptorBytes, siteManifestBytes, header] = await Promise.all([
@@ -56,33 +61,39 @@ const playtestCLI = {
       const run = await runner.run({ ...artifact, manifest: { ...manifest, releaseContext } },
         capture ? { playtestPurpose: 'capture' } : undefined);
       session = new PlaytestSession(runner, run.runId);
-      const { contract, initial, controlled, recording } = await readPlaytestBaseline(session, undefined, capture);
-      if (!controlled) throw Error('Playtest requires a controlled 60 Hz project on a matching Full/debug Direct release');
+      const { contract, initial, controlled, recording, rollingCapture } = await readPlaytestBaseline(session, undefined, capture, header.initial?.storage);
+      if (!controlled) throw Error('Playtest requires a controlled 60 Hz project and a matching Direct preview');
       const { runId, workerId, runConfigurationHash } = run;
-      return { contract, initial, recording, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
+      return { contract, initial, recording, rollingCapture, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
     } catch (error) {
       if (!recent.length) throw error;
       throw Error(String(error) + '\n' + recent.join('\n'), { cause: error });
     } finally { unsubscribe(); }
   },
 
-  async beginRecording(manual = false) {
-    const append = (globalThis as typeof globalThis & {
-      commitPlaytestFrames: (frames: readonly PlaytestFrame[]) => Promise<{ through: number }>;
-    }).commitPlaytestFrames;
-    const capture = new PlaytestRecording({ append: (_, frames) => append(frames), finish: async () => {} }, 'original');
-    recorder = capture;
+  async beginRecording(manual = false, branch?: { timeline: string; cut: number }, rolling = false) {
+    const command = branch ? 'takeover' : 'record';
     let captureId: number | undefined;
+    const commit = (frames: readonly PlaytestFrame[]) => commitFrames(frames, captureId);
+    const capture = new PlaytestRecording({
+      append: (_, frames) => commit(frames),
+      ...(branch && { appendInitial: (_timeline, _cut, frame) => commit([frame]) }),
+      finish: async () => {},
+    }, branch?.timeline ?? 'original', branch?.cut);
+    recorder = capture;
     const unsubscribe = session.subscribe(event => {
-      if (event.kind === 'ack' && event.command === 'record') captureId = event.captureId;
+      if (event.kind === 'ack' && event.command === command) captureId = event.captureId;
       if (event.kind === 'frame' && event.frame && captureId !== undefined && event.captureId === captureId) capture.frame(event.frame);
       if (event.kind === 'run-exited' || event.kind === 'capture-ended' && event.captureId === captureId)
         void capture.end(event.reason ?? event.kind);
     });
     void capture.result.then(unsubscribe);
     try {
-      const receipt = await session.send('record', { manual });
-      if (!receipt.captureId || manual && receipt.manual !== true) throw Error('Recording did not receive the requested input capture identity');
+      const receipt = await session.send(command, { manual, rolling });
+      if (branch && manual && receipt.manual !== true)
+        throw Error('This archived build supports keyboard actions for branch recording. Use an actions script.');
+      if (!receipt.captureId || manual && receipt.manual !== true || branch && manual && receipt.step !== branch.cut)
+        throw Error('Recording did not receive the requested input capture identity');
     } catch (error) {
       await capture.end('recording-unconfirmed', String(error));
       throw error;
@@ -97,6 +108,13 @@ const playtestCLI = {
   },
 
   recordingThrough() { return recorder?.receivedThrough ?? 0; },
+
+  async commitRecording() {
+    const capture = recorder;
+    const through = capture?.receivedThrough ?? 0;
+    if (!capture || !await capture.waitForCommit(through)) throw Error('Recording did not commit the selected frame');
+    return through;
+  },
 
   recordingProgress(target: number) {
     return recorder?.stopping ? 'ended' : (recorder?.receivedThrough ?? 0) >= target ? 'reached' : false;
@@ -117,9 +135,15 @@ const playtestCLI = {
   async replay(header: PlaytestHeader, steps: number, target: number, options: {
     timeout: number;
     single?: boolean;
+    checkpoint?: PlaytestFrame;
+    save?: boolean;
     candidate?: { assertion: string; preserveThrough: number; mode: PlaytestCandidateMode; initial: PlaytestState };
   }) {
     const plan = options.candidate;
+    const frames: PlaytestFrame[] = [];
+    const flush = async () => {
+      if (frames.length) await commitFrames(frames.splice(0));
+    };
     const comparison = plan && new PlaytestCandidateComparison(plan.assertion, plan.preserveThrough, plan.mode);
     if (plan && comparison) comparison.compareInitial(header.initial, plan.initial);
     const operation = new AbortController();
@@ -127,23 +151,38 @@ const playtestCLI = {
     let dispose = () => {};
     const settled = new Promise<PlaytestSessionEvent>(resolve => {
       const unsubscribe = session.subscribe(event => {
-        if (event.kind === 'frame' && event.frame) comparison?.receive(event.frame);
+        if (event.kind === 'frame' && event.frame) {
+          comparison?.receive(event.frame);
+          if (options.save) frames.push(event.frame);
+        }
         if (['parked', 'replay-ended', 'run-exited'].includes(event.kind)) resolve(event);
       });
       const abort = () => resolve({ channel: 'godotai.playtest/1', kind: 'replay-ended', reason: 'timeout' });
       signal.addEventListener('abort', abort, { once: true });
       dispose = () => { unsubscribe(); signal.removeEventListener('abort', abort); };
     });
+    const readFrames = async (first: number, last: number) => {
+      // The driver requests the next window only after emitting the current window's frames.
+      await flush();
+      const response = await fetch('/frames?first=' + first + '&last=' + last, { signal });
+      if (!response.ok) throw Error(await response.text());
+      const frames = await response.json() as PlaytestFrame[];
+      comparison?.expect(frames);
+      return frames;
+    };
+    let restoredFrom: number | undefined;
     try {
-      await session.prepare(header, steps, target, async (first, last) => {
-        const response = await fetch('/frames?first=' + first + '&last=' + last);
-        if (!response.ok) throw Error(await response.text());
-        const frames = await response.json() as PlaytestFrame[];
-        comparison?.expect(frames);
-        return frames;
-      }, { candidate: !!comparison, signal, single: options.single });
+      if (options.checkpoint) {
+        const receipt = await session.restore(options.checkpoint, target, readFrames, { signal });
+        restoredFrom = options.checkpoint.step;
+        if (target === restoredFrom) return { event: receipt, restoredFrom };
+        await session.send('resume');
+      } else await session.prepare(header, steps, target, readFrames, { candidate: !!comparison, signal, single: options.single });
       const event = await settled;
-      return { event, ...(comparison ? { comparison: comparison.report(target, event.kind === 'parked' ? event.step : undefined) } : {}) };
+      const result = comparison?.report(target, event.kind === 'parked' ? event.step : undefined);
+      if (result?.passed) await flush();
+      return { event, ...(restoredFrom === undefined ? {} : { restoredFrom }),
+        ...(result && { comparison: result }) };
     } finally {
       dispose();
       operation.abort();

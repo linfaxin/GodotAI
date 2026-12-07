@@ -16,7 +16,7 @@ export async function buildFrontend(dist,mainSource,options={}){
  if(options.executionBackend!==undefined&&options.executionBackend!=='worker')throw Error('E_EXECUTION_BACKEND_RETIRED: build a Worker release');
  const previewHost=options.previewHost?await assertPreviewHost(dist,options.previewHost):await buildPreviewHost(dist,{executionModel:options.executionModel});
  await writePreviewHtml(dist,previewHost);
- if(runtimeProfile==='full-engine-v1'&&options.executionModel!=='proxy-pthread')
+ if((runtimeProfile==='full-engine-v1'||options.playtest)&&options.executionModel!=='proxy-pthread')
   await writePreviewHtml(dist,await buildPreviewHost(dist,{playtest:true}),{playtest:true});
  // Refreshes must remove old entrypoints as well as stop generating them.
  for(const name of ['preview.legacy.html','preview.legacy.js','preview.legacy.js.map'])for(const suffix of ['', '.gz', '.br'])await fs.rm(path.join(dist,name+suffix),{force:true});
@@ -45,6 +45,48 @@ export async function buildFrontend(dist,mainSource,options={}){
   files:{...counterFiles,'/src/start.ts':nativeEntry,'/package.json':JSON.stringify({private:true}),
    '/project.godot':'config_version=5\n\n[application]\nconfig/name="Godot Store playtest"\n\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n',
    '/README.md':'# Godot Store playtest\n\nStart recording and press Space to increment the counter. Edit src/Counter.ts for gameplay and src/start.ts for the native scene projection.\n'},
+ }));
+ const jointFiles={...playtestFiles,...await readProjectFiles('playtest-template-joints',{
+  '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/JointRig.ts':'JointRig.ts','/src/start.ts':'start.ts','/README.md':'README.md',
+ })};
+ await fs.writeFile(path.join(dist,'playtest','joint-template.json'),JSON.stringify({
+  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/JointRig.ts',mode:'production'},
+  files:{...jointFiles,'/package.json':JSON.stringify({private:true})},
+ }));
+ const scrollSource=(await fs.readFile(path.join(playtestDirectory,'scroll.ts'),'utf8')).replace("'./game.js'","'./Playtest.js'");
+ const scrollFiles=await readProjectFiles('playtest-template-scroll',{
+  '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/ScrollDemo.ts':'ScrollDemo.ts','/src/start.ts':'start.ts','/README.md':'README.md',
+ });
+ await fs.writeFile(path.join(dist,'playtest','scroll-template.json'),JSON.stringify({
+  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/ScrollDemo.ts',mode:'production'},
+  files:{...playtestFiles,...scrollFiles,'/src/scroll.ts':scrollSource,'/package.json':JSON.stringify({private:true})},
+ }));
+ const rigidBodySource=(await fs.readFile(path.join(playtestDirectory,'rigid-body.ts'),'utf8')).replace("'./game.js'","'./Playtest.js'");
+ const rigidBodyFiles=await readProjectFiles('playtest-template-rigid-body',{
+  '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/RigidPair.ts':'RigidPair.ts','/src/start.ts':'start.ts','/README.md':'README.md',
+ });
+ await fs.writeFile(path.join(dist,'playtest','rigid-body-template.json'),JSON.stringify({
+  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/RigidPair.ts',mode:'production'},
+  files:{...playtestFiles,...rigidBodyFiles,'/src/rigid-body.ts':rigidBodySource,'/package.json':JSON.stringify({private:true})},
+ }));
+ const pointerFiles=await readProjectFiles('playtest-template-pointer',{
+  '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/SavePointer.ts':'SavePointer.ts','/src/start.ts':'start.ts',
+ });
+ await fs.writeFile(path.join(dist,'playtest','pointer-template.json'),JSON.stringify({
+  schemaVersion:4,runtime:'engine',engineProfile:runtimeProfile,
+  launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/SavePointer.ts',mode:'production'},
+  files:{...playtestFiles,...pointerFiles,'/package.json':JSON.stringify({private:true})},
+ }));
+ const platformFiles=await readProjectFiles('playtest-template-platform',{
+  '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/MovingPlatform.ts':'MovingPlatform.ts','/src/start.ts':'start.ts','/README.md':'README.md',
+ });
+ await fs.writeFile(path.join(dist,'playtest','platform-template.json'),JSON.stringify({
+  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/MovingPlatform.ts',mode:'production'},
+  files:{...playtestFiles,...platformFiles,'/package.json':JSON.stringify({private:true})},
  }));
  for(const [directory,name] of [['playtest-template','template'],['playtest-template-store','store-template']]){
   const files=await readProjectFiles(directory,{

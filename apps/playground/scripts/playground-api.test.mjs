@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createPlaygroundApi} from '../src/playground-api.ts';
 import {createDebugRecorder, debugFailure} from '../src/debug-api.ts';
+import {PlaytestArchiveError} from '@godot-js/engine/playtest/archive';
+import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 
 const release = {releaseId: 'a'.repeat(64), engineProfile: 'full-engine-v1', descriptorSha256: 'b'.repeat(64)};
 const configuration = {executionBackend: 'worker', presentationBackend: 'direct'};
@@ -55,6 +57,493 @@ function fixture(beforeCheck = () => {}, observation, runtimeWrite, runtimePrope
   }
   return {recorder, api, agent, calls, start};
 }
+
+test('feedback clip export forwards a stable selection and keeps binary bytes out of diagnostics', async () => {
+  const input = {archiveId: 'archive', timeline: 'candidate', feedbackId: 'feedback:1', before: 2, after: 1};
+  const file = new File(['snapshot'], 'playtest-2-5.godotrecord');
+  const receipt = {schema: 'godotai.playtest.feedback-share/1', file, recordingRunId: 'run', timeline: 'candidate',
+    feedback: {step: 4, frameId: 'frame-4', feedbackId: input.feedbackId, text: 'Test feedback'}, range: {first: 2, last: 5}, replayPrefix: false};
+  const calls = [], trace = [];
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async exportFeedbackShare(selection, signal) {
+        calls.push({selection, signal});
+        if (selection.feedbackId === 'missing') throw new PlaytestArchiveError('feedback_unavailable', 'Feedback not found');
+        return receipt;
+      },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  for (const invalid of [undefined, {...input, before: -1}, {...input, after: 600}, {...input, feedbackId: 'bad id'},
+    {...input, step: 0}, {...input, replayPrefix: 'true'}])
+    assert.equal((await api.export_playtest_feedback_clip(invalid)).error.code, 'invalid_input');
+  assert.equal((await api.export_playtest_feedback_clip(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.export_playtest_feedback_clip({...input, feedbackId: 'missing'})).error.code, 'not_found');
+  const signal = new AbortController().signal;
+  assert.equal(unwrap(await api.export_playtest_feedback_clip(input, signal)).file, file);
+  assert.deepEqual(calls.at(-1), {selection: input, signal});
+  assert.deepEqual(unwrap(trace.at(-1).result), {...receipt, file: {name: file.name, byteLength: file.size}});
+});
+
+test('opening a feedback clip forwards its File while recording only file metadata', async () => {
+  const file = new File([new Uint8Array(512)], 'playtest-2-5.godotrecord');
+  const receipt = {schema: 'godotai.playtest.feedback-replay/1', archiveId: 'received', recordingRunId: 'run',
+    timeline: 'candidate', parked: {step: 4, frameId: 'frame-4'}, verification: {outcome: 'suffix-verified', verifiedThrough: 4}};
+  const calls = [], trace = [];
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async openFeedbackClip(file, signal) {
+        calls.push({file, signal});
+        return receipt;
+      },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  for (const invalid of [undefined, {}, {file: new Blob([])}, {file: new File(['empty'], 'clip.godotrecord')}])
+    assert.equal((await api.open_playtest_feedback_clip(invalid)).error.code, 'invalid_input');
+  assert.equal((await api.open_playtest_feedback_clip({file}, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  const signal = new AbortController().signal;
+  assert.deepEqual(unwrap(await api.open_playtest_feedback_clip({file}, signal)), receipt);
+  assert.deepEqual(calls, [{file, signal}]);
+  assert.deepEqual(trace.at(-1).input, {file: {name: file.name, byteLength: file.size}});
+});
+
+test('capture sharing accepts absolute frame addresses and keeps file bytes out of diagnostics', async () => {
+  const file = new File([new Uint8Array(512)], 'playtest-2-3.godotrecord');
+  const frameId = '63d60765-280c-4360-8601-b353b90a3ee5';
+  const input = {archiveId: 'archive', timeline: 'candidate', from: {frameId}, to: {step: 3}};
+  const payload = {schema: 'godotai.playtest.capture-share/1', file, timeline: 'candidate', range: {first: 2, last: 3}};
+  const receipt = {schema: 'godotai.playtest.capture-replay/1', parked: {step: 3}, verification: {outcome: 'suffix-verified'}};
+  const calls = [], trace = [];
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async exportCaptureShare(input, signal) { calls.push({input, signal}); return payload; },
+      async openCaptureClip(file, startAt, signal) { calls.push({file, startAt, signal}); return receipt; },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  assert.equal((await api.export_playtest_capture_clip({...input, from: {frameId: 'bad'}})).error.code, 'invalid_input');
+  assert.equal((await api.open_playtest_capture_clip({file, startAt: {step: 0}})).error.code, 'invalid_input');
+  assert.equal((await api.open_playtest_capture_clip({file}, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  const signal = new AbortController().signal;
+  assert.equal(unwrap(await api.export_playtest_capture_clip(input, signal)).file, file);
+  assert.deepEqual(unwrap(trace.at(-1).result), {...payload, file: {name: file.name, byteLength: file.size}});
+  const startAt = {step: 3};
+  assert.deepEqual(unwrap(await api.open_playtest_capture_clip({file, startAt}, signal)), receipt);
+  assert.deepEqual(trace.at(-1).input, {file: {name: file.name, byteLength: file.size}, startAt});
+  assert.deepEqual(calls, [{input, signal}, {file, startAt, signal}]);
+});
+
+test('live capture snapshots validate the rolling window and report a capture with no committed frames', async () => {
+  const file = new File([new Uint8Array(512)], 'playtest-2-3.godotrecord');
+  const payload = {schema: 'godotai.playtest.capture-share/1', file, timeline: 'original', range: {first: 2, last: 3}};
+  const calls = [], trace = [];
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async exportLiveCaptureShare(input, signal) {
+        calls.push({input, signal});
+        if (input.archiveId === 'empty') throw new PlaytestArchiveError('not_ready', 'No committed frames');
+        return payload;
+      },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  const input = {archiveId: 'live', recentSteps: 2};
+  for (const recentSteps of [0, -1, 1.5, 36001])
+    assert.equal((await api.export_playtest_live_capture_clip({...input, recentSteps})).error.code, 'invalid_input');
+  assert.equal((await api.export_playtest_live_capture_clip(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.export_playtest_live_capture_clip({archiveId: 'empty'})).error.code, 'not_ready');
+  const signal = new AbortController().signal;
+  assert.equal(unwrap(await api.export_playtest_live_capture_clip(input, signal)).file, file);
+  assert.deepEqual(calls.at(-1), {input, signal});
+  assert.deepEqual(unwrap(trace.at(-1).result), {...payload, file: {name: file.name, byteLength: file.size}});
+});
+
+test('Store render evidence validates parked coordinates and keeps PNG bytes out of the tool trace', async () => {
+  const bytes = Uint8Array.of(137, 80, 78, 71).buffer;
+  const image = {bytes, mimeType: 'image/png', width: 160, height: 90};
+  const receipt = {schema: 'godotai.playtest.render-evidence/1', step: 12, image};
+  const calls = [], trace = [];
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async readRenderEvidence(input, signal) {
+        calls.push({input, signal});
+        if (input.archiveId === 'missing') return undefined;
+        if (input.runId === 'stale') throw new PlaytestArchiveError('not_ready', 'Frame moved');
+        return receipt;
+      },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  const input = {archiveId: 'archive', timeline: 'original', step: 12, runId: 'parked-run'};
+  for (const invalid of [{step: 0}, {step: undefined}, {frameId: 'bad'}, {timeline: ''}, {runId: ''}])
+    assert.equal((await api.read_playtest_render_evidence({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.read_playtest_render_evidence(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.read_playtest_render_evidence({...input, archiveId: 'missing'})).error.code, 'not_found');
+  assert.equal((await api.read_playtest_render_evidence({...input, runId: 'stale'})).error.code, 'not_ready');
+  const signal = new AbortController().signal;
+  assert.equal(unwrap(await api.read_playtest_render_evidence(input, signal)).image.bytes, bytes);
+  assert.deepEqual(calls.at(-1), {input, signal});
+  assert.deepEqual(unwrap(trace.at(-1).result).image, {mimeType: 'image/png', width: 160, height: 90, byteLength: 4});
+});
+
+test('full Store archive APIs carry the verified playhead and summarize File payloads in the trace', async () => {
+  const file = new File([new Uint8Array(512)], 'playtest.godotrecord');
+  const playhead = {timeline: 'fork', step: 8, frameId: '41b034e7-611b-4014-93d6-61cc09c7b124'};
+  const exported = {schema: 'godotai.playtest.archive-export/1', archiveId: 'source', file, playhead};
+  const opened = {schema: 'godotai.playtest.archive-open/1', archiveId: 'opened', playhead, parked: {...playhead, runId: 'restored'}};
+  const calls = [], trace = [], signal = new AbortController().signal;
+  const {api, subscribe} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async exportFullArchive(archiveId, signal) {
+        calls.push({archiveId, signal});
+        if (archiveId === 'busy') throw new PlaytestArchiveError('busy', 'Capture running');
+        return archiveId === 'source' ? exported : undefined;
+      },
+      async openFullArchive(file, signal) { calls.push({file, signal}); return opened; },
+    }),
+  });
+  subscribe(call => trace.push(call));
+  assert.equal((await api.export_playtest_archive({})).error.code, 'invalid_input');
+  assert.equal((await api.open_playtest_archive({file: new File([], file.name)})).error.code, 'invalid_input');
+  assert.equal((await api.open_playtest_archive({file}, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.export_playtest_archive({archiveId: 'missing'})).error.code, 'not_found');
+  assert.equal((await api.export_playtest_archive({archiveId: 'busy'})).error.code, 'busy');
+  assert.equal(unwrap(await api.export_playtest_archive({archiveId: 'source'}, signal)).file, file);
+  const fileInfo = {name: file.name, byteLength: file.size};
+  assert.deepEqual(unwrap(trace.at(-1).result), {...exported, file: fileInfo});
+  assert.deepEqual(unwrap(await api.open_playtest_archive({file}, signal)), opened);
+  assert.deepEqual(trace.at(-1).input.file, fileInfo);
+  assert.deepEqual(calls.slice(-2), [{archiveId: 'source', signal}, {file, signal}]);
+});
+
+test('Store continuation validates the source and preserves the durable receipt after caller abort', async () => {
+  const receipt = {schema: 'godotai.playtest.continuation/1', timeline: 'branch', range: {first: 2, last: 8}};
+  const controller = new AbortController(), calls = [];
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async continueFromFrame(input, signal) {
+        calls.push({input, signal});
+        if (input.archiveId === 'unknown') return undefined;
+        if (input.archiveId === 'unconfirmed') throw new PlaytestWriteUnconfirmedError('Need to reopen');
+        controller.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', timeline: 'original', step: 7, mode: 'replace', retentionSeconds: 10};
+  for (const invalid of [{step: 0}, {step: undefined}, {frameId: 'junk'}, {mode: 'truncate'}, {retentionSeconds: 15}, {retentionSeconds: '10'}])
+    assert.equal((await api.continue_playtest_from_frame({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.continue_playtest_from_frame(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.continue_playtest_from_frame({...input, archiveId: 'unknown'})).error.code, 'not_found');
+  assert.equal((await api.continue_playtest_from_frame({...input, archiveId: 'unconfirmed'})).error.code, 'write_unconfirmed');
+  assert.deepEqual(unwrap(await api.continue_playtest_from_frame(input, controller.signal)), receipt);
+  assert.deepEqual(calls.at(-1), {input, signal: controller.signal});
+});
+
+test('Store replay controls validate coordinates and preserve verification outcomes', async () => {
+  const calls = [], signal = new AbortController().signal;
+  const mismatch = {parked: null, verification: {outcome: 'mismatch', verifiedThrough: 8}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async seekFrame(input, signal) {
+        calls.push({input, signal});
+        if (input.archiveId === 'missing') return undefined;
+        if (input.replayId === 'stale') throw new PlaytestArchiveError('not_ready', 'No matching replay');
+        return mismatch;
+      },
+      async resumeReplay(input, signal) {
+        calls.push({input, signal});
+        if (input.runId === 'stale') throw new PlaytestArchiveError('not_ready', 'No matching parked run');
+        return mismatch;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', timeline: 'original', step: 9};
+  const activeSeek = {...input, replayId: 'playing'};
+  for (const invalid of [{step: 0}, {step: undefined}, {frameId: 'junk'}, {timeline: ''}, {replayId: ''}, {replayId: 1}])
+    assert.equal((await api.seek_playtest_frame({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.seek_playtest_frame(activeSeek, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal((await api.resume_playtest_replay(input)).error.code, 'invalid_input');
+  assert.equal((await api.resume_playtest_replay({...input, runId: 'parked-run'}, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.seek_playtest_frame({...input, archiveId: 'missing'})).error.code, 'not_found');
+  assert.equal((await api.seek_playtest_frame({...activeSeek, replayId: 'stale'})).error.code, 'not_ready');
+  assert.equal((await api.resume_playtest_replay({...input, runId: 'stale'})).error.code, 'not_ready');
+  assert.deepEqual(unwrap(await api.seek_playtest_frame(input, signal)), mismatch);
+  assert.deepEqual(unwrap(await api.seek_playtest_frame(activeSeek, signal)), mismatch);
+  const resume = {...input, runId: 'parked-run'};
+  assert.deepEqual(unwrap(await api.resume_playtest_replay(resume, signal)), mismatch);
+  assert.deepEqual(calls.slice(-3), [input, activeSeek, resume].map(input => ({input, signal})));
+});
+
+test('Store replay state validates archive access and subscription callbacks', () => {
+  const calls = [], controller = new AbortController(), unsubscribe = () => {};
+  const active = {archiveId: 'playing', status: 'playing', verifiedThrough: 16};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      getReplayState(archiveId) { return archiveId === 'playing' ? active : archiveId === 'opened' ? null : undefined; },
+      subscribeReplayState(archiveId, observer, signal) {
+        calls.push({archiveId, observer, signal});
+        if (archiveId === 'missing') return undefined;
+        observer(active);
+        return unsubscribe;
+      },
+    }),
+  });
+  assert.equal(api.get_playtest_replay_state({}).error.code, 'invalid_input');
+  assert.equal(api.get_playtest_replay_state({archiveId: 'missing'}).error.code, 'not_found');
+  assert.equal(unwrap(api.get_playtest_replay_state({archiveId: 'opened'})), null);
+  assert.deepEqual(unwrap(api.get_playtest_replay_state({archiveId: 'playing'})), active);
+  const observed = [], observer = state => observed.push(state);
+  assert.equal(api.subscribe_playtest_replay_state({archiveId: 'playing'}, null).error.code, 'invalid_input');
+  assert.equal(api.subscribe_playtest_replay_state({archiveId: 'playing'}, observer, AbortSignal.abort()).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal(api.subscribe_playtest_replay_state({archiveId: 'missing'}, observer).error.code, 'not_found');
+  assert.equal(unwrap(api.subscribe_playtest_replay_state({archiveId: 'playing'}, observer, controller.signal)).unsubscribe, unsubscribe);
+  assert.deepEqual(calls.at(-1), {archiveId: 'playing', observer, signal: controller.signal});
+  assert.deepEqual(observed, [active]);
+});
+
+test('Store replay scrub accepts finite slider coordinates and preserves verified seek receipts', async () => {
+  const calls = [], signal = new AbortController().signal;
+  const receipt = {schema: 'godotai.playtest.replay-seek/1', parked: {step: 1, runId: 'parked-run'}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async scrubReplay(input, signal) {
+        calls.push({input, signal});
+        return input.archiveId === 'opened' ? receipt : undefined;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', timeline: 'original', step: -2.5};
+  for (const invalid of [{step: NaN}, {step: Infinity}, {step: '2'}, {step: undefined}, {timeline: ''}])
+    assert.equal((await api.scrub_playtest_replay({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.scrub_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.scrub_playtest_replay({...input, archiveId: 'missing'})).error.code, 'not_found');
+  assert.deepEqual(unwrap(await api.scrub_playtest_replay(input, signal)), receipt);
+  assert.deepEqual(calls.at(-1), {input, signal});
+});
+
+test('Store capture scrub validates capture identity and returns the shared receipt after a late abort', async () => {
+  const abort = new AbortController(), calls = [];
+  const receipt = {schema: 'godotai.playtest.replay-seek/1', parked: {step: 23}, capture: {range: {first: 8, last: 23}}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async scrubReplay(input, signal) {
+        calls.push({input, signal});
+        abort.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', timeline: 'original', step: 99, capture: {runId: 'capture-run', captureId: 2}};
+  for (const capture of [null, {}, {runId: '', captureId: 2}, {runId: 'capture-run', captureId: 0}])
+    assert.equal((await api.scrub_playtest_replay({...input, capture})).error.code, 'invalid_input');
+  assert.equal((await api.scrub_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.deepEqual(unwrap(await api.scrub_playtest_replay(input, abort.signal)), receipt);
+  assert.deepEqual(calls, [{input, signal: abort.signal}]);
+});
+
+test('Store replay rates validate input and acknowledge archived driver capabilities', async () => {
+  const calls = [];
+  const active = {replayId: 'playing', rate: 0.5, rateSupported: true};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      getReplayState(archiveId) { return archiveId === 'opened' ? active : archiveId === 'new' ? null : undefined; },
+      async setReplayRate(input) {
+        calls.push(input);
+        if (input.archiveId === 'legacy') throw new PlaytestArchiveError('unsupported', 'Fixed replay rate');
+        return input;
+      },
+      async resumeReplay(input) { calls.push(input); return input; },
+    }),
+  });
+  const set = {archiveId: 'opened', replayId: 'playing', rate: 4};
+  const resume = {archiveId: 'opened', timeline: 'original', step: 9, runId: 'parked-run', rate: 0.25};
+  for (const rate of [0, 0.24, 4.01, NaN, Infinity, '2']) {
+    assert.equal((await api.set_playtest_replay_rate({...set, rate})).error.code, 'invalid_input');
+    assert.equal((await api.resume_playtest_replay({...resume, rate})).error.code, 'invalid_input');
+  }
+  assert.equal((await api.set_playtest_replay_rate(set, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal(api.get_playtest_replay_rate({archiveId: 'missing'}).error.code, 'not_found');
+  assert.deepEqual(unwrap(api.get_playtest_replay_rate({archiveId: 'new'})), {archiveId: 'new', replayId: null, rate: 1, supported: null});
+  assert.deepEqual(unwrap(api.get_playtest_replay_rate(set)), {archiveId: 'opened', replayId: 'playing', rate: 0.5, supported: true});
+  assert.equal((await api.set_playtest_replay_rate({...set, archiveId: 'legacy'})).error.code, 'unsupported');
+  assert.deepEqual(unwrap(await api.set_playtest_replay_rate(set)), set);
+  assert.deepEqual(unwrap(await api.resume_playtest_replay(resume)), resume);
+  assert.deepEqual(calls.slice(-2), [set, resume]);
+});
+
+test('Store pause and relative stepping validate active and parked playback addresses', async () => {
+  const calls = [], signal = new AbortController().signal;
+  const pause = {paused: true, parked: {step: 8, runId: 'parked-run'}};
+  const step = {moved: false, parked: pause.parked};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async pauseReplay(input, signal) {
+        calls.push({input, signal});
+        if (input.replayId === 'stale') throw new PlaytestArchiveError('not_ready', 'No matching replay');
+        return pause;
+      },
+      async stepReplay(input, signal) {
+        calls.push({input, signal});
+        return step;
+      },
+    }),
+  });
+  const playback = {archiveId: 'opened', replayId: 'playing'};
+  const input = {archiveId: 'opened', timeline: 'original', runId: 'parked-run', step: 8, delta: 1};
+  const active = {...playback, timeline: input.timeline, delta: -4};
+  assert.equal((await api.pause_playtest_replay({archiveId: playback.archiveId})).error.code, 'invalid_input');
+  assert.equal((await api.pause_playtest_replay(playback, AbortSignal.abort())).error.code, 'cancelled');
+  for (const delta of [undefined, 0, 0.5, -1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, '1'])
+    assert.equal((await api.step_playtest_replay({...input, delta})).error.code, 'invalid_input');
+  assert.equal((await api.step_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  for (const invalid of [{...active, replayId: ''}, {...active, timeline: ''}, {...active, runId: input.runId},
+    {...active, step: 8}, {...active, frameId: 'frame:unrelated'}, {...active, delta: 0}]) {
+    assert.equal((await api.step_playtest_replay(invalid)).error.code, 'invalid_input');
+  }
+  assert.equal((await api.step_playtest_replay(active, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.pause_playtest_replay({...playback, replayId: 'stale'})).error.code, 'not_ready');
+  assert.deepEqual(unwrap(await api.pause_playtest_replay(playback, signal)), pause);
+  const jumps = [1, -2, 8, Number.MAX_SAFE_INTEGER].map(delta => ({...input, delta}));
+  for (const jump of jumps) assert.deepEqual(unwrap(await api.step_playtest_replay(jump, signal)), step);
+  assert.deepEqual(unwrap(await api.step_playtest_replay(active, signal)), step);
+  assert.deepEqual(calls.slice(1), [playback, ...jumps, active].map(input => ({input, signal})));
+});
+
+test('Store capture steps infer the recorded timeline and return the result after a late abort', async () => {
+  const abort = new AbortController(), calls = [];
+  const receipt = {schema: 'godotai.playtest.replay-step/1', from: {step: 23}, target: {step: 20},
+    capture: {timeline: 'actual-branch', range: {first: 8, last: 23}}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async stepReplay(input, signal) {
+        calls.push({input, signal});
+        abort.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', capture: {runId: 'capture-run', captureId: 2}, delta: -3};
+  for (const invalid of [{capture: null}, {capture: {}}, {capture: {runId: '', captureId: 2}},
+    {capture: {runId: 'capture-run', captureId: 0}}, {timeline: 'original'}, {replayId: 'replay'},
+    {runId: 'parked-run'}, {step: 23}, {frameId: 'frame'}, {delta: 0}, {delta: 1.5}])
+    assert.equal((await api.step_playtest_replay({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.step_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.deepEqual(unwrap(await api.step_playtest_replay(input, abort.signal)), receipt);
+  assert.deepEqual(calls, [{input, signal: abort.signal}]);
+});
+
+test('Store stop resets a named timeline with an optional playback identity', async () => {
+  const calls = [], signal = new AbortController().signal;
+  const receipt = {schema: 'godotai.playtest.replay-stop/1', parked: {step: 1, runId: 'reset-run'}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async stopReplay(input, signal) {
+        calls.push({input, signal});
+        return receipt;
+      },
+    }),
+  });
+  const address = {archiveId: 'opened', timeline: 'original'};
+  const input = {...address, replayId: 'playing'};
+  for (const invalid of [{...address, archiveId: ''}, {...address, timeline: ''}, {...address, replayId: ''}])
+    assert.equal((await api.stop_playtest_replay(invalid)).error.code, 'invalid_input');
+  assert.equal((await api.stop_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.deepEqual(unwrap(await api.stop_playtest_replay(address)), receipt);
+  assert.deepEqual(unwrap(await api.stop_playtest_replay(input, signal)), receipt);
+  assert.deepEqual(calls, [{input: address, signal: undefined}, {input, signal}]);
+});
+
+test('Store capture stop validates the capture and reports the durable reset after a late abort', async () => {
+  const abort = new AbortController(), calls = [];
+  const receipt = {schema: 'godotai.playtest.replay-stop/1', timeline: 'actual-branch', parked: {step: 8},
+    capture: {range: {first: 8, last: 23}}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async stopReplay(input, signal) {
+        calls.push({input, signal});
+        abort.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', capture: {runId: 'capture-run', captureId: 2}};
+  for (const invalid of [{capture: null}, {capture: {}}, {capture: {runId: '', captureId: 2}},
+    {capture: {runId: 'capture-run', captureId: 0}}, {timeline: 'original'}, {replayId: 'playing'}])
+    assert.equal((await api.stop_playtest_replay({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.stop_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.deepEqual(unwrap(await api.stop_playtest_replay(input, abort.signal)), receipt);
+  assert.deepEqual(calls, [{input, signal: abort.signal}]);
+});
+
+test('finishing a Store capture validates its run and returns the confirmed result after abort', async () => {
+  const controller = new AbortController(), calls = [];
+  const receipt = {schema: 'godotai.playtest.capture-finish/1', range: {first: 10, last: 22}, parked: {step: 22}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async finishCapture(input, signal) {
+        calls.push({input, signal});
+        if (input.archiveId === 'unknown') return undefined;
+        if (input.runId === 'stale') throw new PlaytestArchiveError('not_ready', 'No matching capture');
+        if (input.runId === 'unconfirmed') throw new PlaytestWriteUnconfirmedError('Final write receipt missing');
+        controller.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', runId: 'recording-run', captureId: 2};
+  for (const captureId of [undefined, 0, -1, 1.5, '2'])
+    assert.equal((await api.finish_playtest_capture({...input, captureId})).error.code, 'invalid_input');
+  assert.equal((await api.finish_playtest_capture({...input, runId: undefined})).error.code, 'invalid_input');
+  assert.equal((await api.finish_playtest_capture(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.finish_playtest_capture({...input, archiveId: 'unknown'})).error.code, 'not_found');
+  assert.equal((await api.finish_playtest_capture({...input, runId: 'stale'})).error.code, 'not_ready');
+  assert.equal((await api.finish_playtest_capture({...input, runId: 'unconfirmed'})).error.code, 'write_unconfirmed');
+  assert.deepEqual(unwrap(await api.finish_playtest_capture(input, controller.signal)), receipt);
+  assert.deepEqual(calls.at(-1), {input, signal: controller.signal});
+});
+
+test('seeking during Store capture validates the capture identity and returns the durable receipt', async () => {
+  const controller = new AbortController(), calls = [];
+  const receipt = {schema: 'godotai.playtest.replay-seek/1', capture: {range: {first: 1, last: 22}}, parked: {step: 8}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async seekFrame(input, signal) {
+        calls.push({input, signal});
+        if (input.capture.runId === 'stale') throw new PlaytestArchiveError('not_ready', 'No matching capture');
+        controller.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', timeline: 'original', step: 8, capture: {runId: 'recording-run', captureId: 2}};
+  for (const capture of [null, {}, {runId: '', captureId: 2}, {runId: 'recording-run', captureId: 0}])
+    assert.equal((await api.seek_playtest_frame({...input, capture})).error.code, 'invalid_input');
+  assert.equal((await api.seek_playtest_frame({...input, replayId: 'playing'})).error.code, 'invalid_input');
+  assert.equal((await api.seek_playtest_frame(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.seek_playtest_frame({...input, capture: {...input.capture, runId: 'stale'}})).error.code, 'not_ready');
+  assert.deepEqual(unwrap(await api.seek_playtest_frame(input, controller.signal)), receipt);
+  assert.deepEqual(calls.at(-1), {input, signal: controller.signal});
+});
 
 test('Summer project context reports the active run and its observed capabilities', () => {
   let observation = {supported: null, ready: false};

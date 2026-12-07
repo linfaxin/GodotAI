@@ -614,6 +614,19 @@ try {
   const receipt = readState('evidence', '--step', String(target.step));
   assert.equal(receipt.ownerPath, 'original');
   assert.deepEqual(receipt.frame.store, target.store);
+  const from = { timeline: 'original', step: 0 };
+  const to = { timeline: 'original', step: target.step };
+  const plan = [
+    { op: 'query', at: to, field: '/jumps' },
+    { op: 'query', at: { ...to, timeline: 'missing-timeline' } },
+    { op: 'diff', from, to, field: '/jumps' },
+  ];
+  const planFile = path.join(out, 'store-plan.json');
+  await writeFile(planFile, JSON.stringify(plan));
+  const cliPlan = readState('plan', '--plan-file', planFile);
+  assert.equal(cliPlan.results[0].value, target.store.jumps);
+  assert.equal(cliPlan.results[1].error.code, 'read_failed');
+  assert.deepEqual(cliPlan.results[2].changes, [{ path: '/jumps', kind: 'changed', before: 0, after: target.store.jumps }]);
   await page.locator('#playtest-file').setInputFiles(missingEngine);
   await page.locator('#playtest-open').click();
   await status(page, /归档已打开/);
@@ -624,6 +637,14 @@ try {
   assert.equal(browserReceipt.ownerPath, receipt.ownerPath);
   assert.deepEqual(browserReceipt.store, receipt.frame.store);
   assert.deepEqual(browserReceipt.observations, receipt.observations);
+  const browserPlan = await page.evaluate(tasks => {
+    const api = globalThis.godotPlayground;
+    const { archiveId } = api.get_playtest_archive().result;
+    return api.read_playtest_store_plan({ archiveId, tasks });
+  }, plan);
+  assert.equal(browserPlan.ok, true);
+  assert.deepEqual(browserPlan.result.results, cliPlan.results);
+  record('matches-browser-and-cli-store-plans-with-missing-engine-asset');
   await page.locator('#playtest-seek').click();
   await status(page, /Missing required playtest asset engine\/game\.wasm/);
   record('opens-state-and-rejects-execution-with-missing-engine-asset');
@@ -659,9 +680,9 @@ try {
   const divergentDb = new DatabaseSync(divergentArchive);
   try {
     const first = originalFrames[0];
-    const update = divergentDb.prepare("UPDATE frames SET json=? WHERE path='original' AND step=?");
-    update.run(JSON.stringify({ ...first, store: { ...first.store, reviewDifference: true } }), first.step);
-    update.run('{}', originalPath.through);
+    divergentDb.prepare("UPDATE frames SET store_kind='full',store_json=? WHERE path='original' AND step=?")
+      .run(JSON.stringify({ ...first.store, reviewDifference: true }), first.step);
+    divergentDb.prepare("UPDATE frames SET json='{}' WHERE path='original' AND step=?").run(originalPath.through);
   } finally { divergentDb.close(); }
   const diverged = await verifyPlaytestArchive(divergentArchive, { browser });
   assert.equal(diverged.ok, false);

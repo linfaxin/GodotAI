@@ -3,6 +3,14 @@ import type { PlaytestValue } from './game.js';
 export interface PlaytestFramePosition {
   timeline: string;
   step: number;
+  frameId?: string;
+}
+
+export type PlaytestFrameSelector = PlaytestFramePosition | { timeline: string; frameId: string; step?: undefined };
+
+export function isPlaytestFrameId(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^(?:[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}|initial:[A-Za-z0-9_-]{1,80})$/.test(value);
 }
 
 type StoreChange =

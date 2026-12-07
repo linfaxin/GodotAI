@@ -89,7 +89,7 @@ for(const source of JSON.parse(await fs.readFile(path.join(app,"third-party/sour
 await fs.mkdir(path.join(dist,'resource-inputs/generated'),{recursive:true});
 await fs.copyFile(path.join(project,'generated/assets.js'),path.join(dist,'resource-inputs/generated/assets.js'));
 await buildDemoRuntime(dist,{project:path.join(dist,'resource-inputs'),runtimeProfile});
-await buildFrontend(dist,undefined,{runtimeProfile,previewHost,executionModel});
+await buildFrontend(dist,undefined,{runtimeProfile,previewHost,executionModel,playtest:fullRelease.runtimeAbi?.playtest===1});
 await write('shell-profile.json',JSON.stringify({schemaVersion:2,runtimeProfile,executionModel,shellOnly:false}));
 const resourceInputs=JSON.parse(await fs.readFile(path.join(project,'generated/resource-inputs.json'),'utf8'));
 const resourceReport={...resourceInputs,conversionImporter:runtimeProfile==='engine-2d-v1'?null:resourceInputs.importer,importer:exporter,exporter,template:{sha256:templateHash,target},engineReleaseId:fullRelease.id,generatedManifest:{path:'resource-inputs/generated/assets.js',sha256:sha(await fs.readFile(path.join(dist,'resource-inputs/generated/assets.js')))},output:{path:'engine/game.pck',bytes:(await fs.stat(path.join(dist,'engine/game.pck'))).size,sha256:sha(await fs.readFile(path.join(dist,'engine/game.pck')))},demoPack:{path:'demo-resources.pck',sha256:sha(await fs.readFile(path.join(dist,'demo-resources.pck')))}};

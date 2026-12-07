@@ -583,7 +583,7 @@ const playtestPanel=createPlaytestPanel({
  async startCurrent(signal,purpose){
   signal.throwIfAborted();
   const preview=nativePreview;
-  if(!preview?.supportsInputExample)throw Error('当前预览未准备好，试玩归档需要 Chromium Full/debug Direct');
+  if(!preview?.supportsArchivePlaytest)throw Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览');
   const previousRevision=revision;
   invalidatePlay();
   await preview.stop();
@@ -591,13 +591,13 @@ const playtestPanel=createPlaytestPanel({
   if(preview!==nativePreview||revision!==previousRevision)throw Error('项目已变化，请重新开始试玩操作');
   return new Promise((resolve,reject)=>{
    if(!compile(false,{signal,purpose,resolve,reject}))
-    reject(Error('当前预览未准备好，试玩归档需要 Chromium Full/debug Direct'));
+    reject(Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览'));
   });
  },
  async startArchive(header,inputs,loadPack,signal){
   signal.throwIfAborted();
   const preview=nativePreview;
-  if(!preview)throw Error('试玩归档需要 Chromium Full/debug Direct');
+  if(!preview)throw Error('试玩归档需要支持受控步进的 Direct 预览');
   invalidatePlay();
   const {run,transport,stop}=await preview.runArchive(header,inputs,loadPack,signal);
   const identity={runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash};
@@ -698,7 +698,9 @@ async function start(){
  const restored=await restore(),shared=await importShared();
  select(demos.find(d=>d.id===(shared??new URL(location.href).searchParams.get('project')??restored))??demos[0],false,!shared);
  if(shared)await save(()=>{const url=new URL(location.href);url.hash='';history.replaceState(history.state,'',url.href);});
- await prepareRuntime(true);
+ await prepareRuntime(!location.hash.startsWith('#playtest-archive='));
+ window.addEventListener('hashchange',()=>{void playtestPanel.openFrameLink();});
+ await playtestPanel.openFrameLink();
 }
 start().catch(error=>{
  const {release,preview}=debugRecorder.api.getContext().result;

@@ -158,6 +158,20 @@ body:has(#playtest-dialog[open].playtest-show-frame) #preview iframe { width: 10
 .playtest-heading h2 { margin: 0; font-size: 1.05rem; }
 .playtest-controls input[type=number] { width: 7ch; }
 .playtest-controls input[type=file] { max-width: 17rem; }
+#playtest-live-share-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 11px;
+}
+#playtest-live-windows { display: flex; gap: 3px; }
+#playtest-live-windows button[aria-pressed=true] { border-color: #5488b0; background: #1c364b; }
+#playtest-live-share-status { color: #b6b6b6; overflow-wrap: anywhere; }
+#playtest-live-share-status:empty { display: none; }
 #playtest-evidence { margin: 0; padding: .7rem; max-height: 32vh; overflow: auto; background: #171b23; }
 #playtest-evidence:empty { display: none; }
 #playtest-replay { margin-bottom: .7rem; }

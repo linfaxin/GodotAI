@@ -1,0 +1,11 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/SavePointer.ts" id="1"]
+
+[node name="SavePointer" type="Node2D"]
+script = ExtResource("1")
+
+[node name="Status" type="Label" parent="."]
+offset_left = 22
+offset_top = 20
+mouse_filter = 2

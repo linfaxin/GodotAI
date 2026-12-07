@@ -250,7 +250,7 @@ try {
   const args = ['record', project, '--site', site, '--input', input, '--out', independent];
   if (native) args.push('--entry', 'src/start.ts');
   const captured = command(...args);
-  assert.equal(captured.schemaVersion, 1);
+  assert.equal(captured.schemaVersion, 7);
   assert.equal(command('frame', 'query', independent, '--step', '1', '--field', '/count').value, 1);
   assert.equal(command('verify', independent).sourceTimelineSha256, captured.sourceTimelineSha256);
   console.log('Recorded and verified a v1 archive after delayed Store binding', { renderer, through: captured.committedThrough });

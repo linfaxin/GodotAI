@@ -16,6 +16,7 @@ import { canonical, digest, fail, options, required, writeJson,
 import { applyWebEnginePatches } from '../release/patch-web-engine.mjs';
 import { INPUT_SCRIPT_PATCH, INPUT_SCRIPT_EXPORTS } from '../release/patch-web-input-script.mjs';
 import { GAME_PROBE_PATCH } from '../release/patch-web-game-probe.mjs';
+import { PLAYTEST_RELEASE_PATCH } from '../release/patch-web-playtest.mjs';
 import {getEngineProfile,engineExecution,engineBuildArgs,validateEngineProfile,validateEngineExecution} from '../release/engine-profiles.mjs';
 import {workerRuntimeBuildProof} from '../release/patch-web-worker-runtime.mjs';
 import {webLifecycleBuildProof} from '../release/patch-web-lifecycle.mjs';
@@ -244,9 +245,12 @@ export async function buildBrowserEngine(configuration) {
   const godotCommit = git(sourceRoot, ['rev-parse', '--show-prefix'])?.trim() === ''
     ? git(sourceRoot, ['rev-parse', 'HEAD'])?.trim() ?? 'unknown' : 'unknown';
   const sourceCertified = [moduleCommit, godotCommit].every(commit => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit));
+  const releasePlaytest = configuration.playtest === true;
+  if (releasePlaytest && (!sourceCertified || runtimeProfile !== 'engine-2d-v1' || target !== 'template_release' || execution.executionModel !== 'window'))
+    fail('E_PLAYTEST_TARGET', '--playtest requires a source-certified 2D release and window execution');
   const patches = await applyWebEnginePatches(destination, { python: configuration.python ?? 'python3', executionModel: execution.executionModel,
     gameProbe: runtimeProfile === 'full-engine-v1' && target === 'template_debug',
-    inputScript: sourceCertified && runtimeProfile === 'full-engine-v1' && target === 'template_debug' });
+    inputScript: sourceCertified && runtimeProfile === 'full-engine-v1' && target === 'template_debug', releasePlaytest });
   const lifecycleProof=webLifecycleBuildProof(patches);
   const artifactSetProof={...artifactSetMountBuildProof(patches),...nativeObserverBuildProof(patches),...hostResourceBuildProof(patches),...managedShutdownBuildProof(patches)};
   execution={...execution,lifecycleAbi:lifecycleProof.lifecycleAbi,artifactSetAbi:artifactSetProof.artifactSetAbi,hostResourceAbi:artifactSetProof.hostResourceAbi,shutdownQueueAbi:artifactSetProof.shutdownQueueAbi};
@@ -294,12 +298,13 @@ export async function buildBrowserEngine(configuration) {
     const workerBootstrap=execution.wasmThreads?(workerAssets.some(asset=>!asset.embedded)?'separate':'embedded'):undefined;
     Object.assign(report, await version(destination), { status: 'built', execution:{...execution,workerAssets,...(workerBootstrap?{workerBootstrap}:{})}, modules, resolvedFeatures, resolvedBuildOptions, featuresEvidence:{path:featureEvidencePath,sha256:digest(resolvedOptionsBytes)}, modulesEvidence: { path: 'modules/modules_enabled.gen.h', sha256: digest(modulesHeader) }, template: { path: template, sha256: digest(bytes), bytes: bytes.length,assets }, logSha256: digest(await readFile(`${reportFile}.log`)) });
     bindRuntimeObservation(report, template, assets, configuration.python ?? 'python3');
+    if (patches.some(patch => patch.patchId === PLAYTEST_RELEASE_PATCH)) report.runtimeAbi.playtest = 1;
     if (report.runtimeAbi?.inputScript === 1)
       assertInputScriptBuildProof(report, inspectTemplateRuntimeAssets(bytes, report.runtimeAbi, configuration.python ?? 'python3'));
     await writeJson(reportFile, report); return { status: 'built', sourceCertified: report.sourceCertified, template, report: reportFile };
   } catch (error) { report.status = 'failed'; report.error = error.message; await writeJson(reportFile, report); throw error; }
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { console.log(JSON.stringify(await buildBrowserEngine(options(process.argv.slice(2), ['--development', '--snapshot-only'])))); }
+  try { console.log(JSON.stringify(await buildBrowserEngine(options(process.argv.slice(2), ['--development', '--snapshot-only', '--playtest'])))); }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }

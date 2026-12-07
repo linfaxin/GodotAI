@@ -9,6 +9,7 @@ import {samePlaytestRuntime,type PlaytestHeader,type PlaytestReleaseDocument,typ
 import {loadEngineRelease,loadReleaseContext,loadReleaseInputs,loadRuntimeCandidate,type ReleaseContext} from './engine-assets';
 import {assertCompiledRelease,assertArtifactTarget} from './release-context';
 import {assertArtifactReceipt} from '@godot-js/engine/identities';
+import {resolveArchivedPlaytestPreview} from './playtest-archive-preview';
 import {assertArtifactSet,type ArtifactSet} from '@godot-js/engine/artifact-set';
 import type {DebugPreviewConfiguration} from './debug-api';
 import type {PlaytestReleaseInputs} from './playtest-preview-context';
@@ -17,8 +18,9 @@ import type {PlaytestReleaseInputs} from './playtest-preview-context';
 export async function createEnginePreview(container:HTMLElement, listener:(event:RunnerEvent)=>void,options:{allowLegacyArtifacts?:boolean;onWorkerEvent?:(event:WorkerRunnerEvent)=>void}={}) {
  const manifest=await loadEngineRelease(),context=Object.freeze({...await loadReleaseContext()});
  let configured:string|undefined;
+ let archivePreviewBase:unknown;
  const config=await fetch('./preview-config.json',{cache:'no-cache'});
- if(config.ok){const value=await config.json();configured=value.previewOrigin;}
+ if(config.ok){const value=await config.json();configured=value.previewOrigin;archivePreviewBase=value.playtestArchivePreviewBase;}
  const override=new URL(location.href).searchParams.get('previewOrigin');
  if(override)configured=override;
  if(!configured&&['localhost','127.0.0.1','[::1]'].includes(location.hostname)){
@@ -82,7 +84,8 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  const supportsRuntimeProperties=configuration?.presentationBackend==='direct'&&release.runtimeAbi?.runtimeProperties===1;
  const supportsScriptDiagnostics=release.runtimeAbi?.scriptDiagnostics===1&&configuration?.presentationBackend==='direct';
  const supportsInputExample=release.runtimeAbi?.gameProbe===1&&supportsInputScript(release,configuration?.presentationBackend,globalThis.navigator?.userAgent??'');
- return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsScriptDiagnostics,
+ const supportsArchivePlaytest=supportsInputExample||release.runtimeAbi?.playtest===1&&configuration?.presentationBackend==='direct';
+ return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsArchivePlaytest,supportsScriptDiagnostics,
  get state(){return archivedRunner?.state??runner.state;},
  async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal,playtestPurpose?:'capture'|'verify'){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
@@ -136,29 +139,32 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   loadPack:(sha256:string)=>Promise<Uint8Array>,signal:AbortSignal){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
   signal.throwIfAborted();
-  if(!supportsInputExample)throw Error('试玩归档需要 Chromium Full/debug Direct');
+  if(!supportsArchivePlaytest)throw Error('试玩归档需要支持受控步进的 Direct 预览');
   const operation=++operationSequence;
   const {siteManifestBytes}=await loadReleaseInputs();
   const decode=new TextDecoder();
   const archivedRelease=JSON.parse(decode.decode(inputs.descriptorBytes)) as PlaytestReleaseDocument;
   const archivedSite=JSON.parse(decode.decode(inputs.siteManifestBytes)) as PlaytestSiteDocument;
-  if(!siteManifestBytes||!samePlaytestRuntime(archivedRelease,archivedSite,manifest,JSON.parse(decode.decode(siteManifestBytes))))
-   throw Error('归档需要匹配的预览运行时');
-  const prepared=await prepareWorkerRelease({...inputs,previewBaseUrl:previewRoot.href,
-   presentationBackend:'direct',allowedOrigins:[preview.origin],cachePolicy:'revalidate',signal});
+  const sameRuntime=!!siteManifestBytes&&samePlaytestRuntime(archivedRelease,archivedSite,manifest,JSON.parse(decode.decode(siteManifestBytes)));
+  const archivedRoot=sameRuntime?previewRoot:await resolveArchivedPlaytestPreview(archivePreviewBase,header,inputs,signal);
+  assertLaunch(operation,signal);
+  const prepared=await prepareWorkerRelease({...inputs,previewBaseUrl:archivedRoot.href,
+   presentationBackend:'direct',allowedOrigins:[archivedRoot.origin],cachePolicy:'revalidate',signal});
   const facts=prepared.facts;
   const releaseContext:ReleaseContext={engineProfile:facts.engineProfile,engineReleaseId:facts.releaseId,
-   descriptorHash:facts.descriptorSha256,candidateId:facts.candidateId,releaseRoot:previewRoot.href,
+   descriptorHash:facts.descriptorSha256,candidateId:facts.candidateId,releaseRoot:archivedRoot.href,
    demoDescriptorHash:archivedSite.payloads['demo-release.json'].sha256,...(archivedSite.publicAssets===true?{publicAssets:true}:{})};
   const artifact=await prepareArchivedPlaytest(header,facts,loadPack);
   const verifiedManifest=artifact.manifest as Record<string,unknown>;
-  const compiled={...verifiedManifest,releaseContext:{...(verifiedManifest.releaseContext as ReleaseContext),releaseRoot:previewRoot.href}};
+  const compiled={...verifiedManifest,releaseContext:{...(verifiedManifest.releaseContext as ReleaseContext),releaseRoot:archivedRoot.href}};
   assertCompiledRelease(releaseContext,compiled);
   assertLaunch(operation,signal);
   await Promise.all([runner.stop(),stopArchive()]);
   assertLaunch(operation,signal);
-  const playback=createWorkerRunner({...prepared.release,releaseContext,playtestReleaseInputs:inputs},
-   new URL('preview-playtest.html',previewRoot).href);
+  // An exact versioned deployment already carries the archive's release identity.
+  // The installed runtime needs the archive adapter when only the runtime bytes match.
+  const playback=createWorkerRunner({...prepared.release,releaseContext,...(sameRuntime&&{playtestReleaseInputs:inputs})},
+   new URL(sameRuntime?'preview-playtest.html':'preview.html',archivedRoot).href);
   archivedRunner=playback;
   playback.subscribe(event=>{
    listener(event);

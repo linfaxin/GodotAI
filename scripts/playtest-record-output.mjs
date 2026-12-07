@@ -1,19 +1,16 @@
-import { link, lstat, mkdtemp, rm, stat } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
-import { MAX_PLAYTEST_FILE_BYTES, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
+import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_SCHEMA_VERSION, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
+import { assertNoPlaytestSwap } from './playtest-dry-run.mjs';
+import { adaptPlaytestDatabase, openExistingPlaytestDatabase } from './playtest-sqlite.mjs';
 
 const pageSize = 4096;
 const configure = `PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
   PRAGMA page_size=${pageSize}; PRAGMA max_page_count=${MAX_PLAYTEST_FILE_BYTES / pageSize};`;
 
-const adaptDatabase = db => ({
-  exec(sql, ...bindings) { if (bindings.length) db.prepare(sql).run(...bindings); else db.exec(sql); },
-  one(sql, ...bindings) { return db.prepare(sql).get(...bindings); },
-  all(sql, ...bindings) { return db.prepare(sql).all(...bindings); },
-});
-
 export async function requireNewPlaytestOutput(output) {
+  assertNoPlaytestSwap(output);
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
     const filename = output + suffix;
     try {
@@ -31,39 +28,67 @@ async function stageOutput(output, prepare, signal) {
   const directory = await mkdtemp(path.join(path.dirname(output), '.godotrecord-'));
   const temporary = path.join(directory, 'capture.sqlite');
   try {
-    await prepare(temporary);
+    if (await prepare(temporary) === false) return;
     signal?.throwIfAborted();
     if ((await stat(temporary)).size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest archive exceeds its byte budget');
     await requireNewPlaytestOutput(output);
     signal?.throwIfAborted();
-    // Publish only a closed, standalone SQLite file. Frame writes reopen at the final path
-    // so its journal uses that same name even if this process is abruptly stopped.
+    // Publish the completed file without overwriting another process's output.
     await link(temporary, output);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 }
 
-export async function publishPlaytestRecording(output, header, prepare, signal) {
+export async function publishPlaytestArtifact(output, bytes) {
+  await stageOutput(output, temporary => writeFile(temporary, bytes, { flag: 'wx' }));
+}
+
+export async function publishPlaytestClip(output, prepare, verify) {
+  let clip, verification;
   await stageOutput(output, async temporary => {
     const db = new DatabaseSync(temporary);
     try {
       db.exec(configure);
-      const archive = PlaytestArchive.create(adaptDatabase(db), header);
-      await prepare(archive);
-      await archive.validatePortable({ assetsAlreadyVerified: true, check: () => signal?.throwIfAborted() });
-    } finally {
-      db.close();
-    }
+      const database = adaptPlaytestDatabase(db);
+      clip = await prepare(database);
+      await PlaytestArchive.open(database).validatePortable({ assetsAlreadyVerified: true });
+    } finally { db.close(); }
+    verification = await verify(temporary);
+    if (!verification.ok) throw Object.assign(Error('Playtest clip did not verify through step ' + clip.last), {
+      code: 'E_PLAYTEST_CLIP_VERIFICATION', diagnostics: verification,
+    });
+  });
+  return { ok: true, out: output, schemaVersion: PLAYTEST_SCHEMA_VERSION, clip,
+    verifiedThrough: verification.through, ...(verification.original.restoredFrom !== undefined && { restoredFrom: verification.original.restoredFrom }),
+    timelineSha256: verification.sourceTimelineSha256 };
+}
+
+export async function publishPlaytestArchive(output, save, signal) {
+  await stageOutput(output, async temporary => {
+    const db = new DatabaseSync(temporary);
+    try {
+      db.exec(configure);
+      return await save(adaptPlaytestDatabase(db));
+    } finally { db.close(); }
+  }, signal);
+}
+
+export async function publishPlaytestRecording(output, header, prepare, signal, schemaVersion) {
+  await publishPlaytestArchive(output, async database => {
+    const archive = PlaytestArchive.create(database, header, schemaVersion);
+    await prepare(archive);
+    await archive.validatePortable({ assetsAlreadyVerified: true, check: () => signal?.throwIfAborted() });
   }, signal);
 
+  // Reopen at the final path so the recovery journal uses that name.
   let db;
   try {
     db = new DatabaseSync(output);
     db.exec(configure);
     if (db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode !== 'wal') throw Error('Could not enable the playtest recovery journal');
     db.exec('PRAGMA synchronous=FULL;');
-    const archive = PlaytestArchive.open(adaptDatabase(db));
+    const archive = PlaytestArchive.open(adaptPlaytestDatabase(db));
     return { archive, close() {
       try {
         if (db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()?.busy !== 0
@@ -79,32 +104,87 @@ export async function publishPlaytestRecording(output, header, prepare, signal) 
   }
 }
 
-export async function recoverPlaytestRecording(source, destination) {
-  const output = path.resolve(destination);
+export async function materializePlaytest(archive, destination, executionOnly, signal) {
+  const directory = path.resolve(destination);
+  await mkdir(directory);
+  let assets = 0;
+  try {
+    const extraction = {
+      check: () => signal?.throwIfAborted(),
+      async onAsset(asset) {
+        const target = path.join(directory, asset.path);
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, asset.bytes, { flag: 'wx' });
+        assets++;
+      },
+    };
+    if (executionOnly) await archive.validateExecution(extraction);
+    else {
+      await archive.validatePortable(extraction);
+      await writeFile(path.join(directory, 'project.json'), archive.project(), { flag: 'wx' });
+    }
+    await writeFile(path.join(directory, 'playtest-source.json'), JSON.stringify(archive.header, null, 2), { flag: 'wx' });
+    return { directory, assets };
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export async function withPlaytestArchiveCopy(source, temporary, update, signal) {
   const size = (await stat(source)).size;
   if (size < 512 || size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest file exceeds budget or is empty');
-  let result;
-  await stageOutput(output, async temporary => {
-    // Read schema metadata to pin the committed WAL snapshot before copying in batches.
-    const input = new DatabaseSync(source, { readOnly: true });
-    try {
-      input.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;');
-      await backup(input, temporary);
-    } finally {
-      input.close();
-    }
+  // Pin the committed snapshot and close the source before using the copy.
+  const input = new DatabaseSync(source, { readOnly: true });
+  try {
+    input.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;');
+    await backup(input, temporary, { progress: () => signal?.throwIfAborted() });
+  } finally {
+    input.close();
+  }
 
-    const copy = new DatabaseSync(temporary);
-    try {
-      copy.exec('PRAGMA trusted_schema=OFF;');
-      if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete')
-        throw Error('Could not make the recovered playtest archive standalone');
-      const archive = PlaytestArchive.open(adaptDatabase(copy));
-      await archive.validatePortable();
-      result = { schemaVersion: archive.schemaVersion, paths: archive.paths() };
-    } finally {
-      copy.close();
-    }
+  const copy = new DatabaseSync(temporary);
+  try {
+    signal?.throwIfAborted();
+    copy.exec(configure);
+    if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete')
+      throw Error('Could not make the playtest archive copy standalone');
+    return await update(PlaytestArchive.open(adaptPlaytestDatabase(copy)), copy);
+  } finally {
+    copy.close();
+  }
+}
+
+/** Publish a copy only after all its work has completed and SQLite has closed. */
+export async function publishPlaytestCopy(source, destination, update, signal) {
+  let result;
+  await stageOutput(path.resolve(destination), async temporary => {
+    result = await withPlaytestArchiveCopy(source, temporary, update, signal);
+  }, signal);
+  return result;
+}
+
+export async function writePlaytestArchive(filename, update) {
+  const db = openExistingPlaytestDatabase(filename);
+  try {
+    db.exec(configure + ' PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
+    const actualPageSize = db.prepare('PRAGMA page_size').get().page_size;
+    db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / actualPageSize));
+    return await update(PlaytestArchive.open(adaptPlaytestDatabase(db)));
+  } catch (error) {
+    if ([5, 6].includes(error?.errcode & 0xff))
+      throw Object.assign(Error('Playtest archive is busy', { cause: error }), { code: 'E_PLAYTEST_HEAD_BUSY' });
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
+export async function recoverPlaytestRecording(source, destination) {
+  const output = path.resolve(destination);
+  const result = await publishPlaytestCopy(source, output, async archive => {
+    await archive.validatePortable();
+    return { schemaVersion: archive.schemaVersion, paths: archive.paths() };
   });
   const original = result.paths.find(timeline => timeline.id === 'original');
   return { ok: true, out: output, ...result, reason: original.state === 'recording' ? 'unfinalized-recording' : original.state,

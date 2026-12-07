@@ -490,6 +490,21 @@ export function assertSourcePatchChains(report) {
   for (const [path, patch] of latest) if (report.godotSource?.inputs?.[path] !== patch.afterSha256) fail('E_RELEASE_RECIPE', `Source patch is not in the attested snapshot: ${patch.patchId}`);
   return latest;
 }
+export function assertPlaytestReleaseBuildProof(report) {
+  const implementation = 'scripts/release/patch-web-playtest.mjs';
+  const patchId = 'godotjs-web-playtest-release-v1';
+  if (report.runtimeAbi?.playtest === undefined && !report.recipe?.patches?.some(patch => patch.patchId === patchId)) return;
+  const edge = assertSourcePatchChains(report).get('main/main.cpp');
+  if (report.runtimeAbi?.playtest !== 1 || report.runtimeAbi.lifecycle !== 1
+    || report.runtimeProfile !== 'engine-2d-v1' || report.engineTarget !== 'template_release'
+    || report.resolvedBuildOptions?.threads !== false || report.resolvedBuildOptions?.target !== 'template_release'
+    || report.status !== 'built' || report.sourceCertified !== true
+    || digest(canonical(report.recipe)) !== report.recipeSha256
+    || edge?.patchId !== patchId || edge.implementation?.path !== implementation
+    || !/^[a-f0-9]{64}$/.test(edge.implementation?.sha256 ?? '')
+    || edge.implementation.sha256 !== report.source?.inputs?.[implementation])
+    throw Error('E_PLAYTEST_RELEASE_BUILD_PROOF');
+}
 export function options(args, booleans = []) {
   const result = {};
   for (let index = 0; index < args.length; index++) {
@@ -602,6 +617,7 @@ export async function inspectRelease(directory, { requireCertified = false } = {
   if (attestation.schemaVersion !== 1 || attestation.kind !== 'godot-js-web-release-attestation') fail('E_RELEASE_ATTESTATION', 'Unsupported release attestation');
   if (digest(canonical(attestation.recipe)) !== attestation.recipeSha256) fail('E_RELEASE_RECIPE', 'Attestation recipe was changed');
   assertSourcePatchChains(attestation);
+  assertPlaytestReleaseBuildProof(attestation);
   const wasmSha256 = wasm?.decodedSha256 ?? wasm?.sha256;
   assertRuntimeObservationBuildProof(attestation, wasmSha256);
   assertRuntimeWriteBuildProof(attestation, wasmSha256);

@@ -13,7 +13,7 @@ export interface VerifiedAsset {
   maxDecodedBytes?: number;
 }
 export interface VerifiedRelease {
-  runtimeAbi?: { protocolVersion: 2; host: 1; audio: 1; presentation: 1; lifecycle?: 1; observation?: 1; runtimeWrite?: 1; runtimeProperties?: 1; runtimeCall?: 1; gameProbe?: 1; inputScript?: 1; scriptDiagnostics?: 1 };
+  runtimeAbi?: { protocolVersion: 2; host: 1; audio: 1; presentation: 1; lifecycle?: 1; observation?: 1; runtimeWrite?: 1; runtimeProperties?: 1; runtimeCall?: 1; gameProbe?: 1; inputScript?: 1; scriptDiagnostics?: 1; playtest?: 1 };
   runtimeWorker?: VerifiedAsset;
   runtimeAudioWorklet?: VerifiedAsset;
   artifactReceiptVersion?:2;

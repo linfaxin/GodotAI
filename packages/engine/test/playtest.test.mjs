@@ -168,6 +168,10 @@ test('replay excerpt keeps the committed branch prefix, exact feedback and raw s
     assert(!playtestExcerptJSON(result).includes('</script>'));
     assert.deepEqual(JSON.parse(playtestExcerptJSON(result)), JSON.parse(JSON.stringify(result)));
     assert.equal(archive.feedbackAt('child', 3, null).items.length, 0);
+    const baselineOnly = await archive.rangeExcerpt('child', 0, 0);
+    assert.deepEqual(baselineOnly.range, { first: 0, last: 0, anchor: 0, tickRate: 60 });
+    assert.deepEqual(baselineOnly.baseline, state(0));
+    assert.deepEqual(baselineOnly.frames, []);
     await assert.rejects(archive.excerpt({ ...selection, feedback: { ownerPath: 'original', id: 1 } }), /分叉点之后/);
     await assert.rejects(archive.excerpt(selection, async () => { throw Error('cancelled'); }), /cancelled/);
     assert.equal(archive.observations('child', 0, 2).length, 64);
@@ -194,6 +198,7 @@ test('checkpoint archives enforce frame and replay excerpt byte budgets', async 
     archive.addObservation('original', 1, 'feedback', { text: 'Feedback' });
     await assert.rejects(archive.excerpt({ path: 'original', feedback: { ownerPath: 'original', id: 1 },
       before: 0, after: 59 }), /8 MiB/);
+    await assert.rejects(archive.rangeExcerpt('original', 1, 60), /8 MiB/);
   } finally { sqlite.close(); }
 });
 
@@ -232,7 +237,7 @@ test('unseeded and seeded playtests reopen with their own checkpoint contract', 
       all(sql, ...args) { return sqlite.prepare(sql).all(...args); },
     };
     try {
-      const archive = PlaytestArchive.create(db, { ...header, contract: archiveContract });
+      const archive = PlaytestArchive.create(db, { ...header, contract: archiveContract }, 1);
       assert.throws(() => archive.append('original', [rejected]), /Invalid playtest batch checkpoint/);
       archive.append('original', [accepted]);
       const reopened = PlaytestArchive.open(db);
@@ -370,6 +375,37 @@ test('ending manual recording resumes live play and releases scripted actions', 
   owner.tick();
   assert.deepEqual(owner.applied.at(-1), { input: [{ action: 'right', pressed: false }], held: [] });
   assert.equal(owner.events.filter(event => event.kind === 'frame').length, 1);
+});
+
+test('ending capture for a seek waits for queued input and Store effects before parking', () => {
+  const owner = project();
+  owner.command('describe');
+  assert.equal(owner.events.at(-1).captureSeek, true);
+  owner.command('record');
+  owner.controller.input('right', true);
+  assert.equal(owner.controller.inputEffect('host-input', 4), true);
+  assert.equal(owner.store.enqueue('deferred-result', 5), true);
+  owner.command('end-recording', { forSeek: true });
+  assert.equal(owner.events.at(-1).reason, 'capture-input-pending');
+  owner.tick();
+  owner.tick();
+  const recorded = owner.events.at(-1).frame;
+  assert.deepEqual(recorded.input, [{ action: 'right', pressed: true }]);
+  assert.deepEqual(recorded.effects, [
+    { kind: 'external', name: 'deferred-result', value: 5 }, { kind: 'external', name: 'host-input', value: 4 },
+  ]);
+  owner.store.enqueue('new-result', 6);
+  owner.command('end-recording', { forSeek: true });
+  assert.equal(owner.events.at(-1).reason, 'capture-input-pending');
+  owner.tick();
+  assert.deepEqual(owner.events.at(-1).frame.effects, [{ kind: 'external', name: 'new-result', value: 6 }]);
+  owner.command('end-recording', { forSeek: true });
+  assert.deepEqual(owner.events.at(-1), { channel: PLAYTEST_CHANNEL, kind: 'ack', command: 'end-recording',
+    request: null, step: 2, captureSeek: true });
+  assert(owner.paused());
+  owner.controller.input('left', true);
+  owner.tick();
+  assert.equal(owner.store.step, 2);
 });
 
 test('controller parks at a prefix end, releases historical input on takeover and stops on divergence', () => {
@@ -519,12 +555,104 @@ test('checkpoint restore keeps timers, pending events, RNG and held order across
   assert.equal(mismatch.events.at(-1).reason, 'takeover-unavailable');
 });
 
+test('only checkpoint restore can rebuild the simulation from immutable native observations', () => {
+  const checkpointContract = { ...contract, checkpointVersion: 1 };
+  const archived = { ...frame(1), checkpoint: { rng: contract.seed, timers: [], pending: [], heldOrder: [] } };
+  function start(accept) {
+    const calls = [], events = [];
+    let native = state(0).native;
+    const store = new ControlledPlaytestStore(contract.stateVersion, { step: 0 }, contract.seed);
+    const controller = new PlaytestController({
+      contract: checkpointContract, store, staged: {},
+      pause() {}, advance() {},
+      observe: () => ({ native, assertions: { reached: false } }),
+      publish: event => { events.push(event); return true; },
+      restore: {
+        validate: () => true,
+        present: (_, sample) => { calls.push(['present', sample]); },
+        rebuild: (_, sample) => {
+          assert(Object.isFrozen(sample) && Object.isFrozen(sample.player));
+          assert.equal(store.enqueue('projection-contact', 1, 'native'), false);
+          calls.push(['rebuild', sample]);
+          if (!accept) return false;
+          native = sample;
+        },
+      },
+    });
+    controller.ready();
+    controller.postStep(clock(0));
+    const send = (command, data) => controller.command({ channel: PLAYTEST_CHANNEL, command, ...data });
+    return { send, events, calls, store };
+  }
+  const view = start(true);
+  view.send('view-frame', { step: 1, store: archived.store, native: archived.native });
+  assert.deepEqual(view.calls, [['present', archived.native]]);
+  assert.equal(view.store.step, 0);
+  assert.equal(view.events.at(-1).afterDraw, true);
+
+  const accepted = start(true);
+  accepted.send('restore-checkpoint', { frame: archived, steps: 2 });
+  assert.deepEqual(accepted.calls, [['rebuild', archived.native], ['present', archived.native]]);
+  assert.equal(accepted.events.at(-1).afterDraw, true);
+  assert.equal(accepted.store.step, 1);
+  assert.deepEqual(accepted.store.captureCheckpoint(new Set()), archived.checkpoint);
+
+  const declined = start(false);
+  declined.send('restore-checkpoint', { frame: archived, steps: 2 });
+  assert.deepEqual(declined.calls, [['rebuild', archived.native]]);
+  assert.equal(declined.events.at(-1).reason, 'checkpoint-unavailable');
+  assert.equal(declined.store.step, 0);
+  assert.deepEqual(declined.store.reader.getSnapshot(), { step: 0 });
+});
+
+test('a capture can confirm writes through a paused frame and keep appending to the open recording', async () => {
+  let release;
+  const allowed = new Promise(resolve => { release = resolve; });
+  const committed = [], finishes = [];
+  const recording = new PlaytestRecording({
+    async append(_path, batch) {
+      await allowed;
+      committed.push(...batch.map(frame => frame.step));
+      return { through: batch.at(-1).step };
+    },
+    async finish(path, reason) { finishes.push({ path, reason }); },
+  }, 'original');
+  try {
+    recording.frame(frame(1));
+    assert.equal(recording.receivedThrough, 1);
+    assert.equal(recording.writtenThrough, 0);
+    let confirmed = false;
+    const paused = recording.waitForCommit(1).then(result => { confirmed = result; });
+    await Promise.resolve();
+    assert.equal(confirmed, false);
+    release();
+    await paused;
+    assert.equal(confirmed, true);
+    assert.equal(recording.writtenThrough, 1);
+    assert.deepEqual(committed, [1]);
+    assert.deepEqual(finishes, []);
+    assert.equal(recording.stopping, false);
+    recording.frame(frame(2));
+    assert.equal(await recording.waitForCommit(2), true);
+    assert.deepEqual(committed, [1, 2]);
+  } finally {
+    release();
+    await recording.end();
+  }
+  assert.deepEqual(finishes, [{ path: 'original', reason: 'complete' }]);
+});
+
 test('slow durable writer drains only the already accepted consecutive prefix', async () => {
   let unblock;
   const wait = new Promise(resolve => { unblock = resolve; });
-  const committed = [];
+  const committed = [], batchSizes = [];
   const writer = new PlaytestRecording({
-    async append(_path, batch) { if (!committed.length) await wait; committed.push(...batch); return { through: batch.at(-1).step }; },
+    async append(_path, batch) {
+      if (!committed.length) await wait;
+      batchSizes.push(batch.length);
+      committed.push(...batch);
+      return { through: batch.at(-1).step };
+    },
     async finish() {},
   }, 'original');
   for (let step = 1; step <= 120; step++) writer.frame(frame(step));
@@ -532,6 +660,7 @@ test('slow durable writer drains only the already accepted consecutive prefix', 
   const result = await writer.result;
   assert.equal(result.reason, 'queue-capacity');
   assert.equal(result.firstMissing, 97);
+  assert.deepEqual(batchSizes, [8, 64, 24]);
   assert.deepEqual(committed.map(frame => frame.step), Array.from({ length: 96 }, (_, index) => index + 1));
 });
 
@@ -555,12 +684,18 @@ test('windowed replay seeks without loading the suffix and continues past the pr
     command: data => controller.command(data),
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   }, runId);
-  const parked = [];
-  session.subscribe(event => { if (event.kind === 'parked') parked.push(event); });
+  const parked = [], progress = [];
+  session.subscribe(event => {
+    if (event.kind === 'parked') parked.push(event);
+    if (event.kind === 'replay-progress') progress.push(event.verifiedThrough);
+  });
   const end = 1000;
+  let releaseRefill;
+  const refill = new Promise(resolve => { releaseRefill = resolve; });
   try {
     await session.prepare({ contract, initial: observed(0) }, end, 1, async (first, last) => {
       reads.push([first, last]);
+      if (first === 2) await refill;
       return Array.from({ length: last - first + 1 }, (_, index) => source(first + index));
     });
     controller.advance(1 / 60);
@@ -569,14 +704,78 @@ test('windowed replay seeks without loading the suffix and continues past the pr
     assert.equal(parked[0].sourceEnd, false);
     assert.deepEqual(reads, [[1, 1]]);
     await session.send('resume');
-    for (let loop = 0; loop < end + 40 && !parked[1]; loop++) {
+    assert.equal((await session.send('describe')).mode, 'buffering');
+    await session.send('pause-replay');
+    assert.equal(parked.length, 1);
+    releaseRefill();
+    for (let loop = 0; loop < 40 && !parked[1]; loop++) {
       if (paused) await new Promise(resolve => setImmediate(resolve));
       else { controller.advance(1 / 60); controller.postStep(clock(step)); }
     }
-    assert.equal(parked[1]?.step, end);
-    assert.equal(parked[1]?.sourceEnd, true);
+    assert.equal(parked[1]?.step, 2);
+    assert.equal(parked[1]?.reason, 'paused');
+    assert.equal(paused, true);
+    assert.deepEqual(progress, []);
+    await session.send('resume');
+    for (let loop = 0; loop < end + 40 && !parked[2]; loop++) {
+      if (paused) await new Promise(resolve => setImmediate(resolve));
+      else { controller.advance(1 / 60); controller.postStep(clock(step)); }
+    }
+    assert.equal(parked[2]?.step, end);
+    assert.equal(parked[2]?.sourceEnd, true);
+    assert.deepEqual(progress, Array.from({ length: end / 8 - 1 }, (_, index) => (index + 1) * 8));
     assert(reads.every(([first, last]) => last - first < 32));
-  } finally { session.close(); }
+  } finally { releaseRefill(); session.close(); }
+});
+
+test('replay rate schedules native ticks while keeping every simulated delta fixed', t => {
+  let now = 0, paused = false;
+  t.mock.method(Date, 'now', () => now);
+  const messages = [], deltas = [];
+  const store = new ControlledPlaytestStore(contract.stateVersion, { step: 0 }, contract.seed);
+  const controller = new PlaytestController({
+    contract, store, pause(value) { paused = value; },
+    observe: value => ({ native: { player: { x: value.step } }, assertions: { reached: value.step >= 5 } }),
+    advance(step, _input, _held, delta) { deltas.push(delta); store.commit({ step }); },
+    publish(data) { messages.push(data); return true; },
+  });
+  const send = (command, fields) => controller.command({ channel: PLAYTEST_CHANNEL, command, ...fields });
+  let physics = 0;
+  const tick = () => {
+    if (!paused) controller.advance(1 / 60);
+    controller.postStep(clock(++physics));
+  };
+  controller.ready();
+  controller.postStep(clock(0));
+  send('prepare', { contract, initial: state(0), steps: 4 });
+  send('source', { frames: [1, 2, 3, 4].map(step => frame(step)) });
+  send('seek', { step: 1 });
+  tick();
+  send('set-replay-rate', { rate: 0 });
+  assert.equal(messages.at(-1).reason, 'invalid-replay-rate');
+  send('set-replay-rate', { rate: 0.5 });
+  assert.equal(messages.at(-1).playbackRate, 0.5);
+  send('resume');
+
+  assert.equal(controller.budget(), 1);
+  assert.equal(paused, true);
+  controller.advance(1 / 60); // A process-always driver may still receive the reserved tick.
+  controller.postStep(clock(++physics));
+  assert.equal(store.value.step, 1);
+  assert.equal(paused, false);
+  now = 34;
+  assert.equal(controller.budget(), 1);
+  tick();
+  assert.equal(store.value.step, 2);
+
+  send('set-replay-rate', { rate: 2 });
+  now += 17;
+  assert.equal(controller.budget(), 2);
+  tick();
+  tick();
+  assert.equal(messages.at(-1).kind, 'parked');
+  assert.equal(messages.at(-1).step, 4);
+  assert.deepEqual(deltas, Array(4).fill(1 / 60));
 });
 
 test('controlled store enforces one commit, separates native events and replays recorded external results', () => {

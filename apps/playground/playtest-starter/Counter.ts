@@ -9,7 +9,8 @@ export default class Counter extends Node {
 
   readonly playtest = new PlaytestController({
     contract: {
-      version: 1, stateVersion: this.store.stateVersion, tickRate: 60, checkpointVersion: 1,
+      version: 1, stateVersion: this.store.stateVersion, tickRate: 60, checkpointVersion: 1, checkpointTakeover: true,
+      checkpointRetention: true,
       actions: ['increment'], assertions: { counted: 'target', validCount: 'invariant' },
     },
     store: this.store,
@@ -26,6 +27,8 @@ export default class Counter extends Node {
     publish: value => this.publish(value),
     restore: {
       validate: state => this.validCount(state.count),
+      // The counter's complete simulation state is restored by the Store.
+      rebuild: () => {},
       present: () => this.present(),
     },
   });
