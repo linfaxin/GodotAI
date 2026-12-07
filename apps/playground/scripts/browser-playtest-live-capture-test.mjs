@@ -550,15 +550,17 @@ try {
     await api.read_playtest_frame({ ...address, step: first });
     const stillRecording = api.get_playtest_archive().result.capture;
     const abort = new AbortController();
-    let competing;
+    let lateStop;
     globalThis.onCaptureFinish = () => {
-      competing = api.stop_playtest_replay(input);
+      lateStop = api.stop_playtest_replay(input);
       abort.abort();
     };
     globalThis.dropFinishReceipt = true;
+    const sought = api.seek_playtest_frame({ ...input, timeline: address.timeline, step: first });
+    const scrubbed = api.scrub_playtest_replay({ ...input, timeline: address.timeline, step: first - 3 });
     const stopped = await api.stop_playtest_replay(input, abort.signal);
-    return { stale, invalid, before, stillRecording, capture, competing: await competing,
-      replies: [stopped], abortedAfterStop: abort.signal.aborted };
+    return { stale, invalid, before, stillRecording, capture, lateStop: await lateStop,
+      replies: [stopped, await sought, await scrubbed], abortedAfterStop: abort.signal.aborted };
   }, {address: {archiveId, timeline: branchRange.timeline}, first: seekWindow.range.last})
     : mixedCapture ? await player.evaluate(async ({ address, first, rolling }) => {
     const api = globalThis.godotPlayground;
@@ -628,13 +630,13 @@ try {
   assert.equal(capturePosition.invalid.error?.code, stopCapture || stepCapture ? 'invalid_input' : 'not_found');
   assert.equal(capturePosition.before.error?.code, 'cancelled');
   assert.deepEqual(capturePosition.stillRecording, capturePosition.capture);
-  if (stopCapture) assert.equal(capturePosition.competing.error?.code, 'busy');
-  else assert.equal(capturePosition.cancelled.error?.code, 'cancelled');
+  if (!stopCapture) assert.equal(capturePosition.cancelled.error?.code, 'cancelled');
   assert.equal(capturePosition.abortedAfterStop, true);
-  assert.equal(capturePosition.replies.length, stopCapture ? 1 : stepCapture && rolling && !mixedCapture ? 4 : 3);
+  assert.equal(capturePosition.replies.length, stepCapture && rolling && !mixedCapture ? 4 : 3);
   const [positioned, ...otherReplies] = capturePosition.replies;
   assert(positioned.ok, JSON.stringify(positioned));
-  if (mixedCapture) {
+  if (stopCapture) assert.deepEqual(capturePosition.lateStop, positioned);
+  if (mixedCapture || stopCapture) {
     for (const reply of otherReplies) {
       assert(reply.ok, JSON.stringify(reply));
       assert.equal(reply.result.schema, 'godotai.playtest.replay-seek/1');

@@ -81,7 +81,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 录制中拖动时传入 `capture: {runId, captureId}`。同一录制的连续请求共享一次停录并提交剩余帧，最新目标以裁剪后的首尾录制帧为边界。发出停录命令前可取消单次请求，取消整个批次会继续录制。发出停录命令后，请求共用最终定位回执及其中的 `capture` 写入结果。未消费的输入和 Store 效果继续由录制处理，此时拖动请求返回 `busy`。
 
-拖动、精确寻帧和跳步共享定位队列。绝对定位设置目标，后续跳步以最新排队目标为基准。例如拖到第 100 步后立即前进 2 步，会核验到第 102 步。播放中共享一次暂停，录制中使用同一录制身份共享一次停录和写入确认。有效请求按各自的回执格式返回最终目标及实际停帧。精确目标必须有效，拖动和跳步按保留范围夹取。取消请求会从待核验目标中移除它，已接收的后续请求保留其计算基准。
+拖动、精确寻帧、跳步和停止复位共享定位队列。绝对定位设置目标，后续跳步以最新排队目标为基准。例如拖到第 100 步后立即前进 2 步，会核验到第 102 步。播放中共享一次暂停，录制中使用同一录制身份共享一次停录和写入确认。有效请求按各自的回执格式返回最终目标及实际停帧。精确目标必须有效，拖动和跳步按保留范围夹取。取消请求会从待核验目标中移除它，已接收的后续请求保留其计算基准。
 
 宿主可把回放回执中的 `parked` 坐标和运行 ID 传给 `read_playtest_render_evidence({archiveId, timeline, runId, step?, frameId?}, signal?)`。`godotai.playtest.render-evidence/1` 回执包含归档帧、构建和运行身份、渲染序号、`image.bytes` 中的 PNG（`ArrayBuffer`）、场景树采样，以及项目 `probes` 声明的属性。PNG 最长边上限为 960 像素，场景树按深度 4、最多 200 节点采样。截图和采样来自同一次渲染探针。用 `frameId` 可稳定寻址，也可用录制步号读取旧归档的停帧。读取期间继续播放、切换停帧或关闭预览会使旧请求返回 `not_ready`。该接口使用 Chromium Full/debug Direct 的探针能力。
 
@@ -89,7 +89,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 续播过程中可以从 `get_playtest_archive().result.replay` 取得本次 `replayId`，再调用 `pause_playtest_replay({archiveId, replayId}, signal?)`。新版驱动在下一帧核验成功时停下，旧驱动会在已确认的范围内重建停帧。暂停和续播回执都给出本次 `replayId`、`paused` 和实际 `parked`。如果已自然播到末尾，回执给出末帧，`paused` 为 `false`。暂停请求发出后会等待停帧结果。
 
-宿主可调用 `stop_playtest_replay({archiveId, timeline, replayId?}, signal?)` 停止指定时间线的续播并复位。播放中会先停稳，再核验该时间线当前保留的第一个录制帧。完整归档回到第 1 步，滚动归档和片段回到所选时间线保留的首帧。已暂停或空闲时也可直接复位。提供 `replayId` 时，它必须匹配该时间线最近一次宿主续播。`godotai.playtest.replay-stop/1` 回执给出 `target`、`verification` 和实际 `parked`。再次回放或单步时使用新的停帧坐标和运行 ID。等待停稳时取消会保留实际暂停位置。其他定位进行中返回 `busy`。
+宿主可调用 `stop_playtest_replay({archiveId, timeline, replayId?}, signal?)` 停止指定时间线的续播并复位。停止请求把时间线保留的首帧设为目标。完整归档的首帧在第 1 步，滚动归档和片段使用各自保留的首帧。停止后紧接跳步时，从该首帧计算偏移。已暂停或空闲时也可直接复位。提供 `replayId` 时，它必须匹配该时间线最近一次宿主续播。`godotai.playtest.replay-stop/1` 回执给出最终 `target`、`verification` 和实际 `parked`。有对应的续播状态且最终目标成功复位时，状态订阅报告 `stopped`。再次回放或单步时使用新的停帧坐标和运行 ID。等待停稳时取消整个批次会保留实际暂停位置。
 
 录制中使用 `stop_playtest_replay({archiveId, capture: {runId, captureId}}, signal?)`。宿主先停稳录制并确认所有已接收帧的写入，再核验实际写入时间线裁剪后保留的第一个录制帧。接管后尚未写入新帧时，复位到来源时间线的首帧。新录制完全没有写入帧时，停止预览，`target` 和 `parked` 为 `null`。回执中的 `capture` 给出最终写入范围，停录命令发出后取消仍会等待这份结果。未消费的输入和 Store 效果继续由录制处理，此时返回 `busy`。
 
