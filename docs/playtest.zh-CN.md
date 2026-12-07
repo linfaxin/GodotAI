@@ -435,4 +435,4 @@ node scripts/playtest-archive.mjs branches branched.godotrecord delete --timelin
 
 `checkout` 持久化活动时间线，也可以修复失效的活动分支引用。已有文件默认使用 `original`。`verify`、`step` 与 `branch` 可用 `--timeline` 覆盖默认选择。删除预览返回受影响的帧和观测数量，只允许删除非活动的叶子分支。Playground 面板提供相同的切换和删除流程，Agent 可通过 `list_playtest_branches`、`checkout_playtest_branch`、`plan_playtest_branch_deletion` 和 `delete_playtest_branch` 操作。
 
-长时间线中，定位 API 可以从目标附近的合格检查点重建并核验到目标帧。回执的 `restoredFrom` 和 `source.digestFrom` 标明实际覆盖的区间，`suffix-verified` 表示该段已核验。检查点恢复或后缀核验失败时，会回到起点或保留窗口起点核验。候选回归仍从第 0 步核验完整原路径。
+定位 API 距可用起点至少 20 秒时，可以从目标附近的合格检查点重建并核验到目标帧。回执的 `restoredFrom` 和 `source.digestFrom` 标明实际覆盖的区间，`suffix-verified` 表示该段已核验。检查点恢复或后缀核验失败时，会回到起点或保留窗口起点核验。候选回归仍从第 0 步核验完整原路径。

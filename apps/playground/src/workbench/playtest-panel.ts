@@ -1433,12 +1433,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const clip = source.header.clip;
     control?.report({ status: 'preparing', runId: null, verifiedThrough: null });
     const retained = retainedStart(source, item.id);
-    const nearby = preferNearbyCheckpoint && !clip && source.header.contract.checkpointRetention === true
-      && source.header.contract.checkpointTakeover === true && target - retained > 240;
+    const nearbyStep = preferNearbyCheckpoint && !clip && source.header.contract.checkpointRetention === true
+      && source.header.contract.checkpointTakeover === true && target - retained >= 20 * source.header.contract.tickRate
+      ? target - 24 : undefined;
     let checkpoint: PlaytestFrame | undefined;
-    if (nearby) {
+    if (nearbyStep !== undefined) {
       try {
-        const [candidate] = await readSource(source, item.id, anchor)(target - 24, target - 24);
+        const [candidate] = await readSource(source, item.id, anchor)(nearbyStep, nearbyStep);
         if (candidate && validPlaytestCheckpoint(candidate, source.header.contract)) checkpoint = candidate;
       } catch { signal.throwIfAborted(); }
     }
@@ -1459,12 +1460,17 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (checkpoint) {
         // Recorded runtimes resume to their declared source end. Set that end to the requested step for a suffix seek.
         const atCheckpoint = target === checkpoint.step;
+        const useNearbyCheckpoint = checkpoint.step === nearbyStep;
         const receipt = await next.restore(checkpoint, atCheckpoint ? item.through : target, read, options);
         restoredFrom = checkpoint.step;
         control?.report({ verifiedThrough: checkpoint.step });
         if (atCheckpoint) result = { ...receipt, kind: 'parked', frame: checkpoint, sourceEnd: target === item.through };
         else {
-          result = await playbackTerminal(next, signal, () => next.send('resume'), control);
+          result = await playbackTerminal(next, signal, async () => {
+            if (useNearbyCheckpoint && !control?.rate)
+              await next.send('set-replay-rate', { rate: 4 }, 300).catch(() => {});
+            return next.send('resume');
+          }, control);
           if (result.kind === 'parked') result = { ...result, sourceEnd: result.step === item.through };
         }
       } else {
@@ -1476,7 +1482,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       result = { channel: PLAYTEST_CHANNEL, kind: 'unavailable',
         reason: signal.aborted ? 'cancelled' : operationError(error) };
     }
-    if (nearby && checkpoint?.step === target - 24 && result.kind !== 'parked' && !signal.aborted)
+    if (nearbyStep !== undefined && checkpoint?.step === nearbyStep && result.kind !== 'parked' && !signal.aborted)
       return seekArchive(source, item, anchor, signal, phase, control);
     return settleReplay(source, item, run, restoredFrom === undefined ? 1 : Math.min(target, restoredFrom + 1),
       anchor, phase, result, signal, restoredFrom, control);

@@ -13,7 +13,7 @@ const out = path.resolve(option('--out', '.artifacts/playtest-replay-control'));
 // This fixture must predate both native replay pause and periodic progress.
 const legacy = option('--legacy-archive', undefined);
 const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
-const command = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 120_000 }));
+const command = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 180_000 }));
 await mkdir(out, { recursive: true });
 
 const source = path.join(out, 'source.godotrecord');
@@ -42,11 +42,14 @@ const rollingEnd = command('step', rolling, '--input', input, '--retain-seconds'
 assert.equal(rollingEnd, 624);
 const full = path.join(out, 'long.godotrecord');
 await copyFile(source, full);
-const fullEnd = command('step', full, '--input', input).committedThrough;
-assert.equal(fullEnd, 624);
+const longTarget = 2200;
+const fullSteps = 2400;
+await writeFile(input, JSON.stringify({ steps: Array.from({ length: 20 }, () => ({ steps: 117 })) }));
+const fullEnd = command('step', full, '--input', input, '--timeout', '150000').committedThrough;
+assert.equal(fullEnd, fullSteps);
 const branch = path.join(out, 'long-branch.godotrecord');
 await writeFile(input, JSON.stringify({ steps: [{ steps: 12 }] }));
-assert.equal(command('branch', full, '--input', input, '--step', '450', '--name', 'alternate', '--out', branch).committedThrough, 462);
+assert.equal(command('branch', full, '--input', input, '--step', String(longTarget), '--name', 'alternate', '--out', branch).committedThrough, longTarget + 12);
 
 const clip = path.join(out, 'clip.godotrecord');
 const clipped = command('extract', source, '--from', '9', '--to', '24', '--out', clip);
@@ -629,35 +632,39 @@ try {
   assert.equal(unwrap(await call('seek_playtest_frame', { ...mismatchPosition, step: mismatchAt })).parked, null);
 
   const long = await open(branch);
-  const address = { archiveId: long.archiveId, timeline: 'original', step: 450 };
+  const address = { archiveId: long.archiveId, timeline: 'original', step: longTarget };
+  // Warm the runtime before measuring either path. Both measured seeks start a fresh game run.
+  const shortSeek = unwrap(await call('seek_playtest_frame', { ...address, step: 450 }));
+  assert.equal(shortSeek.parked.step, 450);
+  assert.equal(shortSeek.verification.outcome, 'verified');
   const mark = performance.now();
   const quick = unwrap(await call('seek_playtest_frame', address));
   const quickMs = performance.now() - mark;
-  assert.equal(quick.parked.step, 450);
-  assert.equal(quick.verification.restoredFrom, 426);
+  assert.equal(quick.parked.step, longTarget);
+  assert.equal(quick.verification.restoredFrom, longTarget - 24);
   assert.equal(quick.verification.outcome, 'suffix-verified');
-  assert.equal(quick.verification.verifiedThrough, 450);
-  assert.equal(quick.verification.source.digestFrom, 426);
+  assert.equal(quick.verification.verifiedThrough, longTarget);
+  assert.equal(quick.verification.source.digestFrom, longTarget - 24);
   assert.match(quick.verification.source.sha256, /^[a-f0-9]{64}$/);
-  const match = command('frame', 'evidence', branch, '--step', '450');
+  const match = command('frame', 'evidence', branch, '--step', String(longTarget));
   assert.equal(quick.parked.frameId, match.frameId);
   const prefixStart = performance.now();
   await control('seek').click();
-  await page.waitForFunction(() => document.getElementById('playtest-status').textContent.includes('已核验并停在第 450 步'),
-    undefined, { timeout: 90_000 });
+  await page.waitForFunction(step => document.getElementById('playtest-status').textContent.includes('已核验并停在第 ' + step + ' 步'),
+    longTarget, { timeout: 90_000 });
   await page.waitForFunction(() => !document.getElementById('playtest-seek').disabled);
   const prefixMs = performance.now() - prefixStart;
   const checked = unwrap(await call('checkout_playtest_branch', { ...address, timeline: 'alternate' }));
   assert.equal(checked.activeTimeline, 'alternate');
-  assert.equal(checked.parked.step, 462);
+  assert.equal(checked.parked.step, longTarget + 12);
   assert.equal((await call('plan_playtest_branch_deletion', { ...address, timeline: 'alternate' })).error.code, 'not_ready');
   unwrap(await call('checkout_playtest_branch', address));
   const plan = unwrap(await call('plan_playtest_branch_deletion', { ...address, timeline: 'alternate' }));
   assert.equal(plan.frames, 12);
   const afterDelete = unwrap(await call('delete_playtest_branch', { archiveId: address.archiveId, plan }));
   assert.deepEqual(afterDelete.paths.map(path => path.id), ['original']);
-  await writeFile(path.join(out, 'long-seek.json'), JSON.stringify({ retainedFrames: fullEnd, restoredFrom: 426,
-    verifiedThrough: 450, quickMs, prefixMs }, null, 2));
+  await writeFile(path.join(out, 'long-seek.json'), JSON.stringify({ retainedFrames: fullEnd, restoredFrom: longTarget - 24,
+    verifiedThrough: longTarget, quickMs, prefixMs }, null, 2));
   const window = await open(rolling);
   const retained = { ...position, archiveId: window.archiveId };
   assert.equal(window.retainedFrom, rollingEnd - 599);
