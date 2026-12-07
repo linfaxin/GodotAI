@@ -436,3 +436,61 @@ node scripts/playtest-archive.mjs branches branched.godotrecord delete --timelin
 `checkout` 持久化活动时间线，也可以修复失效的活动分支引用。已有文件默认使用 `original`。`verify`、`step` 与 `branch` 可用 `--timeline` 覆盖默认选择。删除预览返回受影响的帧和观测数量，只允许删除非活动的叶子分支。Playground 面板提供相同的切换和删除流程，Agent 可通过 `list_playtest_branches`、`checkout_playtest_branch`、`plan_playtest_branch_deletion` 和 `delete_playtest_branch` 操作。
 
 定位 API 距可用起点至少 20 秒时，可以从目标附近的合格检查点重建并核验到目标帧。回执的 `restoredFrom` 和 `source.digestFrom` 标明实际覆盖的区间，`suffix-verified` 表示该段已核验。检查点恢复或后缀核验失败时，会回到起点或保留窗口起点核验。候选回归仍从第 0 步核验完整原路径。
+
+### 项目级回归工具
+
+可用本仓库构建的安装包在独立项目或 CI 中运行试玩测试。准备与项目匹配的 Full/debug 站点以及 Playwright Chromium。
+
+```sh
+pnpm --filter '@godot-js/react-browser...' build
+node scripts/build-playtest-kit.mjs --out /tmp/godotai-playtest-kit
+npm pack /tmp/godotai-playtest-kit --pack-destination /tmp
+```
+
+在消费项目中安装打包后的文件，再从项目目录运行测试。
+
+```sh
+pnpm add -D /tmp/godot-js-playtest-0.1.0.tgz
+pnpm exec godotai-playtest test playtest.json --site /path/to/full-debug-site --out test-results
+```
+
+```json
+{
+  "version": 1,
+  "tests": [{
+    "name": "save-slot",
+    "project": "game.project.json",
+    "input": "playtest/input.json",
+    "storage": "playtest/initial-save.json",
+    "checks": [
+      { "at": 0, "field": "/storage/slot", "equals": 7 },
+      { "at": "last", "field": "/storage/slot", "equals": 10 },
+      { "at": "last", "field": "/assertions/saved", "equals": true }
+    ]
+  }]
+}
+```
+
+路径相对于测试清单。每个测试单独录制、重跑和检查目标帧。测试失败时返回非零退出码，`result.json` 保留实际值、运行回执和失败帧 ID。已有帧上的失败断言也会写成可回放的归档反馈。安装包同时提供录制、归档查询、多轮回归和玩家页打包。
+
+### 存档与指针输入
+
+在试玩契约中声明 `storage: true`，并以 `new ControlledPlaytestStore(version, initial, seed, { storage: {} })` 启用独立存档。玩法在受控步内使用 `readStorage(key)` 和 `writeStorage(key, value)`。写入随玩法步提交，传入 `undefined` 删除键。存档最多 64 个键和 8 KiB，随初始状态和每帧归档。回放、检查点恢复和分叉都使用各自运行内的快照。CLI 录制可用 `--storage SAVE.json` 载入准备好的存档。
+
+独立玩家页在同一个站点为每个固定构建保留一份本地存档。成功结束录制并保存反馈时更新该存档，下一次试玩使用它作为初始存档。作者重放反馈时使用归档内的初始值。
+
+在契约中声明 `pointers: true` 后，项目把 Godot 鼠标与触摸事件映射为 `playtest.pointer({ device, id, phase, x, y })`。坐标按场景视口归一化，`phase` 可选 `down`、`move`、`up` 和 `cancel`。玩法通过 `store.pointerEvents()` 按顺序消费该步事件。脚本的 `steps` 支持同样的 `pointers` 数组。归档记录按住的指针身份与位置，从历史帧接管时先取消旧输入。Playground 的「指针与存档模板」可以从拖拽中途分叉，检验两条路线分别保存的进度。
+
+原生项目可从完整归档中验证检查点是否能恢复实际求解后的状态。
+
+```sh
+godotai-playtest verify run.godotrecord --step 40 --restore-from 12
+```
+
+命令先核验完整前缀，再从第 12 步在独立运行中恢复并核验后缀，报告末帧是否一致。双刚体模板支持从保持分离的运动帧恢复。接触区间及含活跃关节的例子沿用完整输入重跑，保留求解器现场。
+
+### 旧归档的版本化预览
+
+在编辑器部署的 `preview-config.json` 增加 `playtestArchivePreviewBase`，指向受信任的独立 HTTPS 预览源。将每个历史预览发行版放到 `<descriptorHash>/<candidateId>/` 下，提供该版本的 `preview.html`、发行描述、站点清单和运行资源。可将 `bundle-player --include-runtime` 生成的 `preview/` 发布到该目录。
+
+当前运行资产与归档不匹配时，工作台用归档哈希定位历史发行版，逐字节核对描述和清单后再启动。找不到或校验失败时，状态和反馈仍然可读，执行回执会给出原因。

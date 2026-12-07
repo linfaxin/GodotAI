@@ -3,7 +3,7 @@ import {DEFAULT_DEADLINES,type BrowserArtifact} from '@godot-js/engine/browser/p
 import type {VerifiedRelease} from '@godot-js/engine/browser/verified-loader';
 import {assertArtifactReceipt,canonicalIdentityJson} from '@godot-js/engine/identities';
 import {samePlaytestRuntime,type PlaytestReleaseDocument,type PlaytestSiteDocument} from '@godot-js/engine/playtest/archive';
-import {validPlaytestContract,validPlaytestState} from '@godot-js/engine/playtest/game';
+import {validPlaytestContract,validPlaytestState,type PlaytestObject} from '@godot-js/engine/playtest/game';
 import type {PlaytestSession} from '@godot-js/engine/playtest/session';
 import {assertArtifactTarget,assertCompiledRelease,assertSameRelease,type ReleaseContext} from './release-context';
 
@@ -16,19 +16,27 @@ export interface PlaytestPreviewRelease extends VerifiedRelease {
  playtestReleaseInputs:PlaytestReleaseInputs;
 }
 
-export async function readPlaytestBaseline(session:PlaytestSession,signal?:AbortSignal,capture=false){
+export async function readPlaytestBaseline(session:PlaytestSession,signal?:AbortSignal,capture=false,initialStorage?:PlaytestObject){
  const deadline=performance.now()+DEFAULT_DEADLINES.starting;
+ let seed=initialStorage;
  while(performance.now()<deadline){
   signal?.throwIfAborted();
   try{
    const status=await session.send('describe',{},300);
    signal?.throwIfAborted();
    if(capture&&status.recording==='unsupported')throw Error('仅已绑定玩法 Store 的项目支持新录制');
-   if(validPlaytestContract(status.contract)&&validPlaytestState(status.initial)){
+   if(validPlaytestContract(status.contract)&&validPlaytestState(status.initial,status.contract)){
     if(status.step!==0)throw Error('录制和重跑需要新启动的运行');
-    if(status.controlled===true&&(!capture||status.recording==='eligible'))
+    if(status.controlled===true&&(!capture||status.recording==='eligible')){
+     if(seed!==undefined){
+      await session.send('seed-storage',{storage:seed});
+      signal?.throwIfAborted();
+      seed=undefined;
+      continue;
+     }
      return {contract:status.contract,initial:status.initial,controlled:true,recording:status.recording,
       rollingCapture:status.rollingCapture===true};
+    }
    }
   }catch(error){
    if(!(error instanceof Error)||!['baseline-unavailable','playtest-command-unavailable','Playtest command unconfirmed'].includes(error.message))throw error;

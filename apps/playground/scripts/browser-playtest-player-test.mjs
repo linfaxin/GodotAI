@@ -8,6 +8,7 @@ import { createStaticServer } from './serve.mjs';
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const sourceFile = option('--archive');
 const suiteResult = option('--suite-result');
+const pointer = process.argv.includes('--pointer');
 const output = path.resolve(option('--out', '.artifacts/playtest-player'));
 const site = path.resolve(option('--site', defaultTestDirectory()));
 if (!sourceFile) throw Error('Pass --archive with the native or platform playtest template recording');
@@ -37,7 +38,7 @@ try {
   } finally { close(); }
 
   browser = await launchBrowser({ headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
-  const page = await browser.newPage({ acceptDownloads: true });
+  const page = await browser.newPage({ acceptDownloads: true, ...(pointer && { hasTouch: true }) });
   page.on('pageerror', error => console.error(error));
   await page.goto(origin(player));
   await page.locator('#start-capture').click();
@@ -46,9 +47,22 @@ try {
     || document.getElementById('status').textContent.includes('无法开始'), undefined, { timeout: 90_000 });
   assert.equal(await status.getAttribute('data-state'), 'playing', await status.textContent());
   const canvas = page.frameLocator('#viewport iframe').locator('canvas').first();
-  await canvas.click();
-  await page.keyboard.press('Space');
-  await page.keyboard.press('ArrowRight');
+  if (pointer) {
+    const box = await canvas.boundingBox();
+    assert(box);
+    const y = box.y + box.height / 2;
+    await page.mouse.move(box.x + box.width / 4, y);
+    await page.mouse.down();
+    await page.waitForTimeout(120);
+    await page.mouse.move(box.x + box.width * 0.75, y, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    await page.touchscreen.tap(box.x + box.width / 4, y);
+  } else {
+    await canvas.click();
+    await page.keyboard.press('Space');
+    await page.keyboard.press('ArrowRight');
+  }
   // Let the physical game consume the input and durably write frames.
   await page.waitForTimeout(500);
   const note = '固定构建试玩反馈';
@@ -61,6 +75,19 @@ try {
   await page.locator('#player-download').click();
   const file = path.join(output, 'player-feedback.godotrecord');
   await (await download).saveAs(file);
+  let interactions;
+  if (pointer) {
+    const saved = await page.evaluate(id => JSON.parse(localStorage.getItem('godotai.playtest.save/1:' + id)), build.artifactId);
+    assert.deepEqual(saved, { slot: 3 });
+    const { archive, close } = await readPlaytestArchive(file, { stateOnly: true });
+    try {
+      const { first, last } = archive.header.clip;
+      interactions = archive.frames('original', Math.max(first, 1), last).flatMap(frame => frame.effects)
+        .filter(effect => effect.name === 'playtest-pointer').map(effect => effect.value);
+      for (const [device, phase] of [['mouse', 'down'], ['mouse', 'move'], ['mouse', 'up'], ['touch', 'down'], ['touch', 'up']])
+        assert(interactions.some(event => event.device === device && event.phase === phase), JSON.stringify(interactions));
+    } finally { close(); }
+  }
   await page.close();
 
   const verification = await verifyPlaytestArchive(file, { browser });
@@ -105,7 +132,7 @@ try {
     assert.equal(candidate.firstDifference, evidence.candidate.comparison.firstDifference);
   }
   await writeFile(path.join(output, 'result.json'), JSON.stringify({ buildKey: preview.buildKey, artifactId: preview.artifactId,
-    through: verification.through, feedback, ...(candidate && { candidate }) }, null, 2));
+    through: verification.through, feedback, ...(interactions && { interactions }), ...(candidate && { candidate }) }, null, 2));
 } finally {
   await browser?.close();
   await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));

@@ -3,6 +3,7 @@ import { WorkerPreviewRunner } from '@godot-js/engine/browser/dedicated/worker-r
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
 import { PLAYTEST_ROLLING_VERSION, playtestRuntimeAssets, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
 import { BrowserPlaytestStore } from '@godot-js/engine/playtest/browser-store';
+import { validPlaytestStorage } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
 import { readPlaytestBaseline } from './playtest-preview-context';
 import { PlaytestSession } from '@godot-js/engine/playtest/session';
@@ -170,6 +171,7 @@ function setupPlayer(start: HTMLButtonElement) {
   const download = element<HTMLAnchorElement>('player-download');
   start.onclick = async () => {
     start.disabled = true;
+    viewport.inert = true;
     status.textContent = '正在校验游戏构建并准备录制…';
     let close: (() => Promise<void>) | undefined;
     try {
@@ -177,7 +179,14 @@ function setupPlayer(start: HTMLButtonElement) {
       const { runner, session, run, root, descriptorBytes, siteManifestBytes, packs } = await startPinnedRun(launch, true);
       const store = new BrowserPlaytestStore(new Worker(new URL('./playtest-archive.worker.js', location.href), { type: 'module' }));
       close = async () => { store.close(); session.close(); await runner.dispose(); };
-      const { contract, initial, rollingCapture } = await readPlaytestBaseline(session, undefined, true);
+      let baseline = await readPlaytestBaseline(session, undefined, true);
+      const saveKey = 'godotai.playtest.save/1:' + launch.artifactId;
+      if (baseline.contract.storage) {
+        let saved: unknown;
+        try { saved = JSON.parse(localStorage.getItem(saveKey) ?? 'null'); } catch { /* Storage is optional for the player. */ }
+        if (validPlaytestStorage(saved)) baseline = await readPlaytestBaseline(session, undefined, true, saved);
+      }
+      const { contract, initial, rollingCapture } = baseline;
       const window = rollingCapture && contract.checkpointTakeover && contract.checkpointRetention ? 30 * contract.tickRate : 0;
       const { version: _version, previewBase: _previewBase, artifactSet, ...build } = launch;
       const header: PlaytestHeader = { ...build, contract, initial, ...(artifactSet && { artifactSet: { ...artifactSet } }),
@@ -216,6 +225,7 @@ function setupPlayer(start: HTMLButtonElement) {
 
       form.hidden = false;
       start.hidden = true;
+      viewport.inert = false;
       status.textContent = '点击游戏开始操作。完成后填写反馈并下载试玩片段。';
       status.dataset.state = 'playing';
       let feedback: PlaytestFeedback | undefined;
@@ -241,6 +251,12 @@ function setupPlayer(start: HTMLButtonElement) {
           const result = await recording.result;
           if (!result.committedThrough) throw Error('录制没有可用于反馈的已保存帧');
           if (result.finalizationError) throw Error(result.finalizationError);
+          if (contract.storage && result.reason === 'complete') {
+            const frame = await store.frameTarget(archive.id, { timeline: 'original', step: result.committedThrough });
+            if (frame.frame.storage) {
+              try { localStorage.setItem(saveKey, JSON.stringify(frame.frame.storage)); } catch { /* The archive remains downloadable. */ }
+            }
+          }
           feedback ??= await store.addFeedback(archive.id, { timeline: 'original', step: result.committedThrough }, message.value.trim());
           message.readOnly = true;
           if (!feedback.feedbackId) throw Error('未收到反馈 ID');

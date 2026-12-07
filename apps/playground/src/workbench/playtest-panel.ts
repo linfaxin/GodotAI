@@ -885,6 +885,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-joint-template', () => openTemplate('joint-template', '按空格键连接关节，稍等片刻后用右方向键释放刚体。'));
   bind('playtest-scroll-template', () => openTemplate('scroll-template', '再滚动原生视口。按空格键切换 Store 切片。'));
   bind('playtest-rigid-body-template', () => openTemplate('rigid-body-template', '按空格键准备，右方向键推动刚体，下方向键切换右刚体的绑定。'));
+  bind('playtest-pointer-template', () => openTemplate('pointer-template', '点击或拖动标记，在左右区域松开可保存不同的进度。'));
   bind('playtest-platform-template', () => openTemplate('platform-template', '按空格键开始，落上平台后再按空格跳离。'));
   retentionWindow.onchange = refreshReplayControls;
   get<HTMLButtonElement>('playtest-checkout').onclick = () => {
@@ -1380,7 +1381,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       height: probe.image.height, png: probe.image.bytes });
   });
   async function checkArchiveRun(source: PlaytestArchiveSummary, owner: PlaytestSession, signal: AbortSignal) {
-    const declaration = await readPlaytestBaseline(owner, signal);
+    const declaration = await readPlaytestBaseline(owner, signal, false, source.header.initial.storage);
     if (!declaration.controlled || playtestJSON(declaration.contract) !== playtestJSON(source.header.contract)
       || playtestJSON(declaration.initial) !== playtestJSON(source.header.initial))
       throw Error('构建的试玩协议或起点不匹配');
@@ -1716,7 +1717,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       unbind = owner.subscribe(event => {
         if (event.kind === 'frame' && event.frame) comparison.receive(event.frame);
       });
-      declaration = await readPlaytestBaseline(owner, operationSignal);
+      declaration = await readPlaytestBaseline(owner, operationSignal, false, source.header.initial.storage);
       if (!declaration.controlled || !compatiblePlaytestCandidate(source.header.contract, declaration.contract))
         throw Error('候选输入或断言契约不兼容');
       comparison.compareInitial(source.header.initial, declaration.initial);

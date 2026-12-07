@@ -56,7 +56,7 @@ const playtestCLI = {
       const run = await runner.run({ ...artifact, manifest: { ...manifest, releaseContext } },
         capture ? { playtestPurpose: 'capture' } : undefined);
       session = new PlaytestSession(runner, run.runId);
-      const { contract, initial, controlled, recording, rollingCapture } = await readPlaytestBaseline(session, undefined, capture);
+      const { contract, initial, controlled, recording, rollingCapture } = await readPlaytestBaseline(session, undefined, capture, header.initial?.storage);
       if (!controlled) throw Error('Playtest requires a controlled 60 Hz project on a matching Full/debug Direct release');
       const { runId, workerId, runConfigurationHash } = run;
       return { contract, initial, recording, rollingCapture, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };

@@ -45,7 +45,7 @@ type SourceOptions = { signal?: AbortSignal; progress?: (step: number, target: n
 
 export type PlaytestCandidateMode = 'regression' | 'repair';
 
-const initialFields = ['store', 'native', 'assertions'] as const;
+const initialFields = ['store', 'native', 'assertions', 'storage', 'pointers'] as const;
 const MAX_CANDIDATE_DIFFERENCE_BYTES = 16 * 1024;
 type ComparedState = PlaytestState & Partial<Pick<PlaytestFrame, 'input' | 'held' | 'effects'>>;
 
@@ -76,7 +76,7 @@ export class PlaytestCandidateComparison {
 
   compareInitial(original: PlaytestState, candidate: PlaytestState) {
     if (this.initialCompared || this.last) throw Error('Candidate baseline has already been compared');
-    const differences = initialFields.filter(field => playtestJSON(original[field]) !== playtestJSON(candidate[field]));
+    const differences = initialFields.filter(field => playtestJSON(original[field] ?? null) !== playtestJSON(candidate[field] ?? null));
     this.compareState(0, original, candidate, differences);
     this.initialCompared = true;
   }

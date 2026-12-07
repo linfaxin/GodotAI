@@ -1,13 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createStaticServer } from '../apps/playground/scripts/serve.mjs';
 import { PLAYTEST_STORE_DELTA_VERSION, PlaytestHeadChangedError, playtestObservationJSON, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
-import { MAX_PLAYTEST_STEPS, playtestJSON, validPlaytestCheckpoint } from '../packages/engine/dist/playtest/game.js';
+import { MAX_PLAYTEST_STEPS, playtestDifferences, playtestJSON, validPlaytestCheckpoint, validPlaytestStorage } from '../packages/engine/dist/playtest/game.js';
 import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
@@ -20,9 +18,7 @@ import {
 import { materializePlaytest, publishPlaytestCopy, publishPlaytestRecording, requireNewPlaytestOutput,
   withPlaytestArchiveCopy, writePlaytestArchive } from './playtest-record-output.mjs';
 
-const app = new URL('../apps/playground/', import.meta.url);
-const requirePlayground = createRequire(new URL('package.json', app));
-const { build } = requirePlayground('esbuild');
+import { buildPlaytestBrowserEntry, requirePlaytestDependency } from './playtest-browser-build.mjs';
 const origin = server => 'http://127.0.0.1:' + server.address().port;
 const json = (response, value) => response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
 const listen = server => new Promise((resolve, reject) => {
@@ -42,10 +38,7 @@ function interruptible(task, signal) {
 }
 
 async function withPreview(site, input, execute, browser, signal) {
-  const { outputFiles } = await build({
-    entryPoints: [fileURLToPath(new URL('src/playtest-cli.ts', app))],
-    bundle: true, platform: 'browser', format: 'esm', target: 'es2022', write: false,
-  });
+  const script = await buildPlaytestBrowserEntry('cli');
   const viewer = createServer(async (request, response) => {
     const url = new URL(request.url, 'http://localhost');
     try {
@@ -53,9 +46,9 @@ async function withPreview(site, input, execute, browser, signal) {
         response.writeHead(200, { 'Content-Type': 'text/html' }).end(
           '<!doctype html><title>GodotAI playtest</title><div id="viewport" style="width:960px;height:540px"></div><script type="module" src="/app.js"></script>');
       } else if (url.pathname === '/app.js') {
-        response.writeHead(200, { 'Content-Type': 'application/javascript' }).end(outputFiles[0].contents);
+        response.writeHead(200, { 'Content-Type': 'application/javascript' }).end(script);
       } else if (url.pathname === '/build') {
-        json(response, input.header);
+        json(response, input.initialStorage === undefined ? input.header : { ...input.header, initial: { storage: input.initialStorage } });
       } else if (url.pathname === '/frames' && input.readFrames) {
         const first = Number(url.searchParams.get('first')), last = Number(url.searchParams.get('last'));
         if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last > first + 31)
@@ -80,7 +73,7 @@ async function withPreview(site, input, execute, browser, signal) {
     await Promise.all([listen(viewer), listen(preview)]);
     signal?.throwIfAborted();
     if (!browser) {
-      const { chromium } = requirePlayground('playwright');
+      const { chromium } = requirePlaytestDependency('playwright');
       const { executablePath } = resolveBrowserExecutable(chromium, 'chromium');
       ownedBrowser = await chromium.launch({ executablePath, headless: true,
         ...(signal && { handleSIGINT: false, handleSIGTERM: false }),
@@ -189,7 +182,7 @@ export async function runRecordingScript(page, script, tickRate, signal) {
   return 'complete';
 }
 
-export async function recordPlaytest(project, { site, entry, input, out, feedback, storeDelta }) {
+export async function recordPlaytest(project, { site, entry, input, out, feedback, storeDelta, storage }) {
   const output = path.resolve(out);
   const feedbackNote = feedback ? { text: feedback } : undefined;
   if (feedbackNote) playtestObservationJSON(feedbackNote);
@@ -202,6 +195,8 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
   try {
     await requireNewPlaytestOutput(output);
     const script = await readPlaytestActions(input);
+    const initialStorage = storage && JSON.parse(await readFile(storage, 'utf8'));
+    if (storage && !validPlaytestStorage(initialStorage)) throw Error('Invalid initial playtest storage');
     signal.throwIfAborted();
     const build = await readBuild(project, site, entry, true);
     signal.throwIfAborted();
@@ -209,7 +204,7 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
     let failure;
     let termination = 'complete';
     try {
-      await withPreview(site, { ...build, capture: true }, async (page, run) => {
+      await withPreview(site, { ...build, capture: true, initialStorage }, async (page, run) => {
         const { target, contract, initial, identity, releaseContext } = run;
         const header = { ...build.header, buildKey: build.header.compiled.buildKey, artifactId: build.header.compiled.artifactId,
           releaseId: target.releaseId, descriptorHash: target.descriptorSha256, candidateId: target.candidateId,
@@ -507,7 +502,7 @@ export async function stepPlaytest(source, { timeline: requestedTimeline, from, 
 }
 
 export async function verifyPlaytest(archive, preview, { timeline: requestedTimeline, step, frameId, single, timeout = 90_000,
-  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', browser }) {
+  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', browser, restoreFrom }) {
   const { header } = archive;
   const timeline = resolveTimeline(archive, requestedTimeline);
   const first = archive.visibleStartFor(timeline);
@@ -522,9 +517,18 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     || !Number.isSafeInteger(preserveThrough) || preserveThrough < 0 || preserveThrough > through))
     throw Error('Candidate verification requires the full source timeline, a declared target assertion and a valid preserved prefix');
   if (candidateMode !== 'regression' && candidateMode !== 'repair') throw Error('Candidate mode must be regression or repair');
-  const checkpoint = archive.clipCheckpoint(timeline);
+  const retainedCheckpoint = archive.clipCheckpoint(timeline);
+  let requestedCheckpoint;
+  if (restoreFrom !== undefined) {
+    if (candidate || retainedCheckpoint || header.clip || header.contract.checkpointVersion !== 1
+      || !Number.isSafeInteger(restoreFrom) || restoreFrom < 1 || restoreFrom >= through)
+      throw Error('Checkpoint qualification requires a full archive and an earlier recorded step');
+    requestedCheckpoint = archive.frameTarget(timeline, restoreFrom).frame;
+    if (!validPlaytestCheckpoint(requestedCheckpoint, header.contract)) throw Error('Invalid qualification checkpoint');
+  }
   const readFrames = (first, last) => archive.replayFrames(timeline, first, last);
   const execute = (root, input, options) => withPreview(root, { ...input, readFrames }, async (page, run) => {
+    const checkpoint = options?.checkpoint ?? retainedCheckpoint;
     if (checkpoint && (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial)))
       throw Error('Initial state differs from the playtest archive');
     const candidate = options?.candidate && { ...options.candidate, initial: run.initial };
@@ -534,8 +538,8 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     return { ...result, run: run.identity, releaseId: run.target.releaseId,
       buildKey: input.header.compiled.buildKey, artifactId: input.header.compiled.artifactId };
   }, browser);
-  const original = await execute(preview, { header, archived: true,
-    loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')) });
+  const archived = { header, archived: true, loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')) };
+  const original = await execute(preview, archived);
   const verified = original.event.step === through && (original.event.kind === 'parked'
     || (original.event.kind === 'ack' && original.event.command === 'restore-checkpoint' && original.restoredFrom === through));
   const digestThrough = header.clip || replayStart
@@ -547,8 +551,19 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     ...((header.clip || replayStart) && { digestFrom: replayStart }), ...(header.clip && { clip: header.clip }) };
   const report = { ok: verified, sourceTimelineSha256, timeline, through, source, original,
     ...(frameId === undefined ? {} : { frameId }) };
-  if (!verified || !candidate) return report;
+  if (!verified) return report;
+  if (requestedCheckpoint) {
+    try {
+      const replay = await execute(preview, archived, { checkpoint: requestedCheckpoint });
+      const matched = replay.event.kind === 'parked' && replay.event.step === through && !!replay.event.frame && !!original.event.frame
+        && playtestDifferences(original.event.frame, replay.event.frame).length === 0;
+      return { ...report, ok: matched, checkpoint: { from: restoreFrom, matched, replay } };
+    } catch (error) {
+      return { ...report, ok: false, checkpoint: { from: restoreFrom, matched: false, reason: String(error) } };
+    }
+  }
+  if (!candidate) return report;
   const build = await readBuild(candidate, site, entry);
-  const compared = await execute(site, build, { candidate: { assertion, preserveThrough, mode: candidateMode } });
+  const compared = await execute(site, { ...build, initialStorage: header.initial.storage }, { candidate: { assertion, preserveThrough, mode: candidateMode } });
   return { ...report, ok: compared.comparison?.passed === true, candidate: compared };
 }

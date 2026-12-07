@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { DatabaseSync } from 'node:sqlite';
-import { createRequire } from 'node:module';
+import { existsSync, realpathSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +15,7 @@ import {
   playtestSwapPath, readPlaytestDryRun, requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
 } from './playtest-dry-run.mjs';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
+import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
 
 const withDryRun = (result, trial) => trial ? { ...result, ...dryRunOutput(trial) } : result;
 
@@ -122,9 +123,7 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
   const launch = { version: 1, previewBase: root.href,
     releaseId, candidateId, descriptorHash, buildKey, artifactId, sourceRevision, packs,
     ...(artifactSet ? { artifactSet } : {}), compiled: { ...manifest, releaseContext } };
-  const application = new URL('../apps/playground/', import.meta.url);
-  const require = createRequire(new URL('package.json', application));
-  const { build } = require('esbuild');
+  const application = playtestApplication;
   const directory = path.resolve(out);
   await mkdir(directory);
   try {
@@ -134,13 +133,11 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
     await copyFile(new URL(html, application), path.join(player, 'index.html'));
     await writeFile(path.join(player, 'launch.json'), JSON.stringify(launch));
     if (clip) await writeFile(path.join(player, 'clip.json'), JSON.stringify(clip));
-    const bundle = (entry, name) => build({ entryPoints: [fileURLToPath(new URL(entry, application))],
-      outfile: path.join(player, name), bundle: true, platform: 'browser', format: 'esm', target: 'es2022', minify: true });
-    await bundle('src/playtest-bundle-player.ts', 'player.js');
+    await writeFile(path.join(player, 'player.js'), await buildPlaytestBrowserEntry('player'));
     if (playerCapture) {
-      const sqlite = path.dirname(require.resolve('@sqlite.org/sqlite-wasm'));
+      const sqlite = path.dirname(requirePlaytestDependency.resolve('@sqlite.org/sqlite-wasm'));
       await copyFile(path.join(sqlite, 'sqlite3.wasm'), path.join(player, 'playtest-sqlite.wasm'));
-      await bundle('src/playtest-archive.worker.ts', 'playtest-archive.worker.js');
+      await writeFile(path.join(player, 'playtest-archive.worker.js'), await buildPlaytestBrowserEntry('playtest-archive.worker'));
     }
     for (const sha of packs) {
       const name = 'packs/' + sha + '.pck';
@@ -184,15 +181,16 @@ node scripts/playtest-archive.mjs branches FILE
 node scripts/playtest-archive.mjs branches FILE checkout --timeline ID --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs branches FILE delete --timeline ID [--out NEW_FILE.godotrecord]
 node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--replay-prefix] [--timeout MS]
-node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
+node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json] [--store-delta]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
 node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix]
 node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
-node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--single] [--timeout MS] [--dry-run]
+node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
 node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--include-runtime]
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime] [--dry-run]
+node scripts/playtest-archive.mjs test TESTS.json --site DIRECTORY --out NEW_DIR
 node scripts/playtest-archive.mjs suite SUITE.json --site DIRECTORY --out NEW_DIR`;
 
 function integerOption(values, key) {
@@ -218,7 +216,7 @@ async function executePlaytest(operation, filename, args) {
   if (operation === 'record') {
     const { values } = parseArgs({ args, options: {
       site: { type: 'string' }, entry: { type: 'string' }, input: { type: 'string' },
-      out: { type: 'string' }, feedback: { type: 'string' }, 'store-delta': { type: 'boolean' },
+      out: { type: 'string' }, feedback: { type: 'string' }, storage: { type: 'string' }, 'store-delta': { type: 'boolean' },
     } });
     if (!values.site || !values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('record requires --site, --input and --out FILE.godotrecord');
@@ -251,16 +249,17 @@ async function executePlaytest(operation, filename, args) {
   }
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' },
-    single: { type: 'boolean' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' },
+    single: { type: 'boolean' }, 'restore-from': { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' },
     candidate: { type: 'string' }, site: { type: 'string' }, entry: { type: 'string' },
     assertion: { type: 'string' }, 'preserve-through': { type: 'string' }, 'candidate-mode': { type: 'string' },
   } });
+  if (values['restore-from'] !== undefined && values.candidate) throw Error('Choose a checkpoint or candidate verification');
   if (values.candidate ? !values.site || !values.assertion :
     values.site || values.entry || values.assertion || values['preserve-through'] !== undefined || values['candidate-mode'] !== undefined)
     throw Error('Candidate options require --candidate, --site and --assertion');
   return verifyPlaytestArchive(filename, { ...values, dryRun: values['dry-run'], step: integerOption(values, 'step'),
     frameId: values['frame-id'], timeout: timeoutOption(values), preserveThrough: integerOption(values, 'preserve-through'),
-    candidateMode: values['candidate-mode'] });
+    candidateMode: values['candidate-mode'], restoreFrom: integerOption(values, 'restore-from') });
 }
 
 export async function verifyPlaytestArchive(filename, options = {}) {
@@ -378,6 +377,17 @@ async function playtestFeedbackCommand(operation, filename, args) {
 
 async function main([operation, filename, ...args]) {
   if (operation === 'help' || operation === '--help') { console.log(usage); return; }
+  if (operation === 'test') {
+    const { values } = parseArgs({ args, options: { site: { type: 'string' }, out: { type: 'string' } } });
+    if (!filename || !values.site || !values.out) throw Error('test requires TESTS.json --site DIRECTORY --out NEW_DIR');
+    const { runProjectPlaytests } = await import('./playtest-project-tests.mjs');
+    const result = await runProjectPlaytests(filename, { ...values, execute: executePlaytest,
+      open: source => readPlaytestArchive(source, { stateOnly: true }),
+      addFeedback: (source, step, message) => playtestFeedbackCommand('add', source, ['--step', String(step), '--text=' + message]) });
+    console.log(JSON.stringify(result));
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
   if (operation === 'suite') {
     const { values } = parseArgs({ args, options: { site: { type: 'string' }, out: { type: 'string' } } });
     if (!filename || !values.site || !values.out) throw Error('suite requires SUITE.json --site DIRECTORY --out NEW_DIR');
@@ -469,7 +479,7 @@ async function main([operation, filename, ...args]) {
   } finally { close(); }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { await main(process.argv.slice(2)); }
   catch (error) {
     console.error(JSON.stringify({ ok: false, code: error.code ?? 'E_PLAYTEST', error: String(error),

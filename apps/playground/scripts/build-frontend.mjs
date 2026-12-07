@@ -72,6 +72,14 @@ export async function buildFrontend(dist,mainSource,options={}){
   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/RigidPair.ts',mode:'production'},
   files:{...playtestFiles,...rigidBodyFiles,'/src/rigid-body.ts':rigidBodySource,'/package.json':JSON.stringify({private:true})},
  }));
+ const pointerFiles=await readProjectFiles('playtest-template-pointer',{
+  '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/SavePointer.ts':'SavePointer.ts','/src/start.ts':'start.ts',
+ });
+ await fs.writeFile(path.join(dist,'playtest','pointer-template.json'),JSON.stringify({
+  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/SavePointer.ts',mode:'production'},
+  files:{...playtestFiles,...pointerFiles,'/package.json':JSON.stringify({private:true})},
+ }));
  const platformFiles=await readProjectFiles('playtest-template-platform',{
   '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/MovingPlatform.ts':'MovingPlatform.ts','/src/start.ts':'start.ts','/README.md':'README.md',
  });

@@ -466,3 +466,59 @@ test('asynchronous read-only projections cannot add live effects or admit takeov
   restored.controller.postStep(clock(2));
   assert.deepEqual(restored.received, [{ step: 2, values: [7] }]);
 });
+
+test('controlled save changes publish with the gameplay step and restore into a private session', () => {
+  const source = new ControlledPlaytestStore('save-v1', { count: 0 }, undefined, { storage: { slot: { level: 2 } } });
+  source.begin(1);
+  source.writeStorage('slot', { level: 3 });
+  source.abort();
+  assert.deepEqual(source.readStorage('slot'), { level: 2 });
+
+  source.begin(1);
+  source.writeStorage('slot', { level: 4 });
+  source.update(draft => { draft.count++; });
+  let observed;
+  source.reader.subscribe(() => { observed = source.readStorage('slot'); });
+  source.finish();
+  assert.deepEqual(observed, { level: 4 });
+
+  const fork = new ControlledPlaytestStore('save-v1', { count: 0 }, undefined, { storage: {} });
+  fork.restoreCheckpoint(1, source.value, source.captureCheckpoint(new Set()), undefined, source.storageSnapshot());
+  fork.begin(2);
+  fork.writeStorage('slot', undefined);
+  fork.finish(true);
+  assert.equal(fork.readStorage('slot'), undefined);
+  assert.deepEqual(source.readStorage('slot'), { level: 4 });
+  assert.throws(() => source.writeStorage('slot', 7), /writable step/);
+});
+
+test('pointer drag order is replayable and restoration releases stale held input before takeover', () => {
+  const source = new ControlledPlaytestStore('pointer-v1', { count: 0 });
+  source.enablePointers();
+  const press = { device: 'touch', id: 1, phase: 'down', x: 0, y: 1 };
+  const move = { ...press, phase: 'move', x: 0.5 };
+  assert.equal(source.queuePointers([move]), false);
+  assert.equal(source.queuePointers([press, move]), true);
+  source.begin(1);
+  assert.deepEqual(source.pointerEvents(), [press, move]);
+  const effects = source.finish(true);
+  assert.deepEqual(source.activePointers(), [{ ...press, x: 0.5 }]);
+
+  const replay = new ControlledPlaytestStore('pointer-v1', { count: 0 });
+  replay.enablePointers();
+  replay.begin(1, effects);
+  replay.finish(true);
+  assert.deepEqual(replay.activePointers(), source.activePointers());
+
+  const branch = new ControlledPlaytestStore('pointer-v1', { count: 0 });
+  branch.enablePointers();
+  branch.restoreCheckpoint(1, source.value, source.captureCheckpoint(new Set()), undefined, undefined, source.activePointers());
+  branch.releasePointers(true);
+  assert.equal(branch.hasPendingPointerPress, false);
+  assert.equal(branch.queuePointers([press]), true);
+  branch.begin(2);
+  assert.deepEqual(branch.pointerEvents(), [{ ...move, phase: 'cancel' }, press]);
+  branch.finish(true);
+  assert.deepEqual(branch.activePointers(), [press]);
+  assert.deepEqual(source.activePointers(), [{ ...press, x: 0.5 }]);
+});

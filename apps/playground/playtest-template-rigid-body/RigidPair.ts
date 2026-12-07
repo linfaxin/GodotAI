@@ -29,7 +29,7 @@ export default class RigidPair extends Node2D {
   publish: (message: PlaytestObject) => boolean = () => false;
 
   readonly playtest = new PlaytestController({
-    contract: { version: 1, checkpointVersion: 1, stateVersion: this.store.stateVersion, tickRate: 60,
+    contract: { version: 1, checkpointVersion: 1, checkpointTakeover: true, stateVersion: this.store.stateVersion, tickRate: 60,
       actions: ['arm', 'launch', 'right-binding'], assertions: { collision: 'target' } },
     store: this.store,
     staged: { writeback: () => { this.bodies.writeback(); } },
@@ -49,8 +49,17 @@ export default class RigidPair extends Node2D {
         this.queue_redraw();
       },
       rebuild: (state, native) => {
-        if (state.phase !== 'armed' || !state.trackRight || !validPair(native) || !native.left.frozen || !native.right.frozen)
-          return false;
+        if (!validPair(native)) return false;
+        const { left, right } = native;
+        const frozen = state.phase !== 'moving' && left.frozen && right.frozen;
+        // The demo has only two circles, no gravity, and sleep disabled. Keep a margin
+        // around contact, where cached impulses are not part of the exposed body pose.
+        const separated = state.phase === 'moving' && !left.frozen && !right.frozen
+          && Math.hypot(left.x - right.x, left.y - right.y) > 40;
+        if (!frozen && !separated) return false;
+        this.left.freeze = left.frozen;
+        this.right.freeze = right.frozen;
+        if (!state.trackRight) this.unbindRight?.();
         this.place(this.left, native.left);
         this.place(this.right, native.right);
       },

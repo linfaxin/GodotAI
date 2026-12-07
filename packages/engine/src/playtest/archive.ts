@@ -405,7 +405,7 @@ export function verifyPlaytestHeader(data: unknown): asserts data is PlaytestHea
     || value.packs.some(hash => typeof hash !== 'string' || !digestPattern.test(hash))
     || new Set(value.packs).size !== value.packs.length || !validPlaytestContract(value.contract)
     || !validRunIdentity(value.recordingRun)
-    || !validPlaytestState(value.initial) || playtestBytes(playtestJSON(value.initial)) > MAX_FRAME_BYTES)
+    || !validPlaytestState(value.initial, value.contract) || playtestBytes(playtestJSON(value.initial)) > MAX_FRAME_BYTES)
     throw Error('Invalid playtest header');
   if (value.clip !== undefined) {
     verifyClipSource(value.clip);
