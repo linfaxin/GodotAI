@@ -79,9 +79,11 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 续播过程中可以从 `get_playtest_archive().result.replay` 取得本次 `replayId`，再调用 `pause_playtest_replay({archiveId, replayId}, signal?)`。新版驱动在下一帧核验成功时停下，旧驱动会在已确认的范围内重建停帧。暂停和续播回执都给出本次 `replayId`、`paused` 和实际 `parked`。如果已自然播到末尾，回执给出末帧，`paused` 为 `false`。暂停请求发出后会等待停帧结果。
 
+宿主可调用 `stop_playtest_replay({archiveId, timeline, replayId?}, signal?)` 停止指定时间线的续播并复位。播放中会先停稳，再核验该时间线当前保留的第一个录制帧。完整归档回到第 1 步，滚动归档和片段回到所选时间线保留的首帧。已暂停或空闲时也可直接复位。提供 `replayId` 时，它必须匹配该时间线最近一次宿主续播。`godotai.playtest.replay-stop/1` 回执给出 `target`、`verification` 和实际 `parked`。再次回放或单步时使用新的停帧坐标和运行 ID。等待停稳时取消会保留实际暂停位置。录制或其他定位进行中返回 `busy`。
+
 宿主可调用 `step_playtest_replay({archiveId, timeline, runId, step?, frameId?, delta}, signal?)`，在已核验停帧上向前或向后移动一个录制帧。`delta` 为 `1` 或 `-1`。单步重放到相邻帧并返回新停帧，下一次操作须使用回执里的坐标和运行 ID。到达首尾边界时留在当前帧，并返回 `moved: false`。
 
-`get_playtest_replay_state({archiveId})` 返回当前归档最近一次宿主续播的状态。`result` 包含 `replayId`、时间线、运行 ID、起始步 `fromStep`、目标步 `targetStep` 和已核验的末步 `verifiedThrough`。`status` 依次用 `preparing`、`playing`、`buffering`、`pausing`、`paused`、`ended`、`failed` 和 `cancelled` 表示准备、播放、缓冲、正在暂停、已暂停、到达末尾、失败和取消。暂停和到达末尾时，`parked` 给出可用于下一次操作的停帧。重建预览时，`runId` 和 `verifiedThrough` 可以暂时为 `null`。归档还没有宿主续播时，`result` 为 `null`。
+`get_playtest_replay_state({archiveId})` 返回当前归档最近一次宿主续播的状态。`result` 包含 `replayId`、时间线、运行 ID、起始步 `fromStep`、目标步 `targetStep` 和已核验的末步 `verifiedThrough`。`status` 用 `preparing`、`playing`、`buffering`、`pausing`、`paused`、`stopped`、`ended`、`failed` 和 `cancelled` 表示准备、播放、缓冲、正在暂停、已暂停、已复位、到达末尾、失败和取消。暂停、复位或到达末尾时，`parked` 给出可用于下一次操作的停帧。重建预览时，`runId` 和 `verifiedThrough` 可以暂时为 `null`。归档还没有宿主续播时，`result` 为 `null`。
 
 `subscribe_playtest_replay_state({archiveId}, callback, signal?)` 立即把当前快照交给回调，此后推送状态和核验进度。新版驱动每隔八个已核验步报告一次，旧驱动按输入窗口报告，结束回执给出精确步号。调用返回 `result.unsubscribe()`，也可以通过 `AbortSignal` 取消订阅。切换归档时，原订阅收到 `null` 后结束。
 

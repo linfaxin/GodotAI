@@ -389,6 +389,28 @@ test('Store pause and single-step validate playback identity and direction', asy
   assert.deepEqual(calls.slice(-2), [{input: playback, signal}, {input, signal}]);
 });
 
+test('Store stop resets a named timeline with an optional playback identity', async () => {
+  const calls = [], signal = new AbortController().signal;
+  const receipt = {schema: 'godotai.playtest.replay-stop/1', parked: {step: 1, runId: 'reset-run'}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async stopReplay(input, signal) {
+        calls.push({input, signal});
+        return receipt;
+      },
+    }),
+  });
+  const address = {archiveId: 'opened', timeline: 'original'};
+  const input = {...address, replayId: 'playing'};
+  for (const invalid of [{...address, archiveId: ''}, {...address, timeline: ''}, {...address, replayId: ''}])
+    assert.equal((await api.stop_playtest_replay(invalid)).error.code, 'invalid_input');
+  assert.equal((await api.stop_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.deepEqual(unwrap(await api.stop_playtest_replay(address)), receipt);
+  assert.deepEqual(unwrap(await api.stop_playtest_replay(input, signal)), receipt);
+  assert.deepEqual(calls, [{input: address, signal: undefined}, {input, signal}]);
+});
+
 test('finishing a Store capture validates its run and returns the confirmed result after abort', async () => {
   const controller = new AbortController(), calls = [];
   const receipt = {schema: 'godotai.playtest.capture-finish/1', range: {first: 10, last: 22}, parked: {step: 22}};

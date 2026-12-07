@@ -41,6 +41,10 @@ await writeFile(input, JSON.stringify({ steps: [...Array.from({ length: 5 }, () 
 const rollingEnd = command('step', rolling, '--input', input, '--retain-seconds', '10').committedThrough;
 assert.equal(rollingEnd, 624);
 
+const clip = path.join(out, 'clip.godotrecord');
+const clipped = command('extract', source, '--from', '9', '--to', '24', '--out', clip);
+assert.equal(clipped.restoredFrom, 9);
+
 const editor = createStaticServer(site), preview = createStaticServer(site);
 const origin = server => 'http://127.0.0.1:' + server.address().port;
 const serve = editor.listeners('request')[0];
@@ -250,6 +254,75 @@ try {
   assert.equal(next.parked.frameId, paused.parked.frameId);
   assert.equal(unwrap(await call('resume_playtest_replay', resumeInput(next))).parked.step, last);
 
+  const stopFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 8 }));
+  const stopping = await page.evaluate(async input => {
+    const api = globalThis.godotPlayground, { archiveId, timeline } = input;
+    const states = [];
+    let requests;
+    const subscription = api.subscribe_playtest_replay_state({ archiveId }, state => {
+      states.push(state);
+      if (requests || state?.status !== 'playing' || state.verifiedThrough < 16) return;
+      requests = [];
+      const address = { archiveId, timeline, replayId: state.replayId };
+      requests.push(api.stop_playtest_replay({ ...address, replayId: 'stale-replay' }),
+        api.stop_playtest_replay(address), api.stop_playtest_replay(address),
+        api.scrub_playtest_replay({ archiveId, timeline, step: 5 }));
+    });
+    if (!subscription.ok) throw Error(JSON.stringify(subscription));
+    try {
+      const resume = await api.resume_playtest_replay({ ...input, rate: 0.5 });
+      return { resume, replies: await Promise.all(requests ?? []), states, latest: api.get_playtest_replay_state({ archiveId }) };
+    } finally { subscription.result.unsubscribe(); }
+  }, resumeInput(stopFrom));
+  const stoppedPlayback = unwrap(stopping.resume);
+  const [staleStop, stopReply, competingStop, competingScrub] = stopping.replies;
+  assert.equal(staleStop?.error?.code, 'not_ready');
+  assert.equal(competingStop.error.code, 'busy');
+  assert.equal(competingScrub.error.code, 'busy');
+  assert.equal(stoppedPlayback.paused, true);
+  assert(stoppedPlayback.parked.step >= 16 && stoppedPlayback.parked.step < last);
+  const stopped = unwrap(stopReply);
+  const stoppedState = unwrap(stopping.latest);
+  assert.equal(stopped.schema, 'godotai.playtest.replay-stop/1');
+  assert.equal(stopped.replayId, stoppedPlayback.replayId);
+  assert.equal(stopped.verification.phase, 'stop');
+  assert.equal(stopped.verification.outcome, 'verified');
+  assert.equal(stopped.target.step, 1);
+  assert.equal(stopped.target.frameId, unwrap(await call('read_playtest_frame', { ...position, step: 1 })).frameId);
+  assert.equal(stopped.parked.frameId, stopped.target.frameId);
+  assert.notEqual(stopped.parked.runId, stoppedPlayback.parked.runId);
+  assert.deepEqual(stopping.states.at(-1), stoppedState);
+  assert.equal(stoppedState.status, 'stopped');
+  assert.equal(stoppedState.verifiedThrough, 1);
+  assert.equal(stoppedState.targetStep, 1);
+  assert.deepEqual(stoppedState.parked, stopped.parked);
+  assert.equal((await call('resume_playtest_replay', resumeInput(stoppedPlayback))).error.code, 'not_ready');
+  assert.equal(unwrap(await call('resume_playtest_replay', resumeInput(stopped))).parked.step, last);
+  assert.equal((await call('stop_playtest_replay', { ...position, replayId: stopped.replayId })).error.code, 'not_ready');
+
+  const cancelStopFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 8 }));
+  const cancelledStop = await page.evaluate(async input => {
+    const api = globalThis.godotPlayground, { archiveId, timeline } = input;
+    const abort = new AbortController();
+    let stop;
+    const subscription = api.subscribe_playtest_replay_state({ archiveId }, state => {
+      if (state?.status === 'pausing') abort.abort();
+      if (!stop && state?.status === 'playing' && state.verifiedThrough >= 16)
+        stop = api.stop_playtest_replay({ archiveId, timeline }, abort.signal);
+    });
+    if (!subscription.ok) throw Error(JSON.stringify(subscription));
+    try {
+      const resume = await api.resume_playtest_replay({ ...input, rate: 0.5 });
+      return { resume, stop: await stop };
+    } finally { subscription.result.unsubscribe(); }
+  }, resumeInput(cancelStopFrom));
+  assert.equal(cancelledStop.stop?.error?.code, 'cancelled');
+  const stillPaused = unwrap(cancelledStop.resume);
+  assert.equal(stillPaused.paused, true);
+  assert(stillPaused.parked.step >= 16);
+  assert.equal(unwrap(await call('get_playtest_replay_state', position)).status, 'paused');
+  assert.equal(unwrap(await move(stillPaused, 1)).parked.step, stillPaused.parked.step + 1);
+
   const abortFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 7 }));
   const cancelled = await page.evaluate(async input => {
     const controller = new AbortController();
@@ -285,6 +358,12 @@ try {
   const retained = { ...position, archiveId: window.archiveId };
   assert.equal(window.retainedFrom, rollingEnd - 599);
   assert.equal((await call('seek_playtest_frame', { ...retained, step: window.retainedFrom - 1 })).error.code, 'not_found');
+  const retainedReset = unwrap(await call('stop_playtest_replay', retained));
+  assert.equal(retainedReset.replayId, null);
+  assert.equal(retainedReset.parked.step, window.retainedFrom);
+  assert.equal(retainedReset.verification.restoredFrom, window.retainedFrom);
+  assert.equal(retainedReset.verification.outcome, 'suffix-verified');
+  assert.equal(unwrap(await call('get_playtest_replay_state', retained)), null);
   const suffix = unwrap(await call('seek_playtest_frame', { ...retained, step: window.retainedFrom + 5 }));
   assert.equal(suffix.verification.outcome, 'suffix-verified');
   assert.equal(suffix.verification.restoredFrom, window.retainedFrom);
@@ -300,6 +379,13 @@ try {
   assert.equal(atStart.moved, false);
   assert.deepEqual(atStart.parked, retentionStart.parked);
 
+  const received = await open(clip);
+  const clipReset = unwrap(await call('stop_playtest_replay', { archiveId: received.archiveId, timeline: received.paths[0].id }));
+  assert.deepEqual(clipReset.target, { step: 9, frameId: clipped.fromFrameId });
+  assert.equal(clipReset.parked.step, 9);
+  assert.equal(clipReset.verification.restoredFrom, 9);
+  assert.equal(clipReset.verification.outcome, 'suffix-verified');
+
   let legacyPause;
   if (legacy) {
     const archived = { ...position, archiveId: (await open(legacy)).archiveId };
@@ -312,6 +398,7 @@ try {
 
   const result = { byStep, byId, resumed, replayStates: observed.states, failedState, paused, previous, next, atStart, atEnd,
     cancellation: cancelled.error.code, mismatch, suffix, retainedReplay, legacyPause,
+    stop: { stopped, stoppedState, retainedReset, clipReset, cancelled: cancelledStop.stop.error.code },
     scrub: { rounded, inFlight: { starts: inFlight.starts, upper }, interrupted, finalScrub, retentionStart } };
   await writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2) + '\n');
   console.log(JSON.stringify(result));
