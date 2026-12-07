@@ -58,6 +58,7 @@ type ReplayProgress = Partial<Pick<PlaytestReplayState, 'status' | 'runId' | 've
 type ReplayControl = { signal?: AbortSignal; from: number; report: (change: ReplayProgress) => void;
   rate?: { bind: (owner: PlaytestSession) => Promise<void>; release: (owner: PlaytestSession) => void } };
 export type PlaytestReplayInput = { archiveId: string } & PlaytestFrameSelector;
+export type PlaytestSeekReplayInput = PlaytestReplayInput & { replayId?: string };
 export type PlaytestScrubInput = { archiveId: string; timeline: string; step: number };
 export type PlaytestStepReplayInput = { delta: number } & (
   (PlaytestReplayInput & { runId: string; replayId?: never })
@@ -182,7 +183,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     report: (change: ReplayProgress) => void; changeRate: (rate: number) => Promise<void> } | undefined;
   let replayScrub: ReturnType<typeof startScrub> | undefined;
   let replaySteps: ReturnType<typeof startSteps> | undefined;
-  let replayStopping = false;
+  let replayHandoff = false;
   let replayState: PlaytestReplayState | null = null;
   const replayObservers = new Set<{ observer: PlaytestReplayObserver; unsubscribe: () => void }>();
   let verified: { id: string; path: string; through: number } | undefined;
@@ -344,11 +345,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const timeline = selected().id, frameId = frameIdControl.value.trim();
     return frameId ? { timeline, frameId } : { timeline, step: boundary(includeInitial) };
   }
-  async function readTarget(source: PlaytestArchiveSummary, position: PlaytestFrameSelector, signal: AbortSignal, includeInitial = false) {
+  async function readTarget(source: PlaytestArchiveSummary, position: PlaytestFrameSelector, signal?: AbortSignal, includeInitial = false) {
     const { timeline, step, frameId } = position;
     const selector = step === undefined ? { timeline, frameId } : { timeline, step, frameId };
     const target = await archive().frameTarget(source.id, selector, signal);
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     if (summary?.id !== source.id) throw Error('当前归档已切换');
     if (!includeInitial && target.step === 0) throw Error('请定位到第 1 步或之后');
     return target;
@@ -788,7 +789,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }
   }
   const runOperation = async (id: string, operation: (signal: AbortSignal) => Promise<unknown>) => {
-    if (pending || replayStopping || replaySteps || replayScrub) return;
+    if (pending || replayHandoff || replaySteps || replayScrub) return;
     try { await performOperation(id, operation); }
     catch (error) { label(operationError(error)); }
   };
@@ -1680,7 +1681,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     label(outcomeLabel + (evidenceSaveError ? ' · 证据未保存' : ''));
   });
   function requireIdlePlaytest(signal?: AbortSignal) {
-    if (pending || recording || continuation || replayStopping
+    if (pending || recording || continuation || replayHandoff
       || (replaySteps && replaySteps.abort.signal !== signal) || (replayScrub && replayScrub.abort.signal !== signal))
       throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
   }
@@ -1713,9 +1714,44 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       target: { step: target.step, frameId: target.frameId }, parked: replayParked(position, verification), verification };
   }
 
-  async function seekFrame(input: PlaytestReplayInput, signal?: AbortSignal) {
-    return hostReplay(input.archiveId, async (source, operationSignal) =>
-      seekReceipt(source, await readTarget(source, input, operationSignal), operationSignal), signal);
+  async function seekFrame({ archiveId, replayId, ...selector }: PlaytestSeekReplayInput, signal?: AbortSignal) {
+    const { timeline } = selector;
+    let address: PlaytestFrameSelector = selector;
+    if (replayId !== undefined) {
+      signal?.throwIfAborted();
+      const source = summary;
+      if (source?.id !== archiveId) return undefined;
+      const playback = hostPlayback;
+      if (!playback || playback.archiveId !== archiveId || playback.replayId !== replayId || playback.timeline !== timeline)
+        throw new PlaytestArchiveError('not_ready', '指定的续播已不可用');
+      if (replayHandoff || replayScrub || replaySteps) throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
+      const item = source.paths.find(path => path.id === timeline);
+      if (!item || (selector.step !== undefined && (selector.step < firstVisibleStep(source, timeline) || selector.step > item.through)))
+        throw new PlaytestArchiveError('frame_unavailable', '指定帧不在时间线当前保留范围内');
+
+      replayHandoff = true;
+      try {
+        // Resolve the exact frame before interrupting playback, then keep its identity across the pause.
+        const target = await readTarget(source, address, signal);
+        address = { timeline, step: target.step, frameId: target.frameId };
+        await waitForReplayPause(playback, signal);
+      } finally {
+        replayHandoff = false;
+      }
+    }
+    return hostReplay(archiveId, async (source, operationSignal) => {
+      const receipt = await seekReceipt(source, await readTarget(source, address, operationSignal), operationSignal);
+      if (replayId === undefined) return receipt;
+      operationSignal.throwIfAborted();
+      const previous = replayState;
+      const { parked, verification, target } = receipt;
+      if (previous?.replayId === replayId) {
+        publishReplayState({ ...previous, status: parked ? 'paused' : 'failed', targetStep: target.step,
+          runId: verification.run?.runId ?? null, verifiedThrough: verification.verifiedThrough,
+          parked: parked && Object.freeze({ ...parked }), reason: verification.reason });
+      }
+      return { ...receipt, replayId };
+    }, signal);
   }
 
   function startReplaySeekQueue<T>(archiveId: string, {
@@ -1738,10 +1774,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (playback) {
         // Install the queue before pausing so a pause observer can submit a newer target.
         await Promise.resolve();
-        abort.signal.throwIfAborted();
-        if (hostPlayback === playback) requestReplayPause(playback);
-        await playback.waitForRelease();
-        abort.signal.throwIfAborted();
+        await waitForReplayPause(playback, abort.signal);
       }
       return hostReplay(archiveId, async (source, operationSignal) => {
         // Reserve the replay operation synchronously and merge targets queued in this turn.
@@ -1796,7 +1829,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (!item) throw new PlaytestArchiveError('frame_unavailable', '指定的时间线不存在');
     const first = Math.max(1, firstVisibleStep(source, item.id));
     if (item.through < first) throw new PlaytestArchiveError('not_ready', '该时间线还没有录制帧');
-    if (replayStopping || replaySteps) throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
+    if (replayHandoff || replaySteps) throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
     if (replayScrub && (replayScrub.archiveId !== source.id || replayScrub.abort.signal.aborted))
       throw new PlaytestArchiveError('busy', '上一次拖动定位正在结束');
     const batch = replayScrub ??= startScrub(source.id);
@@ -1936,6 +1969,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     playback.report({ status: 'pausing' });
   }
 
+  async function waitForReplayPause(playback: NonNullable<typeof hostPlayback>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (hostPlayback === playback) requestReplayPause(playback);
+    await playback.waitForRelease();
+    signal?.throwIfAborted();
+  }
+
   async function pauseReplay({ archiveId, replayId }: { archiveId: string; replayId: string }, signal?: AbortSignal) {
     if (summary?.id !== archiveId) return undefined;
     const playback = hostPlayback;
@@ -1955,7 +1995,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (!item) throw new PlaytestArchiveError('frame_unavailable', '指定的时间线不存在');
     const first = Math.max(1, firstVisibleStep(source, timeline));
     if (item.through < first) throw new PlaytestArchiveError('not_ready', '该时间线还没有录制帧');
-    if (replayStopping || replayScrub || replaySteps) throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
+    if (replayHandoff || replayScrub || replaySteps) throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
     const playback = hostPlayback;
     const matchingReplayId = replayState?.timeline === timeline ? replayState.replayId : null;
     if ((playback && (playback.archiveId !== archiveId || playback.timeline !== timeline))
@@ -1964,13 +2004,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
     if (playback) {
       // Reserve the handoff from the playback operation to the reset, including pause observers.
-      replayStopping = true;
+      replayHandoff = true;
       try {
-        requestReplayPause(playback);
-        await playback.waitForRelease();
-        signal?.throwIfAborted();
+        await waitForReplayPause(playback, signal);
       } finally {
-        replayStopping = false;
+        replayHandoff = false;
       }
     }
     return hostReplay(archiveId, async (current, operationSignal) => {
@@ -2056,7 +2094,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     signal?.throwIfAborted();
     const source = summary;
     if (source?.id !== input.archiveId) return undefined;
-    if (replayStopping || replayScrub || replaySteps?.abort.signal.aborted)
+    if (replayHandoff || replayScrub || replaySteps?.abort.signal.aborted)
       throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
     const batch = replaySteps ??= startSteps(source, input);
     return batch.enqueueStep(input, signal);
