@@ -611,6 +611,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private transfer = false;
   private waitingForFirstInput = false;
   private manualCapture = false;
+  private capturePaused = false;
+  private capturePauseRequest?: { request: unknown };
   private captureLimit = MAX_PLAYTEST_STEPS;
   private captureStep?: { request: number; end: number; until?: NonNullable<PlaytestStepRequest['until']> };
   private pendingStep?: PendingStep;
@@ -645,6 +647,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     // A release from before takeover must not start the new input session.
     if (this.mode === 'takeover' && !pressed && !this.inputs.length) return;
     if (this.inputs.length >= 48) {
+      // Keep previously admitted input intact while the recording is paused.
+      if (this.capturePaused || this.capturePauseRequest) return;
       if ((this.mode === 'record' || this.mode === 'branch') && !this.streamFailed) {
         this.emit('capture-ended', { through: this.settled, reason: 'input-capacity' });
         this.streamFailed = true;
@@ -677,7 +681,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       if (edge.pressed) held.add(edge.action);
       else held.delete(edge.action);
     }
-    if (this.mode === 'takeover') {
+    if (this.mode === 'takeover' && !this.capturePaused && !this.capturePauseRequest) {
       this.inputs = [];
       this.inputEffects.clear();
       return;
@@ -725,14 +729,15 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     const acknowledge = (fields: object = {}) => this.emit('ack', { command, request: message.request ?? null, ...fields });
     if (!this.initial) { reject('baseline-unavailable'); return true; }
     if (this.mode === 'presenting' && command !== 'describe') { reject('presentation-pending'); return true; }
-    if ((this.pendingStep || this.settling) && command !== 'describe' && command !== 'pause-replay'
+    if ((this.pendingStep || this.settling) && command !== 'describe' && command !== 'pause-replay' && command !== 'pause-capture'
       && command !== 'set-replay-rate') { reject('step-settling'); return true; }
     if (this.mode === 'viewing' && command !== 'describe' && command !== 'view-frame') { reject('view-only'); return true; }
     const rollingCapture = this.game.contract.checkpointTakeover === true && this.game.contract.checkpointRetention === true;
     switch (command) {
       case 'describe':
         acknowledge({ contract: this.game.contract, initial: this.initial, step: this.step, mode: this.mode,
-          controlled: this.configured, playbackRate: this.playbackRate, captureSeek: true, ...(rollingCapture && { rollingCapture: true }) });
+          controlled: this.configured, playbackRate: this.playbackRate, captureSeek: true, capturePause: true,
+          capturePaused: this.capturePaused, ...(rollingCapture && { rollingCapture: true }) });
         break;
       case 'view-frame': {
         const presenter = this.game.restore;
@@ -830,6 +835,25 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         this.game.pause(false);
         break;
       }
+      case 'pause-capture':
+      case 'resume-capture': {
+        if (!['record', 'branch', 'takeover'].includes(this.mode) || this.manualCapture || this.streamFailed) {
+          reject('capture-not-active'); break;
+        }
+        if (this.capturePauseRequest) { reject('capture-pause-pending'); break; }
+        if (command === 'pause-capture') {
+          this.capturePauseRequest = { request: message.request ?? null };
+          // Preserve the native solve and publish its frame before acknowledging the pause.
+          if (!this.pendingStep && !this.settling && this.step === this.settled) this.settleCapturePause();
+          break;
+        }
+        if (this.capturePaused) {
+          this.capturePaused = false;
+          if (this.mode !== 'takeover' && !this.waitingForFirstInput) this.game.pause(false);
+        }
+        acknowledge({ step: this.settled, capturePaused: false });
+        break;
+      }
       case 'end-recording':
         if (message.forSeek === true) {
           if (!['record', 'branch', 'takeover'].includes(this.mode)) { reject('capture-not-active'); break; }
@@ -838,6 +862,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
             reject('capture-input-pending'); break;
           }
           this.manualCapture = this.transfer = this.waitingForFirstInput = false;
+          this.capturePaused = false;
           this.mode = 'parked';
           this.game.pause(true);
           acknowledge({ step: this.settled, captureSeek: true });
@@ -846,7 +871,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         if (this.mode === 'record' || this.mode === 'branch') {
           if (this.manualCapture) this.endManualCapture('recording-ended', false);
           this.mode = 'live';
-          if (this.step === 0 && this.waitingForFirstInput) {
+          if (this.capturePaused || this.step === 0 && this.waitingForFirstInput) {
             this.waitingForFirstInput = false;
             this.game.pause(false);
           }
@@ -856,6 +881,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
           this.inputEffects.clear();
           this.mode = 'parked';
         }
+        this.capturePaused = false;
         acknowledge({ step: this.settled });
         break;
       case 'prepare':
@@ -991,7 +1017,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   advance(delta: number) {
-    if (this.replayGate || this.settling || !this.initial || ['presenting', 'viewing', 'preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
+    if (this.replayGate || this.settling || this.capturePaused || this.capturePauseRequest || !this.initial
+      || ['presenting', 'viewing', 'preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
     if (this.manualCapture && !this.captureStep) return;
     if (this.step === 0 && this.mode !== 'replay' && !this.captureStep && !this.hasInput()) return;
     if (this.mode === 'idle') this.mode = 'live';
@@ -1059,6 +1086,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     this.mode = 'failed';
     this.streamFailed = true;
     this.rejectCaptureStep(reason);
+    this.settleCapturePause(reason);
     try { this.game.pause(true); }
     finally { this.emit('capture-ended', { through: this.settled, reason }); }
   }
@@ -1079,12 +1107,12 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       if (this.mode === 'replay') this.game.pause(false);
       return;
     }
-    if (this.mode === 'takeover' && this.hasInput()) {
+    if (!this.capturePaused && !this.capturePauseRequest && this.mode === 'takeover' && this.hasInput()) {
       this.transfer = true;
       this.mode = 'branch';
       this.game.pause(false);
       this.emit('started-branch', { step: this.step });
-    } else if (this.waitingForFirstInput && this.step === 0
+    } else if (!this.capturePaused && !this.capturePauseRequest && this.waitingForFirstInput && this.step === 0
       && ['idle', 'record', 'live'].includes(this.mode) && this.hasInput()) {
       this.waitingForFirstInput = false;
       this.game.pause(false);
@@ -1135,6 +1163,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         return;
       }
     }
+    this.settleCapturePause();
     const captureStep = this.captureStep;
     if (captureStep) {
       const matched = captureStep.until !== undefined && matchesStoreValue(frame.store, captureStep.until);
@@ -1186,9 +1215,24 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
 
   private interruptCapture(reason: string, contractFailed = false) {
     if (this.manualCapture) this.endManualCapture(reason, contractFailed);
+    this.settleCapturePause(reason);
     this.mode = contractFailed ? 'failed' : 'live';
     this.streamFailed = true;
     this.emit('capture-ended', { through: this.step - 1, reason });
+  }
+
+  private settleCapturePause(reason?: string) {
+    const pending = this.capturePauseRequest;
+    if (!pending) return;
+    this.capturePauseRequest = undefined;
+    const address = { command: 'pause-capture', request: pending.request, step: this.settled };
+    if (reason) {
+      this.emit('rejected', { ...address, reason });
+      return;
+    }
+    this.game.pause(true);
+    this.capturePaused = true;
+    this.emit('ack', { ...address, capturePaused: true });
   }
 
   private endManualCapture(reason: string, paused: boolean) {

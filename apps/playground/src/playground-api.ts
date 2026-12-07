@@ -582,6 +582,13 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     }
   }
 
+  function controlCapture(input: PlaytestCaptureIdentity, paused: boolean, signal?: AbortSignal) {
+    if (!isId(input?.archiveId) || !validCaptureIdentity(input))
+      return fail('invalid_input', '需要归档 ID、预览运行 ID 和录制代次');
+    if (signal?.aborted) return fail('cancelled', '操作已取消');
+    return archivedEvidence(() => actions.playtestArchive?.()?.controlCapture(input, paused, signal));
+  }
+
   const api = Object.freeze({
     schemaVersion: 1 as const,
     describe_runtime_methods: tool('describe_runtime_methods', (input: DescribeMethodsInput, signal?: AbortSignal) =>
@@ -698,6 +705,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.continueFromFrame(input, signal));
     }),
+    pause_playtest_capture: tool('pause_playtest_capture', (input: PlaytestCaptureIdentity, signal?: AbortSignal) =>
+      controlCapture(input, true, signal)),
+    resume_playtest_capture: tool('resume_playtest_capture', (input: PlaytestCaptureIdentity, signal?: AbortSignal) =>
+      controlCapture(input, false, signal)),
     finish_playtest_capture: tool('finish_playtest_capture', async (input: PlaytestCaptureIdentity, signal?: AbortSignal) => {
       if (!isId(input?.archiveId) || !validCaptureIdentity(input))
         return fail('invalid_input', '需要归档 ID、预览运行 ID 和录制代次');

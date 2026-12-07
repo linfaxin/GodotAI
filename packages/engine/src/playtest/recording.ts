@@ -32,6 +32,7 @@ export class PlaytestRecording {
   private active = 0;
   private acceptedThrough: number;
   private committedThrough: number;
+  private readonly writeWaiters = new Set<{ through: number; resolve: (confirmed: boolean) => void }>();
   private terminal?: Omit<PlaytestRecordingResult, 'acceptedThrough' | 'committedThrough'>;
   private settle!: (result: PlaytestRecordingResult) => void;
   private finalizing = false;
@@ -46,6 +47,17 @@ export class PlaytestRecording {
 
   get receivedThrough() { return this.acceptedThrough; }
   get stopping() { return this.terminal !== undefined; }
+
+  /** Confirm a prefix of the open recording without finalizing its timeline. */
+  waitForCommit(through: number): Promise<boolean> {
+    if (this.terminal || !Number.isSafeInteger(through) || through < this.cut || through > this.acceptedThrough)
+      return Promise.resolve(false);
+    if (through <= this.committedThrough) return Promise.resolve(true);
+    return new Promise(resolve => {
+      this.writeWaiters.add({ through, resolve });
+      this.flush();
+    });
+  }
 
   frame(frame: PlaytestFrame) {
     if (this.terminal) return;
@@ -69,6 +81,8 @@ export class PlaytestRecording {
     if (!this.terminal) {
       this.terminal = { reason, firstMissing: reason === 'complete' ? null : this.acceptedThrough + 1,
         ...(error === undefined ? {} : { error }) };
+      for (const waiter of this.writeWaiters) waiter.resolve(false);
+      this.writeWaiters.clear();
       try { this.stopSource?.(); } catch { /* The durable queue still needs to drain. */ }
     }
     this.flush();
@@ -82,7 +96,7 @@ export class PlaytestRecording {
       return;
     }
     const initial = !!this.writer.appendInitial && this.committedThrough === this.cut;
-    if (!initial && !this.terminal && this.queue.length < 8 && performance.now() - this.queuedAt < 50) return;
+    if (!initial && !this.terminal && !this.writeWaiters.size && this.queue.length < 8 && performance.now() - this.queuedAt < 50) return;
     // Keep the normal flush threshold and amortize commits when a delayed write leaves a backlog.
     const batch = this.queue.splice(0, initial ? 1 : MAX_PLAYTEST_APPEND_FRAMES);
     this.active = batch.length;
@@ -102,6 +116,11 @@ export class PlaytestRecording {
         throw new PlaytestWriteUnconfirmedError('Unexpected playtest commit acknowledgement');
       this.committedThrough = receipt.through;
       if (receipt.through > through) throw Error('The durable playtest path advanced past the captured batch');
+      for (const waiter of this.writeWaiters) {
+        if (waiter.through > through) continue;
+        this.writeWaiters.delete(waiter);
+        waiter.resolve(true);
+      }
     } catch (error) {
       const reason = this.committedThrough > through ? 'write-conflict'
         : error instanceof PlaytestWriteUnconfirmedError ? 'write-unconfirmed' : 'write-failed';

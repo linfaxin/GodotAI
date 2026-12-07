@@ -48,6 +48,26 @@ test('only a ready Store binding admits capture input across Worker ports',()=>{
   assert.equal(outgoing.at(-1).captureId,1);
 });
 
+test('pausing and resuming preserve the active input generation and reject stale controls',()=>{
+  const harness=playtest('capture'),{runtime,outgoing}=harness;
+  const owner={};
+  harness.setStatus({identity:owner,ready:true});
+  assert(harness.command('record',1));
+  assert(harness.event({kind:'ack',command:'record',request:1},owner));
+  const {captureId}=outgoing.at(-1);
+  assert.equal(harness.command('pause-capture',2,()=>assert.fail('stale command delivered'),{captureId:captureId+1}),false);
+  assert.equal(outgoing.at(-1).reason,'capture-not-active');
+  assert(harness.command('pause-capture',3,value=>value===owner,{captureId}));
+  assert(harness.event({kind:'ack',command:'pause-capture',request:3,capturePaused:true,step:5},owner));
+  assert.equal(outgoing.at(-1).captureId,captureId);
+  assert(runtime.acceptsInput(captureId));
+  assert(harness.command('resume-capture',4,value=>value===owner,{captureId}));
+  assert(harness.event({kind:'ack',command:'resume-capture',request:4,capturePaused:false,step:5},owner));
+  assert.equal(outgoing.at(-1).captureId,captureId);
+  assert(runtime.acceptsInput(captureId));
+  assert.equal(runtime.acceptsScriptedInput(),false);
+});
+
 test('ending capture restores scripted input while late physical packets still need the capture identity',()=>{
   const harness=playtest('capture'),{runtime,outgoing}=harness;
   const owner={};

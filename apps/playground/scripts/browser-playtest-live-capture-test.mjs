@@ -11,6 +11,7 @@ const option = (name, fallback) => process.argv.includes(name) ? process.argv[pr
 const site = path.resolve(option('--site', defaultTestDirectory()));
 const output = path.resolve(option('--out', '.artifacts/playtest-live-capture'));
 const rolling = process.argv.includes('--rolling');
+const pauseCapture = process.argv.includes('--pause-capture');
 const stopCapture = process.argv.includes('--stop-capture');
 const mixedCapture = !stopCapture && process.argv.includes('--mixed-capture');
 const stepCapture = !stopCapture && (mixedCapture || process.argv.includes('--step-capture'));
@@ -223,8 +224,67 @@ try {
 
   const previewFrame = await player.locator('#preview iframe').elementHandle();
   await player.locator('#preview iframe').contentFrame().locator('canvas').focus();
-  await player.keyboard.press('Space', {delay: 45});
+  const controlCapture = async paused => {
+    const reply = await player.evaluate(({ archiveId, paused }) => {
+      const api = globalThis.godotPlayground;
+      const input = { archiveId, ...api.get_playtest_archive().result.capture };
+      return paused ? api.pause_playtest_capture(input) : api.resume_playtest_capture(input);
+    }, { archiveId, paused });
+    assert(reply.ok, JSON.stringify(reply));
+    const receipt = reply.result;
+    assert.equal(receipt.schema, 'godotai.playtest.capture-control/1');
+    assert.equal(receipt.paused, paused);
+    if (paused) assert.equal(receipt.committedThrough, receipt.step);
+    const context = await currentArchive();
+    assert.equal(context.capturePaused, paused);
+    assert.deepEqual(context.capture, { runId: receipt.runId, captureId: receipt.captureId });
+    return receipt;
+  };
+  const appendRequests = () => player.evaluate(() => globalThis.liveCaptureWire.filter(event => event.op === 'append' && event.kind === 'request').length);
+  let capturePause;
+  if (pauseCapture) {
+    const rejected = await player.evaluate(archiveId => {
+      const api = globalThis.godotPlayground;
+      const input = { archiveId, ...api.get_playtest_archive().result.capture };
+      return Promise.all([api.pause_playtest_capture({ ...input, captureId: input.captureId + 1 }),
+        api.resume_playtest_capture(input, AbortSignal.abort())]);
+    }, archiveId);
+    assert.deepEqual(rejected.map(reply => reply.error?.code), ['not_ready', 'cancelled']);
+    const paused = await controlCapture(true);
+    assert.equal(paused.step, 0);
+    await player.keyboard.press('Space', {delay: 45});
+    await player.waitForTimeout(200);
+    assert.equal(await appendRequests(), 0);
+    const resumed = await controlCapture(false);
+    assert.equal(resumed.step, paused.step);
+    assert.equal(resumed.runId, paused.runId);
+    assert.equal(resumed.captureId, paused.captureId);
+    capturePause = { paused, resumed };
+  } else {
+    await player.keyboard.press('Space', {delay: 45});
+  }
   await waitForCommit(32);
+  if (capturePause) {
+    const { result: first } = await player.evaluate(archiveId => globalThis.godotPlayground.read_playtest_frame({
+      archiveId, timeline: 'original', step: 1,
+    }), archiveId);
+    assert.deepEqual(first.frame.input, [true, false].map(pressed => ({ action: 'increment', pressed })));
+    assert.equal(first.frame.store.count, 1);
+    const pauseAtFrame = await controlCapture(true);
+    assert(pauseAtFrame.step >= 32);
+    const requests = await appendRequests();
+    await player.waitForTimeout(200);
+    assert.equal(await appendRequests(), requests);
+    const last = await player.evaluate(({ archiveId, step }) => globalThis.godotPlayground.read_playtest_frame({
+      archiveId, timeline: 'original', step,
+    }), pauseAtFrame);
+    assert(last.ok, JSON.stringify(last));
+    const resumedAtFrame = await controlCapture(false);
+    assert.equal(resumedAtFrame.step, pauseAtFrame.step);
+    assert.equal(resumedAtFrame.runId, capturePause.paused.runId);
+    assert.equal(resumedAtFrame.captureId, capturePause.paused.captureId);
+    capturePause = { ...capturePause, pauseAtFrame, resumedAtFrame };
+  }
   const recentSteps = 12;
   const snapshot = await player.evaluate(async input => {
     const api = globalThis.godotPlayground;
@@ -509,7 +569,16 @@ try {
   assert.equal(oldCapture.error?.code, 'not_ready', JSON.stringify(oldCapture));
   await player.evaluate(() => { globalThis.liveCaptureWire = []; });
   await player.locator('#preview iframe').contentFrame().locator('canvas').focus();
+  const takeoverPause = pauseCapture ? await controlCapture(true) : undefined;
   await player.keyboard.press('Space', {delay: 45});
+  if (takeoverPause) {
+    await player.waitForTimeout(200);
+    assert.equal(await appendRequests(), 0);
+    assert.equal(takeoverPause.step, cut);
+    const resumed = await controlCapture(false);
+    assert.equal(resumed.step, cut);
+    assert.equal(resumed.captureId, takeoverPause.captureId);
+  }
   await waitForCommit(cut + 8);
   const branchRange = await player.evaluate(async archiveId => {
     const reply = await globalThis.godotPlayground.export_playtest_live_capture_clip({archiveId});
@@ -778,6 +847,7 @@ try {
     liveFullSnapshot.reopened = opened.result.parked;
   }
   const report = {snapshot: snapshot.receipt, continuedDuringExport, finalCapture, branchRange, replay: replay.result, frozenDigest,
+    ...(capturePause && { capturePause: { ...capturePause, takeoverPause } }),
     hostFinish: {root: rootFinish, emptyBranch: emptyBranchFinish, branch: branchFinish, recoveredFinishReceipt: true},
     liveSeek: { expired: expiredCaptureSeek },
     ...(stopCapture ? { liveStop: { branch: branchSeek, empty: emptyCaptureStop, emptyTakeover: emptyTakeoverStop } }

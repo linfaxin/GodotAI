@@ -605,6 +605,40 @@ test('only checkpoint restore can rebuild the simulation from immutable native o
   assert.deepEqual(declined.store.reader.getSnapshot(), { step: 0 });
 });
 
+test('a capture can confirm writes through a paused frame and keep appending to the open recording', async () => {
+  let release;
+  const allowed = new Promise(resolve => { release = resolve; });
+  const committed = [], finishes = [];
+  const recording = new PlaytestRecording({
+    async append(_path, batch) {
+      await allowed;
+      committed.push(...batch.map(frame => frame.step));
+      return { through: batch.at(-1).step };
+    },
+    async finish(path, reason) { finishes.push({ path, reason }); },
+  }, 'original');
+  try {
+    recording.frame(frame(1));
+    let confirmed = false;
+    const paused = recording.waitForCommit(1).then(result => { confirmed = result; });
+    await Promise.resolve();
+    assert.equal(confirmed, false);
+    release();
+    await paused;
+    assert.equal(confirmed, true);
+    assert.deepEqual(committed, [1]);
+    assert.deepEqual(finishes, []);
+    assert.equal(recording.stopping, false);
+    recording.frame(frame(2));
+    assert.equal(await recording.waitForCommit(2), true);
+    assert.deepEqual(committed, [1, 2]);
+  } finally {
+    release();
+    await recording.end();
+  }
+  assert.deepEqual(finishes, [{ path: 'original', reason: 'complete' }]);
+});
+
 test('slow durable writer drains only the already accepted consecutive prefix', async () => {
   let unblock;
   const wait = new Promise(resolve => { unblock = resolve; });

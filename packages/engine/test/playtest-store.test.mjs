@@ -304,6 +304,49 @@ function fixture({ failObserve = false, failUpdate = false, asynchronous = false
   };
 }
 
+test('pausing an in-flight capture confirms its frame and preserves the next input and Store effects', () => {
+  const owner = fixture();
+  owner.record();
+  owner.controller.advance(1 / 60);
+  owner.controller.input('count', false);
+  owner.controller.input('count', true);
+  owner.controller.input('count', false);
+  assert(owner.controller.inputEffect('intent', 12));
+  assert(owner.store.enqueue('future-result', 34));
+  owner.send('pause-capture', { request: 1 });
+  assert.equal(owner.paused(), false);
+  assert(!owner.events.some(event => event.request === 1));
+  owner.controller.postStep(clock(1));
+  const [frameEvent, pause] = owner.events.slice(-2);
+  assert.equal(frameEvent.frame.step, 1);
+  assert.deepEqual(pause, { channel: PLAYTEST_CHANNEL, kind: 'ack', command: 'pause-capture', request: 1, step: 1, capturePaused: true });
+  assert(owner.paused());
+  owner.controller.advance(1 / 60);
+  owner.controller.postStep(clock(2));
+  assert.equal(owner.store.step, 1);
+  owner.send('pause-capture', { request: 2 });
+  assert.equal(owner.events.at(-1).step, 1);
+  owner.send('end-recording', { forSeek: true });
+  assert.equal(owner.events.at(-1).reason, 'capture-input-pending');
+  owner.send('resume-capture', { request: 3 });
+  assert.deepEqual(owner.events.at(-1), { channel: PLAYTEST_CHANNEL, kind: 'ack', command: 'resume-capture', request: 3, step: 1, capturePaused: false });
+  assert.equal(owner.paused(), false);
+  owner.controller.advance(1 / 60);
+  owner.controller.postStep(clock(3));
+  const resumed = owner.events.at(-1).frame;
+  assert.equal(resumed.step, 2);
+  assert.deepEqual(resumed.input, [false, true, false].map(pressed => ({ action: 'count', pressed })));
+  assert.deepEqual(resumed.held, []);
+  assert.deepEqual(resumed.effects.filter(effect => effect.kind === 'external'), [
+    { kind: 'external', name: 'future-result', value: 34 }, { kind: 'external', name: 'intent', value: 12 },
+  ]);
+  owner.controller.advance(1 / 60);
+  owner.controller.postStep(clock(4));
+  assert.deepEqual(owner.events.at(-1).frame.input, []);
+  assert.deepEqual(owner.events.at(-1).frame.effects, []);
+  assert.equal(owner.store.value.count, 2);
+});
+
 test('a qualified step publishes after native observation and records no-change timer and native effects', () => {
   const owner = fixture();
   const observed = [];

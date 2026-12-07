@@ -98,6 +98,7 @@ type RecordingTarget = {
   parent?: { path: string; frameId?: string };
   firstCaptureStep: number;
   hasCommitted: boolean;
+  paused?: boolean;
   cancelBeforeStep?: number;
   finished: Promise<FinishedRecording>;
 };
@@ -319,7 +320,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const replay = hostPlayback?.archiveId === archiveId
       ? { replayId: hostPlayback.replayId, timeline: hostPlayback.timeline } : undefined;
     return { archiveId, paths, schemaVersion, build: { buildKey, artifactId, releaseId }, ...(header.clip && { clip: header.clip }),
-      ...(capture && { capture }),
+      ...(capture && { capture, ...(recordingTarget?.paused !== undefined && { capturePaused: recordingTarget.paused }) }),
       ...(replay && { replay }),
       ...(retainedFrom !== undefined && { retainedFrom, retentionSteps: header.retentionSteps ?? 0 }) };
   }
@@ -2241,7 +2242,49 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const target = recordingTarget, owner = recordingOwner;
     if (!target || !recording || !owner || owner !== session || active?.runId !== runId || captureId !== requestedCaptureId)
       throw new PlaytestArchiveError('not_ready', '指定的试玩录制已不可用');
-    return { target, owner };
+    return { target, owner, current: recording };
+  }
+
+  async function controlCapture(input: PlaytestCaptureIdentity, paused: boolean, signal?: AbortSignal) {
+    const { archiveId, runId, captureId } = input;
+    if (summary?.id !== archiveId) return undefined;
+    if (pending || continuation || liveSharing || replayPositioning)
+      throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
+    const { target, owner, current } = expectCapture(input);
+    return performOperation('playtest-host-capture-control', async operationSignal => {
+      const checkCancellation = () => {
+        if (operationSignal.aborted) throw new DOMException('操作已取消', 'AbortError');
+      };
+      checkCancellation();
+      const driver = await owner.send('describe').finally(checkCancellation);
+      if (driver.capturePause !== true) throw new PlaytestArchiveError('unsupported', '当前录制驱动不支持暂停和恢复');
+      expectCapture(input);
+      if (current.stopping) throw new PlaytestArchiveError('not_ready', '指定的试玩录制正在结束');
+      const command = paused ? 'pause-capture' : 'resume-capture';
+      let reply: PlaytestSessionEvent;
+      try { reply = await owner.send(command, { captureId }); }
+      catch (error) {
+        const reason = operationError(error);
+        if (reason === 'capture-pause-pending' || reason === 'step-settling')
+          throw new PlaytestArchiveError('busy', '请等待当前录制停稳');
+        target.paused = undefined;
+        throw new PlaytestArchiveError('not_ready', '录制暂停或恢复未确认，请重试');
+      }
+      expectCapture(input);
+      const { step } = reply;
+      if (reply.command !== command || reply.captureId !== captureId || reply.capturePaused !== paused
+        || typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0) {
+        target.paused = undefined;
+        throw new PlaytestArchiveError('not_ready', '录制暂停或恢复回执无效');
+      }
+      target.paused = paused;
+      if (paused && (current.receivedThrough !== step || !await current.waitForCommit(step)))
+        throw new PlaytestWriteUnconfirmedError('暂停帧的写入未确认');
+      expectCapture(input);
+      label(paused ? '录制已暂停 · 第 ' + step + ' 步' : '正在录制。');
+      return { schema: 'godotai.playtest.capture-control/1' as const, archiveId, runId, captureId, paused, step,
+        ...(paused && { committedThrough: step }) };
+    }, signal);
   }
 
   async function commitCapture(target: RecordingTarget, runId: string, stopped?: Pick<PlaytestSessionEvent, 'step'>) {
@@ -2468,6 +2511,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     setReplayRate,
     stepReplay,
     continueFromFrame,
+    controlCapture,
     finishCapture,
     openFrameLink,
     exportFullArchive,

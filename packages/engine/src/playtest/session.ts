@@ -21,6 +21,8 @@ export interface PlaytestSessionEvent {
   controlled?: boolean;
   rollingCapture?: boolean;
   captureSeek?: boolean;
+  capturePause?: boolean;
+  capturePaused?: boolean;
   playbackRate?: number;
   recording?: 'pending' | 'eligible' | 'unsupported';
   through?: number;
