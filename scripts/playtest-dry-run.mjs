@@ -121,14 +121,15 @@ function readBase(db, filename) {
   return base;
 }
 
-export function readPlaytestDryRun(filename, check = () => {}) {
+export function readPlaytestDryRun(filename, { checkFreshness = true, check = () => {} } = {}) {
   const archivePath = canonicalPlaytestPath(filename);
   const effectivePath = playtestSwapPath(archivePath);
   const source = entry(archivePath);
   swapEntry(effectivePath, source);
   const base = readDatabase(effectivePath, db => readBase(db, effectivePath));
-  return { archivePath, effectivePath, session: base.session,
-    stale: !source || readDatabase(archivePath, db => archiveDigest(db, check)) !== base.sha256 };
+  const trial = { archivePath, effectivePath, session: base.session };
+  if (checkFreshness) trial.stale = !source || readDatabase(archivePath, db => archiveDigest(db, check)) !== base.sha256;
+  return trial;
 }
 
 export function assertPlaytestDryRunSnapshot(trial, db) {
@@ -141,7 +142,8 @@ export function requireFreshPlaytestDryRun(trial) {
 }
 
 export function dryRunOutput(trial) {
-  return { dryRun: true, archivePath: trial.archivePath, effectivePath: trial.effectivePath, stale: trial.stale };
+  const { archivePath, effectivePath, stale } = trial;
+  return { dryRun: true, archivePath, effectivePath, ...(stale !== undefined && { stale }) };
 }
 
 /** Switch off WAL and hold SQLite's exclusive lock until both files are ready to move. */

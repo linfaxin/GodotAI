@@ -180,14 +180,15 @@ try {
   outsider.prepare("INSERT INTO observations(path,step,kind,json) VALUES ('original',2,'feedback',?)")
     .run('{"text":"Main archive changed outside this CLI"}');
 } finally { outsider.close(); }
-const stale = check('frame', 'query', main, '--dry-run', '--step', '6', '--field', '/count');
-assert.equal(stale.value, 3);
-assert.equal(stale.stale, true);
+const query = check('frame', 'query', main, '--dry-run', '--step', '6', '--field', '/count');
+assert.equal(query.value, 3);
+assert.equal(Object.hasOwn(query, 'stale'), false);
+assert.equal(check('inspect', main, '--dry-run').stale, true);
 reject('E_PLAYTEST_SWAP_STALE', 'step', main, '--dry-run', '--expect-head', '6', '--input', input);
 assert.equal(await hash(swap), beforeFailure);
 const verification = check('verify', main, '--dry-run');
 assert.equal(verification.ok, true);
-assert.equal(verification.stale, true);
+assert.equal(verification.effectivePath, swap);
 assert.equal(verification.sourceTimelineSha256, second.timelineSha256);
 const editedMainHash = await hash(main);
 reject('E_PLAYTEST_SWAP_STALE', 'dry-run', 'adopt', main);

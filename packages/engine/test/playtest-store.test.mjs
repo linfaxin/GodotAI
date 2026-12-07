@@ -117,6 +117,10 @@ test('scope resolution rejects copies, stale targets and other trees', () => {
   store.abort();
   assert.equal(player.read(), original);
   assert(Object.isFrozen(player.read()));
+  store.begin(1);
+  store.update(state => { state.player = 0; });
+  assert.throws(() => player.read(), /current snapshot/);
+  store.abort();
 });
 
 test('a scope reader follows archive presentation independently of gameplay state', () => {

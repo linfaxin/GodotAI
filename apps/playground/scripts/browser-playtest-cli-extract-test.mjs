@@ -92,7 +92,7 @@ assert.equal(initial.baseline.store.count, 0);
 assert.deepEqual(initial.frames, []);
 const exported = check('extract', main, ...range, '--out', json);
 assert.equal(exported.dryRun, true);
-assert.equal(exported.stale, false);
+assert.equal(Object.hasOwn(exported, 'stale'), false);
 assert.equal(exported.schemaVersion, 7);
 assert.equal(exported.effectivePath, swap);
 assert.equal(exported.positions, 5);
@@ -197,7 +197,8 @@ try {
     .run('{"text":"External edit after export"}');
 } finally { editor.close(); }
 const changedMainHash = await hash(main);
-assert.equal(check('extract', main, ...trial, '--from-frame-id', endId, '--to-frame-id', endId, '--out', stale).stale, true);
+assert.equal(check('inspect', main, '--dry-run').stale, true);
+assert.equal(check('extract', main, ...trial, '--from-frame-id', endId, '--to-frame-id', endId, '--out', stale).effectivePath, swap);
 assert.deepEqual(JSON.parse(await readFile(stale, 'utf8')).frames, clip.frames.slice(-1));
 assert.equal(await hash(main), changedMainHash);
 assert.equal(await hash(swap), swapHash);

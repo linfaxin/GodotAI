@@ -156,7 +156,18 @@ test('CLI feedback paginates inherited frames and writes atomically to main or t
   await writePlaytestArchive(main, archive => archive.addObservation('original', 2, 'feedback', { text: 'external edit' }));
   const staleTrial = await readFile(swap);
   await reject('E_PLAYTEST_SWAP_STALE', 'add', main, ...selected, '--text', 'blocked trial', '--dry-run');
-  assert.equal((await feedback('list', main, ...selected, '--dry-run')).stale, true);
+  const inspected = await command('inspect', main, '--dry-run');
+  assert.equal(JSON.parse(inspected.stdout).stale, true);
+  const locked = new DatabaseSync(main);
+  try {
+    locked.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;');
+    const listed = await feedback('list', main, ...selected, '--dry-run');
+    assert.equal(listed.effectivePath, swap);
+    assert.equal(listed.items[0].text, 'new trial');
+    assert.equal(Object.hasOwn(listed, 'stale'), false);
+    const queried = await command('frame', 'query', main, ...selected, '--field', '/count', '--dry-run');
+    assert.equal(JSON.parse(queried.stdout).found, true);
+  } finally { locked.close(); }
   assert.deepEqual(await readFile(swap), staleTrial);
 });
 

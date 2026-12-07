@@ -245,7 +245,7 @@ node scripts/playtest-archive.mjs extract run.godotrecord --timeline candidate \
   --dry-run --from-frame-id "$start_id" --to-frame-id "$end_id" --out trial.json
 ```
 
-默认时间线是 `original`。片段保留原始步号、构建和录制身份，每帧包含 `ownerPath`，继承帧仍指向原所属分支。第 0 步的初始状态保存在 `baseline` 中。`--dry-run` 读取已有旁档，回执包含 `effectivePath` 和 `stale`，过期旁档也可导出。HTML 和 JSON 片段最多 600 个位置，产物最多 8 MiB。输出需要新文件名，CLI 不会修改输入归档。
+默认时间线是 `original`。片段保留原始步号、构建和录制身份，每帧包含 `ownerPath`，继承帧仍指向原所属分支。第 0 步的初始状态保存在 `baseline` 中。`--dry-run` 直接读取已有旁档，回执包含 `effectivePath`，过期旁档也可导出。HTML 和 JSON 片段最多 600 个位置，产物最多 8 MiB。输出需要新文件名，CLI 不会修改输入归档。
 
 输出名以 `.godotrecord` 结尾时，`extract` 生成可独立验证的线性片段，携带运行资产、所选帧与可见观测。导出范围至少包含一个已录制帧。从第 0 步开始时重跑所选前缀。从非零步开始时，首帧需要可用的检查点，CLI 用匹配构建恢复这一帧，再逐帧核验到区间末尾。全部通过后才发布文件。可用 `--timeout MS` 调整核验超时。
 
@@ -343,7 +343,7 @@ node scripts/playtest-archive.mjs frame query branched.godotrecord --dry-run \
 node scripts/playtest-archive.mjs verify branched.godotrecord --dry-run --timeline another-run
 ```
 
-`inspect`、`frame query`、`frame diff`、`frame evidence`、`frame plan` 和 `verify` 可以用 `--dry-run` 查看既有旁档。回执给出 `effectivePath` 和 `stale`。主档被其他工具修改后，旁档仍可查询和核验，继续试跑会返回 `E_PLAYTEST_SWAP_STALE`。首次脚本失败时保留旁档起点，后续失败时保留上一笔已提交的旁档。
+`frame query`、`frame diff`、`frame evidence`、`frame plan` 和 `verify` 可以用 `--dry-run` 直接读取既有旁档，回执给出 `effectivePath`。用 `inspect --dry-run` 比对主档并查看 `stale`。主档被其他工具修改后，旁档仍可查询和核验，继续试跑会返回 `E_PLAYTEST_SWAP_STALE`。首次脚本失败时保留旁档起点，后续失败时保留上一笔已提交的旁档。
 
 用主档路径采纳或丢弃当前试跑。
 

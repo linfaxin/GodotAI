@@ -495,7 +495,7 @@ export async function stepPlaytest(source, { timeline: requestedTimeline, from, 
           }, signal);
           swapCreated = true;
         }
-        const current = readPlaytestDryRun(main, check);
+        const current = readPlaytestDryRun(main, { check });
         requireFreshPlaytestDryRun(current);
         return current;
       }, signal);
@@ -513,7 +513,7 @@ export async function stepPlaytest(source, { timeline: requestedTimeline, from, 
         const { run, captureId, restoredFrom, sourceTimelineSha256, committedThrough } = capture;
         const committed = await withPlaytestTargetLock(main, async () => {
           if (trial) {
-            const current = readPlaytestDryRun(main, check);
+            const current = readPlaytestDryRun(main, { check });
             requireFreshPlaytestDryRun(current);
             if (current.session !== trial.session) throw new PlaytestHeadChangedError('Dry-run archive changed');
           } else assertNoPlaytestSwap(main);

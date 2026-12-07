@@ -19,8 +19,10 @@ import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependen
 
 const withDryRun = (result, trial) => trial ? { ...result, ...dryRunOutput(trial) } : result;
 
-export async function readPlaytestArchive(filename, { extractTo, stateOnly = false, executionOnly = false, dryRun = false } = {}) {
-  const trial = dryRun ? readPlaytestDryRun(filename) : undefined;
+export async function readPlaytestArchive(filename, {
+  extractTo, stateOnly = false, executionOnly = false, dryRun = false, checkDryRunFreshness = false,
+} = {}) {
+  const trial = dryRun ? readPlaytestDryRun(filename, { checkFreshness: checkDryRunFreshness }) : undefined;
   const effectivePath = trial?.effectivePath ?? filename;
   const size = (await stat(effectivePath)).size;
   if (size < 512 || size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest file exceeds budget or is empty');
@@ -489,7 +491,8 @@ async function main([operation, filename, ...args]) {
   if (operation === 'materialize' && !timeline) throw Error('Choose a new destination directory');
   const inspectOptions = operation === 'inspect' && parseArgs({ args, options: { 'dry-run': { type: 'boolean' } } }).values;
   const { archive, close, extracted, trial } = await readPlaytestArchive(filename,
-    operation === 'materialize' ? { extractTo: timeline } : { stateOnly: true, dryRun: inspectOptions && inspectOptions['dry-run'] });
+    operation === 'materialize' ? { extractTo: timeline }
+      : { stateOnly: true, dryRun: inspectOptions && inspectOptions['dry-run'], checkDryRunFreshness: true });
   try {
     let result;
     if (operation === 'inspect') result = { schemaVersion: archive.schemaVersion, header: archive.header, paths: archive.paths(), assets: archive.assetEntries() };

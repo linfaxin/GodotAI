@@ -225,13 +225,19 @@ export function readStoreScope<U extends object>(value: unknown, path: StorePath
   return scopeAt(value, path) as StoreSnapshot<U>;
 }
 
-function scopeAt(value: unknown, path: StorePath): Container {
+function valueAtPath(value: unknown, path: StorePath): unknown {
   for (const key of path) {
-    if (!isContainer(value) || !Object.hasOwn(value, key)) throw Error('Store scope is unavailable');
+    if (!isContainer(value) || !Object.hasOwn(value, key)) return undefined;
     value = Reflect.get(value, key);
   }
-  if (!isContainer(value)) throw Error('Store scope must select an object or array');
   return value;
+}
+
+function scopeAt(value: unknown, path: StorePath): Container {
+  const target = valueAtPath(value, path);
+  if (target === undefined) throw Error('Store scope is unavailable');
+  if (!isContainer(target)) throw Error('Store scope must select an object or array');
+  return target;
 }
 
 // Snapshots own a tree, including when input properties share one source object.
@@ -255,12 +261,16 @@ function findScopePath(root: object, target: object): StorePath | undefined {
 }
 
 type ScopeLocation<T> = { value: StoreSnapshot<T>; path: StorePath };
-function locateScope<T extends object, U extends object>(root: StoreSnapshot<T>, select: StoreSelector<T, U>): ScopeLocation<U> | undefined {
-  const value = select(root);
-  if (value === undefined) return;
-  const path = isContainer(value) ? findScopePath(root, value) : undefined;
-  if (!path) throw Error('Store selector must select an object or array from its current snapshot');
-  return { value: value as StoreSnapshot<U>, path };
+function createScopeLocator<T extends object, U extends object>(select: StoreSelector<T, U>) {
+  let path: StorePath | undefined;
+  return (root: StoreSnapshot<T>): ScopeLocation<U> | undefined => {
+    const value = select(root);
+    if (value === undefined) return;
+    if (!isContainer(value)) path = undefined;
+    else if (!path || valueAtPath(root, path) !== value) path = findScopePath(root, value);
+    if (!path) throw Error('Store selector must select an object or array from its current snapshot');
+    return { value, path };
+  };
 }
 
 export type StageStoreWriteback<State> = (snapshot: StoreSnapshot<State>) => {
@@ -332,16 +342,17 @@ export function createGameStoreScope<State extends object, Slice extends object>
         });
       },
       createScope<U extends object>(select: StoreSelector<T, U>) {
+        const locateChild = createScopeLocator(select);
         return scope<U>(snapshot => {
           const parent = locate(snapshot);
           if (!parent) return;
-          const child = locateScope(parent.value, select);
+          const child = locateChild(parent.value);
           return child && { value: child.value, path: [...parent.path, ...child.path] };
         });
       },
     });
   }
-  return scope<Slice>(snapshot => locateScope(snapshot, select));
+  return scope<Slice>(createScopeLocator(select));
 }
 
 /** Publication belongs to the controlled Store, while consumers only get a reader. */
