@@ -40,6 +40,13 @@ await copyFile(source, rolling);
 await writeFile(input, JSON.stringify({ steps: [...Array.from({ length: 5 }, () => ({ steps: 110 })), { steps: 14 }] }));
 const rollingEnd = command('step', rolling, '--input', input, '--retain-seconds', '10').committedThrough;
 assert.equal(rollingEnd, 624);
+const full = path.join(out, 'long.godotrecord');
+await copyFile(source, full);
+const fullEnd = command('step', full, '--input', input).committedThrough;
+assert.equal(fullEnd, 624);
+const branch = path.join(out, 'long-branch.godotrecord');
+await writeFile(input, JSON.stringify({ steps: [{ steps: 12 }] }));
+assert.equal(command('branch', full, '--input', input, '--step', '450', '--name', 'alternate', '--out', branch).committedThrough, 462);
 
 const clip = path.join(out, 'clip.godotrecord');
 const clipped = command('extract', source, '--from', '9', '--to', '24', '--out', clip);
@@ -621,6 +628,30 @@ try {
   assert.equal(await page.evaluate(() => globalThis.observedReplayStates.length), notificationsBeforeMismatch);
   assert.equal(unwrap(await call('seek_playtest_frame', { ...mismatchPosition, step: mismatchAt })).parked, null);
 
+  const long = await open(branch);
+  const address = { archiveId: long.archiveId, timeline: 'original', step: 450 };
+  const mark = performance.now();
+  const quick = unwrap(await call('seek_playtest_frame', address));
+  const quickMs = performance.now() - mark;
+  assert.equal(quick.parked.step, 450);
+  assert.equal(quick.verification.restoredFrom, 426);
+  assert.equal(quick.verification.outcome, 'suffix-verified');
+  assert.equal(quick.verification.verifiedThrough, 450);
+  assert.equal(quick.verification.source.digestFrom, 426);
+  assert.match(quick.verification.source.sha256, /^[a-f0-9]{64}$/);
+  const match = command('frame', 'evidence', branch, '--step', '450');
+  assert.equal(quick.parked.frameId, match.frameId);
+  const checked = unwrap(await call('checkout_playtest_branch', { ...address, timeline: 'alternate' }));
+  assert.equal(checked.activeTimeline, 'alternate');
+  assert.equal(checked.parked.step, 462);
+  assert.equal((await call('plan_playtest_branch_deletion', { ...address, timeline: 'alternate' })).error.code, 'not_ready');
+  unwrap(await call('checkout_playtest_branch', address));
+  const plan = unwrap(await call('plan_playtest_branch_deletion', { ...address, timeline: 'alternate' }));
+  assert.equal(plan.frames, 12);
+  const afterDelete = unwrap(await call('delete_playtest_branch', { archiveId: address.archiveId, plan }));
+  assert.deepEqual(afterDelete.paths.map(path => path.id), ['original']);
+  await writeFile(path.join(out, 'long-seek.json'), JSON.stringify({ retainedFrames: fullEnd, restoredFrom: 426,
+    verifiedThrough: 450, quickMs }, null, 2));
   const window = await open(rolling);
   const retained = { ...position, archiveId: window.archiveId };
   assert.equal(window.retainedFrom, rollingEnd - 599);

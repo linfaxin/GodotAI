@@ -94,7 +94,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         activeCapture=undefined;
         return ended;
       }
-      if(value.kind==='ack'&&captureSessionCommand(value.command))
+      if(value.kind==='capture-state-changed'||value.kind==='ack'&&captureSessionCommand(value.command))
         return !!activeCapture&&activeCapture.owner===owner&&options.post({...value,captureId:activeCapture.id});
       if(response&&value.command==='end-recording'&&value.kind==='ack')activeCapture=undefined;
       if(value.kind==='ack'&&value.command==='describe'){

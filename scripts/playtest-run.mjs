@@ -411,7 +411,14 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-export async function branchPlaytest(source, { timeline = 'original', step, frameId, name = 'branch-' + randomUUID(),
+function resolveTimeline(archive, requested) {
+  if (requested !== undefined) return requested;
+  const { activeTimeline, needsRepair } = archive.branchState();
+  if (needsRepair) throw Error('Repair the active playtest branch using branches checkout or specify --timeline');
+  return activeTimeline ?? 'original';
+}
+
+export async function branchPlaytest(source, { timeline: requestedTimeline, step, frameId, name = 'branch-' + randomUUID(),
   input, out, timeout = 90_000, replayPrefix = false, retentionSeconds }) {
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(name) || name === 'original') throw Error('Invalid playtest branch name');
   const output = path.resolve(out);
@@ -420,6 +427,7 @@ export async function branchPlaytest(source, { timeline = 'original', step, fram
     publishPlaytestCopy(source, output, async archive => {
       archive.requireContinuable();
       const window = archive.continuationWindow(retentionSeconds === undefined ? undefined : retentionSeconds * archive.header.contract.tickRate);
+      const timeline = resolveTimeline(archive, requestedTimeline);
       const paths = archive.paths();
       const parent = paths.find(path => path.id === timeline);
       const cut = frameId === undefined ? step ?? parent?.through : archive.frameTarget(timeline, step, frameId).step;
@@ -439,7 +447,7 @@ export async function branchPlaytest(source, { timeline = 'original', step, fram
     }, signal));
 }
 
-export async function stepPlaytest(source, { timeline = 'original', from, frameId, expectHead, input, timeout = 90_000,
+export async function stepPlaytest(source, { timeline: requestedTimeline, from, frameId, expectHead, input, timeout = 90_000,
   dryRun = false, replayPrefix = false, retentionSeconds }) {
   const { main, trialRequested } = await resolvePlaytestWriteTarget(source, dryRun);
   const script = await readPlaytestActions(input);
@@ -452,7 +460,7 @@ export async function stepPlaytest(source, { timeline = 'original', from, frameI
         if (!hasPlaytestSwap(main)) {
           await publishPlaytestCopy(main, playtestSwapPath(main), async (archive, db) => {
             archive.requireContinuable();
-            if (frameId !== undefined) archive.frameTarget(timeline, from, frameId);
+            if (frameId !== undefined) archive.frameTarget(resolveTimeline(archive, requestedTimeline), from, frameId);
             await archive.validatePortable({ check });
             markPlaytestDryRun(db, check);
           }, signal);
@@ -468,6 +476,7 @@ export async function stepPlaytest(source, { timeline = 'original', from, frameI
     try {
       return await withPlaytestArchiveCopy(filename, path.join(scratch, 'capture.sqlite'), async archive => {
         const sourceVersion = archive.schemaVersion;
+        const timeline = resolveTimeline(archive, requestedTimeline);
         const window = archive.continuationWindow(retentionSeconds === undefined ? undefined : retentionSeconds * archive.header.contract.tickRate);
         const { head, start, baseSha256 } = await archive.prepareContinuationCapture(timeline, { from, frameId, expectHead, check, window });
         const capture = await captureContinuation(archive, { ...head, through: start }, start, timeline, script,
@@ -480,6 +489,7 @@ export async function stepPlaytest(source, { timeline = 'original', from, frameI
             if (current.session !== trial.session) throw new PlaytestHeadChangedError('Dry-run archive changed');
           } else assertNoPlaytestSwap(main);
           return writePlaytestArchive(filename, async live => {
+            if (resolveTimeline(live, requestedTimeline) !== timeline) throw new PlaytestHeadChangedError('Active playtest branch changed');
             if (live.schemaVersion !== sourceVersion) throw new PlaytestHeadChangedError('Playtest archive format changed');
             await live.appendAtHead(head, baseSha256 ?? sourceTimelineSha256, committedThrough,
               (first, last) => archive.frames(timeline, first, last), { run, captureId, restoredFrom }, check, start, frameId, window);
@@ -496,9 +506,10 @@ export async function stepPlaytest(source, { timeline = 'original', from, frameI
   });
 }
 
-export async function verifyPlaytest(archive, preview, { timeline = 'original', step, frameId, single, timeout = 90_000,
+export async function verifyPlaytest(archive, preview, { timeline: requestedTimeline, step, frameId, single, timeout = 90_000,
   candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', browser }) {
   const { header } = archive;
+  const timeline = resolveTimeline(archive, requestedTimeline);
   const first = archive.visibleStartFor(timeline);
   const replayStart = archive.replayStartFor(timeline);
   const track = archive.paths().find(item => item.id === timeline);

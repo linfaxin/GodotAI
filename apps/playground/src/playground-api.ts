@@ -6,10 +6,10 @@ import type {
 } from './debug-api';
 import type {WorkerRunIdentity} from '@godot-js/engine/browser/dedicated/worker-protocol';
 import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
-  type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
+  type PlaytestArchive, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
   type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import {MAX_PLAYTEST_STEPS, isPlaytestReplayRate} from '@godot-js/engine/playtest/game';
-import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestContinuationInput, PlaytestReplayInput, PlaytestReplayObserver, PlaytestScrubInput, PlaytestSeekReplayInput, PlaytestStepReplayInput, PlaytestStopReplayInput} from './workbench/playtest-panel';
+import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestCaptureObserver, PlaytestContinuationInput, PlaytestReplayInput, PlaytestReplayObserver, PlaytestScrubInput, PlaytestSeekReplayInput, PlaytestStepReplayInput, PlaytestStopReplayInput} from './workbench/playtest-panel';
 import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -709,6 +709,11 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       !isId(input?.archiveId) || !validCaptureIdentity(input)
         ? fail('invalid_input', '需要归档 ID、预览运行 ID 和录制代次')
         : archivedEvidence(() => actions.playtestArchive?.()?.getCaptureState(input, signal), signal)),
+    subscribe_playtest_capture_state: tool('subscribe_playtest_capture_state',
+      async (input: PlaytestCaptureIdentity, observer: PlaytestCaptureObserver, signal?: AbortSignal) =>
+        !isId(input?.archiveId) || !validCaptureIdentity(input) || typeof observer !== 'function'
+          ? fail('invalid_input', '需要录制身份和状态回调')
+          : archivedEvidence(() => actions.playtestArchive?.()?.subscribeCapture(input, observer, signal), signal)),
     pause_playtest_capture: tool('pause_playtest_capture', (input: PlaytestCaptureIdentity, signal?: AbortSignal) =>
       controlCapture(input, true, signal)),
     resume_playtest_capture: tool('resume_playtest_capture', (input: PlaytestCaptureIdentity, signal?: AbortSignal) =>
@@ -719,6 +724,32 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.finishCapture(input, signal));
     }),
+    list_playtest_branches: tool('list_playtest_branches', async (input: {archiveId: string}, signal?: AbortSignal) =>
+      !isId(input?.archiveId) ? fail('invalid_input', '需要归档 ID')
+        : archivedEvidence(() => actions.playtestArchive?.()?.branches(input.archiveId, signal), signal)),
+    checkout_playtest_branch: tool('checkout_playtest_branch', async (input: {archiveId: string; timeline: string}, signal?: AbortSignal) =>
+      !isId(input?.archiveId) || !isId(input.timeline) ? fail('invalid_input', '需要归档 ID 和时间线')
+        : archivedEvidence(() => actions.playtestArchive?.()?.checkoutBranch(input.archiveId, input.timeline, signal), signal)),
+    plan_playtest_branch_deletion: tool('plan_playtest_branch_deletion',
+      async (input: {archiveId: string; timeline: string}, signal?: AbortSignal) =>
+        !isId(input?.archiveId) || !isId(input.timeline) ? fail('invalid_input', '需要归档 ID 和时间线')
+          : archivedEvidence(() => actions.playtestArchive?.()?.planBranchDeletion(input.archiveId, input.timeline, signal), signal)),
+    delete_playtest_branch: tool('delete_playtest_branch',
+      async (input: {archiveId: string; plan: ReturnType<PlaytestArchive['planBranchDeletion']>}, signal?: AbortSignal) => {
+        const plan = input?.plan;
+        if (!isId(input?.archiveId) || !plan || !isId(plan.timeline) || !isRevision(plan.through)
+          || plan.frameId !== null && !isPlaytestFrameId(plan.frameId) || !isRevision(plan.frames) || !isRevision(plan.observations))
+          return fail('invalid_input', '需要归档 ID 和有效的分支删除预览');
+        return archivedEvidence(() => actions.playtestArchive?.()?.deleteBranch(input.archiveId, plan, signal), signal);
+      }),
+    verify_playtest_candidate: tool('verify_playtest_candidate',
+      async (input: {archiveId: string; timeline: string; assertion: string; preserveThrough: number; mode: 'repair' | 'regression'},
+        signal?: AbortSignal) => {
+        if (!isId(input?.archiveId) || !isId(input.timeline) || !isId(input.assertion) || !isRevision(input.preserveThrough)
+          || input.mode !== 'repair' && input.mode !== 'regression')
+          return fail('invalid_input', '需要归档、时间线、目标断言、保持不变的步数和候选模式');
+        return archivedEvidence(() => actions.playtestArchive?.()?.verifyCandidate(input.archiveId, input.timeline, input, signal), signal);
+      }),
     export_playtest_archive: tool('export_playtest_archive', async (input: {archiveId: string}, signal?: AbortSignal) =>
       !isId(input?.archiveId) ? fail('invalid_input', '需要归档 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.exportFullArchive(input.archiveId, signal), signal), summarizeFileExport),

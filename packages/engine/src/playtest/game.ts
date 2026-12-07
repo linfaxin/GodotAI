@@ -261,6 +261,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   #projecting = false;
   #observing = false;
   #effectEpoch = 0;
+  private pendingEffectsChanged?: () => void;
   readonly seed?: number;
   readonly stateVersion: string;
   readonly reader: GameStoreReader<State>;
@@ -280,6 +281,10 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   get native(): Readonly<PlaytestObject> { return this.#native; }
   get hasPendingEffects() { return this.#pending.length > 0; }
   get pendingEffectCount() { return (this.#draft?.pending ?? this.#pending).length; }
+
+  observePendingEffects(listener: () => void) {
+    this.pendingEffectsChanged = listener;
+  }
 
   captureCheckpoint(held: ReadonlySet<string>): PlaytestCheckpoint {
     if (this.#draft) throw Error('Checkpoint requires a settled Store');
@@ -556,6 +561,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     const pending = this.#draft?.pending ?? this.#pending;
     if (!idPattern.test(name) || pending.length >= 64) throw Error('Controlled external effects exceed budget');
     pending.push(Object.freeze({ kind: origin, name, value: snapshotStore<unknown>(value) as PlaytestValue }));
+    this.pendingEffectsChanged?.();
     return true;
   }
 
@@ -614,6 +620,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private waitingForFirstInput = false;
   private manualCapture = false;
   private capturePaused = false;
+  private captureStateQueued = false;
   private capturePauseRequest?: { request: unknown };
   private captureLimit = MAX_PLAYTEST_STEPS;
   private captureStep?: { request: number; end: number; until?: NonNullable<PlaytestStepRequest['until']> };
@@ -627,6 +634,18 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     if (game.contract.checkpointVersion === 1 && !game.restore) throw Error('Checkpoint-capable projects require a scene presenter');
     if (game.contract.checkpointTakeover && typeof game.restore?.rebuild !== 'function')
       throw Error('Checkpoint takeover requires a simulation rebuild');
+    game.store.observePendingEffects(() => this.notifyCaptureState());
+  }
+
+  private notifyCaptureState() {
+    if (this.captureStateQueued || this.manualCapture || this.streamFailed
+      || !['record', 'branch', 'takeover'].includes(this.mode)) return;
+    this.captureStateQueued = true;
+    queueMicrotask(() => {
+      this.captureStateQueued = false;
+      if (!this.manualCapture && !this.streamFailed && ['record', 'branch', 'takeover'].includes(this.mode))
+        this.emit('capture-state-changed');
+    });
   }
 
   private emit(kind: string, fields: object = {}) {
@@ -658,6 +677,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       this.inputs = Array.from(this.held, held => ({ action: held, pressed: false }));
     }
     this.inputs.push({ action, pressed });
+    this.notifyCaptureState();
   }
 
   /** Admit the latest resolved intent for this name. Replay supplies the recorded value. */
@@ -669,10 +689,13 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     this.inputEffects.set(name, Object.freeze({
       kind: 'external', name, value: snapshotStore<unknown>(value) as PlaytestValue,
     }));
+    this.notifyCaptureState();
     return true;
   }
 
-  cancelInputEffect(name: string) { this.inputEffects.delete(name); }
+  cancelInputEffect(name: string) {
+    if (this.inputEffects.delete(name)) this.notifyCaptureState();
+  }
 
   private hasInput() { return this.inputEffects.size > 0 || this.inputs.some(input => input.pressed); }
 
@@ -686,9 +709,11 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     if (this.mode === 'takeover' && !this.capturePaused && !this.capturePauseRequest) {
       this.inputs = [];
       this.inputEffects.clear();
+      this.notifyCaptureState();
       return;
     }
     for (const action of held) this.inputs.push({ action, pressed: false, cause: 'focus-lost' });
+    if (held.size) this.notifyCaptureState();
   }
 
   private observe(value = this.game.store.value, attach = true): PlaytestState {
@@ -856,6 +881,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         if (this.capturePauseRequest) { reject('capture-pause-pending'); break; }
         if (command === 'pause-capture') {
           this.capturePauseRequest = { request: message.request ?? null };
+          this.notifyCaptureState();
           // Preserve the native solve and publish its frame before acknowledging the pause.
           if (!this.pendingStep && !this.settling && this.step === this.settled) this.settleCapturePause();
           break;

@@ -76,11 +76,12 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   const post = (id: number, value: unknown) => scope.postMessage({ id, value });
   const progress = (id: number, completed: number, total: number) => scope.postMessage({ id, progress: { completed, total } });
   const check = (id: number) => { if (cancelled.has(id)) throw Error('Playtest archive operation cancelled'); };
-  const summary = ({ name, archive }: OpenArchive) => ({
-    id: name, schemaVersion: archive.schemaVersion,
-    header: archive.header, paths: archive.paths(),
-    ...(archive.hasRollingRetention && { retainedFrom: archive.visibleStart }),
-  });
+  const summary = ({ name, archive }: OpenArchive) => {
+    const { branches: paths, activeTimeline } = archive.branchState();
+    return { id: name, schemaVersion: archive.schemaVersion, header: archive.header, paths,
+      ...(activeTimeline && activeTimeline !== 'original' && { activeTimeline }),
+      ...(archive.hasRollingRetention && { retainedFrom: archive.visibleStart }) };
+  };
   const makeName = () => '/' + crypto.randomUUID() + PLAYTEST_EXTENSION;
   function switchArchive(next: OpenArchive) {
     current?.db.close();
@@ -344,7 +345,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           return { summary: summary(target), ...selectFrame(target.archive, request.selection) };
         if (request.openFullArchive) {
           if (target.archive.header.clip) throw new PlaytestArchiveError('invalid_archive', '需要完整试玩归档');
-          return { summary: summary(target), target: playhead };
+          const document = summary(target);
+          const branch = document.paths.find(path => path.id === document.activeTimeline);
+          return { summary: document, target: playhead ?? (branch && target.archive.frameTarget(branch.id, branch.through)) };
         }
         if (request.openCaptureClip) {
           const clip = target.archive.header.clip;
@@ -361,7 +364,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return { summary: summary(target), ...(feedback ? selectFrame(target.archive, { ...feedback, timeline: 'original' })
           : playhead && { target: playhead }) };
       };
-      if (current?.name === name) return select(current);
+      if (current?.name === name) return select(current, current.archive.exportedPlayhead());
       // Validate the staged database before publishing it as current.
       let db: OpfsSAHPoolDatabase | undefined;
       try {
@@ -459,6 +462,17 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     switch (op) {
       case 'complete-build':
       case 'summary': return summary(current);
+      case 'branches':
+      case 'checkout-branch':
+      case 'plan-branch-deletion':
+      case 'delete-branch': {
+        if (request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
+        if (op === 'branches') return archive.branchState();
+        if (op === 'checkout-branch') return archive.checkoutBranch(request.timeline);
+        if (op === 'plan-branch-deletion') return archive.planBranchDeletion(request.timeline);
+        archive.deleteBranch(request.plan);
+        return summary(current);
+      }
       case 'project': return archive.project();
       case 'append': {
         const receipt = archive.append(request.path, request.frames, liveExport?.pinsFrames ? 0 : request.window);
@@ -479,7 +493,10 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           request.origin, request.frameId, request.window);
         return { ...receipt, retainedFrom: archive.visibleStartFor(receipt.path) };
       }
-      case 'timeline-digest': return archive.timelineDigest(request.path, request.through, () => check(id));
+      case 'timeline-digest':
+        if (request.expectedArchiveId !== undefined && request.expectedArchiveId !== current.name)
+          throw Error('归档已切换，请重新选择时间线');
+        return archive.timelineDigest(request.path, request.through, () => check(id), request.from);
       case 'frames': return archive.frames(request.path, request.first, request.last, request.anchor);
       case 'replay-frames': return archive.replayFrames(request.path, request.first, request.last, request.anchor);
       case 'clip-checkpoint': return archive.clipCheckpoint(request.timeline);

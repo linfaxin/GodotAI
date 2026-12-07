@@ -13,6 +13,7 @@ export interface PlaytestArchiveSummary {
   header: PlaytestHeader;
   paths: PlaytestPath[];
   retainedFrom?: number;
+  activeTimeline?: string;
 }
 export interface PlaytestFrameLinkResult {
   summary: PlaytestArchiveSummary;
@@ -157,6 +158,22 @@ export class BrowserPlaytestStore {
 
   summary() { return this.request<PlaytestArchiveSummary>('summary'); }
 
+  branches(expectedArchiveId: string, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['branchState']>>('branches', { expectedArchiveId }, signal);
+  }
+
+  checkoutBranch(expectedArchiveId: string, timeline: string, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['checkoutBranch']>>('checkout-branch', { expectedArchiveId, timeline }, signal);
+  }
+
+  planBranchDeletion(expectedArchiveId: string, timeline: string, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['planBranchDeletion']>>('plan-branch-deletion', { expectedArchiveId, timeline }, signal);
+  }
+
+  deleteBranch(expectedArchiveId: string, plan: ReturnType<PlaytestArchive['planBranchDeletion']>, signal?: AbortSignal) {
+    return this.request<PlaytestArchiveSummary>('delete-branch', { expectedArchiveId, plan }, signal);
+  }
+
   project() { return this.request<string | null>('project'); }
 
   append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string, window: number | boolean = false) {
@@ -180,8 +197,8 @@ export class BrowserPlaytestStore {
       { expectedArchiveId, head, fallback, step, frame, origin, frameId, window });
   }
 
-  timelineDigest(path: string, through: number) {
-    return this.request<string>('timeline-digest', { path, through });
+  timelineDigest(path: string, through: number, range?: { from: number; expectedArchiveId: string }) {
+    return this.request<string>('timeline-digest', { path, through, ...range });
   }
 
   frames(path: string, first: number, last: number, selection?: { expectedArchiveId: string; anchor: { step: number; frameId?: string } }) {

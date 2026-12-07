@@ -279,6 +279,13 @@ try {
         api.get_playtest_capture_state(input, AbortSignal.abort())]);
     }, waiting);
     assert.deepEqual(errors.map(reply => reply.error?.code), ['not_ready', 'invalid_input', 'cancelled']);
+    const subscribed = await player.evaluate(async input => {
+      const api = globalThis.godotPlayground;
+      globalThis.captureNotifications = [];
+      return (await api.subscribe_playtest_capture_state(input, state => globalThis.captureNotifications.push(state))).ok;
+    }, waiting);
+    assert.equal(subscribed, true);
+    assert.deepEqual(await player.evaluate(() => globalThis.captureNotifications), [waiting]);
     captureStates = { waiting };
   }
   let capturePause;
@@ -301,6 +308,8 @@ try {
       assert.equal(queuedInput.liveAdvancing, false);
       assert.equal(queuedInput.pendingEventCount, 2);
       assert.equal(queuedInput.committedThrough, 0);
+      await player.waitForFunction(() => globalThis.captureNotifications.some(state =>
+        state?.status === 'paused' && state.pendingEventCount === 2 && state.committedThrough === 0));
       captureStates.queuedInput = queuedInput;
     }
     const resumed = await controlCapture(false);
@@ -559,6 +568,10 @@ try {
   if (captureStates) {
     const ended = await player.evaluate(input => globalThis.godotPlayground.get_playtest_capture_state(input), captureStates.waiting);
     assert.equal(ended.error?.code, 'not_ready');
+    const updates = await player.evaluate(() => globalThis.captureNotifications);
+    assert.equal(updates.at(-1), null);
+    assert.equal(updates.filter(state => state === null).length, 1);
+    assert(updates.some(state => state?.status === 'recording' && state.committedThrough >= 32));
   }
   let retainedFrom;
   if (rolling) {

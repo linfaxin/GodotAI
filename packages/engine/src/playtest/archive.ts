@@ -747,6 +747,66 @@ export class PlaytestArchive {
 
   clearExportedPlayhead() { this.db.exec('DROP TABLE export_playhead'); }
 
+  branchState() {
+    const paths = this.paths();
+    const stored = this.db.one("SELECT type FROM sqlite_schema WHERE name='archive_checkout'");
+    const columns = stored?.type === 'table' && this.db.all('PRAGMA table_info(archive_checkout)').map(column => column.name).join(' ');
+    const rows = columns === 'id timeline' ? this.db.all('SELECT id, substr(timeline,1,81) AS timeline FROM archive_checkout LIMIT 2') : [];
+    const saved = rows.length === 1 && rows[0].id === 1 ? rows[0].timeline : undefined;
+    let active = stored ? paths.find(item => item.id === saved) : paths.find(item => item.id === 'original');
+    if (stored && active?.through) {
+      try { this.frameTarget(active.id, active.through); }
+      catch { active = undefined; }
+    }
+    return { activeTimeline: active?.id ?? null, needsRepair: !!stored && !active, branches: paths };
+  }
+
+  checkoutBranch(timeline: string) {
+    this.requireContinuable();
+    return this.write(() => {
+      const branch = this.paths().find(path => path.id === timeline);
+      if (!branch) throw new PlaytestArchiveError('frame_unavailable', 'Playtest branch does not exist');
+      const head = branch.through ? this.frameTarget(timeline, branch.through) : null;
+      const stored = this.db.one("SELECT type FROM sqlite_schema WHERE name='archive_checkout'");
+      if (stored?.type === 'table') this.db.exec('DROP TABLE archive_checkout');
+      if (stored?.type === 'view') this.db.exec('DROP VIEW archive_checkout');
+      if (this.db.one("SELECT name FROM sqlite_schema WHERE type='table' AND name='export_playhead'")) this.clearExportedPlayhead();
+      this.db.exec('CREATE TABLE archive_checkout (id INTEGER PRIMARY KEY CHECK(id=1), timeline TEXT NOT NULL)');
+      this.db.exec('INSERT OR REPLACE INTO archive_checkout VALUES (1,?)', timeline);
+      return { ...this.branchState(), head: head && { timeline, step: head.step, frameId: head.frameId } };
+    });
+  }
+
+  planBranchDeletion(timeline: string) {
+    this.requireContinuable();
+    const state = this.branchState();
+    const branch = state.branches.find(path => path.id === timeline);
+    if (!branch) throw new PlaytestArchiveError('frame_unavailable', 'Playtest branch does not exist');
+    if (state.needsRepair || timeline === 'original' || timeline === state.activeTimeline
+      || state.branches.some(path => path.parent === timeline))
+      throw new PlaytestArchiveError('not_ready', 'Only an inactive leaf branch can be deleted');
+    return { timeline, through: branch.through,
+      frameId: branch.through ? this.frameTarget(timeline, branch.through).frameId ?? null : null,
+      frames: Number(this.db.one('SELECT count(*) AS total FROM frames WHERE path=?', timeline)?.total),
+      observations: Number(this.db.one('SELECT count(*) AS total FROM observations WHERE path=?', timeline)?.total) };
+  }
+
+  deleteBranch(expected: ReturnType<PlaytestArchive['planBranchDeletion']>) {
+    return this.write(() => {
+      const plan = this.planBranchDeletion(expected.timeline);
+      if (plan.through !== expected.through || plan.frameId !== expected.frameId
+        || plan.frames !== expected.frames || plan.observations !== expected.observations)
+        throw new PlaytestArchiveError('not_ready', 'Playtest branch changed after planning deletion');
+      if (this.exportedPlayhead()?.timeline === plan.timeline) this.clearExportedPlayhead();
+      if (this.hasFrameIds()) this.db.exec('DELETE FROM frame_ids WHERE path=?', plan.timeline);
+      if (this.version >= PLAYTEST_BRANCH_RETENTION_VERSION) this.db.exec('DELETE FROM path_retention WHERE path=?', plan.timeline);
+      this.db.exec('DELETE FROM observations WHERE path=?', plan.timeline);
+      this.db.exec('DELETE FROM frames WHERE path=?', plan.timeline);
+      this.db.exec('DELETE FROM paths WHERE id=?', plan.timeline);
+      return plan;
+    });
+  }
+
   paths(): PlaytestPath[] {
     const found = this.version >= PLAYTEST_BRANCH_RETENTION_VERSION
       ? this.db.all('SELECT id,parent,cut,state,through,first AS retainedFrom FROM paths LEFT JOIN path_retention ON path=id ORDER BY id LIMIT 129')
@@ -1684,18 +1744,22 @@ export class PlaytestArchive {
     return asset;
   }
 
-  async timelineDigest(path: string, through: number, check: () => void = () => {}) {
+  async timelineDigest(path: string, through: number, check: () => void = () => {}, from?: number) {
     const chain = this.chain(path);
     const start = this.header.clip ? clipReplayStart(this.header.clip) : this.startOf(chain);
     this.requireStep(chain, through, start);
+    if (from !== undefined) {
+      this.requireStep(chain, from, start);
+      if (from > through) throw new PlaytestArchiveError('frame_unavailable', 'Digest start is after its end');
+    }
     const digest = (value: unknown) => playtestDigest(new TextEncoder().encode(playtestJSON(value)));
     const chunks: string[] = [];
-    for (let first = Math.max(1, start); first <= through; first += 32) {
+    for (let first = Math.max(1, from ?? start); first <= through; first += 32) {
       check();
       chunks.push(await digest(this.replayFrames(path, first, Math.min(through, first + 31))));
     }
     check();
-    return digest({ header: this.header, path, through, chunks });
+    return digest({ header: this.header, path, through, ...(from === undefined ? {} : { from }), chunks });
   }
 
   addFeedback(timeline: string, step: number | undefined, text: string, frameId?: string, feedbackId?: string) {

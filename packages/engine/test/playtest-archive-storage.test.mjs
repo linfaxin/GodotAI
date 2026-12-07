@@ -898,3 +898,35 @@ test('candidate evidence fits in both archives when the first changed Store valu
     assert.deepEqual(candidateArchive.observations('original')[0].data, archive.observations('original')[0].data);
   } finally { sqlite.close(); saved.close(); }
 });
+
+test('branch checkout persists, repairs a missing reference and protects branch deletion', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    const archive = await createPortableFixture(db, 1);
+    archive.append('original', [frame(1), frame(2), frame(3)]);
+    archive.finish('original', 'complete');
+    archive.forkAndAppendFirst('alternate', 'original', 1, frame(2));
+    archive.forkAndAppendFirst('sibling', 'original', 1, frame(2));
+    archive.forkAndAppendFirst('descendant', 'sibling', 2, frame(3));
+    const sibling = archive.frameTarget('sibling', 2);
+    const active = archive.checkoutBranch('alternate');
+    assert.equal(active.activeTimeline, 'alternate');
+    assert.equal(PlaytestArchive.open(db).branchState().activeTimeline, 'alternate');
+    assert.throws(() => archive.planBranchDeletion('alternate'), /inactive leaf/);
+    assert.throws(() => archive.planBranchDeletion('sibling'), /inactive leaf/);
+
+    db.exec("UPDATE archive_checkout SET timeline='missing'");
+    assert.equal(archive.branchState().needsRepair, true);
+    assert.throws(() => archive.planBranchDeletion('alternate'), /inactive leaf/);
+    assert.equal(archive.checkoutBranch('original').needsRepair, false);
+
+    const preview = archive.planBranchDeletion('alternate');
+    archive.addFeedback('alternate', 2, 'One more observation');
+    assert.throws(() => archive.deleteBranch(preview), /changed after planning/);
+    assert.equal(archive.deleteBranch(archive.planBranchDeletion('alternate')).frames, 1);
+    assert.equal(archive.branchState().branches.some(path => path.id === 'alternate'), false);
+    assert.deepEqual(archive.frameTarget('sibling', 2), sibling);
+    await archive.validatePortable();
+  } finally { sqlite.close(); }
+});

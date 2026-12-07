@@ -97,25 +97,25 @@ async function extractPlaytestRange(filename, args) {
 }
 
 export async function bundlePlaytestReplay(archive, { out, timeline = 'original', step, frameId, feedbackId,
-  before = 180, after = 120, previewBase, includeRuntime = false }) {
-  if (!out || !previewBase || feedbackId === undefined && frameId === undefined && (!Number.isSafeInteger(step) || step < 0))
-    throw Error('bundle-replay requires --out NEW_DIR, --preview-base URL and --feedback-id ID, --frame-id ID or --step N');
-  if (archive.header.contract.checkpointVersion !== 1)
+  before = 180, after = 120, previewBase, includeRuntime = false, playerCapture = false }) {
+  if (!out || !previewBase) throw Error('Choose --out NEW_DIR and --preview-base URL');
+  if (!playerCapture && feedbackId === undefined && frameId === undefined && (!Number.isSafeInteger(step) || step < 0))
+    throw Error('bundle-replay requires --feedback-id ID, --frame-id ID or --step N');
+  if (!playerCapture && archive.header.contract.checkpointVersion !== 1)
     throw Error('此归档不支持重绘原画面。请在 Playground 使用「下载回放 HTML」。');
   const root = new URL(previewBase);
   if (!(root.protocol === 'https:' || root.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(root.hostname))
     || root.username || root.password || root.search || root.hash)
     throw Error('Use HTTPS or a loopback HTTP preview root without credentials, query or fragment');
   if (!root.pathname.endsWith('/')) root.pathname += '/';
-  let feedback;
-  if (feedbackId === undefined) {
-    const anchor = frameId === undefined ? step : archive.frameTarget(timeline, step, frameId).step;
-    feedback = archive.feedbackAt(timeline, anchor, null).items[0];
-  } else {
-    feedback = archive.feedbackById(timeline, feedbackId, { step, frameId });
-  }
-  if (!feedback) throw Error('No saved feedback at the selected step and timeline');
-  const clip = await archive.excerpt({ path: timeline, feedback, before, after });
+  let clip;
+  if (!playerCapture) {
+    const feedback = feedbackId === undefined
+      ? archive.feedbackAt(timeline, frameId === undefined ? step : archive.frameTarget(timeline, step, frameId).step, null).items[0]
+      : archive.feedbackById(timeline, feedbackId, { step, frameId });
+    if (!feedback) throw Error('No saved feedback at the selected step and timeline');
+    clip = await archive.excerpt({ path: timeline, feedback, before, after });
+  } else if (archive.header.clip) throw Error('试玩发布需要完整的构建归档');
   const { releaseId, candidateId, descriptorHash, buildKey, artifactId, sourceRevision, artifactSet, packs, compiled } = archive.header;
   const { releaseRoot: _originalRoot, ...releaseContext } = compiled.releaseContext ?? {};
   const { generation: _originalGeneration, ...manifest } = compiled;
@@ -123,17 +123,25 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
     releaseId, candidateId, descriptorHash, buildKey, artifactId, sourceRevision, packs,
     ...(artifactSet ? { artifactSet } : {}), compiled: { ...manifest, releaseContext } };
   const application = new URL('../apps/playground/', import.meta.url);
-  const { build } = createRequire(new URL('package.json', application))('esbuild');
+  const require = createRequire(new URL('package.json', application));
+  const { build } = require('esbuild');
   const directory = path.resolve(out);
   await mkdir(directory);
   try {
     const player = path.join(directory, 'player');
     await mkdir(path.join(player, 'packs'), { recursive: true });
-    await copyFile(new URL('scripts/playtest-bundle.html', application), path.join(player, 'index.html'));
+    const html = playerCapture ? 'scripts/playtest-player.html' : 'scripts/playtest-bundle.html';
+    await copyFile(new URL(html, application), path.join(player, 'index.html'));
     await writeFile(path.join(player, 'launch.json'), JSON.stringify(launch));
-    await writeFile(path.join(player, 'clip.json'), JSON.stringify(clip));
-    await build({ entryPoints: [fileURLToPath(new URL('src/playtest-bundle-player.ts', application))],
-      outfile: path.join(player, 'player.js'), bundle: true, platform: 'browser', format: 'esm', target: 'es2022', minify: true });
+    if (clip) await writeFile(path.join(player, 'clip.json'), JSON.stringify(clip));
+    const bundle = (entry, name) => build({ entryPoints: [fileURLToPath(new URL(entry, application))],
+      outfile: path.join(player, name), bundle: true, platform: 'browser', format: 'esm', target: 'es2022', minify: true });
+    await bundle('src/playtest-bundle-player.ts', 'player.js');
+    if (playerCapture) {
+      const sqlite = path.dirname(require.resolve('@sqlite.org/sqlite-wasm'));
+      await copyFile(path.join(sqlite, 'sqlite3.wasm'), path.join(player, 'playtest-sqlite.wasm'));
+      await bundle('src/playtest-archive.worker.ts', 'playtest-archive.worker.js');
+    }
     for (const sha of packs) {
       const name = 'packs/' + sha + '.pck';
       await writeFile(path.join(player, name), (await archive.asset(name)).bytes);
@@ -154,8 +162,8 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
       }
     }
     return { directory, player: path.join(directory, 'player'), previewBase: root.href,
-      ...(includeRuntime ? { preview: path.join(directory, 'preview') } : {}), range: clip.range,
-      ...(clip.feedback.feedbackId === undefined ? {} : { feedbackId: clip.feedback.feedbackId }) };
+      ...(includeRuntime ? { preview: path.join(directory, 'preview') } : {}),
+      ...(clip ? { range: clip.range, feedbackId: clip.feedback.feedbackId } : { buildKey, artifactId }) };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;
@@ -172,6 +180,9 @@ node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-
 node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--feedback-id ID] [--timeline original] [--dry-run]
 node scripts/playtest-archive.mjs feedback update FILE (--step N | --frame-id ID) --feedback-id ID --text TEXT [--timeline original] [--dry-run]
 node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline original] [--before-id N] [--dry-run]
+node scripts/playtest-archive.mjs branches FILE
+node scripts/playtest-archive.mjs branches FILE checkout --timeline ID --out NEW_FILE.godotrecord
+node scripts/playtest-archive.mjs branches FILE delete --timeline ID [--out NEW_FILE.godotrecord]
 node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--replay-prefix] [--timeout MS]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--store-delta]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
@@ -180,7 +191,9 @@ node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--single] [--timeout MS] [--dry-run]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
-node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime] [--dry-run]`;
+node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--include-runtime]
+node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime] [--dry-run]
+node scripts/playtest-archive.mjs suite SUITE.json --site DIRECTORY --out NEW_DIR`;
 
 function integerOption(values, key) {
   const value = values[key];
@@ -237,7 +250,7 @@ async function executePlaytest(operation, filename, args) {
       timeout: timeoutOption(values), retentionSeconds: retentionOption(values) });
   }
   const { values } = parseArgs({ args, options: {
-    timeline: { type: 'string', default: 'original' }, step: { type: 'string' }, 'frame-id': { type: 'string' },
+    timeline: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' },
     single: { type: 'boolean' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' },
     candidate: { type: 'string' }, site: { type: 'string' }, entry: { type: 'string' },
     assertion: { type: 'string' }, 'preserve-through': { type: 'string' }, 'candidate-mode': { type: 'string' },
@@ -365,6 +378,16 @@ async function playtestFeedbackCommand(operation, filename, args) {
 
 async function main([operation, filename, ...args]) {
   if (operation === 'help' || operation === '--help') { console.log(usage); return; }
+  if (operation === 'suite') {
+    const { values } = parseArgs({ args, options: { site: { type: 'string' }, out: { type: 'string' } } });
+    if (!filename || !values.site || !values.out) throw Error('suite requires SUITE.json --site DIRECTORY --out NEW_DIR');
+    const { runPlaytestSuite } = await import('./playtest-suite.mjs');
+    const result = await runPlaytestSuite(filename, { ...values, execute: executePlaytest,
+      addFeedback: (source, step, text) => playtestFeedbackCommand('add', source, ['--step', String(step), '--text=' + text]) });
+    console.log(JSON.stringify(result));
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
   if (operation === 'recover') {
     const { values } = parseArgs({ args, options: { out: { type: 'string' } } });
     if (!filename || !values.out?.endsWith('.godotrecord'))
@@ -379,6 +402,23 @@ async function main([operation, filename, ...args]) {
   }
   if (operation === 'feedback') {
     console.log(JSON.stringify(await playtestFeedbackCommand(filename, args[0], args.slice(1)), null, 2));
+    return;
+  }
+  if (operation === 'branches' && filename) {
+    const [action, ...flags] = args;
+    const { values } = parseArgs({ args: flags, options: { timeline: { type: 'string' }, out: { type: 'string' } } });
+    if (action === 'checkout' ? !values.timeline || !values.out : action === 'delete' ? !values.timeline : action !== undefined || !!values.out || !!values.timeline)
+      throw Error(usage);
+    if (values.out && !values.out.endsWith('.godotrecord')) throw Error('Choose a new .godotrecord output');
+    const { archive, close } = await readPlaytestArchive(filename, { stateOnly: true });
+    let result;
+    try { result = action === 'delete' ? archive.planBranchDeletion(values.timeline) : archive.branchState(); }
+    finally { close(); }
+    if (values.out) {
+      result = await publishPlaytestCopy(filename, values.out, copy => action === 'checkout'
+        ? copy.checkoutBranch(values.timeline) : copy.deleteBranch(result));
+    }
+    console.log(JSON.stringify(result));
     return;
   }
   if (operation === 'extract') {
@@ -396,7 +436,7 @@ async function main([operation, filename, ...args]) {
     if (!result.ok) process.exitCode = 1;
     return;
   }
-  if (operation === 'bundle-replay' && filename) {
+  if (['bundle-player', 'bundle-replay'].includes(operation) && filename) {
     const { values } = parseArgs({ args, options: {
       out: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' }, 'feedback-id': { type: 'string' },
       timeline: { type: 'string', default: 'original' }, before: { type: 'string' }, after: { type: 'string' },
@@ -405,7 +445,7 @@ async function main([operation, filename, ...args]) {
     const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
     try {
       const result = await bundlePlaytestReplay(archive, { out: values.out, timeline: values.timeline,
-        previewBase: values['preview-base'], includeRuntime: values['include-runtime'], feedbackId: values['feedback-id'],
+        previewBase: values['preview-base'], includeRuntime: values['include-runtime'], playerCapture: operation === 'bundle-player', feedbackId: values['feedback-id'],
         step: integerOption(values, 'step'), frameId: values['frame-id'], before: integerOption(values, 'before'),
         after: integerOption(values, 'after') });
       console.log(JSON.stringify(withDryRun(result, trial), null, 2));
