@@ -63,11 +63,13 @@ export type PlaytestSeekReplayInput = PlaytestReplayInput & (
 );
 export type PlaytestScrubInput = { archiveId: string; timeline: string; step: number; capture?: Omit<PlaytestCaptureIdentity, 'archiveId'> };
 export type PlaytestStepReplayInput = { delta: number } & (
-  (PlaytestReplayInput & { runId: string; replayId?: never })
-  | { archiveId: string; timeline: string; replayId: string; runId?: never; step?: never; frameId?: never }
+  (PlaytestReplayInput & { runId: string; replayId?: never; capture?: never })
+  | { archiveId: string; timeline: string; replayId: string; runId?: never; step?: never; frameId?: never; capture?: never }
+  | { archiveId: string; capture: Omit<PlaytestCaptureIdentity, 'archiveId'>;
+    timeline?: never; replayId?: never; runId?: never; step?: never; frameId?: never }
 );
 export type PlaytestStopReplayInput = { archiveId: string; timeline: string; replayId?: string };
-type QueuedReplaySeek = { timeline: string; step?: number };
+type QueuedReplaySeek = { timeline?: string; step?: number };
 export type PlaytestContinuationInput = { archiveId: string; mode: 'fork' | 'replace'; retentionSeconds?: 0 | 10 | 30 | 60 } & PlaytestFrameSelector;
 export type PlaytestCaptureIdentity = { archiveId: string; runId: string; captureId: number };
 type FirstContinuationWrite = { path: string; through: number; retainedFrom: number; runId: string };
@@ -1780,7 +1782,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const latest = () => Array.from(requests).at(-1);
     const stillWanted = (input: QueuedReplaySeek) => {
       const current = latest();
-      return current?.timeline === input.timeline && current.step === input.step;
+      return !!current && current.timeline === input.timeline && current.step === input.step;
     };
     async function position(source: PlaytestArchiveSummary, operationSignal: AbortSignal) {
       // Reserve the operation synchronously and merge targets queued in this turn.
@@ -1789,7 +1791,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       for (let input = latest(); input; input = latest()) {
         operationSignal.throwIfAborted();
         const { timeline, step } = input;
-        if (step === undefined) throw new PlaytestArchiveError('not_ready', '回放定位目标尚未确认');
+        if (timeline === undefined || step === undefined) throw new PlaytestArchiveError('not_ready', '回放定位目标尚未确认');
         const target = await resolveTarget(source, { timeline, step }, operationSignal);
         if (!stillWanted(input)) continue;
         const result = await seek(source, target, operationSignal);
@@ -1837,11 +1839,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   function clampScrubTarget(source: PlaytestArchiveSummary, { timeline, step }: QueuedReplaySeek) {
+    if (timeline === undefined || step === undefined) throw new PlaytestArchiveError('not_ready', '回放定位目标尚未确认');
     const item = source.paths.find(path => path.id === timeline);
     if (!item) throw new PlaytestArchiveError('frame_unavailable', '指定的时间线不存在');
     const first = Math.max(1, firstVisibleStep(source, item.id));
     if (item.through < first) throw new PlaytestArchiveError('not_ready', '该时间线还没有录制帧');
-    if (step === undefined) throw new PlaytestArchiveError('not_ready', '回放定位目标尚未确认');
     return { timeline, step: Math.max(first, Math.min(item.through, Math.round(step))) };
   }
 
@@ -1863,7 +1865,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           try { return await position(source, new AbortController().signal); }
           catch (error) {
             const requested = latest() ?? selected;
-            return failedCaptureSeek(committed, { timeline: requested.timeline, step: requested.step ?? selected.step }, error);
+            return failedCaptureSeek(committed, { timeline: requested.timeline ?? selected.timeline, step: requested.step ?? selected.step }, error);
           }
         },
       }),
@@ -2088,41 +2090,82 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   function startSteps(source: PlaytestArchiveSummary, input: PlaytestStepReplayInput) {
-    const { timeline, replayId } = input;
+    const { timeline, replayId, capture } = input;
+    const identity = capture && { archiveId: source.id, runId: capture.runId, captureId: capture.captureId };
     const playback = replayId === undefined ? undefined : hostPlayback;
-    let from: ReplayPark | undefined;
-    if (input.replayId === undefined) {
+    let origin: ReturnType<typeof stepOrigin> | undefined;
+    let completedCapture: CommittedCapture | undefined;
+    let stopRequested = false;
+
+    function stepOrigin(current: PlaytestArchiveSummary, timeline: string, from: ReplayPark) {
+      const path = current.paths.find(item => item.id === timeline);
+      if (!path) throw new PlaytestArchiveError('frame_unavailable', '指定的时间线不存在');
+      return { from, path, first: Math.max(1, firstVisibleStep(current, path.id)) };
+    }
+
+    if (input.capture === undefined && input.replayId === undefined) {
       requireIdlePlaytest();
       const paused = expectReplayPosition(input);
-      from = { step: paused.step, frameId: paused.frameId, runId: paused.run.runId };
-    } else if (!playback || playback.archiveId !== source.id || playback.replayId !== replayId || playback.timeline !== timeline) {
+      origin = stepOrigin(source, paused.path, { step: paused.step, frameId: paused.frameId, runId: paused.run.runId });
+    } else if (replayId !== undefined && (!playback || playback.archiveId !== source.id
+      || playback.replayId !== replayId || playback.timeline !== timeline)) {
       throw new PlaytestArchiveError('not_ready', '指定的续播已不可用');
     }
-    const item = source.paths.find(path => path.id === timeline)!;
-    const first = Math.max(1, firstVisibleStep(source, timeline));
-    const clampStep = (base: number, delta: number) => Math.max(first, Math.min(item.through, base + delta));
     const waiting: { request: QueuedReplaySeek; prior?: QueuedReplaySeek; delta: number }[] = [];
-    const queue = startReplaySeekQueue(input.archiveId, {
+    const applyStep = (at: NonNullable<typeof origin>, base: number, delta: number) =>
+      Math.max(at.first, Math.min(at.path.through, base + delta));
+    type StepReceipt = {
+      schema: 'godotai.playtest.replay-step/1'; archiveId: string; timeline: string; from: ReplayPark; target: FrameAnchor;
+      moved: boolean; parked: ReplayPark | null; verification: ReplayVerification | null; replayId?: string;
+      capture?: CommittedCapture; targetError?: 'frame_unavailable'; parkingError?: string;
+    };
+    const queue = startReplaySeekQueue<StepReceipt>(input.archiveId, {
       playback,
-      async prepare(source, signal) {
-        const previous = replayState;
-        const origin = from ?? (previous?.replayId === replayId ? previous?.parked : null);
-        if (!origin) throw new PlaytestArchiveError('not_ready', '指定的续播未停在已核验帧');
-        await readTarget(source, { timeline, step: origin.step, frameId: origin.frameId }, signal);
-        expectReplayPosition({ archiveId: source.id, timeline, ...origin });
-        from = origin;
+      run: identity && ((position, latest, signal) => runCapturePositioning(identity, signal, {
+        select() {
+          if (!recording?.receivedThrough) throw new PlaytestArchiveError('not_ready', '当前录制还没有可用于跳步的帧');
+        },
+        stopping: () => { stopRequested = true; },
+        async position(current, committed) {
+          completedCapture = committed;
+          try { return await position(current, new AbortController().signal); }
+          catch (error) {
+            const from = origin?.from ?? { step: committed.recording.committedThrough, runId: committed.runId };
+            const address = { timeline: committed.timeline, step: latest()?.step ?? from.step };
+            return { ...failedCaptureSeek(committed, address, error), schema: 'godotai.playtest.replay-step/1', from, moved: false };
+          }
+        },
+      })),
+      canCancel: () => !stopRequested,
+      async prepare(current, signal) {
+        if (completedCapture) {
+          const { timeline, runId, recording } = completedCapture;
+          const { step, frameId } = await readTarget(current, { timeline, step: recording.committedThrough }, signal);
+          origin = stepOrigin(current, timeline, { step, frameId, runId });
+        } else {
+          const previous = replayState;
+          const from = origin?.from ?? (previous?.replayId === replayId ? previous?.parked : null);
+          if (!from || timeline === undefined) throw new PlaytestArchiveError('not_ready', '指定的续播未停在已核验帧');
+          await readTarget(current, { timeline, step: from.step, frameId: from.frameId }, signal);
+          expectReplayPosition({ archiveId: current.id, timeline, ...from });
+          origin = stepOrigin(current, timeline, from);
+        }
         // Keep each admitted request's predecessor, even if that predecessor was later cancelled.
-        for (const { request, prior, delta } of waiting) request.step = clampStep(prior?.step ?? origin.step, delta);
+        for (const { request, prior, delta } of waiting) {
+          request.timeline = origin.path.id;
+          request.step = applyStep(origin, prior?.step ?? origin.from.step, delta);
+        }
         waiting.length = 0;
       },
-      async seek(source, target, signal) {
-        const origin = from!;
-        const details = { schema: 'godotai.playtest.replay-step/1' as const, archiveId: source.id, timeline, from: origin,
-          target: { step: target.step, frameId: target.frameId }, ...(replayId && { replayId }) };
-        if (target.step === origin.step && active?.runId === origin.runId && isParkedAt(source, timeline, origin))
-          return { ...details, moved: false, parked: origin, verification: null };
-        const { position, verification } = await seekArchive(source, item, target, signal, 'step');
-        return { ...details, moved: !!position && target.step !== origin.step, parked: replayParked(position, verification), verification };
+      async seek(current, target, signal) {
+        const { from, path } = origin!;
+        const details = { schema: 'godotai.playtest.replay-step/1' as const, archiveId: current.id, timeline: path.id, from,
+          target: { step: target.step, frameId: target.frameId }, ...(replayId && { replayId }),
+          ...(completedCapture && { capture: completedCapture }) };
+        if (target.step === from.step && active?.runId === from.runId && isParkedAt(current, path.id, from))
+          return { ...details, moved: false, parked: from, verification: null };
+        const { position, verification } = await seekArchive(current, path, target, signal, 'step');
+        return { ...details, moved: !!position && target.step !== from.step, parked: replayParked(position, verification), verification };
       },
       complete(result) {
         const previous = replayState;
@@ -2139,13 +2182,20 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
     function enqueueStep(input: PlaytestStepReplayInput, signal?: AbortSignal) {
       if (input.archiveId !== source.id || input.timeline !== timeline || input.replayId !== replayId
-        || (replayId === undefined && (!from || input.runId !== from.runId
-          || input.step !== undefined && input.step !== from.step || input.frameId !== undefined && input.frameId !== from.frameId)))
-        throw new PlaytestArchiveError('not_ready', '指定的回放停帧或续播已不可用');
+        || input.capture?.runId !== identity?.runId || input.capture?.captureId !== identity?.captureId)
+        throw new PlaytestArchiveError('not_ready', '指定的回放或录制会话已不可用');
+      if (!identity && replayId === undefined) {
+        const from = origin?.from;
+        if (!from || input.runId !== from.runId || input.step !== undefined && input.step !== from.step
+          || input.frameId !== undefined && input.frameId !== from.frameId)
+          throw new PlaytestArchiveError('not_ready', '指定的回放停帧已不可用');
+      }
       const prior = queue.latest();
-      const request: QueuedReplaySeek = { timeline };
-      if (from) request.step = clampStep(prior?.step ?? from.step, input.delta);
-      else waiting.push({ request, prior, delta: input.delta });
+      const request: QueuedReplaySeek = {};
+      if (origin) {
+        request.timeline = origin.path.id;
+        request.step = applyStep(origin, prior?.step ?? origin.from.step, input.delta);
+      } else waiting.push({ request, prior, delta: input.delta });
       return queue.enqueue(request, signal);
     }
     return { abort: queue.abort, enqueueStep };

@@ -11,6 +11,7 @@ const option = (name, fallback) => process.argv.includes(name) ? process.argv[pr
 const site = path.resolve(option('--site', defaultTestDirectory()));
 const output = path.resolve(option('--out', '.artifacts/playtest-live-capture'));
 const rolling = process.argv.includes('--rolling');
+const stepCapture = process.argv.includes('--step-capture');
 const windowSteps = 600;
 const branchWindowSteps = rolling && process.argv.includes('--override-window') ? 1800 : windowSteps;
 await mkdir(output, { recursive: true });
@@ -156,6 +157,15 @@ try {
   assert.equal(await windows.locator('[aria-pressed=true]').textContent(), '30 秒');
   assert.deepEqual(await windows.locator('button').allTextContents(), ['10 秒', '30 秒', '60 秒']);
   const archiveId = await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);
+  if (stepCapture) {
+    const emptyStep = await player.evaluate(archiveId => {
+      const api = globalThis.godotPlayground;
+      const { capture } = api.get_playtest_archive().result;
+      return api.step_playtest_replay({ archiveId, capture, delta: -1 });
+    }, archiveId);
+    assert.equal(emptyStep.error?.code, 'not_ready', JSON.stringify(emptyStep));
+    assert(await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.capture));
+  }
   const finishCapture = async ({abort = false, dropReceipt = false} = {}) => {
     const reply = await player.evaluate(async ({archiveId, abort, dropReceipt}) => {
       const api = globalThis.godotPlayground;
@@ -436,6 +446,28 @@ try {
   assert.equal(emptyBranchFinish.parked.step, cut);
   assert.equal(emptyBranchFinish.parked.runId, emptyBranchFinish.runId);
   assert.deepEqual(await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.paths.map(path => path.id)), ['original']);
+  let emptyCaptureStep;
+  if (stepCapture) {
+    await control(player, 'toggle').click();
+    if (branchWindowSteps !== windowSteps) await control(player, 'continuation-retention').selectOption('30');
+    await control(player, 'takeover').click();
+    await status(player, '分支已就绪');
+    const replies = await player.evaluate(archiveId => {
+      const api = globalThis.godotPlayground;
+      const { capture } = api.get_playtest_archive().result;
+      return Promise.all([-1, 1].map(delta => api.step_playtest_replay({ archiveId, capture, delta })));
+    }, archiveId);
+    assert(replies[0].ok, JSON.stringify(replies[0]));
+    assert.deepEqual(replies[1], replies[0]);
+    emptyCaptureStep = replies[0].result;
+    assert.equal(emptyCaptureStep.timeline, 'original');
+    assert.equal(emptyCaptureStep.capture.range.last, finalCapture.committedThrough);
+    assert.equal(emptyCaptureStep.capture.recording.committedThrough, cut);
+    assert.equal(emptyCaptureStep.from.step, cut);
+    assert.equal(emptyCaptureStep.parked.step, cut);
+    assert.equal(emptyCaptureStep.moved, false);
+    assert.deepEqual(emptyCaptureStep.parked, emptyBranchFinish.parked);
+  }
   await control(player, 'toggle').click();
   if (branchWindowSteps !== windowSteps) await control(player, 'continuation-retention').selectOption('30');
   await control(player, 'takeover').click();
@@ -474,45 +506,52 @@ try {
   }
   const seekWindow = rollingBranchShare ?? branchRange;
   await waitForCommit(seekWindow.range.last + 8);
-  const captureScrub = await player.evaluate(async ({ address, first, final }) => {
+  const capturePosition = await player.evaluate(async ({ address, first, final, relative, rolling }) => {
     const api = globalThis.godotPlayground;
     const capture = api.get_playtest_archive().result.capture;
-    const input = { ...address, step: first, capture };
-    const stale = await api.scrub_playtest_replay({ ...input, capture: { ...capture, captureId: capture.captureId + 1 } });
-    const unavailable = await api.scrub_playtest_replay({ ...input, timeline: 'missing' });
+    const request = (amount, signal, origin = capture) => relative
+      ? api.step_playtest_replay({ archiveId: address.archiveId, capture: origin, delta: amount }, signal)
+      : api.scrub_playtest_replay({ ...address, step: amount, capture: origin }, signal);
+    const initial = relative ? 100_000 : first - 2.4;
+    const second = relative ? -3 : first;
+    const stale = await request(initial, undefined, { ...capture, captureId: capture.captureId + 1 });
+    const invalid = relative
+      ? await api.step_playtest_replay({ ...address, capture, delta: 1 })
+      : await api.scrub_playtest_replay({ ...address, step: first, capture, timeline: 'missing' });
     const preStop = new AbortController();
-    const preStopDrag = api.scrub_playtest_replay(input, preStop.signal);
+    const preStopRequest = request(initial, preStop.signal);
     preStop.abort();
-    const before = await preStopDrag;
+    const before = await preStopRequest;
     await api.read_playtest_frame({ ...address, step: first });
     const stillRecording = api.get_playtest_archive().result.capture;
     const abort = new AbortController();
-    let late;
+    let late = [];
     globalThis.onCaptureFinish = () => {
-      late = api.scrub_playtest_replay({ ...input, step: final });
+      late = (relative ? (rolling ? [-100_000, 2] : [1]) : [final]).map(value => request(value));
       abort.abort();
     };
     globalThis.dropFinishReceipt = true;
-    const firstDrag = api.scrub_playtest_replay({ ...input, step: first - 2.4 }, abort.signal);
-    const secondDrag = api.scrub_playtest_replay(input);
+    const firstRequest = request(initial, abort.signal);
+    const secondRequest = request(second);
     const removed = new AbortController();
-    const cancelledDrag = api.scrub_playtest_replay({ ...input, step: first - 6 }, removed.signal);
+    const cancelledRequest = request(relative ? -11 : first - 6, removed.signal);
     removed.abort();
-    return { stale, unavailable, before, stillRecording, capture, cancelled: await cancelledDrag,
-      replies: [await firstDrag, await secondDrag, await late], abortedAfterStop: abort.signal.aborted };
+    const replies = [await firstRequest, await secondRequest, ...await Promise.all(late)];
+    return { stale, invalid, before, stillRecording, capture, cancelled: await cancelledRequest,
+      replies, abortedAfterStop: abort.signal.aborted };
   }, {address: {archiveId, timeline: branchRange.timeline}, first: seekWindow.range.last,
-    final: rolling ? seekWindow.range.first : 100_000});
-  assert.equal(captureScrub.stale.error?.code, 'not_ready');
-  assert.equal(captureScrub.unavailable.error?.code, 'not_found');
-  assert.equal(captureScrub.before.error?.code, 'cancelled');
-  assert.deepEqual(captureScrub.stillRecording, captureScrub.capture);
-  assert.equal(captureScrub.cancelled.error?.code, 'cancelled');
-  assert.equal(captureScrub.abortedAfterStop, true);
-  const [scrubbed, secondDrag, lateDrag] = captureScrub.replies;
-  assert(scrubbed.ok, JSON.stringify(scrubbed));
-  assert.deepEqual(secondDrag, scrubbed);
-  assert.deepEqual(lateDrag, scrubbed);
-  const branchSeek = scrubbed.result;
+    final: rolling ? seekWindow.range.first : 100_000, relative: stepCapture, rolling});
+  assert.equal(capturePosition.stale.error?.code, 'not_ready');
+  assert.equal(capturePosition.invalid.error?.code, stepCapture ? 'invalid_input' : 'not_found');
+  assert.equal(capturePosition.before.error?.code, 'cancelled');
+  assert.deepEqual(capturePosition.stillRecording, capturePosition.capture);
+  assert.equal(capturePosition.cancelled.error?.code, 'cancelled');
+  assert.equal(capturePosition.abortedAfterStop, true);
+  assert.equal(capturePosition.replies.length, stepCapture && rolling ? 4 : 3);
+  const [positioned, ...otherReplies] = capturePosition.replies;
+  assert(positioned.ok, JSON.stringify(positioned));
+  for (const reply of otherReplies) assert.deepEqual(reply, positioned);
+  const branchSeek = positioned.result;
   const branchFinish = { ...branchSeek.capture, parked: branchSeek.parked };
   const branchCapture = branchFinish.recording;
   assert.equal(branchFinish.timeline, branchRange.timeline);
@@ -521,7 +560,15 @@ try {
   assert.equal(branchFinish.range.last, branchCapture.committedThrough);
   assert.equal(branchCapture.reason, 'complete');
   assert.equal(branchCapture.acceptedThrough, branchCapture.committedThrough);
-  const finalTarget = rolling ? branchFinish.range.first : branchFinish.range.last;
+  const finalTarget = rolling ? branchFinish.range.first + (stepCapture ? 2 : 0) : branchFinish.range.last - (stepCapture ? 2 : 0);
+  if (stepCapture) {
+    assert.equal(branchSeek.schema, 'godotai.playtest.replay-step/1');
+    assert.equal(branchSeek.from.step, branchCapture.committedThrough);
+    assert.equal(branchSeek.from.runId, branchFinish.runId);
+    assert.notEqual(branchSeek.parked.runId, branchSeek.from.runId);
+    assert.equal(branchSeek.verification.phase, 'step');
+    assert.equal(branchSeek.moved, true);
+  }
   if (rolling) assert(finalTarget > seekWindow.range.first);
   assert.equal(branchFinish.parked.step, finalTarget);
   assert.equal(branchSeek.target.step, finalTarget);
@@ -610,7 +657,9 @@ try {
   }
   const report = {snapshot: snapshot.receipt, continuedDuringExport, finalCapture, branchRange, replay: replay.result, frozenDigest,
     hostFinish: {root: rootFinish, emptyBranch: emptyBranchFinish, branch: branchFinish, recoveredFinishReceipt: true},
-    liveSeek: { expired: expiredCaptureSeek }, liveScrub: { branch: branchSeek, replies: captureScrub.replies.length },
+    liveSeek: { expired: expiredCaptureSeek },
+    ...(stepCapture ? { liveStep: { branch: branchSeek, empty: emptyCaptureStep, replies: capturePosition.replies.length } }
+      : { liveScrub: { branch: branchSeek, replies: capturePosition.replies.length } }),
     playerShare: {range: playerRange, resumedKeyboardInput: true, replay: playerReplay.result}, ...(rollingResult && { rolling: rollingResult }), liveFullSnapshot};
   await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report));

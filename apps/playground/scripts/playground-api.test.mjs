@@ -424,6 +424,30 @@ test('Store pause and relative stepping validate active and parked playback addr
   assert.deepEqual(calls.slice(1), [playback, ...jumps, active].map(input => ({input, signal})));
 });
 
+test('Store capture steps infer the recorded timeline and return the result after a late abort', async () => {
+  const abort = new AbortController(), calls = [];
+  const receipt = {schema: 'godotai.playtest.replay-step/1', from: {step: 23}, target: {step: 20},
+    capture: {timeline: 'actual-branch', range: {first: 8, last: 23}}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async stepReplay(input, signal) {
+        calls.push({input, signal});
+        abort.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', capture: {runId: 'capture-run', captureId: 2}, delta: -3};
+  for (const invalid of [{capture: null}, {capture: {}}, {capture: {runId: '', captureId: 2}},
+    {capture: {runId: 'capture-run', captureId: 0}}, {timeline: 'original'}, {replayId: 'replay'},
+    {runId: 'parked-run'}, {step: 23}, {frameId: 'frame'}, {delta: 0}, {delta: 1.5}])
+    assert.equal((await api.step_playtest_replay({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.step_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.deepEqual(unwrap(await api.step_playtest_replay(input, abort.signal)), receipt);
+  assert.deepEqual(calls, [{input, signal: abort.signal}]);
+});
+
 test('Store stop resets a named timeline with an optional playback identity', async () => {
   const calls = [], signal = new AbortController().signal;
   const receipt = {schema: 'godotai.playtest.replay-stop/1', parked: {step: 1, runId: 'reset-run'}};

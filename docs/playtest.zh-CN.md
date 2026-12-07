@@ -93,6 +93,8 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 播放中使用 `step_playtest_replay({archiveId, timeline, replayId, delta}, signal?)`。同一 `replayId` 的连续请求共享一次暂停，从实际核验停帧开始依次计算偏移。续播在暂停前自然结束时，从其已核验末帧计算。等待停稳时取消所有跳步请求会保留实际停帧。过期的续播 ID 或无法取得核验停帧时返回 `not_ready`。跳步回执带上本次 `replayId`，状态订阅收到最终停帧。
 
+录制中使用 `step_playtest_replay({archiveId, capture: {runId, captureId}, delta}, signal?)`。同一录制身份的请求共用一次停录和提交，宿主从最终确认写入的帧开始，按顺序应用每个 `delta`，每次都限制在裁剪后的保留范围内。接管后还未录到新帧时，从原接管帧开始。未消费的输入和 Store 效果继续由录制处理，此时跳步返回 `busy`。停录命令发出前可以取消排队请求。命令发出后，同批请求共享带 `capture` 的最终回执。下一次回放或跳步使用 `parked` 的预览运行 ID。
+
 `godotai.playtest.replay-step/1` 的 `from` 是该批次的起始停帧，`target` 和 `parked` 给出最终目标和实际停帧。越界后仍留在原停帧时，回执返回 `moved: false`，可以继续使用当前运行 ID。如果中间目标已完成重放，回到起始步也会给出新运行 ID。发起下一批次时使用上一份回执里的 `parked`。
 
 `get_playtest_replay_state({archiveId})` 返回当前归档最近一次宿主续播的状态。`result` 包含 `replayId`、时间线、运行 ID、起始步 `fromStep`、目标步 `targetStep` 和已核验的末步 `verifiedThrough`。`status` 用 `preparing`、`playing`、`buffering`、`pausing`、`paused`、`stopped`、`ended`、`failed` 和 `cancelled` 表示准备、播放、缓冲、正在暂停、已暂停、已复位、到达末尾、失败和取消。暂停、复位或到达末尾时，`parked` 给出可用于下一次操作的停帧。重建预览时，`runId` 和 `verifiedThrough` 可以暂时为 `null`。归档还没有宿主续播时，`result` 为 `null`。
