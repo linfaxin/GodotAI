@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { PLAYTEST_BRANCH_RETENTION_VERSION, PLAYTEST_OPTIONAL_RETENTION_VERSION, PLAYTEST_ROLLING_VERSION,
+import { PLAYTEST_SCHEMA_VERSION, PLAYTEST_BRANCH_RETENTION_VERSION, PLAYTEST_OPTIONAL_RETENTION_VERSION, PLAYTEST_ROLLING_VERSION,
   PLAYTEST_STORE_DELTA_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../dist/playtest/game.js';
 import { PlaytestCandidateComparison } from '../dist/playtest/session.js';
@@ -66,7 +66,7 @@ test('persistent storage shares the Store delta chain across capture, pruning an
     const legacy = await createPortableFixture(fullDb, 1, options);
     const combined = await createPortableFixture(deltaDb, undefined, options);
     const rolling = await createPortableFixture(rollingDb, PLAYTEST_ROLLING_VERSION, { ...options, retentionSteps: 64 });
-    assert.equal(combined.schemaVersion, PLAYTEST_STORE_DELTA_VERSION);
+    assert.equal(combined.schemaVersion, PLAYTEST_SCHEMA_VERSION);
     assert.equal(combined.header.frameStateEncoding, 'store-and-storage-v1');
     for (const archive of [legacy, combined, rolling]) {
       archive.append('original', chunk(1, 32), archive === rolling);
@@ -268,7 +268,7 @@ test('rolling capture bounds storage, rebases deltas atomically and preserves fr
     await assert.rejects(updated.extractClip(adapt(output), branch, first, first + 3, { replayPrefix: true }), { code: 'prefix_unavailable' });
     await updated.extractClip(adapt(output), branch, first, first + 3);
     const clip = PlaytestArchive.open(adapt(output));
-    assert.equal(clip.schemaVersion, 3);
+    assert.equal(clip.schemaVersion, PLAYTEST_SCHEMA_VERSION);
     assert.equal(clip.header.retentionSteps, undefined);
     assert.equal(clip.frameTarget('original', first).frameId, updated.frameTarget(branch, first).frameId);
     await clip.validatePortable();
@@ -327,6 +327,37 @@ test('rolling sibling windows keep inherited frames and feedback until the last 
     assert.equal(db.one('SELECT step FROM frame_ids WHERE frame_id=?', shared), undefined);
     assert.equal(db.one("SELECT id FROM observations WHERE path='active' AND step=10"), undefined);
     await reopened.validatePortable();
+  } finally { sqlite.close(); }
+});
+
+test('deleting a rolling leaf removes its unshared inherited frames and observations', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    const archive = await createPortableFixture(db, undefined, {
+      contract: { ...contract, checkpointTakeover: true, checkpointRetention: true },
+    });
+    archive.append('original', Array.from({ length: 64 }, (_, index) => frame(index + 1)));
+    archive.addObservation('original', 5, 'mark', { label: 'shared history' });
+    archive.forkAndAppendFirst('keep', 'original', 16, frame(17));
+    archive.forkAndAppendFirst('remove', 'original', 32, frame(33));
+    archive.finish('keep', 'complete');
+    archive.finish('remove', 'complete');
+    const removedFrame = archive.frameTarget('original', 32).frameId;
+    archive.append('original', Array.from({ length: 36 }, (_, index) => frame(65 + index)), 64);
+    archive.finish('original', 'complete');
+    assert.equal(archive.schemaVersion, PLAYTEST_SCHEMA_VERSION);
+    await archive.validatePortable();
+
+    archive.deleteBranch(archive.planBranchDeletion('remove'));
+    assert.equal(db.one('SELECT step FROM frame_ids WHERE frame_id=?', removedFrame), undefined);
+    assert.equal(archive.frameTarget('keep', 16).step, 16);
+    await PlaytestArchive.open(db).validatePortable();
+
+    archive.deleteBranch(archive.planBranchDeletion('keep'));
+    assert.equal(db.one("SELECT count(*) AS count FROM frames WHERE path='original'").count, 64);
+    assert.equal(db.one('SELECT count(*) AS count FROM observations').count, 0);
+    await PlaytestArchive.open(db).validatePortable();
   } finally { sqlite.close(); }
 });
 
@@ -391,7 +422,7 @@ test('an executable clip reanchors Store deltas and preserves absolute branch co
     const clip = await source.extractClip(adapt(output), 'branch', 2, 6);
     const opened = PlaytestArchive.open(adapt(output));
     await opened.validatePortable();
-    assert.equal(opened.schemaVersion, 3);
+    assert.equal(opened.schemaVersion, PLAYTEST_SCHEMA_VERSION);
     assert.deepEqual(opened.header.clip, clip);
     assert.deepEqual(clip.owners, [{ path: 'original', first: 2, last: 4 }, { path: 'branch', first: 5, last: 6 }]);
     assert.equal(output.prepare('SELECT min(step) AS first FROM frames').get().first, 2);
@@ -583,9 +614,9 @@ test('existing v2 full frames and branch-local deltas decode to the same frames 
   const first = new DatabaseSync(':memory:');
   const second = new DatabaseSync(':memory:');
   try {
-    const v1 = PlaytestArchive.create(adapt(first), header);
+    const v1 = PlaytestArchive.create(adapt(first), header, 1);
     assert.equal(v1.schemaVersion, 1);
-    const experimental = PlaytestArchive.create(adapt(second), header);
+    const experimental = PlaytestArchive.create(adapt(second), header, 1);
     const source = Array.from({ length: 64 }, (_, index) => frame(index + 1));
     source[33].store = JSON.parse('{"count":34,"tag":"' + '静'.repeat(100) + '","__proto__":{"safe":true},"list":[false]}');
     source[34].store = { ...source[34].store, tag: null };
@@ -682,7 +713,7 @@ test('v2 validates decoded frames and detects corruption before a later full anc
   const sqlite = new DatabaseSync(':memory:');
   try {
     const db = adapt(sqlite);
-    const archive = await createPortableFixture(db);
+    const archive = await createPortableFixture(db, 1);
     archive.append('original', Array.from({ length: 34 }, (_, index) => frame(index + 1)));
     writeExperimentalFrames(sqlite);
     const reopened = PlaytestArchive.open(db);
@@ -738,7 +769,7 @@ test('v1 frame reads validate the requested window and portable validation check
   const sqlite = new DatabaseSync(':memory:');
   try {
     const db = adapt(sqlite);
-    const archive = await createPortableFixture(db);
+    const archive = await createPortableFixture(db, 1);
     archive.append('original', [frame(1), frame(2), frame(3), frame(4), frame(5)]);
     archive.forkAndAppendFirst('independent', 'original', 1, frame(2, { count: 20 }));
     archive.append('independent', [frame(3, { count: 30 }), frame(4, { count: 40 })]);

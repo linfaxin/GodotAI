@@ -12,13 +12,13 @@
 
 选择时间线后，可在「帧 ID」粘贴稳定 ID，再查看、恢复或快进到该帧。编辑物理步或拖动滑块会恢复按步号定位。恢复或快进成功后，接管会复核已停驻的帧。旧的本地链接仍可定位到对应浏览器中的归档和帧。
 
-有稳定 ID 的反馈可用「复制反馈分享链接」。将链接和包含该反馈的完整归档或 v3 可执行片段一起交给接收方。接收方打开链接后，如果已有匹配的本地副本，Playground 会核对录制身份、来源时间线、帧 ID 和反馈 ID，快进到原帧并打开指定反馈。需要选择文件时，在面板中选取 `.godotrecord` 并点击「打开」。如果当前归档和链接提示的副本均不可用，而且浏览器保存了多个匹配副本，面板会请接收方选择共享的文件。导入文件匹配失败，或目标帧和反馈已失效时，Playground 会保留当前归档和预览。
+有稳定 ID 的反馈可用「复制反馈分享链接」。将链接和包含该反馈的完整归档或可执行片段一起交给接收方。接收方打开链接后，如果已有匹配的本地副本，Playground 会核对录制身份、来源时间线、帧 ID 和反馈 ID，快进到原帧并打开指定反馈。需要选择文件时，在面板中选取 `.godotrecord` 并点击「打开」。如果当前归档和链接提示的副本均不可用，而且浏览器保存了多个匹配副本，面板会请接收方选择共享的文件。导入文件匹配失败，或目标帧和反馈已失效时，Playground 会保留当前归档和预览。
 
 ## 导出独立回放页面
 
 结束录制或打开已提交的归档后，选择时间线和物理步，点击保存反馈旁的「导出这条反馈」。页面会准备最新可见反馈的回放，默认取前 3 秒、后 2 秒。可以预览或直接下载，同一步有多条反馈时可改选。更改反馈或时间范围后点击「更新选段」。每次可导出至多 600 个位置和 8 MiB 的成品。超限时可缩短选段。
 
-有稳定 ID 的反馈可点「下载片段并复制链接」。生成的 v3 `.godotrecord` 内含所选反馈的位置、选区和运行资产。只需把文件交给接收方。接收方在 Playground 的试玩归档面板点击「打开」，校验通过后会停在所选反馈的原帧，并展示原选区。同一步有多条反馈时，会打开分享时选中的那条。链接也可用于打开已有的匹配副本，浏览器禁止写入剪贴板时可手动复制。
+有稳定 ID 的反馈可点「下载片段并复制链接」。生成的 `.godotrecord` 内含所选反馈的位置、选区和运行资产。只需把文件交给接收方。接收方在 Playground 的试玩归档面板点击「打开」，校验通过后会停在所选反馈的原帧，并展示原选区。同一步有多条反馈时，会打开分享时选中的那条。链接也可用于打开已有的匹配副本，浏览器禁止写入剪贴板时可手动复制。
 
 平台和 Agent 可以直接调用 `window.godotPlayground.export_playtest_feedback_clip(input, signal?)`。从 `get_playtest_archive()` 获取当前的 `archiveId`，从 `read_playtest_frame()` 返回的反馈观测读取 `feedbackId`。用 `before`、`after` 指定所选时间线上反馈前后的物理步数，可选的 `step`、`frameId` 用于核对反馈位置。选区按源归档边界截取，最多包含 600 个位置。省略 `replayPrefix` 时从选区起点恢复，传 `true` 会保留可用的输入前缀。
 
@@ -57,7 +57,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 录制中可在预览下方选择最近 10、30 或 60 秒，再点「分享刚才」下载独立的 `.godotrecord`。默认取最近 30 秒，录制时长较短时会导出已有的已提交帧。分享后可继续试玩。选区缺少检查点时，可明确选择「包含前序输入并下载」。
 
-开始新录制前，可在「录制保留」选择完整录制或仅保留最近 10、30、60 秒。默认完整录制。选择滚动保留会创建增量存储的 v4 归档，窗口外的帧和观测会随录制删除。标明 `checkpointTakeover: true` 和 `checkpointRetention: true` 的项目须保证每个检查点都能独立重建玩法，原生 Store 试玩模板支持此模式。
+开始新录制前，可在「录制保留」选择完整录制或仅保留最近 10、30、60 秒。默认完整录制。选择滚动保留后，窗口外的帧和观测会随录制删除。标明 `checkpointTakeover: true` 和 `checkpointRetention: true` 的项目须保证每个检查点都能独立重建玩法，原生 Store 试玩模板支持此模式。
 
 在暂停的时间线设置「续录保留」，接管分支和从这里继续都可以沿用归档默认、保留全部后续，或选择最近 10、30、60 秒。选择只作用于本次录制。扩大窗口或改为保留全部后续时，从当前最早保留步继续积累新帧。
 
@@ -81,17 +81,13 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 宿主可调用 `seek_playtest_frame({archiveId, timeline, step?, frameId?}, signal?)`，在已打开的归档核验到指定录制帧。步号使用原时间线坐标，须在当前保留范围内且大于 0。同时提供步号和帧 ID 时，两者必须指向同一帧。`godotai.playtest.replay-seek/1` 回执包含目标、核验结果和实际停帧。`parked` 包含步号、可用的帧 ID 及预览运行 ID。
 
-播放中可在同一调用中传入 `replayId`。它必须匹配该归档及时间线的当前宿主续播。调用先确认目标存在，再停稳续播并核验目标帧。暂停前发现目标越界、已失效或步号与帧 ID 不匹配时，该请求返回 `not_found`。如果没有其他有效定位请求，续播会继续。过期的续播 ID 返回 `not_ready`。等待停稳时取消整个批次会保留实际暂停帧。定位回执带上 `replayId`，状态订阅报告核验后的停帧。
+播放中可在同一调用中传入 `replayId`。它必须匹配该归档及时间线的当前宿主续播。调用先确认目标存在，再停稳续播并核验目标帧。暂停前发现目标越界、已失效或步号与帧 ID 不匹配时，该请求返回 `not_found`。如果没有其他有效定位请求，续播会继续。过期的续播 ID 返回 `not_ready`。等待停稳时取消会保留实际暂停帧。定位回执带上 `replayId`，状态订阅报告核验后的停帧。
 
-录制中可在同一调用中传入 `capture: {runId, captureId}`，其值来自 `get_playtest_archive().result.capture`。调用先确认目标已写入，随后停稳该录制，提交剩余帧并按裁剪后的范围重新核验原目标。仍有未消费的输入或 Store 效果时返回 `busy`，这些输入继续由录制消费。旧项目驱动缺少安全停录能力时返回 `unsupported`。在发出停录命令前可以取消。命令发出后，调用会等待收尾结果。
-
-录制定位的回执包含 `capture`，其中的 `recording` 和 `range` 给出最终写入结果及保留范围。如果目标在收尾时被裁剪，回执保留这份写入结果，`targetError` 为 `frame_unavailable`，`parked` 为 `null`。写入状态无法确认时返回 `write_unconfirmed`。
+录制中请先调用 `finish_playtest_capture` 等待落盘，再用结束回执中的保留范围定位。也可以调用 `stop_playtest_replay` 结束录制并停在首帧。
 
 拖动进度条时，宿主可连续调用 `scrub_playtest_replay({archiveId, timeline, step}, signal?)`。`step` 使用录制时的绝对步号，四舍五入到整数，再限制在所选时间线当前保留的录制帧范围内。正在核验的目标可以完成，排队中的目标合并为最新请求。同一批次未取消的调用收到最终目标的 `godotai.playtest.replay-seek/1` 回执，可用其中的 `parked` 继续回放或单步。取消单次调用会从这一批次移除该请求。正在续播时，先停下宿主续播再定位。
 
-录制中拖动时传入 `capture: {runId, captureId}`。同一录制的连续请求共享一次停录并提交剩余帧，最新目标以裁剪后的首尾录制帧为边界。发出停录命令前可取消单次请求，取消整个批次会继续录制。发出停录命令后，请求共用最终定位回执及其中的 `capture` 写入结果。未消费的输入和 Store 效果继续由录制处理，此时拖动请求返回 `busy`。
-
-拖动、精确寻帧、跳步和停止复位共享定位队列。绝对定位设置目标，后续跳步以最新排队目标为基准。例如拖到第 100 步后立即前进 2 步，会核验到第 102 步。播放中共享一次暂停，录制中使用同一录制身份共享一次停录和写入确认。有效请求按各自的回执格式返回最终目标及实际停帧。精确目标必须有效，拖动和跳步按保留范围夹取。取消请求会从待核验目标中移除它，已接收的后续请求保留其计算基准。
+精确寻帧、跳步和停止按次执行。上一条指令未结束时，这些调用返回 `busy`。下一次跳步使用上一份回执中的实际停帧。
 
 宿主可把回放回执中的 `parked` 坐标和运行 ID 传给 `read_playtest_render_evidence({archiveId, timeline, runId, step?, frameId?}, signal?)`。`godotai.playtest.render-evidence/1` 回执包含归档帧、构建和运行身份、渲染序号、`image.bytes` 中的 PNG（`ArrayBuffer`）、场景树采样，以及项目 `probes` 声明的属性。PNG 最长边上限为 960 像素，场景树按深度 4、最多 200 节点采样。截图和采样来自同一次渲染探针。用 `frameId` 可稳定寻址，也可用录制步号读取旧归档的停帧。读取期间继续播放、切换停帧或关闭预览会使旧请求返回 `not_ready`。该接口使用 Chromium Full/debug Direct 的探针能力。
 
@@ -99,17 +95,15 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 续播过程中可以从 `get_playtest_archive().result.replay` 取得本次 `replayId`，再调用 `pause_playtest_replay({archiveId, replayId}, signal?)`。新版驱动在下一帧核验成功时停下，旧驱动会在已确认的范围内重建停帧。暂停和续播回执都给出本次 `replayId`、`paused` 和实际 `parked`。如果已自然播到末尾，回执给出末帧，`paused` 为 `false`。暂停请求发出后会等待停帧结果。
 
-宿主可调用 `stop_playtest_replay({archiveId, timeline, replayId?}, signal?)` 停止指定时间线的续播并复位。停止请求把时间线保留的首帧设为目标。完整归档的首帧在第 1 步，滚动归档和片段使用各自保留的首帧。停止后紧接跳步时，从该首帧计算偏移。已暂停或空闲时也可直接复位。提供 `replayId` 时，它必须匹配该时间线最近一次宿主续播。`godotai.playtest.replay-stop/1` 回执给出最终 `target`、`verification` 和实际 `parked`。有对应的续播状态且最终目标成功复位时，状态订阅报告 `stopped`。再次回放或单步时使用新的停帧坐标和运行 ID。等待停稳时取消整个批次会保留实际暂停位置。
+宿主可调用 `stop_playtest_replay({archiveId, timeline, replayId?}, signal?)` 停止指定时间线的续播并复位。停止请求把时间线保留的首帧设为目标。完整归档的首帧在第 1 步，滚动归档和片段使用各自保留的首帧。收到停止回执后，可从回执中的停帧继续跳步。已暂停或空闲时也可直接复位。提供 `replayId` 时，它必须匹配该时间线最近一次宿主续播。`godotai.playtest.replay-stop/1` 回执给出最终 `target`、`verification` 和实际 `parked`。有对应的续播状态且最终目标成功复位时，状态订阅报告 `stopped`。再次回放或单步时使用新的停帧坐标和运行 ID。等待停稳时取消会保留实际暂停位置。
 
 录制中使用 `stop_playtest_replay({archiveId, capture: {runId, captureId}}, signal?)`。宿主先停稳录制并确认所有已接收帧的写入，再核验实际写入时间线裁剪后保留的第一个录制帧。接管后尚未写入新帧时，复位到来源时间线的首帧。新录制完全没有写入帧时，停止预览，`target` 和 `parked` 为 `null`。回执中的 `capture` 给出最终写入范围，停录命令发出后取消仍会等待这份结果。未消费的输入和 Store 效果继续由录制处理，此时返回 `busy`。
 
-宿主可调用 `step_playtest_replay({archiveId, timeline, runId, step?, frameId?, delta}, signal?)`，从已核验停帧向前或向后移动指定帧数。`delta` 是非零安全整数，每次请求的目标限制在时间线保留的首尾帧之间。连续调用可以使用同一个起始停帧地址和运行 ID。在当前批次完成前，新请求在最新排队目标上累加，未取消的请求都会收到同一份最终回执。取消会移除该请求的目标，后来已接收的目标保持原来的坐标。
+宿主可调用 `step_playtest_replay({archiveId, timeline, runId, step?, frameId?, delta}, signal?)`，从已核验停帧向前或向后移动指定帧数。`delta` 是非零安全整数，每次请求的目标限制在时间线保留的首尾帧之间。跳步完成后，从回执的 `parked` 取得下一次跳步的坐标和运行 ID。
 
-播放中使用 `step_playtest_replay({archiveId, timeline, replayId, delta}, signal?)`。同一 `replayId` 的连续请求共享一次暂停，从实际核验停帧开始依次计算偏移。续播在暂停前自然结束时，从其已核验末帧计算。等待停稳时取消所有跳步请求会保留实际停帧。过期的续播 ID 或无法取得核验停帧时返回 `not_ready`。跳步回执带上本次 `replayId`，状态订阅收到最终停帧。
+播放中使用 `step_playtest_replay({archiveId, timeline, replayId, delta}, signal?)`。请求暂停续播后，从实际核验停帧计算偏移。续播在暂停前自然结束时，从已核验末帧计算。等待期间取消会保留实际停帧。跳步回执带上本次 `replayId`，状态订阅收到最终停帧。
 
-录制中使用 `step_playtest_replay({archiveId, capture: {runId, captureId}, delta}, signal?)`。同一录制身份的请求共用一次停录和提交，宿主从最终确认写入的帧开始，按顺序应用每个 `delta`，每次都限制在裁剪后的保留范围内。接管后还未录到新帧时，从原接管帧开始。未消费的输入和 Store 效果继续由录制处理，此时跳步返回 `busy`。停录命令发出前可以取消排队请求。命令发出后，同批请求共享带 `capture` 的最终回执。下一次回放或跳步使用 `parked` 的预览运行 ID。
-
-`godotai.playtest.replay-step/1` 的 `from` 是该批次的起始停帧，`target` 和 `parked` 给出最终目标和实际停帧。越界后仍留在原停帧时，回执返回 `moved: false`，可以继续使用当前运行 ID。如果中间目标已完成重放，回到起始步也会给出新运行 ID。发起下一批次时使用上一份回执里的 `parked`。
+`godotai.playtest.replay-step/1` 的 `from` 是起始停帧，`target` 和 `parked` 给出目标和实际停帧。越界后仍留在原停帧时，回执返回 `moved: false`，可继续使用当前运行 ID。
 
 `get_playtest_replay_state({archiveId})` 返回当前归档最近一次宿主续播的状态。`result` 包含 `replayId`、时间线、运行 ID、起始步 `fromStep`、目标步 `targetStep` 和已核验的末步 `verifiedThrough`。`status` 用 `preparing`、`playing`、`buffering`、`pausing`、`paused`、`stopped`、`ended`、`failed` 和 `cancelled` 表示准备、播放、缓冲、正在暂停、已暂停、已复位、到达末尾、失败和取消。暂停、复位或到达末尾时，`parked` 给出可用于下一次操作的停帧。重建预览时，`runId` 和 `verifiedThrough` 可以暂时为 `null`。归档还没有宿主续播时，`result` 为 `null`。
 
@@ -117,11 +111,11 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 续播默认使用 `1×`。新版驱动接受 `0.25–4×` 的 `rate`，改变真实时间内推进的帧数，每个逻辑步仍使用固定的 60 Hz 物理步长。`get_playtest_replay_rate({archiveId})` 返回最近一次续播的 `replayId`、`rate` 和 `supported`。开始续播前，`replayId` 和 `supported` 为 `null`。播放中可以调用 `set_playtest_replay_rate({archiveId, replayId, rate}, signal?)`，驱动确认后，状态订阅和续播回执会报告生效倍率。旧驱动可用 `1×` 续播，其他倍率返回 `unsupported`。暂停使用 `pause_playtest_replay`。
 
-各时间线独立裁剪，其他路线仍引用的帧和观测会保留到最后一个引用过期。滚动归档首次裁剪分支时升级为 v5，支持独立检查点的完整归档开启滚动续录时升级为 v6，并沿用已有帧的编码。回放从所选时间线的最早检查点开始，原步号和帧 ID 保持有效。导出录制中的 v3 片段时暂缓裁剪。候选验证和从开局核验需要含有完整前缀的时间线。
+各时间线独立裁剪。最后一个引用过期或被删除后，才清理对应的帧和观测。回放从所选时间线的最早检查点开始，原步号和帧 ID 保持有效。导出录制中的片段时暂缓裁剪。候选验证和从开局核验需要含有完整前缀的时间线。
 
 新版试玩驱动可在滚动模式或已有裁剪起点上跨过第 36,000 步，分享、回放、查询和接管继续使用原步号。从开局完整录制最多保留 36,000 步。归档仍运行录制时的构建，使用旧驱动的录制沿用当时的步数上限。跨过旧上限的片段需要新版播放器。
 
-`export_playtest_capture_clip({archiveId, timeline, from, to, replayPrefix?}, signal?)` 可导出还没有反馈的已提交区间。起点和终点均可用 `{step}` 或 `{frameId}`，同时提供时会核对它们指向同一帧。回执 `godotai.playtest.capture-share/1` 返回可独立读取的 v3 `File`、原录制身份和精确区间。片段保留区间内已有的观测和反馈。
+`export_playtest_capture_clip({archiveId, timeline, from, to, replayPrefix?}, signal?)` 可导出还没有反馈的已提交区间。起点和终点均可用 `{step}` 或 `{frameId}`，同时提供时会核对它们指向同一帧。回执 `godotai.playtest.capture-share/1` 返回可独立读取的 `File`、原录制身份和精确区间。片段保留区间内已有的观测和反馈。
 
 完整归档可通过 `export_playtest_archive({archiveId}, signal?)` 导出。`godotai.playtest.archive-export/1` 回执返回 `.godotrecord` `File` 和全部时间线，文件保留帧、反馈、项目和录制运行资产。有回放停帧时，文件内的 `playhead` 记录时间线、绝对步号及可用的帧 ID。空闲归档没有停帧时，`playhead` 为 `null`。正在续播时返回 `busy`。
 
@@ -206,7 +200,7 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 新提交的帧带有稳定的 `frameId`。可以在 Playground 的帧记录或 CLI 的 `frame evidence` 回执中读取它。`frame query`、`frame evidence` 和 `bundle-replay` 支持 `--frame-id`，`frame diff` 支持 `--from-frame-id` 和 `--to-frame-id`。同时指定步号和 ID 时，两者须指向所选时间线上的同一帧。重录后旧 ID 会返回 `frame_unavailable`。跨分支继承的前缀和导出的可执行片段保留原帧 ID。此前没有保存 ID 的帧仍可按步号查阅。
 
-`frame list` 在一个只读快照中按所选时间线的步号列出帧坐标。每项包含 `step`、`ownerPath` 和可用的 `frameId`。v3 片段额外返回 `sourceOwnerPath`，并从片段的可见起点开始列出。可用 `--from`、`--to` 或对应的 `--from-frame-id`、`--to-frame-id` 指定闭区间。`--limit` 默认为 64，最多为 128。翻页时将回执的 `nextStep` 和 `toStep` 分别传给下一次的 `--from` 和 `--to`。`nextStep` 为 `null` 时已到达区间末尾。`--dry-run` 可读取旁档。列表只读取坐标，可以用 `frames FILE PATH FIRST LAST` 或 `frame evidence` 获取完整帧。
+`frame list` 在一个只读快照中按所选时间线的步号列出帧坐标。每项包含 `step`、`ownerPath` 和可用的 `frameId`。可执行片段额外返回 `sourceOwnerPath`，并从片段的可见起点开始列出。可用 `--from`、`--to` 或对应的 `--from-frame-id`、`--to-frame-id` 指定闭区间。`--limit` 默认为 64，最多为 128。翻页时将回执的 `nextStep` 和 `toStep` 分别传给下一次的 `--from` 和 `--to`。`nextStep` 为 `null` 时已到达区间末尾。`--dry-run` 可读取旁档。列表只读取坐标，可以用 `frames FILE PATH FIRST LAST` 或 `frame evidence` 获取完整帧。
 
 `verify`、`branch` 和 `step` 也接受 `--frame-id` 来定位验证末步、分叉点或续录起点。可同时提供 `--step`（`verify`、`branch`）或 `--from`（`step`）核对步号。成功回执带有所选的 `frameId`。使用 `step` 时仍可用 `--expect-head` 独立核对当前末步。提交事务会再次检查起点 ID，防止并发重录在同一步号放入新帧后继续写入。
 
@@ -241,7 +235,7 @@ node scripts/playtest-archive.mjs feedback list run.godotrecord --timeline candi
 
 ### 导出 Store 区间
 
-`extract` 从归档或 v3 片段导出一条时间线的闭区间，无需预先保存反馈。输出 `.html` 时可以离线打开并逐步查看 Store、输入、原生观测和断言。输出 `.json` 时可用脚本读取同一份数据。
+`extract` 从归档或片段导出一条时间线的闭区间，无需预先保存反馈。输出 `.html` 时可以离线打开并逐步查看 Store、输入、原生观测和断言。输出 `.json` 时可用脚本读取同一份数据。
 
 区间两端可以各自用步号（`--from`、`--to`）或帧 ID（`--from-frame-id`、`--to-frame-id`）指定。同一端同时提供步号和 ID 时，两者必须指向所选时间线上的同一帧。重录后失效的 ID、其他时间线的帧和不匹配的步号会返回 `frame_unavailable`，文件不会发布。回执包含原路径的 `fromStep`、`toStep`，以及归档中可用的 `fromFrameId`、`toFrameId`。
 
@@ -253,7 +247,7 @@ node scripts/playtest-archive.mjs extract run.godotrecord --timeline candidate \
 
 默认时间线是 `original`。片段保留原始步号、构建和录制身份，每帧包含 `ownerPath`，继承帧仍指向原所属分支。第 0 步的初始状态保存在 `baseline` 中。`--dry-run` 读取已有旁档，回执包含 `effectivePath` 和 `stale`，过期旁档也可导出。HTML 和 JSON 片段最多 600 个位置，产物最多 8 MiB。输出需要新文件名，CLI 不会修改输入归档。
 
-输出名以 `.godotrecord` 结尾时，`extract` 生成可独立验证的 v3 线性片段，携带运行资产、所选帧与可见观测。导出范围至少包含一个已录制帧。从第 0 步开始时重跑所选前缀。从非零步开始时，首帧需要可用的检查点，CLI 用匹配构建恢复这一帧，再逐帧核验到区间末尾。全部通过后才发布文件。可用 `--timeout MS` 调整核验超时。
+输出名以 `.godotrecord` 结尾时，`extract` 生成可独立验证的线性片段，携带运行资产、所选帧与可见观测。导出范围至少包含一个已录制帧。从第 0 步开始时重跑所选前缀。从非零步开始时，首帧需要可用的检查点，CLI 用匹配构建恢复这一帧，再逐帧核验到区间末尾。全部通过后才发布文件。可用 `--timeout MS` 调整核验超时。
 
 ```sh
 node scripts/playtest-archive.mjs extract run.godotrecord --timeline candidate \
@@ -266,7 +260,7 @@ node scripts/playtest-archive.mjs frame evidence trial.godotrecord --step 12
 
 带分享定位的片段可通过 `inspect` 查看 `header.clip.feedbackTarget`。再次裁剪时，新选区仍包含分享帧才会保留原定位。
 
-Playground 和 CLI 均可打开 v3 片段、回放和添加反馈。在 Playground 快进到检查点片段的中间步后，继续回放会从起始检查点重新核验到片段末尾。接管和分支续录使用源档。含完整输入前缀的片段支持候选比较。
+Playground 和 CLI 均可打开可执行片段、回放和添加反馈。在 Playground 快进到检查点片段的中间步后，继续回放会从起始检查点重新核验到片段末尾。接管和分支续录使用源档。含完整输入前缀的片段支持候选比较。
 
 对于依赖先前物理步骤的场景，可以显式加入 `--replay-prefix`。例如已有原生 `CharacterBody2D` 录制的检查点只恢复了姿态，需要原输入来重建接地缓存。
 
@@ -284,7 +278,7 @@ node scripts/playtest-archive.mjs verify grounded.godotrecord
 
 ### 从命令行录制和验证
 
-录制前在 Playground 勾选「增量保存 Store」，或在 CLI 的 `record` 命令追加 `--store-delta`，即可输出 v2 归档。声明 `storage: true` 的项目默认增量保存 Store 和宿主键值状态，其他项目缺省使用 v1。增量模式定期写入完整状态，滚动裁剪会重建保留区间的第一帧。旧归档打开时沿用文件记录的格式。读取含 `frameStateEncoding: "store-and-storage-v1"` 的新归档需要更新后的 SDK 或 CLI。
+完整录制、滚动录制和回放片段统一写为 v7，同一套增量编码保存 Store 与项目声明的键值状态。录制定期写入完整状态，滚动裁剪会重建保留区间的第一帧。旧归档仍可读取和按原格式继续。CLI 仍接受旧脚本中的 `--store-delta`。
 
 需要已构建的 SDK、Chromium 和匹配的本地 Direct 站点。可以使用 Full/debug 或下文启用试玩的 2D release。项目输入可以是 schema 4 JSON 或 Godot 工程目录。录制目录项目时，用 `--entry` 指定绑定受控玩法 Store 的 `start` 脚本。
 
@@ -368,7 +362,7 @@ CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。�
 
 进程被强制结束时，将输出文件和同名的 `-wal` 文件保留在一起。CLI 可以读取其中已提交的前缀。使用 `node scripts/playtest-archive.mjs recover run.godotrecord --out recovered.godotrecord` 导出可从其他环境或浏览器打开的独立文件。恢复命令保留原文件，输出需要使用新文件名。若原记录未能写入结束原因，回执显示 `unfinalized-recording`。
 
-Playground 和 CLI 缺省录制 v1，可以选择 v2。Playground 的滚动录制生成 v4，分支级裁剪使用 v5，从完整归档开启滚动续录使用 v6。分支和首帧在同一事务落盘。Playground 失去写入回执时，重开原归档并重投一次相同数据。事务核对已提交的内容，重复且一致的帧只保存一份。
+Playground 和 CLI 都以 v7 写入新归档。分支和首帧在同一事务落盘。Playground 失去写入回执时，重开原归档并重投一次相同数据。事务核对已提交的内容，重复且一致的帧只保存一份。
 
 ## 验收
 
@@ -413,7 +407,7 @@ node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/ev
 node scripts/playtest-archive.mjs suite suite.json --site /path/to/full-debug-site --out regression-run
 ```
 
-每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选另行录制并通过独立重跑后，才会写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode})`，核验所选归档和编辑器中的当前候选。
+每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选归档来自通过核验的同一次运行，独立重跑通过后才会写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode})`，核验所选归档和编辑器中的当前候选。
 
 验证通过后，调用 `adopt_playtest_candidate({archiveId, artifactId, runId})`，分别传入原归档 ID 与验证回执中的候选产物 ID、运行 ID。采纳会重新比对原时间线的末步与摘要，并返回可打开的候选归档 ID。调用 `rollback_playtest_candidate({archiveId, rollbackArchiveId})` 时，`archiveId` 是采纳回执中的候选归档 ID。若验证来源是在线反馈片段，需要先用 `open_playtest_archive({file})` 导入同一构建的完整原档并取得 `rollbackArchiveId`。先导入完整原档，再打开反馈和采纳候选，能在同一工作台完成回退。
 
@@ -424,7 +418,7 @@ node scripts/playtest-archive.mjs bundle-player run.godotrecord --out player-rel
   --preview-base https://preview.example.com/versions/my-build/ --include-runtime
 ```
 
-先把 `preview/` 部署到指定的预览地址，再把 `player/` 部署到另一个 HTTPS 源，将玩家页链接发给试玩者。预览源需允许跨源读取运行资产，可参考 `apps/playground/scripts/serve.mjs` 的响应头配置。本机可以使用两个不同端口的回环 HTTP 地址。玩家点「开始试玩」后加载经过校验的固定构建。试玩者填写反馈、下载 `.godotrecord` 并交给作者。作者在 Playground 打开文件后可以定位到反馈帧，查看输入、状态和构建身份。
+先把 `preview/` 部署到指定的预览地址，再把 `player/` 部署到另一个 HTTPS 源，将玩家页链接发给试玩者。预览源需允许跨源读取运行资产，可参考 `apps/playground/scripts/serve.mjs` 的响应头配置。本机可以使用两个不同端口的回环 HTTP 地址。玩家点「开始试玩」后加载经过校验的固定构建。浏览器无法录制时，玩家仍可试玩，页面会提示反馈不可用。试玩者填写反馈、下载 `.godotrecord` 并交给作者。作者在 Playground 打开文件后可以定位到反馈帧，查看输入、状态和构建身份。
 
 为固定构建启用在线反馈时，使用 `--online-feedback` 打包，并用 `serve-player` 提供玩家页和反馈 API。
 
@@ -438,7 +432,7 @@ node scripts/playtest-archive.mjs serve-player --player player-release/player \
 
 在服务端环境变量 `GODOTAI_PLAYTEST_AUTHOR_TOKEN` 设置私有作者密钥，长度为 24 至 512 个非空白可打印 ASCII 字符。服务默认监听 `127.0.0.1`，生产环境由 HTTPS 反向代理暴露玩家站点根路径。让 SQLite 收件箱位于独立持久卷，保留固定的预览发行版和 PCK。每次上传最多 24 MiB，每个收件箱最多 2,000 条及 256 MiB 反馈数据。服务只接收匹配当前发布构建的片段，同一反馈编号和内容可安全重试。
 
-玩家提交时发送输入、帧状态、反馈文字和构建引用。引擎及 PCK 资产由部署共享。发送失败时可下载便携片段。作者在「在线反馈收件箱」填写服务地址和密钥，读取反馈并打开指定原帧。服务读取时补齐资产并提供可独立执行的归档。工作台必须使用匹配的当前预览，或配置下文的历史预览地址。
+玩家提交时发送输入、帧状态、反馈文字和构建引用。引擎及 PCK 资产由部署共享，下载便携片段时才将它们写入文件。发送失败时可下载便携片段。作者在「在线反馈收件箱」填写服务地址和密钥，读取反馈并打开指定原帧。服务读取时补齐资产并提供可独立执行的归档。工作台必须使用匹配的当前预览，或配置下文的历史预览地址。
 
 Agent 可通过 `list_online_playtest_feedback({origin, authorToken, before})` 分页读取，后续页使用返回的 `nextBefore`。通过 `open_online_playtest_feedback({origin, authorToken, feedbackId})` 打开反馈并取得归档 ID 与停帧回执。编辑器载入候选后，可用同一输入前缀执行验证、采纳和回退。
 

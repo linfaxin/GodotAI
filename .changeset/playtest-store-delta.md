@@ -3,4 +3,4 @@
 "@godot-js/playground": patch
 ---
 
-Add opt-in incremental Store recording and branch writes for v2 playtest archives in Playground and the CLI.
+Use one incremental archive format for new Store recordings, rolling histories, and playable clips. Keep existing archives readable and clear expired history when deleting its last branch reference.

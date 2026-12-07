@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createStaticServer } from '../apps/playground/scripts/serve.mjs';
-import { PLAYTEST_STORE_DELTA_VERSION, PlaytestHeadChangedError, playtestObservationJSON, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
+import { PlaytestArchive, PlaytestHeadChangedError, playtestObservationJSON, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS, playtestDifferences, playtestJSON, validPlaytestCheckpoint, validPlaytestStorage } from '../packages/engine/dist/playtest/game.js';
 import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
@@ -15,7 +15,7 @@ import {
   assertNoPlaytestSwap, dryRunOutput, hasPlaytestSwap, markPlaytestDryRun, playtestSwapPath, readPlaytestDryRun,
   requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
 } from './playtest-dry-run.mjs';
-import { materializePlaytest, publishPlaytestCopy, publishPlaytestRecording, requireNewPlaytestOutput,
+import { materializePlaytest, publishPlaytestArchive, publishPlaytestCopy, publishPlaytestRecording, requireNewPlaytestOutput,
   withPlaytestArchiveCopy, writePlaytestArchive } from './playtest-record-output.mjs';
 
 import { buildPlaytestBrowserEntry, requirePlaytestDependency } from './playtest-browser-build.mjs';
@@ -149,6 +149,20 @@ async function writeRuntime(archive, site, target) {
   for (const asset of playtestRuntimeAssets(release, manifest)) await add(asset.path, asset.sha256);
 }
 
+function recordingHeader(build, { target, contract, initial, identity, releaseContext }) {
+  const { compiled } = build.header;
+  return { ...build.header, buildKey: compiled.buildKey, artifactId: compiled.artifactId,
+    releaseId: target.releaseId, descriptorHash: target.descriptorSha256, candidateId: target.candidateId,
+    sourceRevision: 0, recordingRun: identity, contract, initial, compiled: { ...compiled, releaseContext } };
+}
+
+async function storeRecordingBuild(archive, build, site, { target }) {
+  archive.setProject(build.source);
+  await writeRuntime(archive, site, target);
+  const [sha256] = build.header.packs;
+  await archive.addAsset({ path: 'packs/' + sha256 + '.pck', sha256, bytes: build.loadPack() });
+}
+
 export async function runRecordingScript(page, script, tickRate, signal, archive) {
   const wait = task => interruptible(task, signal);
   const advance = step => wait(page.evaluate(step => globalThis.godotPlaytestCLI.stepRecording(step), step));
@@ -211,7 +225,7 @@ export async function runRecordingScript(page, script, tickRate, signal, archive
   return 'complete';
 }
 
-export async function recordPlaytest(project, { site, entry, input, script: preparedInput, out, feedback, storeDelta, storage }) {
+export async function recordPlaytest(project, { site, entry, input, script: preparedInput, out, feedback, storage }) {
   const output = path.resolve(out);
   const feedbackNote = feedback ? { text: feedback } : undefined;
   if (feedbackNote) playtestObservationJSON(feedbackNote);
@@ -234,17 +248,8 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
     let termination = 'complete';
     try {
       await withPreview(site, { ...build, capture: true, initialStorage }, async (page, run) => {
-        const { target, contract, initial, identity, releaseContext } = run;
-        const header = { ...build.header, buildKey: build.header.compiled.buildKey, artifactId: build.header.compiled.artifactId,
-          releaseId: target.releaseId, descriptorHash: target.descriptorSha256, candidateId: target.candidateId,
-          sourceRevision: 0, recordingRun: identity, contract, initial,
-          compiled: { ...build.header.compiled, releaseContext } };
-        outputSession = await publishPlaytestRecording(output, header, async archive => {
-          archive.setProject(build.source);
-          await writeRuntime(archive, site, target);
-          const [sha256] = header.packs;
-          await archive.addAsset({ path: 'packs/' + sha256 + '.pck', sha256, bytes: build.loadPack() });
-        }, signal, storeDelta ? PLAYTEST_STORE_DELTA_VERSION : undefined);
+        outputSession = await publishPlaytestRecording(output, recordingHeader(build, run),
+          archive => storeRecordingBuild(archive, build, site, run), signal);
         try {
           signal.throwIfAborted();
           await interruptible(page.exposeBinding('commitPlaytestFrames', ({ frame }, frames) => {
@@ -252,7 +257,7 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
             return outputSession.archive.append('original', frames);
           }), signal);
           await interruptible(page.evaluate(manual => globalThis.godotPlaytestCLI.beginRecording(manual), script.kind === 'manual'), signal);
-          termination = await runRecordingScript(page, script, contract.tickRate, signal, outputSession.archive);
+          termination = await runRecordingScript(page, script, run.contract.tickRate, signal, outputSession.archive);
         } catch (error) {
           failure = error;
           termination = signal.aborted ? 'signal-interrupted' : 'recording-failed';
@@ -531,7 +536,7 @@ export async function stepPlaytest(source, { timeline: requestedTimeline, from, 
 }
 
 export async function verifyPlaytest(archive, preview, { timeline: requestedTimeline, step, frameId, single, timeout = 90_000,
-  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', browser, restoreFrom }) {
+  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', browser, restoreFrom, candidateOutput }) {
   const { header } = archive;
   const timeline = resolveTimeline(archive, requestedTimeline);
   const first = archive.visibleStartFor(timeline);
@@ -560,11 +565,30 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     if (checkpoint && (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial)))
       throw Error('Initial state differs from the playtest archive');
     const candidate = options?.candidate && { ...options.candidate, initial: run.initial };
-    const result = await page.evaluate(({ header, steps, through, options }) =>
-      globalThis.godotPlaytestCLI.replay(header, steps, through, options),
-    { header, steps: track.through, through, options: { timeout, single, candidate, checkpoint } });
-    return { ...result, run: run.identity, releaseId: run.target.releaseId,
-      buildKey: input.header.compiled.buildKey, artifactId: input.header.compiled.artifactId };
+    const replay = async save => {
+      const result = await page.evaluate(({ header, steps, through, options }) =>
+        globalThis.godotPlaytestCLI.replay(header, steps, through, options),
+      { header, steps: track.through, through, options: { timeout, single, candidate, checkpoint, save } });
+      return { ...result, run: run.identity, releaseId: run.target.releaseId,
+        buildKey: input.header.compiled.buildKey, artifactId: input.header.compiled.artifactId };
+    };
+    if (!options?.output) return replay(false);
+
+    let result;
+    await publishPlaytestArchive(options.output, async database => {
+      const saved = PlaytestArchive.create(database, recordingHeader(input, run));
+      await page.exposeBinding('commitPlaytestFrames', ({ frame }, frames) => {
+        if (frame !== page.mainFrame()) throw Error('Only the playtest host can commit frames');
+        return saved.append('original', frames);
+      });
+      result = await replay(true);
+      if (!result.comparison?.passed) return false;
+      if (saved.paths()[0].through !== through) throw Error('Verified candidate frames did not commit through the target');
+      await storeRecordingBuild(saved, input, root, run);
+      saved.finish('original', 'complete');
+      await saved.validatePortable({ assetsAlreadyVerified: true });
+    });
+    return result;
   }, browser);
   const archived = { header, archived: true, loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')) };
   const original = await execute(preview, archived);
@@ -591,7 +615,9 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     }
   }
   if (!candidate) return report;
-  const build = await readBuild(candidate, site, entry);
-  const compared = await execute(site, { ...build, initialStorage: header.initial.storage }, { candidate: { assertion, preserveThrough, mode: candidateMode } });
+  const build = await readBuild(candidate, site, entry, !!candidateOutput);
+  const compared = await execute(site, { ...build, initialStorage: header.initial.storage }, {
+    candidate: { assertion, preserveThrough, mode: candidateMode }, output: candidateOutput,
+  });
   return { ...report, ok: compared.comparison?.passed === true, candidate: compared };
 }

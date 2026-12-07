@@ -309,7 +309,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       let db: OpfsSAHPoolDatabase | undefined;
       try {
         db = openDatabase(pool, name);
-        const archive = PlaytestArchive.create(database(db), request.header, request.schemaVersion);
+        const archive = PlaytestArchive.create(database(db), request.header);
         archive.setProject(request.source);
         staged = { name, archive, db };
         return summary(staged);
@@ -354,7 +354,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         }
         if (request.openCaptureClip) {
           const clip = target.archive.header.clip;
-          if (!clip) throw new PlaytestArchiveError('invalid_archive', '需要有效的 v3 试玩片段');
+          if (!clip) throw new PlaytestArchiveError('invalid_archive', '需要有效的试玩片段');
           const startAt: PlaytestClipAddress = request.startAt ?? { step: Math.max(clip.first, 1) };
           const position = target.archive.frameTarget('original', startAt.step, startAt.frameId);
           if (position.step === 0) throw Error('请定位到第 1 步或之后');
@@ -411,12 +411,14 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     }
     if (op === 'complete-build' && staged) {
       // Every asset in this staged database passed addAsset before publication.
-      await staged.archive.validatePortable({ check: () => check(id), assetsAlreadyVerified: true });
+      const options = { check: () => check(id) };
+      if (request.recordingOnly === true) await staged.archive.validateRecording(options);
+      else await staged.archive.validatePortable({ ...options, assetsAlreadyVerified: true });
       if (request.candidateResult !== undefined) {
         staged.archive.addObservation('original', 0, 'saved-candidate', request.candidateResult);
         staged.archive.finish('original', 'complete');
       }
-      staged.executionVerified = true;
+      staged.executionVerified = request.recordingOnly !== true;
       await removeEntry(staging, staged.name.slice(1));
       switchArchive(staged);
       staged = undefined;
@@ -433,6 +435,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     async function exportClip(timeline: string, first: number, last: number, replayPrefix: boolean | undefined,
       feedbackTarget: PlaytestClipFeedbackTarget | null, lastObservationId?: number, referenceAssets = false) {
       const options = { check: () => check(id), yieldPage: yieldTask };
+      const assets: PlaytestAssetBlob[] | undefined = op === 'export-feedback-share' ? request.assets : undefined;
       const name = op === 'export-live-capture-share' ? undefined : makeName();
       if (name) {
         await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
@@ -448,13 +451,17 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           clipDb.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(clipDb.selectValue('PRAGMA page_size'))));
         }
         const retained = !name ? new Map((request.assets as PlaytestAssetBlob[]).map(asset => [asset.path, asset])) : undefined;
-        const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget, lastObservationId, referenceAssets,
+        const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget, lastObservationId, referenceAssets: referenceAssets || !!assets,
           assetReader: retained && (async path => {
             const asset = retained.get(path);
             if (!asset) throw new PlaytestArchiveError('missing_asset', 'Missing retained playtest asset ' + path);
             return { path, sha256: asset.sha256, bytes: new Uint8Array(await asset.blob.arrayBuffer()) };
           }) });
         const output = PlaytestArchive.open(database(clipDb));
+        for (const asset of assets ?? []) {
+          check(id);
+          await output.addAsset({ path: asset.path, sha256: asset.sha256, bytes: new Uint8Array(await asset.blob.arrayBuffer()) });
+        }
         if (referenceAssets) await output.validateRecording(options);
         else await output.validatePortable({ ...options, assetsAlreadyVerified: true });
         const filename = 'playtest-' + first + '-' + last + PLAYTEST_EXTENSION;

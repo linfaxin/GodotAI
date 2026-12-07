@@ -680,9 +680,9 @@ try {
   const divergentDb = new DatabaseSync(divergentArchive);
   try {
     const first = originalFrames[0];
-    const update = divergentDb.prepare("UPDATE frames SET json=? WHERE path='original' AND step=?");
-    update.run(JSON.stringify({ ...first, store: { ...first.store, reviewDifference: true } }), first.step);
-    update.run('{}', originalPath.through);
+    divergentDb.prepare("UPDATE frames SET store_kind='full',store_json=? WHERE path='original' AND step=?")
+      .run(JSON.stringify({ ...first.store, reviewDifference: true }), first.step);
+    divergentDb.prepare("UPDATE frames SET json='{}' WHERE path='original' AND step=?").run(originalPath.through);
   } finally { divergentDb.close(); }
   const diverged = await verifyPlaytestArchive(divergentArchive, { browser });
   assert.equal(diverged.ok, false);

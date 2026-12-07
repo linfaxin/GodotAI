@@ -228,53 +228,17 @@ try {
   assert.equal(jumped.parked.step, last - 12);
   assert.equal(jumped.verification.phase, 'step');
   const stepBurst = await page.evaluate(async input => {
-    const api = globalThis.godotPlayground, middleAbort = new AbortController(), tailAbort = new AbortController();
-    const first = api.step_playtest_replay({ ...input, delta: 20 });
-    const middle = api.step_playtest_replay({ ...input, delta: -9 }, middleAbort.signal);
-    const final = api.step_playtest_replay({ ...input, delta: 2 });
-    const tail = api.step_playtest_replay({ ...input, delta: 6 }, tailAbort.signal);
-    const stale = api.step_playtest_replay({ ...input, runId: 'stale-run', delta: 1 });
-    middleAbort.abort();
-    tailAbort.abort();
-    return { steps: await Promise.all([first, final]), cancelled: await Promise.all([middle, tail]), stale: await stale };
+    const api = globalThis.godotPlayground;
+    const one = api.step_playtest_replay({ ...input, delta: 3 });
+    const two = api.step_playtest_replay({ ...input, delta: 20 });
+    return { first: await one, concurrent: await two };
   }, resumeInput(jumped));
-  const accumulated = unwrap(stepBurst.steps[0]);
-  assert.deepEqual(accumulated.from, jumped.parked);
-  assert.equal(accumulated.target.step, last - 7);
-  assert.equal(accumulated.parked.frameId, unwrap(await call('read_playtest_frame', { ...position, step: last - 7 })).frameId);
-  assert.equal(accumulated.verification.verifiedThrough, last - 7);
-  for (const reply of stepBurst.steps) assert.deepEqual(reply, stepBurst.steps[0]);
-  for (const reply of stepBurst.cancelled) assert.equal(reply.error.code, 'cancelled');
-  assert.equal(stepBurst.stale.error.code, 'not_ready');
+  const stepped = unwrap(stepBurst.first);
+  assert.equal(stepBurst.concurrent.error.code, 'busy');
+  assert.deepEqual(stepped.from, jumped.parked);
+  assert.equal(stepped.parked.step, last - 9);
   assert.equal((await move(jumped, 1)).error.code, 'not_ready');
-
-  const reverseFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 8 }));
-  const reversing = await page.evaluate(async input => {
-    const api = globalThis.godotPlayground, status = document.getElementById('playtest-status');
-    const starts = [];
-    let queued;
-    const observer = new MutationObserver(() => {
-      const match = /正在从起点核验至第 (\d+) 步/.exec(status.textContent);
-      if (!match) return;
-      starts.push(Number(match[1]));
-      if (!queued && starts.at(-1) === 16)
-        queued = [-5, -3].map(delta => api.step_playtest_replay({ ...input, delta }));
-    });
-    observer.observe(status, { childList: true });
-    try {
-      const first = await api.step_playtest_replay({ ...input, delta: 8 });
-      if (!queued) throw Error('Step did not start a seek before settling');
-      return { starts, first, queued: await Promise.all(queued) };
-    } finally { observer.disconnect(); }
-  }, resumeInput(reverseFrom));
-  assert.deepEqual(reversing.starts, [16, 8]);
-  const reversed = unwrap(reversing.first);
-  assert.equal(reversed.moved, false);
-  assert.equal(reversed.parked.step, 8);
-  assert.equal(reversed.parked.frameId, reverseFrom.parked.frameId);
-  assert.notEqual(reversed.parked.runId, reverseFrom.parked.runId);
-  assert.equal(reversed.verification.verifiedThrough, 8);
-  for (const reply of reversing.queued) assert.deepEqual(reply, reversing.first);
+  assert.equal(unwrap(await move(stepped, 2)).parked.step, last - 7);
 
   const burst = await page.evaluate(async address => {
     const api = globalThis.godotPlayground, abort = new AbortController();
@@ -289,26 +253,16 @@ try {
   for (const reply of burst.replies) assert.deepEqual(reply, burst.replies[0]);
   assert.equal(burst.cancelled.error.code, 'cancelled');
 
-  const mixed = await page.evaluate(async ({ input, exactFrameId }) => {
-    const api = globalThis.godotPlayground, { archiveId, timeline } = input;
-    const address = { archiveId, timeline };
-    const abort = new AbortController();
+  const mixed = await page.evaluate(async address => {
+    const api = globalThis.godotPlayground;
     const scrubbed = api.scrub_playtest_replay({ ...address, step: 21 });
-    const exact = api.seek_playtest_frame({ ...address, frameId: exactFrameId });
-    const conflicting = api.seek_playtest_frame({ ...address, step: 9, frameId: exactFrameId });
-    const removed = api.step_playtest_replay({ ...input, delta: 2 }, abort.signal);
-    const stepped = api.step_playtest_replay({ ...input, delta: 3 });
-    abort.abort();
-    return { replies: await Promise.all([scrubbed, exact, stepped]), conflicting: await conflicting, removed: await removed };
-  }, { input: resumeInput(rounded), exactFrameId: byId.parked.frameId });
-  const [mixedScrub, mixedSeek, mixedStep] = mixed.replies.map(unwrap);
-  assert.equal(mixed.conflicting.error.code, 'not_found');
-  assert.equal(mixed.removed.error.code, 'cancelled');
-  assert.deepEqual(mixedScrub, mixedSeek);
-  assert.equal(mixedStep.schema, 'godotai.playtest.replay-step/1');
-  assert.deepEqual(mixedStep.from, rounded.parked);
-  assert.equal(mixedStep.parked.step, 13);
-  assert.deepEqual(mixedStep.parked, mixedSeek.parked);
+    const exact = api.seek_playtest_frame({ ...address, step: 8 });
+    const stopped = api.stop_playtest_replay(address);
+    return { scrubbed: await scrubbed, exact: await exact, stopped: await stopped };
+  }, position);
+  assert.equal(unwrap(mixed.scrubbed).parked.step, 21);
+  assert.equal(mixed.exact.error.code, 'busy');
+  assert.equal(mixed.stopped.error.code, 'busy');
 
   const inFlight = await page.evaluate(async address => {
     const api = globalThis.godotPlayground, status = document.getElementById('playtest-status');
@@ -344,14 +298,14 @@ try {
     observer.observe(status, { childList: true });
     try {
       const seek = await api.seek_playtest_frame({ ...address, step: 16 });
-      if (!stop) throw Error('Stop did not join an in-flight seek');
+      if (!stop) throw Error('Seek settled without testing the concurrent stop');
       return { seek, stop: await stop };
     } finally { observer.disconnect(); }
   }, position);
-  const stoppedInFlight = unwrap(stopInFlight.stop);
-  assert.equal(stoppedInFlight.parked.step, 1);
-  assert.equal(stoppedInFlight.verification.phase, 'stop');
-  assert.deepEqual(unwrap(stopInFlight.seek).parked, stoppedInFlight.parked);
+  assert.equal(stopInFlight.stop.error.code, 'busy');
+  assert.equal(unwrap(stopInFlight.seek).parked.step, 16);
+  const stoppedAfterSeek = unwrap(await call('stop_playtest_replay', position));
+  assert.equal(stoppedAfterSeek.parked.step, 1);
 
   const scrubFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 8 }));
   const duringPlayback = await page.evaluate(async input => {
@@ -369,7 +323,7 @@ try {
     if (!subscription.ok) throw Error(JSON.stringify(subscription));
     try {
       const replay = await api.resume_playtest_replay({ ...input, rate: 0.5 });
-      if (!queued || !stepped) throw Error('Mixed positioning did not share the playback pause');
+      if (!queued || !stepped) throw Error('Playback did not expose the scrub and pause');
       return { replay, scrubbed: await Promise.all(queued), exact: await exact, stepped: await stepped,
         latest: api.get_playtest_replay_state({ archiveId }) };
     } finally { subscription.result.unsubscribe(); }
@@ -378,15 +332,13 @@ try {
   assert.equal(interrupted.paused, true);
   assert(interrupted.parked.step < last);
   const finalScrub = unwrap(duringPlayback.scrubbed[0]);
-  assert.equal(finalScrub.parked.step, 7);
+  assert.equal(finalScrub.parked.step, 5);
   assert.equal(finalScrub.verification.outcome, 'verified');
   assert.deepEqual(duringPlayback.scrubbed[0], duringPlayback.scrubbed[1]);
-  const mixedPlaybackStep = unwrap(duringPlayback.stepped);
-  assert.deepEqual(mixedPlaybackStep.from, interrupted.parked);
-  assert.deepEqual(mixedPlaybackStep.parked, finalScrub.parked);
-  assert.deepEqual(unwrap(duringPlayback.exact).parked, finalScrub.parked);
+  assert.equal(duringPlayback.stepped.error.code, 'busy');
+  assert.equal(duringPlayback.exact.error.code, 'busy');
   assert.deepEqual(unwrap(duringPlayback.latest).parked, finalScrub.parked);
-  assert.equal(JSON.parse(await control('evidence').textContent()).step, 7);
+  assert.equal(JSON.parse(await control('evidence').textContent()).step, 5);
 
   const activeSeekFrom = unwrap(await call('seek_playtest_frame', { ...position, step: 8 }));
   const activeSeek = await seekDuringResume(activeSeekFrom, { frameId: byStep.parked.frameId }, { checkAddresses: true });
@@ -443,14 +395,14 @@ try {
       stale = api.step_playtest_replay({ ...address, replayId: 'stale-replay', delta: 99 });
       wrongTimeline = api.step_playtest_replay({ ...address, timeline: 'other', delta: 99 });
       const first = api.step_playtest_replay({ ...address, delta: 6 });
-      cancelled = api.step_playtest_replay({ ...address, delta: -2 }, abort.signal);
+      cancelled = api.step_playtest_replay({ ...address, delta: -2 });
       steps = [first, api.step_playtest_replay({ ...address, delta: 3 })];
       abort.abort();
     });
     if (!subscription.ok) throw Error(JSON.stringify(subscription));
     try {
       const resume = await api.resume_playtest_replay({ ...input, rate: 0.5 });
-      if (!steps || !joined) throw Error('Step requests did not join the active playback pause');
+      if (!steps || !joined) throw Error('Playback did not expose the active step and pause');
       return { resume, steps: await Promise.all([...steps, joined]), states, stale: await stale,
         wrongTimeline: await wrongTimeline, cancelled: await cancelled,
         latest: api.get_playtest_replay_state({ archiveId }) };
@@ -460,16 +412,16 @@ try {
   const activeStep = unwrap(duringStep.steps[0]);
   assert.equal(duringStep.stale.error.code, 'not_ready');
   assert.equal(duringStep.wrongTimeline.error.code, 'not_ready');
-  assert.equal(duringStep.cancelled.error.code, 'cancelled');
+  assert.equal(duringStep.cancelled.error.code, 'busy');
   assert.equal(steppedPlayback.paused, true);
   assert(steppedPlayback.parked.step >= 16 && steppedPlayback.parked.step < last - 6);
   assert.deepEqual(activeStep.from, steppedPlayback.parked);
   assert.equal(activeStep.replayId, steppedPlayback.replayId);
-  assert.equal(activeStep.parked.step, steppedPlayback.parked.step + 3);
+  assert.equal(activeStep.parked.step, steppedPlayback.parked.step + 6);
   assert.notEqual(activeStep.parked.runId, steppedPlayback.parked.runId);
   assert.equal(activeStep.verification.phase, 'step');
   assert.equal(activeStep.verification.verifiedThrough, activeStep.parked.step);
-  for (const reply of duringStep.steps) assert.deepEqual(reply, duringStep.steps[0]);
+  for (const reply of duringStep.steps.slice(1)) assert.equal(reply.error.code, 'busy');
   const steppedState = unwrap(duringStep.latest);
   assert.deepEqual(duringStep.states.at(-1), steppedState);
   assert.deepEqual(steppedState.parked, activeStep.parked);
@@ -487,7 +439,8 @@ try {
     const subscription = api.subscribe_playtest_replay_state({ archiveId }, state => {
       if (steps && state?.status === 'pausing') abort.abort();
       if (!steps && state?.status === 'playing' && state.verifiedThrough >= 16)
-        steps = [1, -5].map(delta => api.step_playtest_replay({ archiveId, timeline, replayId: state.replayId, delta }, abort.signal));
+        steps = [api.step_playtest_replay({ archiveId, timeline, replayId: state.replayId, delta: 1 }, abort.signal),
+          api.step_playtest_replay({ archiveId, timeline, replayId: state.replayId, delta: -5 })];
     });
     if (!subscription.ok) throw Error(JSON.stringify(subscription));
     try {
@@ -496,7 +449,7 @@ try {
       return { resume, steps: await Promise.all(steps) };
     } finally { subscription.result.unsubscribe(); }
   }, resumeInput(cancelActiveStepFrom));
-  for (const reply of cancelledActiveStep.steps) assert.equal(reply.error.code, 'cancelled');
+  assert.deepEqual(cancelledActiveStep.steps.map(reply => reply.error.code), ['cancelled', 'busy']);
   const cancelledStepPause = unwrap(cancelledActiveStep.resume);
   assert.equal(cancelledStepPause.paused, true);
   assert.deepEqual(unwrap(await call('get_playtest_replay_state', position)).parked, cancelledStepPause.parked);
@@ -525,26 +478,26 @@ try {
         lateStop = api.stop_playtest_replay({ archiveId, timeline, replayId: state.replayId });
       if (requests || state?.status !== 'playing' || state.verifiedThrough < 16) return;
       const address = { archiveId, timeline, replayId: state.replayId };
-      requests = [api.stop_playtest_replay({ ...address, replayId: 'stale-replay' }),
-        api.seek_playtest_frame({ ...address, step: 23 }),
-        api.scrub_playtest_replay({ archiveId, timeline, step: 5 }), api.stop_playtest_replay(address)];
+      const stale = api.stop_playtest_replay({ ...address, replayId: 'stale-replay' });
+      requests = [stale, api.stop_playtest_replay(address),
+        api.seek_playtest_frame({ ...address, step: 23 }), api.scrub_playtest_replay({ archiveId, timeline, step: 5 })];
     });
     if (!subscription.ok) throw Error(JSON.stringify(subscription));
     try {
       const resume = await api.resume_playtest_replay({ ...input, rate: 0.5 });
-      if (!requests || !lateStop) throw Error('Stop did not join the playback pause');
+      if (!requests || !lateStop) throw Error('Playback did not expose the active stop and pause');
       return { resume, replies: await Promise.all([...requests, lateStop]), states, latest: api.get_playtest_replay_state({ archiveId }) };
     } finally { subscription.result.unsubscribe(); }
   }, resumeInput(stopFrom));
   const stoppedPlayback = unwrap(stopping.resume);
-  const [staleStop, queuedSeek, queuedScrub, stopReply, lateStop] = stopping.replies;
+  const [staleStop, stopReply, queuedSeek, queuedScrub, lateStop] = stopping.replies;
   assert.equal(staleStop?.error?.code, 'not_ready');
   assert.equal(stoppedPlayback.paused, true);
   assert(stoppedPlayback.parked.step >= 16 && stoppedPlayback.parked.step < last);
   const stopped = unwrap(stopReply);
-  assert.deepEqual(unwrap(lateStop), stopped);
-  assert.deepEqual(unwrap(queuedSeek).parked, stopped.parked);
-  assert.deepEqual(unwrap(queuedScrub).parked, stopped.parked);
+  assert.equal(lateStop.error.code, 'busy');
+  assert.equal(queuedSeek.error.code, 'busy');
+  assert.equal(queuedScrub.error.code, 'busy');
   const stoppedState = unwrap(stopping.latest);
   assert.equal(stopped.schema, 'godotai.playtest.replay-stop/1');
   assert.equal(stopped.replayId, stoppedPlayback.replayId);
@@ -683,16 +636,10 @@ try {
   assert.equal(retainedReplay.verification.verifiedThrough, rollingEnd);
   assert.equal(retainedReplay.parked.step, rollingEnd);
   assert.notEqual(retainedReplay.parked.runId, suffix.parked.runId);
-  const afterReset = await page.evaluate(async input => {
-    const api = globalThis.godotPlayground;
-    const stop = api.stop_playtest_replay({ archiveId: input.archiveId, timeline: input.timeline });
-    const step = api.step_playtest_replay({ ...input, delta: 2 });
-    return { stop: await stop, step: await step };
-  }, resumeInput(retainedReplay));
-  const steppedFromReset = unwrap(afterReset.step);
-  assert.deepEqual(steppedFromReset.from, retainedReplay.parked);
+  const reset = unwrap(await call('stop_playtest_replay', retained));
+  const steppedFromReset = unwrap(await move(reset, 2));
   assert.equal(steppedFromReset.parked.step, window.retainedFrom + 2);
-  assert.deepEqual(unwrap(afterReset.stop).parked, steppedFromReset.parked);
+  assert.deepEqual(reset.parked, steppedFromReset.parked);
   const retainedJump = unwrap(await move(steppedFromReset, -Number.MAX_SAFE_INTEGER));
   assert.equal(retainedJump.parked.step, window.retainedFrom);
   assert.equal(retainedJump.verification.restoredFrom, window.retainedFrom);
@@ -722,9 +669,9 @@ try {
 
   const result = { byStep, byId, resumed, replayStates: observed.states, failedState, paused, previous, next, atStart, atEnd,
     cancellation: cancelled.error.code, mismatch, suffix, retainedReplay, legacyPause,
-    seek: { sought, soughtState, cancelledSeekPause, soughtByStep }, mixed: { mixedStep, mixedPlaybackStep },
-    step: { jumped, accumulated, reversed, retainedJump, activeStep, steppedState, cancelledStepPause },
-    stop: { stopped, stoppedState, stoppedInFlight, retainedReset, steppedFromReset, clipReset, cancelled: cancelledStop.stop.error.code },
+    seek: { sought, soughtState, cancelledSeekPause, soughtByStep },
+    step: { jumped, stepped, retainedJump, activeStep, steppedState, cancelledStepPause },
+    stop: { stopped, stoppedState, stoppedAfterSeek, retainedReset, steppedFromReset, clipReset, cancelled: cancelledStop.stop.error.code },
     scrub: { rounded, inFlight: { starts: inFlight.starts, upper }, interrupted, finalScrub, retentionStart } };
   await writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2) + '\n');
   console.log(JSON.stringify(result));

@@ -35,8 +35,8 @@ export async function runProjectPlaytests(filename, { site, out, execute, record
     try {
       const captured = test.steps === undefined
         ? await execute('record', resolve(test.project), ['--site', site, '--input', resolve(test.input), '--out', archivePath,
-          '--store-delta', ...(test.entry ? ['--entry', test.entry] : []), ...(test.storage ? ['--storage', resolve(test.storage)] : [])])
-        : await record(resolve(test.project), { site, entry: test.entry, out: archivePath, storeDelta: true,
+          ...(test.entry ? ['--entry', test.entry] : []), ...(test.storage ? ['--storage', resolve(test.storage)] : [])])
+        : await record(resolve(test.project), { site, entry: test.entry, out: archivePath,
           storage: test.storage && resolve(test.storage), script: parsePlaytestActions({ steps: test.steps }, { ui: true }) });
       receipt.capture = captured;
       if (!captured.ok && (test.steps === undefined || !captured.committedThrough)) continue;

@@ -103,7 +103,6 @@ try {
   await panel();
   await press('store-template');
   await status('模板已打开');
-  if (storeDelta) await input('store-delta').check();
   await press('record');
   await status('正在录制。', 90_000);
   await canvas.focus();
@@ -133,7 +132,7 @@ try {
     const { archive, close } = await readPlaytestArchive(original);
     try {
       through = archive.paths()[0].through;
-      assert.equal(archive.schemaVersion, storeDelta ? 2 : 1);
+      assert.equal(archive.schemaVersion, 7);
       assert(through >= 617);
       assert.equal(archive.header.contract.checkpointVersion, 1);
       assert.equal(archive.header.contract.stateVersion, 'store-jump-v2');

@@ -1,7 +1,7 @@
 import { link, lstat, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
-import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_CLIP_VERSION, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
+import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_SCHEMA_VERSION, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
 import { assertNoPlaytestSwap } from './playtest-dry-run.mjs';
 import { adaptPlaytestDatabase, openExistingPlaytestDatabase } from './playtest-sqlite.mjs';
 
@@ -28,7 +28,7 @@ async function stageOutput(output, prepare, signal) {
   const directory = await mkdtemp(path.join(path.dirname(output), '.godotrecord-'));
   const temporary = path.join(directory, 'capture.sqlite');
   try {
-    await prepare(temporary);
+    if (await prepare(temporary) === false) return;
     signal?.throwIfAborted();
     if ((await stat(temporary)).size > MAX_PLAYTEST_FILE_BYTES) throw Error('Playtest archive exceeds its byte budget');
     await requireNewPlaytestOutput(output);
@@ -59,22 +59,26 @@ export async function publishPlaytestClip(output, prepare, verify) {
       code: 'E_PLAYTEST_CLIP_VERIFICATION', diagnostics: verification,
     });
   });
-  return { ok: true, out: output, schemaVersion: PLAYTEST_CLIP_VERSION, clip,
+  return { ok: true, out: output, schemaVersion: PLAYTEST_SCHEMA_VERSION, clip,
     verifiedThrough: verification.through, ...(verification.original.restoredFrom !== undefined && { restoredFrom: verification.original.restoredFrom }),
     timelineSha256: verification.sourceTimelineSha256 };
 }
 
-export async function publishPlaytestRecording(output, header, prepare, signal, schemaVersion) {
+export async function publishPlaytestArchive(output, save, signal) {
   await stageOutput(output, async temporary => {
     const db = new DatabaseSync(temporary);
     try {
       db.exec(configure);
-      const archive = PlaytestArchive.create(adaptPlaytestDatabase(db), header, schemaVersion);
-      await prepare(archive);
-      await archive.validatePortable({ assetsAlreadyVerified: true, check: () => signal?.throwIfAborted() });
-    } finally {
-      db.close();
-    }
+      return await save(adaptPlaytestDatabase(db));
+    } finally { db.close(); }
+  }, signal);
+}
+
+export async function publishPlaytestRecording(output, header, prepare, signal, schemaVersion) {
+  await publishPlaytestArchive(output, async database => {
+    const archive = PlaytestArchive.create(database, header, schemaVersion);
+    await prepare(archive);
+    await archive.validatePortable({ assetsAlreadyVerified: true, check: () => signal?.throwIfAborted() });
   }, signal);
 
   // Reopen at the final path so the recovery journal uses that name.

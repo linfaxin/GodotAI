@@ -105,12 +105,16 @@ export class BrowserPlaytestStore {
     });
   }
 
-  create(header: PlaytestHeader, source: string, schemaVersion?: PlaytestArchiveVersion) {
-    return this.request<PlaytestArchiveSummary>('create', { header, source, schemaVersion });
+  create(header: PlaytestHeader, source: string) {
+    return this.request<PlaytestArchiveSummary>('create', { header, source });
   }
 
   completeBuild(signal?: AbortSignal, candidateResult?: PlaytestValue) {
     return this.request<PlaytestArchiveSummary>('complete-build', { candidateResult }, signal);
+  }
+
+  completeRecording() {
+    return this.request<PlaytestArchiveSummary>('complete-build', { recordingOnly: true });
   }
 
   discardBuild() { return this.request<void>('discard-build'); }
@@ -249,6 +253,10 @@ export class BrowserPlaytestStore {
 
   exportFeedbackShare(expectedArchiveId: string, selection: PlaytestFeedbackShareSelection, signal?: AbortSignal) {
     return this.request<PlaytestFeedbackShare>('export-feedback-share', { expectedArchiveId, selection }, signal);
+  }
+
+  exportPlayerFeedback(expectedArchiveId: string, selection: PlaytestFeedbackShareSelection, assets: PlaytestAssetBlob[]) {
+    return this.request<PlaytestFeedbackShare>('export-feedback-share', { expectedArchiveId, selection, assets });
   }
 
   exportFeedbackReference(expectedArchiveId: string, selection: PlaytestFeedbackShareSelection, signal?: AbortSignal) {

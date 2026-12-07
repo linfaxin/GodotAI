@@ -13,13 +13,15 @@ export { isPlaytestFrameId, type PlaytestFrameSelector } from './frame-selection
 
 export const PLAYTEST_EXTENSION = '.godotrecord';
 export const PLAYTEST_APPLICATION_ID = 0x47415231;
-export const PLAYTEST_SCHEMA_VERSION = 1;
+const legacyFullVersion = 1;
 export const PLAYTEST_STORE_DELTA_VERSION = 2;
 export const PLAYTEST_CLIP_VERSION = 3;
 export const PLAYTEST_ROLLING_VERSION = 4;
 export const PLAYTEST_BRANCH_RETENTION_VERSION = 5;
 export const PLAYTEST_OPTIONAL_RETENTION_VERSION = 6;
-export type PlaytestArchiveVersion = 1 | 2 | 3 | 4 | 5 | 6;
+/** Current layout for full archives, clips and rolling windows. The earlier versions are legacy. */
+export const PLAYTEST_SCHEMA_VERSION = 7;
+export type PlaytestArchiveVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 export const MAX_PLAYTEST_FILE_BYTES = 320 * 1024 * 1024;
 export const PLAYTEST_ASSET_BYTES = 110 * 1024 * 1024;
 export const MAX_PLAYTEST_EXCERPT_POSITIONS = 600;
@@ -422,7 +424,12 @@ export function supportsPlaytestRetention(contract: PlaytestContract) {
   return contract.checkpointTakeover === true && contract.checkpointRetention === true;
 }
 
+function supportedArchiveVersion(version: unknown): version is PlaytestArchiveVersion {
+  return typeof version === 'number' && Number.isInteger(version) && version >= legacyFullVersion && version <= PLAYTEST_SCHEMA_VERSION;
+}
+
 function verifyArchiveVersion(header: PlaytestHeader, version: PlaytestArchiveVersion) {
+  if (version === PLAYTEST_SCHEMA_VERSION) return;
   if ((version === PLAYTEST_CLIP_VERSION) !== (header.clip !== undefined)
     || (version === PLAYTEST_OPTIONAL_RETENTION_VERSION ? !supportsPlaytestRetention(header.contract)
       : (version === PLAYTEST_ROLLING_VERSION || version === PLAYTEST_BRANCH_RETENTION_VERSION) !== (header.retentionSteps !== undefined)))
@@ -450,7 +457,11 @@ export class PlaytestArchive {
     private version: PlaytestArchiveVersion, private readonly openedWithFrameIds: boolean, private readonly storeDeltas: boolean) {}
 
   get schemaVersion() { return this.version; }
-  get hasRollingRetention() { return this.version >= PLAYTEST_ROLLING_VERSION; }
+  get hasRollingRetention() {
+    return this.version === PLAYTEST_SCHEMA_VERSION
+      ? !this.header.clip && supportsPlaytestRetention(this.header.contract)
+      : this.version >= PLAYTEST_ROLLING_VERSION;
+  }
 
   /** Use only with an SQLite backup created from this open archive's connection. */
   openBackup(db: PlaytestDatabase) {
@@ -496,16 +507,12 @@ export class PlaytestArchive {
 
   visibleStartFor(path: string) { return this.header.clip?.first ?? this.replayStartFor(path); }
 
-  static create(db: PlaytestDatabase, header: PlaytestHeader, schemaVersion: PlaytestArchiveVersion =
-    header.contract?.storage ? PLAYTEST_STORE_DELTA_VERSION : PLAYTEST_SCHEMA_VERSION) {
+  static create(db: PlaytestDatabase, header: PlaytestHeader, schemaVersion: PlaytestArchiveVersion = PLAYTEST_SCHEMA_VERSION) {
     verifyPlaytestHeader(header);
-    if (schemaVersion !== PLAYTEST_SCHEMA_VERSION && header.contract.storage)
+    if (schemaVersion !== legacyFullVersion && header.contract.storage)
       header = { ...header, frameStateEncoding: 'store-and-storage-v1' };
-    if (schemaVersion === PLAYTEST_SCHEMA_VERSION && header.frameStateEncoding) throw Error('Frame encoding requires a delta archive');
-    if (schemaVersion !== PLAYTEST_SCHEMA_VERSION && schemaVersion !== PLAYTEST_STORE_DELTA_VERSION
-      && schemaVersion !== PLAYTEST_CLIP_VERSION && schemaVersion !== PLAYTEST_ROLLING_VERSION
-      && schemaVersion !== PLAYTEST_BRANCH_RETENTION_VERSION && schemaVersion !== PLAYTEST_OPTIONAL_RETENTION_VERSION)
-      throw Error('Unsupported playtest archive version');
+    if (schemaVersion === legacyFullVersion && header.frameStateEncoding) throw Error('Frame encoding requires a delta archive');
+    if (!supportedArchiveVersion(schemaVersion)) throw Error('Unsupported playtest archive version');
     verifyArchiveVersion(header, schemaVersion);
     const cut = Math.max(0, clipReplayStart(header.clip) - 1);
     const json = JSON.stringify(header);
@@ -520,12 +527,12 @@ export class PlaytestArchive {
         CREATE TABLE paths (id TEXT PRIMARY KEY, parent TEXT REFERENCES paths(id), cut INTEGER NOT NULL,
           state TEXT NOT NULL, through INTEGER NOT NULL, CHECK(cut>=0 AND through>=cut));
         CREATE TABLE frames (path TEXT NOT NULL REFERENCES paths(id), step INTEGER NOT NULL, json TEXT NOT NULL,
-          ${schemaVersion !== PLAYTEST_SCHEMA_VERSION ? 'store_kind TEXT NOT NULL, store_json TEXT NOT NULL,' : ''}
+          ${schemaVersion !== legacyFullVersion ? 'store_kind TEXT NOT NULL, store_json TEXT NOT NULL,' : ''}
           PRIMARY KEY(path, step));
         CREATE TABLE observations (id INTEGER PRIMARY KEY, path TEXT NOT NULL REFERENCES paths(id), step INTEGER NOT NULL,
           kind TEXT NOT NULL, json TEXT NOT NULL);
       `);
-      if (schemaVersion !== PLAYTEST_SCHEMA_VERSION)
+      if (schemaVersion !== legacyFullVersion)
         db.exec("CREATE INDEX frames_full_store ON frames(path, step) WHERE store_kind='full'");
       if (schemaVersion >= PLAYTEST_ROLLING_VERSION)
         db.exec('CREATE INDEX observations_by_frame ON observations(path,step)');
@@ -534,18 +541,17 @@ export class PlaytestArchive {
       db.exec('INSERT INTO header VALUES (1,?)', json);
       db.exec("INSERT INTO paths VALUES ('original',NULL,?,'recording',?)", cut, cut);
     });
-    return new PlaytestArchive(db, header, schemaVersion, true, schemaVersion !== PLAYTEST_SCHEMA_VERSION);
+    return new PlaytestArchive(db, header, schemaVersion, true, schemaVersion !== legacyFullVersion);
   }
 
   static open(db: PlaytestDatabase) {
     const version = db.one('PRAGMA user_version')?.user_version;
     if (db.one('PRAGMA application_id')?.application_id !== PLAYTEST_APPLICATION_ID
-      || version !== 1 && version !== 2 && version !== PLAYTEST_CLIP_VERSION && version !== PLAYTEST_ROLLING_VERSION
-        && version !== PLAYTEST_BRANCH_RETENTION_VERSION && version !== PLAYTEST_OPTIONAL_RETENTION_VERSION
+      || !supportedArchiveVersion(version)
       || db.one('PRAGMA quick_check')?.quick_check !== 'ok') throw new PlaytestArchiveError('invalid_archive', 'Invalid or unsupported playtest archive');
     const fullFrames = 'path step json';
     const frameColumns = db.all('PRAGMA table_info(frames)').map(column => column.name).join(' ');
-    const storeDeltas = version !== PLAYTEST_SCHEMA_VERSION && (version !== PLAYTEST_OPTIONAL_RETENTION_VERSION || frameColumns !== fullFrames);
+    const storeDeltas = version !== legacyFullVersion && (version !== PLAYTEST_OPTIONAL_RETENTION_VERSION || frameColumns !== fullFrames);
     for (const [name, columns] of Object.entries({
       header: 'id json', initial_project: 'id json', assets: 'path sha256 bytes',
       paths: 'id parent cut state through', frames: storeDeltas ? fullFrames + ' store_kind store_json' : fullFrames,
@@ -814,7 +820,15 @@ export class PlaytestArchive {
         throw new PlaytestArchiveError('not_ready', 'Playtest branch changed after planning deletion');
       if (this.exportedPlayhead()?.timeline === plan.timeline) this.clearExportedPlayhead();
       if (this.hasFrameIds()) this.db.exec('DELETE FROM frame_ids WHERE path=?', plan.timeline);
-      if (this.version >= PLAYTEST_BRANCH_RETENTION_VERSION) this.db.exec('DELETE FROM path_retention WHERE path=?', plan.timeline);
+      if (this.version >= PLAYTEST_BRANCH_RETENTION_VERSION) {
+        const paths = this.paths();
+        const chain = this.chain(plan.timeline, paths);
+        this.removeUnreferenced(
+          this.observationWindows(chain, chain.at(-1)!.retainedFrom ?? 0),
+          this.timelineCoverage(paths, plan.timeline),
+        );
+        this.db.exec('DELETE FROM path_retention WHERE path=?', plan.timeline);
+      }
       this.db.exec('DELETE FROM observations WHERE path=?', plan.timeline);
       this.db.exec('DELETE FROM frames WHERE path=?', plan.timeline);
       this.db.exec('DELETE FROM paths WHERE id=?', plan.timeline);
@@ -823,7 +837,7 @@ export class PlaytestArchive {
   }
 
   paths(): PlaytestPath[] {
-    const found = this.version >= PLAYTEST_BRANCH_RETENTION_VERSION
+    const found = this.hasRollingRetention && this.version >= PLAYTEST_BRANCH_RETENTION_VERSION
       ? this.db.all('SELECT id,parent,cut,state,through,first AS retainedFrom FROM paths LEFT JOIN path_retention ON path=id ORDER BY id LIMIT 129')
       : this.db.all('SELECT id,parent,cut,state,through FROM paths ORDER BY id LIMIT 129');
     if (found.length > 128) throw Error('Too many playtest paths');
@@ -1372,7 +1386,7 @@ export class PlaytestArchive {
     const clip: PlaytestClipSource = { timeline: source?.timeline ?? path, first, last, owners,
       ...(replayPrefix && first > 0 && { replayPrefix: true }), ...(target && { feedbackTarget: target }) };
     const { retentionSteps: _retentionSteps, ...header } = this.header;
-    const copy = PlaytestArchive.create(db, { ...header, clip }, PLAYTEST_CLIP_VERSION);
+    const copy = PlaytestArchive.create(db, { ...header, clip });
     const project = this.project();
     if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
     copy.setProject(project);
@@ -1493,21 +1507,13 @@ export class PlaytestArchive {
     if (first <= Math.max(previous, 1)) return;
     const [{ frame, ownerPath }] = this.ownedFrames(chain, first, first);
     if (!validPlaytestCheckpoint(frame, this.header.contract)) return;
-    // Export copies SQLite pages, including the freelist. Clear expired payloads when deleting them.
-    this.db.exec('PRAGMA secure_delete=ON');
     // The new root must be readable even after its Store delta base is gone.
     if (this.storeDeltas)
       this.db.exec("UPDATE frames SET store_kind='full',store_json=? WHERE path=? AND step=?", playtestJSON(this.encodedState(frame)), ownerPath, first);
-    const coverage = this.timelineCoverage(paths, path);
-    const frameIds = this.hasFrameIds();
-    // A descendant can still see an observation stored on an ancestor at an inherited step.
-    for (const { path: owner, from, to } of this.observationWindows(chain, previous, first - 1)) {
-      for (const removed of unreferencedSteps({ from, to }, coverage.get(owner) ?? [])) {
-        if (frameIds) this.db.exec('DELETE FROM frame_ids WHERE path=? AND step BETWEEN ? AND ?', owner, removed.from, removed.to);
-        this.db.exec('DELETE FROM observations WHERE path=? AND step BETWEEN ? AND ?', owner, removed.from, removed.to);
-        this.db.exec('DELETE FROM frames WHERE path=? AND step BETWEEN ? AND ?', owner, removed.from, removed.to);
-      }
-    }
+    this.removeUnreferenced(
+      this.observationWindows(chain, previous, first - 1),
+      this.timelineCoverage(paths, path),
+    );
     if (this.version === PLAYTEST_ROLLING_VERSION && paths.length === 1) {
       this.db.exec("UPDATE paths SET cut=? WHERE id='original'", first - 1);
       return;
@@ -1518,6 +1524,21 @@ export class PlaytestArchive {
       this.version = PLAYTEST_BRANCH_RETENTION_VERSION;
     }
     this.db.exec('INSERT INTO path_retention VALUES (?,?) ON CONFLICT(path) DO UPDATE SET first=excluded.first', path, first);
+  }
+
+  private removeUnreferenced(
+    windows: Iterable<{ path: string; from: number; to: number }>, coverage: Map<string, StepRange[]>,
+  ) {
+    // Archive exports include SQLite's freelist.
+    this.db.exec('PRAGMA secure_delete=ON');
+    const frameIds = this.hasFrameIds();
+    for (const { path, from, to } of windows) {
+      for (const range of unreferencedSteps({ from, to }, coverage.get(path) ?? [])) {
+        if (frameIds) this.db.exec('DELETE FROM frame_ids WHERE path=? AND step BETWEEN ? AND ?', path, range.from, range.to);
+        this.db.exec('DELETE FROM observations WHERE path=? AND step BETWEEN ? AND ?', path, range.from, range.to);
+        this.db.exec('DELETE FROM frames WHERE path=? AND step BETWEEN ? AND ?', path, range.from, range.to);
+      }
+    }
   }
 
   private appendFrames(path: string, frames: readonly PlaytestFrame[], closedHead = false, frameIds?: readonly (string | undefined)[]) {

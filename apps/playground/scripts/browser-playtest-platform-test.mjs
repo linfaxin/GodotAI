@@ -33,7 +33,7 @@ await writeFile(input, JSON.stringify({ steps: [
 ] }));
 const recording = check('record', path.join(site, 'playtest/platform-template.json'), '--site', site,
   '--input', input, '--out', original, '--store-delta');
-assert.equal(recording.schemaVersion, 2);
+assert.equal(recording.schemaVersion, 7);
 assert.equal(recording.committedThrough, last);
 const { archive, close } = await readPlaytestArchive(original, { stateOnly: true });
 let frames;
@@ -64,7 +64,7 @@ const clips = [];
 for (const first of [49, turnAt, leaveAt - 1]) {
   const filename = path.join(directory, 'from-' + first + '.godotrecord');
   const cut = check('extract', original, '--from', String(first), '--to', String(last), '--out', filename);
-  assert.equal(cut.schemaVersion, 3);
+  assert.equal(cut.schemaVersion, 7);
   assert.equal(cut.restoredFrom, first);
   assert.equal(cut.verifiedThrough, last);
   assert.equal(cut.clip.replayPrefix, undefined);

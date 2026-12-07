@@ -38,14 +38,37 @@ try {
   } finally { close(); }
 
   browser = await launchBrowser({ headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
-  const page = await browser.newPage({ acceptDownloads: true, ...(pointer && { hasTouch: true }) });
+  const context = await browser.newContext({ acceptDownloads: true, ...(pointer && { hasTouch: true }) });
+  const page = await context.newPage();
   page.on('pageerror', error => console.error(error));
+  let releaseArchive;
+  const archiveWorker = new Promise(resolve => { releaseArchive = resolve; });
+  await page.route('**/playtest-archive.worker.js', async route => {
+    await archiveWorker;
+    await route.continue();
+  }, { times: 1 });
   await page.goto(origin(player));
   await page.locator('#start-capture').click();
+  try {
+    await page.locator('#viewport:not([inert]) iframe').waitFor({ timeout: 60_000 });
+    assert.equal(await page.locator('#player-feedback').isVisible(), false);
+  } finally { releaseArchive(); }
   const status = page.locator('#status');
   await page.waitForFunction(() => document.getElementById('status').dataset.state === 'playing'
     || document.getElementById('status').textContent.includes('无法开始'), undefined, { timeout: 90_000 });
   assert.equal(await status.getAttribute('data-state'), 'playing', await status.textContent());
+  const second = await context.newPage();
+  await second.goto(origin(player));
+  await second.locator('#start-capture').click();
+  await second.waitForFunction(() => document.getElementById('status').dataset.state === 'playing-unrecorded',
+    undefined, { timeout: 60_000 });
+  assert.equal(await second.locator('#viewport').evaluate(viewport => viewport.inert), false);
+  assert.equal(await second.locator('#player-feedback').isVisible(), false);
+  const secondCanvas = second.frameLocator('#viewport iframe').locator('canvas').first();
+  await secondCanvas.click();
+  await second.keyboard.press('Space');
+  await second.close();
+
   const canvas = page.frameLocator('#viewport iframe').locator('canvas').first();
   if (pointer) {
     const box = await canvas.boundingBox();
@@ -115,6 +138,22 @@ try {
     const suite = JSON.parse(await readFile(suiteResult, 'utf8'));
     const round = suite.rounds[0];
     const evidence = JSON.parse(await readFile(round.report, 'utf8'));
+    const accepted = suite.versions.find(version => version.id === round.id);
+    const previous = await readPlaytestArchive(round.previous, { stateOnly: true });
+    const saved = await readPlaytestArchive(accepted.archive, { stateOnly: true });
+    try {
+      assert.deepEqual(saved.archive.header.recordingRun, evidence.candidate.run);
+      const final = saved.archive.frameTarget('original', accepted.through);
+      assert.equal(final.frame.assertions[round.assertion], true);
+      for (let step = 1; step <= accepted.through; step += 32) {
+        const frames = archive => archive.frames('original', step, Math.min(accepted.through, step + 31))
+          .map(frame => frame.input);
+        assert.deepEqual(frames(saved.archive), frames(previous.archive));
+      }
+    } finally {
+      previous.close();
+      saved.close();
+    }
     const oldProject = await editorPage.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
     await editorPage.locator('#import').setInputFiles(round.candidate);
     await editorPage.waitForFunction(id => globalThis.godotPlayground.get_project_context().result.projectId !== id, oldProject);

@@ -48,7 +48,7 @@ const branchInput = await script('branch-input', [
 const branched = path.join(output, 'branched.godotrecord');
 const branch = check('branch', source, '--step', '2', '--name', 'manual', '--input', branchInput, '--out', branched);
 assert.equal(branch.committedThrough, 5);
-assert.equal(branch.schemaVersion, 1);
+assert.equal(branch.schemaVersion, 7);
 const original = await readPlaytestArchive(source);
 const copied = await readPlaytestArchive(branched);
 try {

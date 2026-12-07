@@ -85,7 +85,7 @@ try {
   let cut, moving, through, pushed;
   try {
     const { archive } = recorded;
-    assert.equal(archive.schemaVersion, 2);
+    assert.equal(archive.schemaVersion, 7);
     through = archive.paths().find(timeline => timeline.id === 'original').through;
     const frames = archive.frames('original', 1, Math.min(72, through));
     const latched = frames.find(frame => frame.store.phase === 'latched' && frame.held.length === 0);

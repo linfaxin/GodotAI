@@ -1,7 +1,7 @@
 import { prepareWorkerRelease } from '@godot-js/engine/browser/release-adapter';
 import { WorkerPreviewRunner } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
-import { PLAYTEST_ROLLING_VERSION, playtestRuntimeAssets, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackShare, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
+import { playtestRuntimeAssets, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestAssetBlob, type PlaytestFeedbackShare, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
 import { BrowserPlaytestStore } from '@godot-js/engine/playtest/browser-store';
 import { validPlaytestStorage } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
@@ -73,10 +73,11 @@ async function startPinnedRun(launch: ReplayLaunch, capture = false) {
   viewport.hidden = false;
   const runner = new WorkerPreviewRunner({ container: viewport, previewUrl: new URL('preview.html', root).href,
     release: previewRelease });
+  const pinned = { ...artifact, manifest: { ...manifest, releaseContext } };
   try {
-    const run = await runner.run({ ...artifact, manifest: { ...manifest, releaseContext } },
-      capture ? { playtestPurpose: 'capture' } : undefined);
-    return { runner, session: new PlaytestSession(runner, run.runId), run, root, descriptorBytes, siteManifestBytes, packs };
+    const run = await runner.run(pinned, capture ? { playtestPurpose: 'capture' } : undefined);
+    return { runner, session: new PlaytestSession(runner, run.runId), run, root, descriptorBytes, siteManifestBytes, packs,
+      playWithoutRecording: () => runner.run(pinned) };
   } catch (error) {
     await runner.dispose();
     throw error;
@@ -174,11 +175,11 @@ function setupPlayer(start: HTMLButtonElement) {
   start.onclick = async () => {
     start.disabled = true;
     viewport.inert = true;
-    status.textContent = '正在校验游戏构建并准备录制…';
+    status.textContent = '正在校验游戏构建…';
     let close: (() => Promise<void>) | undefined;
     try {
       const launch = await (await read('./launch.json')).json() as ReplayLaunch;
-      const { runner, session, run, root, descriptorBytes, siteManifestBytes, packs } = await startPinnedRun(launch, true);
+      const { runner, session, run, root, descriptorBytes, siteManifestBytes, packs, playWithoutRecording } = await startPinnedRun(launch, true);
       const store = new BrowserPlaytestStore(new Worker(new URL('./playtest-archive.worker.js', location.href), { type: 'module' }));
       close = async () => { store.close(); session.close(); await runner.dispose(); };
       let baseline = await readPlaytestBaseline(session, undefined, true);
@@ -196,19 +197,14 @@ function setupPlayer(start: HTMLButtonElement) {
       const header: PlaytestHeader = { ...build, contract, initial, ...(artifactSet && { artifactSet: { ...artifactSet } }),
         recordingRun: { runId: run.runId, workerId: run.workerId, runConfigurationHash: run.runConfigurationHash },
         ...(window && { retentionSteps: window }) };
-      await store.create(header, JSON.stringify({ purpose: 'playtest-feedback' }), window ? PLAYTEST_ROLLING_VERSION : undefined);
-      await store.putAsset({ path: 'engine-release.json', sha256: header.descriptorHash, bytes: descriptorBytes });
-      await store.putAsset({ path: 'manifest.json', sha256: header.candidateId, bytes: siteManifestBytes });
-      const decode = new TextDecoder();
-      for (const asset of playtestRuntimeAssets(JSON.parse(decode.decode(descriptorBytes)), JSON.parse(decode.decode(siteManifestBytes)))) {
-        await store.putAsset({ path: asset.path, sha256: asset.sha256, bytes: await bytes(new URL(asset.path, root)) });
-      }
-      for (const [sha256, pack] of packs) await store.putAsset({ path: 'packs/' + sha256 + '.pck', sha256, bytes: pack });
-      const archive = await store.completeBuild();
+      const archiveReady = store.create(header, JSON.stringify({ purpose: 'playtest-feedback' }))
+        .then(() => store.completeRecording());
+      void archiveReady.catch(() => {});
+      const endRecording = () => session.send('end-recording');
       const recording = new PlaytestRecording({
-        append: (path, frames) => store.append(path, frames, archive.id, window),
-        finish: (path, state) => store.finish(path, state, archive.id, window),
-      }, 'original', 0, () => { void session.send('end-recording').catch(() => {}); });
+        append: async (path, frames) => store.append(path, frames, (await archiveReady).id, window),
+        finish: async (path, state) => store.finish(path, state, (await archiveReady).id, window),
+      }, 'original', 0, () => { void endRecording().catch(() => {}); });
       let captureId: number | undefined;
       const unsubscribe = session.subscribe(event => {
         if (event.kind === 'ack' && event.command === 'record') captureId = event.captureId;
@@ -218,18 +214,36 @@ function setupPlayer(start: HTMLButtonElement) {
         }
         if (event.kind === 'run-exited') void recording.end('runtime-exited');
       });
+      let archiveId: string;
       try {
         const receipt = await session.send('record', { rolling: window > 0 });
         if (receipt.captureId === undefined) throw Error('未收到录制启动回执');
-      } catch (error) {
+        start.hidden = true;
+        viewport.inert = false;
+        status.textContent = '点击游戏开始操作。正在准备保存反馈…';
+        archiveId = (await archiveReady).id;
+      } catch {
         unsubscribe();
-        await recording.end('record-unconfirmed');
-        throw error;
+        store.close();
+        const stopped = captureId !== undefined && await endRecording().catch(() => undefined);
+        void recording.end('record-unconfirmed');
+        if (!stopped) {
+          session.close();
+          await playWithoutRecording();
+        }
+        start.hidden = true;
+        viewport.inert = false;
+        status.textContent = '点击游戏开始操作。当前无法录制反馈。';
+        status.dataset.state = 'playing-unrecorded';
+        return;
       }
 
+      void recording.result.then(result => {
+        unsubscribe();
+        if (result.reason !== 'complete') status.textContent = result.committedThrough > 0
+          ? '录制已停止，可以为已保存部分提交反馈。' : '录制未保存，请刷新页面重试。';
+      });
       form.hidden = false;
-      start.hidden = true;
-      viewport.inert = false;
       if (onlineFeedback) submit.textContent = '提交反馈';
       status.textContent = onlineFeedback ? '点击游戏开始操作。提交反馈会将本次试玩的输入和状态发送给游戏作者。'
         : '点击游戏开始操作。完成后填写反馈并下载试玩片段。';
@@ -238,8 +252,18 @@ function setupPlayer(start: HTMLButtonElement) {
       let reference: PlaytestFeedbackShare | undefined;
       const downloadClip = async () => {
         if (!feedback?.feedbackId) throw Error('未收到反馈 ID');
-        const share = await store.exportFeedbackShare(archive.id, { timeline: 'original', feedbackId: feedback.feedbackId,
-          before: Math.min(599, 10 * contract.tickRate), after: 0, replayPrefix: !window });
+        const assets: PlaytestAssetBlob[] = [];
+        const add = (path: string, sha256: string, data: Uint8Array<ArrayBuffer>) => {
+          assets.push({ path, sha256, blob: new Blob([data]) });
+        };
+        add('engine-release.json', header.descriptorHash, descriptorBytes);
+        add('manifest.json', header.candidateId, siteManifestBytes);
+        const decode = new TextDecoder();
+        for (const asset of playtestRuntimeAssets(JSON.parse(decode.decode(descriptorBytes)), JSON.parse(decode.decode(siteManifestBytes))))
+          add(asset.path, asset.sha256, await bytes(new URL(asset.path, root)));
+        for (const [sha256, data] of packs) add('packs/' + sha256 + '.pck', sha256, data);
+        const share = await store.exportPlayerFeedback(archiveId, { timeline: 'original', feedbackId: feedback.feedbackId,
+          before: Math.min(599, 10 * contract.tickRate), after: 0, replayPrefix: !window }, assets);
         if (download.href.startsWith('blob:')) URL.revokeObjectURL(download.href);
         download.href = URL.createObjectURL(share.file);
         download.download = share.file.name;
@@ -250,11 +274,6 @@ function setupPlayer(start: HTMLButtonElement) {
         try { await downloadClip(); portable.hidden = true; }
         catch (error) { status.textContent = '无法导出反馈。' + String(error); portable.disabled = false; }
       };
-      void recording.result.then(result => {
-        unsubscribe();
-        if (result.reason !== 'complete') status.textContent = result.committedThrough > 0
-          ? '录制已停止，可以为已保存部分提交反馈。' : '录制未保存，请刷新页面重试。';
-      });
       form.onsubmit = async event => {
         event.preventDefault();
         if (submit.disabled || !message.value.trim()) return;
@@ -266,23 +285,23 @@ function setupPlayer(start: HTMLButtonElement) {
         status.textContent = '正在保存反馈和录制片段…';
         try {
           if (!recording.stopping) {
-            const reply = await session.send('end-recording').catch(() => undefined);
+            const reply = await endRecording().catch(() => undefined);
             void recording.end(reply?.step === recording.receivedThrough ? 'complete' : 'runtime-unconfirmed');
           }
           const result = await recording.result;
           if (!result.committedThrough) throw Error('录制没有可用于反馈的已保存帧');
           if (result.finalizationError) throw Error(result.finalizationError);
           if (contract.storage && result.reason === 'complete') {
-            const frame = await store.frameTarget(archive.id, { timeline: 'original', step: result.committedThrough });
+            const frame = await store.frameTarget(archiveId, { timeline: 'original', step: result.committedThrough });
             if (frame.frame.storage) {
               try { localStorage.setItem(saveKey, JSON.stringify(frame.frame.storage)); } catch { /* The archive remains downloadable. */ }
             }
           }
-          feedback ??= await store.addFeedback(archive.id, { timeline: 'original', step: result.committedThrough }, message.value.trim());
+          feedback ??= await store.addFeedback(archiveId, { timeline: 'original', step: result.committedThrough }, message.value.trim());
           message.readOnly = true;
           if (!feedback.feedbackId) throw Error('未收到反馈 ID');
           if (onlineFeedback) {
-            reference ??= await store.exportFeedbackReference(archive.id, { timeline: 'original', feedbackId: feedback.feedbackId,
+            reference ??= await store.exportFeedbackReference(archiveId, { timeline: 'original', feedbackId: feedback.feedbackId,
               before: Math.min(599, 10 * contract.tickRate), after: 0, replayPrefix: true });
             const response = await fetch(new URL('api/feedback/' + feedback.feedbackId, location.href), {
               method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: reference.file,
@@ -302,7 +321,7 @@ function setupPlayer(start: HTMLButtonElement) {
             status.dataset.state = 'exported';
           }
           submit.hidden = true;
-          await store.remove(archive.id).catch(() => {});
+          await store.remove(archiveId).catch(() => {});
           await close?.().catch(() => {});
         } catch (error) {
           submit.disabled = false;

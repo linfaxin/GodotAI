@@ -20,7 +20,7 @@ function readSuite(value) {
   return value;
 }
 
-export async function runPlaytestSuite(filename, { site, out, execute, addFeedback }) {
+export async function runPlaytestSuite(filename, { site, out, execute, verify, addFeedback }) {
   const root = path.dirname(path.resolve(filename));
   const suite = readSuite(JSON.parse(await readFile(filename, 'utf8')));
   const directory = path.resolve(out);
@@ -35,7 +35,7 @@ export async function runPlaytestSuite(filename, { site, out, execute, addFeedba
   const save = (name, data) => writeFile(path.join(directory, name + '.json'), JSON.stringify(data, null, 2) + '\n', { flag: 'wx' });
   async function record(id, source, entry) {
     const result = await execute('record', project(source), ['--site', site, '--input', input, '--out', output(id),
-      '--store-delta', ...(entry ? ['--entry', entry] : [])]);
+      ...(entry ? ['--entry', entry] : [])]);
     await save(id + '-record', result);
     return result;
   }
@@ -56,13 +56,11 @@ export async function runPlaytestSuite(filename, { site, out, execute, addFeedba
       const note = await addFeedback(accepted.archive, accepted.through, round.feedback);
       run.feedbackId = note.feedback.feedbackId;
       run.frameId = note.feedback.frameId;
-      const verification = await execute('verify', run.previous, ['--site', site, '--candidate', run.candidate,
-        '--assertion', round.assertion, '--candidate-mode', round.mode ?? 'repair',
-        '--preserve-through', String(round.preserveThrough ?? 0), ...(entry ? ['--entry', entry] : [])]);
+      const verification = await verify(run.previous, { site, entry, candidate: run.candidate,
+        assertion: round.assertion, candidateMode: round.mode ?? 'repair',
+        preserveThrough: round.preserveThrough ?? 0, candidateOutput: output(round.id) });
       await save(round.id + '-verify', verification);
       if (!verification.ok) break;
-      const recorded = await record(round.id, round.candidate, entry);
-      if (!recorded.ok) break;
       const replay = await execute('verify', output(round.id), []);
       await save(round.id + '-replay', replay);
       if (!replay.ok || replay.source.buildKey !== verification.candidate.buildKey

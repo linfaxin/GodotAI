@@ -19,6 +19,11 @@ let runner: WorkerPreviewRunner | undefined;
 let session: PlaytestSession;
 let recorder: PlaytestRecording | undefined;
 
+const commitFrames = (frames: readonly PlaytestFrame[], captureId?: number) =>
+  (globalThis as typeof globalThis & {
+    commitPlaytestFrames: (batch: readonly PlaytestFrame[], id?: number) => Promise<{ through: number }>;
+  }).commitPlaytestFrames(frames, captureId);
+
 const playtestCLI = {
   async open(root: string, archived: boolean, capture = false) {
     const [descriptorBytes, siteManifestBytes, header] = await Promise.all([
@@ -67,12 +72,9 @@ const playtestCLI = {
   },
 
   async beginRecording(manual = false, branch?: { timeline: string; cut: number }, rolling = false) {
-    const append = (globalThis as typeof globalThis & {
-      commitPlaytestFrames: (frames: readonly PlaytestFrame[], captureId?: number) => Promise<{ through: number }>;
-    }).commitPlaytestFrames;
     const command = branch ? 'takeover' : 'record';
     let captureId: number | undefined;
-    const commit = (frames: readonly PlaytestFrame[]) => append(frames, captureId);
+    const commit = (frames: readonly PlaytestFrame[]) => commitFrames(frames, captureId);
     const capture = new PlaytestRecording({
       append: (_, frames) => commit(frames),
       ...(branch && { appendInitial: (_timeline, _cut, frame) => commit([frame]) }),
@@ -134,9 +136,14 @@ const playtestCLI = {
     timeout: number;
     single?: boolean;
     checkpoint?: PlaytestFrame;
+    save?: boolean;
     candidate?: { assertion: string; preserveThrough: number; mode: PlaytestCandidateMode; initial: PlaytestState };
   }) {
     const plan = options.candidate;
+    const frames: PlaytestFrame[] = [];
+    const flush = async () => {
+      if (frames.length) await commitFrames(frames.splice(0));
+    };
     const comparison = plan && new PlaytestCandidateComparison(plan.assertion, plan.preserveThrough, plan.mode);
     if (plan && comparison) comparison.compareInitial(header.initial, plan.initial);
     const operation = new AbortController();
@@ -144,7 +151,10 @@ const playtestCLI = {
     let dispose = () => {};
     const settled = new Promise<PlaytestSessionEvent>(resolve => {
       const unsubscribe = session.subscribe(event => {
-        if (event.kind === 'frame' && event.frame) comparison?.receive(event.frame);
+        if (event.kind === 'frame' && event.frame) {
+          comparison?.receive(event.frame);
+          if (options.save) frames.push(event.frame);
+        }
         if (['parked', 'replay-ended', 'run-exited'].includes(event.kind)) resolve(event);
       });
       const abort = () => resolve({ channel: 'godotai.playtest/1', kind: 'replay-ended', reason: 'timeout' });
@@ -152,6 +162,8 @@ const playtestCLI = {
       dispose = () => { unsubscribe(); signal.removeEventListener('abort', abort); };
     });
     const readFrames = async (first: number, last: number) => {
+      // The driver requests the next window only after emitting the current window's frames.
+      await flush();
       const response = await fetch('/frames?first=' + first + '&last=' + last, { signal });
       if (!response.ok) throw Error(await response.text());
       const frames = await response.json() as PlaytestFrame[];
@@ -167,8 +179,10 @@ const playtestCLI = {
         await session.send('resume');
       } else await session.prepare(header, steps, target, readFrames, { candidate: !!comparison, signal, single: options.single });
       const event = await settled;
+      const result = comparison?.report(target, event.kind === 'parked' ? event.step : undefined);
+      if (result?.passed) await flush();
       return { event, ...(restoredFrom === undefined ? {} : { restoredFrom }),
-        ...(comparison ? { comparison: comparison.report(target, event.kind === 'parked' ? event.step : undefined) } : {}) };
+        ...(result && { comparison: result }) };
     } finally {
       dispose();
       operation.abort();

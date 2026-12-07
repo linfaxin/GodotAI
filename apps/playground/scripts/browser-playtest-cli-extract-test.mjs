@@ -93,7 +93,7 @@ assert.deepEqual(initial.frames, []);
 const exported = check('extract', main, ...range, '--out', json);
 assert.equal(exported.dryRun, true);
 assert.equal(exported.stale, false);
-assert.equal(exported.schemaVersion, 2);
+assert.equal(exported.schemaVersion, 7);
 assert.equal(exported.effectivePath, swap);
 assert.equal(exported.positions, 5);
 assert.deepEqual(coordinates(exported), expectedCoordinates);
@@ -117,7 +117,7 @@ try {
 
 const cut = check('extract', main, ...range, '--out', executable);
 assert.deepEqual(coordinates(cut), expectedCoordinates);
-assert.equal(cut.schemaVersion, 3);
+assert.equal(cut.schemaVersion, 7);
 assert.equal(cut.restoredFrom, 2);
 assert.equal(cut.verifiedThrough, 6);
 assert.deepEqual(cut.clip.owners, [{ path: 'original', first: 2, last: 2 }, { path: 'candidate', first: 3, last: 6 }]);
@@ -372,7 +372,7 @@ try {
   const captureFile = path.join(directory, 'host-capture.godotrecord');
   await saveHostFile(capture, captureFile);
   const captureInfo = check('inspect', captureFile);
-  assert.equal(captureInfo.schemaVersion, 3);
+  assert.equal(captureInfo.schemaVersion, 7);
   assert.deepEqual(captureInfo.header.clip, {timeline: 'candidate', first: 2, last: 3,
     owners: [{path: 'original', first: 2, last: 2}, {path: 'candidate', first: 3, last: 3}]});
   for (const step of [2, 3]) assert.equal(check('feedback', 'list', captureFile, '--step', String(step)).items.length, 0);
@@ -404,7 +404,7 @@ try {
   assert.deepEqual(Object.fromEntries(sharedTarget), { 'playtest-archive': sourceId, timeline: 'candidate',
     frameId: feedbackFrame.frameId, recordingRunId: sourceHeader.recordingRun.runId, feedbackId: selectedFeedback.feedbackId });
   const sharedArchive = check('inspect', sharedClip);
-  assert.equal(sharedArchive.schemaVersion, 3);
+  assert.equal(sharedArchive.schemaVersion, 7);
   assert.deepEqual(sharedArchive.header.clip, { timeline: 'candidate', first: 2, last: 5,
     feedbackTarget: { step: feedbackFrame.step, frameId: feedbackFrame.frameId, feedbackId: selectedFeedback.feedbackId },
     owners: [{ path: 'original', first: 2, last: 2 }, { path: 'candidate', first: 3, last: 5 }] });

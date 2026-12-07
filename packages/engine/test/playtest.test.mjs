@@ -237,7 +237,7 @@ test('unseeded and seeded playtests reopen with their own checkpoint contract', 
       all(sql, ...args) { return sqlite.prepare(sql).all(...args); },
     };
     try {
-      const archive = PlaytestArchive.create(db, { ...header, contract: archiveContract });
+      const archive = PlaytestArchive.create(db, { ...header, contract: archiveContract }, 1);
       assert.throws(() => archive.append('original', [rejected]), /Invalid playtest batch checkpoint/);
       archive.append('original', [accepted]);
       const reopened = PlaytestArchive.open(db);

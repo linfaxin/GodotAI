@@ -223,7 +223,7 @@ async function executePlaytest(operation, filename, args) {
     if (!values.site || !values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('record requires --site, --input and --out FILE.godotrecord');
     const { recordPlaytest } = await import('./playtest-run.mjs');
-    return recordPlaytest(filename, { ...values, storeDelta: values['store-delta'] });
+    return recordPlaytest(filename, values);
   }
   if (operation === 'branch') {
     const { values } = parseArgs({ args, options: {
@@ -413,7 +413,7 @@ async function main([operation, filename, ...args]) {
     const { values } = parseArgs({ args, options: { site: { type: 'string' }, out: { type: 'string' } } });
     if (!filename || !values.site || !values.out) throw Error('suite requires SUITE.json --site DIRECTORY --out NEW_DIR');
     const { runPlaytestSuite } = await import('./playtest-suite.mjs');
-    const result = await runPlaytestSuite(filename, { ...values, execute: executePlaytest,
+    const result = await runPlaytestSuite(filename, { ...values, execute: executePlaytest, verify: verifyPlaytestArchive,
       addFeedback: (source, step, text) => playtestFeedbackCommand('add', source, ['--step', String(step), '--text=' + text]) });
     console.log(JSON.stringify(result));
     if (!result.ok) process.exitCode = 1;
