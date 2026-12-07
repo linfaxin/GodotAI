@@ -87,7 +87,9 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 续播过程中可以从 `get_playtest_archive().result.replay` 取得本次 `replayId`，再调用 `pause_playtest_replay({archiveId, replayId}, signal?)`。新版驱动在下一帧核验成功时停下，旧驱动会在已确认的范围内重建停帧。暂停和续播回执都给出本次 `replayId`、`paused` 和实际 `parked`。如果已自然播到末尾，回执给出末帧，`paused` 为 `false`。暂停请求发出后会等待停帧结果。
 
-宿主可调用 `stop_playtest_replay({archiveId, timeline, replayId?}, signal?)` 停止指定时间线的续播并复位。播放中会先停稳，再核验该时间线当前保留的第一个录制帧。完整归档回到第 1 步，滚动归档和片段回到所选时间线保留的首帧。已暂停或空闲时也可直接复位。提供 `replayId` 时，它必须匹配该时间线最近一次宿主续播。`godotai.playtest.replay-stop/1` 回执给出 `target`、`verification` 和实际 `parked`。再次回放或单步时使用新的停帧坐标和运行 ID。等待停稳时取消会保留实际暂停位置。录制或其他定位进行中返回 `busy`。
+宿主可调用 `stop_playtest_replay({archiveId, timeline, replayId?}, signal?)` 停止指定时间线的续播并复位。播放中会先停稳，再核验该时间线当前保留的第一个录制帧。完整归档回到第 1 步，滚动归档和片段回到所选时间线保留的首帧。已暂停或空闲时也可直接复位。提供 `replayId` 时，它必须匹配该时间线最近一次宿主续播。`godotai.playtest.replay-stop/1` 回执给出 `target`、`verification` 和实际 `parked`。再次回放或单步时使用新的停帧坐标和运行 ID。等待停稳时取消会保留实际暂停位置。其他定位进行中返回 `busy`。
+
+录制中使用 `stop_playtest_replay({archiveId, capture: {runId, captureId}}, signal?)`。宿主先停稳录制并确认所有已接收帧的写入，再核验实际写入时间线裁剪后保留的第一个录制帧。接管后尚未写入新帧时，复位到来源时间线的首帧。新录制完全没有写入帧时，停止预览，`target` 和 `parked` 为 `null`。回执中的 `capture` 给出最终写入范围，停录命令发出后取消仍会等待这份结果。未消费的输入和 Store 效果继续由录制处理，此时返回 `busy`。
 
 宿主可调用 `step_playtest_replay({archiveId, timeline, runId, step?, frameId?, delta}, signal?)`，从已核验停帧向前或向后移动指定帧数。`delta` 是非零安全整数，每次请求的目标限制在时间线保留的首尾帧之间。连续调用可以使用同一个起始停帧地址和运行 ID。在当前批次完成前，新请求在最新排队目标上累加，未取消的请求都会收到同一份最终回执。取消会移除该请求的目标，后来已接收的目标保持原来的坐标。
 

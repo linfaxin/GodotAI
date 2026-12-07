@@ -676,10 +676,14 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.pauseReplay(input, signal));
     }),
-    stop_playtest_replay: tool('stop_playtest_replay', async (input: PlaytestStopReplayInput, signal?: AbortSignal) =>
-      !isId(input?.archiveId) || !isId(input.timeline) || input.replayId !== undefined && !isId(input.replayId)
-        ? fail('invalid_input', '需要归档 ID、时间线及有效的续播 ID')
-        : archivedEvidence(() => actions.playtestArchive?.()?.stopReplay(input, signal), signal)),
+    stop_playtest_replay: tool('stop_playtest_replay', async (input: PlaytestStopReplayInput, signal?: AbortSignal) => {
+      if (!isId(input?.archiveId) || (input.capture === undefined
+        ? !isId(input.timeline) || input.replayId !== undefined && !isId(input.replayId)
+        : !validCaptureIdentity(input.capture) || input.timeline !== undefined || input.replayId !== undefined))
+        return fail('invalid_input', '需要归档 ID 及有效的时间线或录制身份');
+      if (signal?.aborted) return fail('cancelled', '操作已取消');
+      return archivedEvidence(() => actions.playtestArchive?.()?.stopReplay(input, signal), input.capture ? undefined : signal);
+    }),
     step_playtest_replay: tool('step_playtest_replay', async (input: PlaytestStepReplayInput, signal?: AbortSignal) => {
       if (!validReplayStepOrigin(input) || !Number.isSafeInteger(input.delta) || input.delta === 0)
         return fail('invalid_input', '需要归档、非零整数步数及有效的停帧、续播或录制身份');

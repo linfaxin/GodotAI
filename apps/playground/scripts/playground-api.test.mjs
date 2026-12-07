@@ -470,6 +470,29 @@ test('Store stop resets a named timeline with an optional playback identity', as
   assert.deepEqual(calls, [{input: address, signal: undefined}, {input, signal}]);
 });
 
+test('Store capture stop validates the capture and reports the durable reset after a late abort', async () => {
+  const abort = new AbortController(), calls = [];
+  const receipt = {schema: 'godotai.playtest.replay-stop/1', timeline: 'actual-branch', parked: {step: 8},
+    capture: {range: {first: 8, last: 23}}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async stopReplay(input, signal) {
+        calls.push({input, signal});
+        abort.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', capture: {runId: 'capture-run', captureId: 2}};
+  for (const invalid of [{capture: null}, {capture: {}}, {capture: {runId: '', captureId: 2}},
+    {capture: {runId: 'capture-run', captureId: 0}}, {timeline: 'original'}, {replayId: 'playing'}])
+    assert.equal((await api.stop_playtest_replay({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal((await api.stop_playtest_replay(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.deepEqual(unwrap(await api.stop_playtest_replay(input, abort.signal)), receipt);
+  assert.deepEqual(calls, [{input, signal: abort.signal}]);
+});
+
 test('finishing a Store capture validates its run and returns the confirmed result after abort', async () => {
   const controller = new AbortController(), calls = [];
   const receipt = {schema: 'godotai.playtest.capture-finish/1', range: {first: 10, last: 22}, parked: {step: 22}};

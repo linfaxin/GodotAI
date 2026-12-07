@@ -68,7 +68,10 @@ export type PlaytestStepReplayInput = { delta: number } & (
   | { archiveId: string; capture: Omit<PlaytestCaptureIdentity, 'archiveId'>;
     timeline?: never; replayId?: never; runId?: never; step?: never; frameId?: never }
 );
-export type PlaytestStopReplayInput = { archiveId: string; timeline: string; replayId?: string };
+export type PlaytestStopReplayInput = { archiveId: string } & (
+  { timeline: string; replayId?: string; capture?: never }
+  | { timeline?: never; replayId?: never; capture: Omit<PlaytestCaptureIdentity, 'archiveId'> }
+);
 type QueuedReplaySeek = { timeline?: string; step?: number };
 export type PlaytestContinuationInput = { archiveId: string; mode: 'fork' | 'replace'; retentionSeconds?: 0 | 10 | 30 | 60 } & PlaytestFrameSelector;
 export type PlaytestCaptureIdentity = { archiveId: string; runId: string; captureId: number };
@@ -2050,10 +2053,25 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       ...playbackReceipt(await playback.done) };
   }
 
-  async function stopReplay({ archiveId, timeline, replayId }: PlaytestStopReplayInput, signal?: AbortSignal) {
+  async function resetReplay(source: PlaytestArchiveSummary, item: PlaytestPath, signal: AbortSignal) {
+    const first = Math.max(1, firstVisibleStep(source, item.id));
+    const target = await readTarget(source, { timeline: item.id, step: first }, signal);
+    const { position, verification } = await seekArchive(source, item, target, signal, 'stop');
+    return { schema: 'godotai.playtest.replay-stop/1' as const, archiveId: source.id, timeline: item.id,
+      target: { step: target.step, frameId: target.frameId }, parked: replayParked(position, verification), verification };
+  }
+
+  async function stopReplay(input: PlaytestStopReplayInput, signal?: AbortSignal) {
+    const { archiveId } = input;
     signal?.throwIfAborted();
     const source = summary;
     if (source?.id !== archiveId) return undefined;
+    if (input.capture !== undefined) {
+      if (replayHandoff || replayScrub || replaySteps) throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
+      const { runId, captureId } = input.capture;
+      return resetCapture({ archiveId, runId, captureId }, signal);
+    }
+    const { timeline, replayId } = input;
     const item = source.paths.find(path => path.id === timeline);
     if (!item) throw new PlaytestArchiveError('frame_unavailable', '指定的时间线不存在');
     const first = Math.max(1, firstVisibleStep(source, timeline));
@@ -2075,17 +2093,15 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       }
     }
     return hostReplay(archiveId, async (current, operationSignal) => {
-      const target = await readTarget(current, { timeline, step: first }, operationSignal);
-      const { position, verification } = await seekArchive(current, item, target, operationSignal, 'stop');
-      const reset = replayParked(position, verification);
+      const receipt = await resetReplay(current, item, operationSignal);
+      const { parked: reset, verification } = receipt;
       const previous = replayState;
       if (previous && previous.replayId === matchingReplayId) {
         publishReplayState({ ...previous, status: reset ? 'stopped' : operationSignal.aborted ? 'cancelled' : 'failed',
-          targetStep: first, runId: verification.run?.runId ?? null, verifiedThrough: verification.verifiedThrough,
+          targetStep: receipt.target.step, runId: verification.run?.runId ?? null, verifiedThrough: verification.verifiedThrough,
           parked: reset && Object.freeze({ ...reset }), reason: verification.reason });
       }
-      return { schema: 'godotai.playtest.replay-stop/1' as const, archiveId, timeline, replayId: matchingReplayId,
-        target: { step: target.step, frameId: target.frameId }, parked: reset, verification };
+      return { ...receipt, replayId: matchingReplayId };
     }, signal);
   }
 
@@ -2347,6 +2363,30 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       target: { step, frameId }, parked: null, verification: null, capture };
     return unavailableFrame(error) ? { ...receipt, targetError: 'frame_unavailable' as const }
       : { ...receipt, parkingError: operationError(error) };
+  }
+
+  async function resetCapture(input: PlaytestCaptureIdentity, signal?: AbortSignal) {
+    return runCapturePositioning(input, signal, {
+      select: () => undefined,
+      async position(source, capture) {
+        const { archiveId, timeline } = capture;
+        const item = source.paths.find(path => path.id === timeline)!;
+        const first = Math.max(1, firstVisibleStep(source, timeline));
+        const hasFrames = item.through >= first;
+        const receipt = { schema: 'godotai.playtest.replay-stop/1' as const, archiveId, timeline,
+          target: null, parked: null, verification: null, capture };
+        try {
+          if (hasFrames) return { ...await resetReplay(source, item, new AbortController().signal), capture };
+          if (active?.runId === capture.runId) await stopPreview();
+          return receipt;
+        } catch (error) {
+          if (hasFrames) return { ...failedCaptureSeek(capture, { timeline, step: first }, error), schema: receipt.schema };
+          const parkingError = operationError(error);
+          label('录制已写入 · ' + parkingError);
+          return { ...receipt, parkingError };
+        }
+      },
+    });
   }
 
   async function seekFrameDuringCapture(input: PlaytestCaptureIdentity, selector: PlaytestFrameSelector, signal?: AbortSignal) {
