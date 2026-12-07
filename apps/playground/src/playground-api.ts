@@ -541,6 +541,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
   const validPosition = (input: {timeline?: unknown; step?: unknown; frameId?: unknown} | undefined) => isId(input?.timeline) && validAddress(input);
   const validRecordedPosition = (input: PlaytestReplayInput) => validPosition(input) && isId(input?.archiveId)
     && input.step !== 0 && !input.frameId?.startsWith('initial:');
+  const validReplayStepOrigin = (input: PlaytestStepReplayInput) => input?.replayId === undefined
+    ? validRecordedPosition(input) && isId(input.runId)
+    : isId(input.archiveId) && isId(input.timeline) && isId(input.replayId)
+      && input.runId === undefined && input.step === undefined && input.frameId === undefined;
   const validPlaytestFile = (file: unknown): file is File => file instanceof File && file.size >= 512 && file.size <= MAX_PLAYTEST_FILE_BYTES;
   function summarizeFileExport<T extends {file: File}>(reply: ToolError | {ok: true; result: T}) {
     if (!reply.ok) return reply;
@@ -662,8 +666,8 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
         ? fail('invalid_input', '需要归档 ID、时间线及有效的续播 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.stopReplay(input, signal), signal)),
     step_playtest_replay: tool('step_playtest_replay', async (input: PlaytestStepReplayInput, signal?: AbortSignal) =>
-      !validRecordedPosition(input) || !isId(input.runId) || !Number.isSafeInteger(input.delta) || input.delta === 0
-        ? fail('invalid_input', '需要归档、时间线、停帧地址、运行 ID 及非零整数步数')
+      !validReplayStepOrigin(input) || !Number.isSafeInteger(input.delta) || input.delta === 0
+        ? fail('invalid_input', '需要归档、时间线、续播 ID 或停帧地址与运行 ID，以及非零整数步数')
         : archivedEvidence(() => actions.playtestArchive?.()?.stepReplay(input, signal), signal)),
     continue_playtest_from_frame: tool('continue_playtest_from_frame', async (input: PlaytestContinuationInput, signal?: AbortSignal) => {
       if (!validRecordedPosition(input)
