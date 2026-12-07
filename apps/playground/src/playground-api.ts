@@ -1,5 +1,6 @@
 import type {LifecycleQuery, WaitLifecycleEvents} from './lifecycle-events.ts';
-import { listOnlinePlaytestFeedback, type PlaytestInbox } from './playtest-online-feedback.ts';
+import { listOnlinePlaytestFeedback, listOnlinePlaytestReleases, validPlaytestVersion,
+  type PlaytestInbox, type PlaytestPublishedProject } from './playtest-online-feedback.ts';
 import type {FacadeReply, SelectedRuntimeMethod, SummerMethodBackend} from './summer-adapter';
 import {SUMMER_OPERATION_SPECS, type SummerOperation} from './summer-operation-spec.ts';
 import type {
@@ -763,14 +764,25 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
         return archivedEvidence(() => actions.playtestArchive?.()?.adoptCandidate(input, signal));
       }),
     rollback_playtest_candidate: tool('rollback_playtest_candidate',
-      async (input: {archiveId: string; rollbackArchiveId?: string}, signal?: AbortSignal) => {
-        if (!isId(input?.archiveId) || input.rollbackArchiveId !== undefined && !isId(input.rollbackArchiveId))
-          return fail('invalid_input', '需要已采纳的候选归档 ID 和可选的完整原归档 ID');
+      async (input: {archiveId: string; rollbackArchiveId?: string; inbox?: PlaytestInbox}, signal?: AbortSignal) => {
+        if (!isId(input?.archiveId) || input.rollbackArchiveId !== undefined && !isId(input.rollbackArchiveId)
+          || input.inbox !== undefined && (!validInbox(input.inbox) || input.rollbackArchiveId !== undefined))
+          return fail('invalid_input', '需要已采纳的候选归档 ID，可提供完整原归档 ID 或反馈收件箱');
         return archivedEvidence(() => actions.playtestArchive?.()?.rollbackCandidate(input, signal));
-      }),
+      }, undefined, summarizeInboxInput),
     list_online_playtest_feedback: tool('list_online_playtest_feedback', async (input: PlaytestInbox & {before?: number}, signal?: AbortSignal) =>
       !validInbox(input) ? fail('invalid_input', '需要反馈服务地址和作者密钥')
         : archivedEvidence(() => listOnlinePlaytestFeedback(input, signal), signal), undefined, summarizeInboxInput),
+    list_online_playtest_releases: tool('list_online_playtest_releases', async (input: PlaytestInbox, signal?: AbortSignal) =>
+      !validInbox(input) ? fail('invalid_input', '需要反馈服务地址和作者密钥')
+        : archivedEvidence(() => listOnlinePlaytestReleases(input, signal), signal), undefined, summarizeInboxInput),
+    restore_online_playtest_project: tool('restore_online_playtest_project',
+      async (input: PlaytestPublishedProject, signal?: AbortSignal) => {
+        if (!validInbox(input) || (input.version === undefined ? !isPlaytestFeedbackId(input.feedbackId)
+          : !validPlaytestVersion(input.version) || input.feedbackId !== undefined))
+          return fail('invalid_input', '需要反馈服务地址、作者密钥以及发布版本或反馈 ID');
+        return archivedEvidence(() => actions.playtestArchive?.()?.restoreOnlineProject(input, signal));
+      }, undefined, summarizeInboxInput),
     open_online_playtest_feedback: tool('open_online_playtest_feedback',
       async (input: PlaytestInbox & {feedbackId: string}, signal?: AbortSignal) => {
         if (!validInbox(input) || !isPlaytestFeedbackId(input.feedbackId))

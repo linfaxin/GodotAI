@@ -13,7 +13,7 @@ import {invalidateSiteDelivery} from './site-delivery-state.mjs';
 import {describeWorkerCandidate} from './worker-candidate.mjs';
 import {assertWorkerRuntimeAbi} from '../../../scripts/release/engine-profiles.mjs';
 import {assertWorkerSdkBuildFrozen} from './worker-sdk-proof.mjs';
-import {assertGameProbeAssets,assertInputScriptBuildProof,assertInputScriptReleaseCaptures,assertInputScriptRuntimeExports,assertRuntimeCallAssets,assertScriptDiagnosticsAssets,digest,within} from '../../../scripts/release/web-release-utils.mjs';
+import {assertGameProbeAssets,assertInputScriptBuildProof,assertInputScriptReleaseCaptures,assertInputScriptRuntimeExports,assertRuntimeCallAssets,assertScriptDiagnosticsAssets,assertPlaytestReleaseBuildProof,digest,within} from '../../../scripts/release/web-release-utils.mjs';
 const app=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const repository=path.resolve(app,'../..');
 /** Engine/SDK types are release inputs; demo helper types have their own descriptor. */
@@ -100,6 +100,10 @@ export async function buildShell(dist,options={}){
   if((existing.execution??existing.engine?.execution)?.executionModel!=='proxy-pthread'){
    try{assertWorkerRuntimeAbi(existing.runtimeAbi);}catch{throw Error('E_EXECUTION_BACKEND_RETIRED: rebuild the complete playground as a Worker release before refreshing');}
   }
+  const sealedBuild=existing.build;
+  assertPlaytestReleaseBuildProof({...sealedBuild,status:'built',runtimeProfile,
+   engineTarget:sealedBuild?.resolvedBuildOptions?.target,runtimeAbi:existing.runtimeAbi,
+   source:sealedBuild?.engineSource,recipe:sealedBuild?.engineRecipe});
   if(existing.runtimeAbi?.scriptDiagnostics!==undefined||existing.build?.scriptDiagnostics!==undefined||existing.runtimeAbi?.runtimeCall!==undefined||existing.build?.runtimeCall!==undefined||existing.runtimeAbi?.gameProbe!==undefined||existing.build?.gameProbe!==undefined||existing.runtimeAbi?.inputScript!==undefined||existing.build?.inputScript!==undefined){
    const {javascript,wasm}=existing.engine;
    const [javascriptBytes,wasmBytes]=await Promise.all([javascript,wasm].map(asset=>fs.readFile(within(dist,asset.path))));
@@ -132,7 +136,8 @@ export async function buildShell(dist,options={}){
   // mutable build-workspace directory surviving deployment.
   await buildDemoRuntime(dist,{project:path.join(dist,'resource-inputs'),runtimeProfile});
  }
- await buildFrontend(dist,undefined,{runtimeProfile,executionModel:(existing?.execution??existing?.engine?.execution)?.executionModel,...(existing?.engine?.host?{previewHost:existing.engine.host}:{})});
+ await buildFrontend(dist,undefined,{runtimeProfile,executionModel:(existing?.execution??existing?.engine?.execution)?.executionModel,
+  playtest:existing?.runtimeAbi?.playtest===1,...(existing?.engine?.host?{previewHost:existing.engine.host}:{})});
  await fs.writeFile(path.join(dist,'shell-profile.json'),JSON.stringify({schemaVersion:2,runtimeProfile,shellOnly}));
  if(!shellOnly)await assertWorkerSdkBuildFrozen(repository,existing.build.sdkBuild);
  await refreshSiteManifests(dist);

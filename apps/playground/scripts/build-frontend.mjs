@@ -16,7 +16,7 @@ export async function buildFrontend(dist,mainSource,options={}){
  if(options.executionBackend!==undefined&&options.executionBackend!=='worker')throw Error('E_EXECUTION_BACKEND_RETIRED: build a Worker release');
  const previewHost=options.previewHost?await assertPreviewHost(dist,options.previewHost):await buildPreviewHost(dist,{executionModel:options.executionModel});
  await writePreviewHtml(dist,previewHost);
- if(runtimeProfile==='full-engine-v1'&&options.executionModel!=='proxy-pthread')
+ if((runtimeProfile==='full-engine-v1'||options.playtest)&&options.executionModel!=='proxy-pthread')
   await writePreviewHtml(dist,await buildPreviewHost(dist,{playtest:true}),{playtest:true});
  // Refreshes must remove old entrypoints as well as stop generating them.
  for(const name of ['preview.legacy.html','preview.legacy.js','preview.legacy.js.map'])for(const suffix of ['', '.gz', '.br'])await fs.rm(path.join(dist,name+suffix),{force:true});
@@ -76,7 +76,7 @@ export async function buildFrontend(dist,mainSource,options={}){
   '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/SavePointer.ts':'SavePointer.ts','/src/start.ts':'start.ts',
  });
  await fs.writeFile(path.join(dist,'playtest','pointer-template.json'),JSON.stringify({
-  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  schemaVersion:4,runtime:'engine',engineProfile:runtimeProfile,
   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/SavePointer.ts',mode:'production'},
   files:{...playtestFiles,...pointerFiles,'/package.json':JSON.stringify({private:true})},
  }));

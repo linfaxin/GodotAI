@@ -286,7 +286,7 @@ node scripts/playtest-archive.mjs verify grounded.godotrecord
 
 录制前在 Playground 勾选「增量保存 Store」，或在 CLI 的 `record` 命令追加 `--store-delta`，即可输出 v2 归档。声明 `storage: true` 的项目默认增量保存 Store 和宿主键值状态，其他项目缺省使用 v1。增量模式定期写入完整状态，滚动裁剪会重建保留区间的第一帧。旧归档打开时沿用文件记录的格式。读取含 `frameStateEncoding: "store-and-storage-v1"` 的新归档需要更新后的 SDK 或 CLI。
 
-需要已构建的 SDK、Chromium 和一个本地 Full/debug Direct 站点。项目输入可以是 schema 4 JSON 或 Godot 工程目录。录制目录项目时，用 `--entry` 指定绑定受控玩法 Store 的 `start` 脚本。
+需要已构建的 SDK、Chromium 和匹配的本地 Direct 站点。可以使用 Full/debug 或下文启用试玩的 2D release。项目输入可以是 schema 4 JSON 或 Godot 工程目录。录制目录项目时，用 `--entry` 指定绑定受控玩法 Store 的 `start` 脚本。
 
 ```json
 {"actions":[{"key":"Space","holdSteps":3,"waitSteps":8}]}
@@ -444,6 +444,29 @@ Agent 可通过 `list_online_playtest_feedback({origin, authorToken, before})` �
 
 在本机复跑在线流程时可使用 `pnpm --filter @godot-js/playground test:browser:playtest-online --site /path/to/full-debug-site --long-prefix`。测试启动独立的玩家、编辑器和预览源，并用指针存档模板验证提交重试、原帧、修复和回退。
 
+### 管理同一个项目的多个试玩版本
+
+为每个固定构建保留玩家包、对应的预览发行版和私有完整归档。归档里的工程快照供作者恢复项目。由「采纳并保存候选」导出的归档还携带关联的反馈 ID 和核验摘要。
+
+```json
+{
+  "version": 1,
+  "releases": [
+    { "id": "r1", "player": "r1/player", "preview": "r1/preview", "archive": "private/r1.godotrecord" },
+    { "id": "r2", "player": "r2/player", "preview": "r2/preview", "archive": "private/r2.godotrecord" }
+  ]
+}
+```
+
+```sh
+godotai-playtest serve-player --project project.json --inbox /path/to/private-inbox \
+  --origin http://127.0.0.1:4173 --editor-origin http://127.0.0.1:4174
+```
+
+路径相对于项目清单。每个版本的玩家地址为 `/versions/<id>/`，根路径跳到清单最后一个版本。收件箱使用同一 SQLite 库持久化发布 ID 与归档摘要。发布新构建时追加新 ID，并保留仍需接收反馈的旧版本条目。作者通过同一收件箱打开任一版本的反馈帧，或点击「恢复发布项目副本」恢复该帧对应的可编辑工程。源码下载需要作者密钥。
+
+Agent 可用 `list_online_playtest_releases({origin, authorToken})` 查看版本及其采纳来源，用 `restore_online_playtest_project({origin, authorToken, version})` 或 `feedbackId` 恢复项目。在新的工作台会话中先恢复已发布的候选，再调用 `rollback_playtest_candidate({archiveId, inbox: {origin, authorToken}})`，即可通过候选回执中的反馈 ID 找回经过身份核对的原构建。使用 `test:browser:playtest-online --project-versions` 复跑两次发布与跨会话回退。
+
 ### 归档分支与长时间线定位
 
 ```sh
@@ -492,6 +515,41 @@ pnpm exec godotai-playtest test playtest.json --site /path/to/full-debug-site --
 ```
 
 路径相对于测试清单。每个测试单独录制、重跑和检查目标帧。测试失败时返回非零退出码，`result.json` 保留实际值、运行回执和失败帧 ID。已有帧上的失败断言也会写成可回放的归档反馈。安装包同时提供录制、归档查询、多轮回归和玩家页打包。
+
+### 按稳定控件 ID 测试点击
+
+`godotai-playtest test` 接受 JSON 清单或本地可信的 `.mjs` 测试模块。模块默认导出相同的清单，可用 JavaScript 组合测试。测试项可用内联 `steps`，混合受控推进步骤与点击断言。
+
+```js
+const clickPlus = { click: 'counter.plus' };
+export default {
+  version: 1,
+  tests: [{
+    name: 'increment',
+    project: 'game.project.json',
+    steps: [{ steps: 1 }, clickPlus],
+    checks: [{ at: 'last', field: '/count', equals: 1 }],
+  }],
+};
+```
+
+游戏在 `observe()` 的 `native.uiTargets` 中发布可见控件的稳定 ID 和归一化视口坐标，例如 `{'counter.plus': {x: 0.25, y: 0.5}}`。将录制的指针事件交给 Godot GUI 分发后，在 `native.uiHit` 返回实际接收点击的控件 ID。点击默认要求命中指定 ID，可用 `expectHit` 明确期待的接收者。控件被遮挡时保留实际接收者。控件隐藏或缺失时，测试停在当前已提交帧。动作、结果与失败反馈可以通过同一帧 ID 查阅。真实 Godot 控件的接线可参考 `test:browser:playtest-ui`。
+
+### 用 2D 发布模板验收
+
+拥有匹配的 Godot 源码与 Emscripten 后，可在本地为 `2D release` 启用独立的受控试玩步进能力。
+
+```sh
+node scripts/test/build-browser-engine.mjs --godot-source /path/to/godot \
+  --build-dir /path/to/build-2d --out /path/to/2d-engine-report.json \
+  --profile engine-2d-v1 --target template_release --playtest
+GODOT=/path/to/godot-editor node apps/playground/scripts/build.mjs \
+  --engine-report /path/to/2d-engine-report.json --out /path/to/2d-site
+pnpm --filter @godot-js/playground test:browser:playtest-online \
+  --site /path/to/2d-site --project-versions
+```
+
+此发布模板的试玩能力覆盖受控 60 Hz 项目在 Direct 预览中的录制、复现和候选核验。需要通用原生属性探针或停帧截图的测试使用 Full/debug Direct。实体设备和公网发布的验收单独记录。
 
 ### 存档与指针输入
 

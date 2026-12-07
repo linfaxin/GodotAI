@@ -284,7 +284,7 @@ function setupPlayer(start: HTMLButtonElement) {
           if (onlineFeedback) {
             reference ??= await store.exportFeedbackReference(archive.id, { timeline: 'original', feedbackId: feedback.feedbackId,
               before: Math.min(599, 10 * contract.tickRate), after: 0, replayPrefix: true });
-            const response = await fetch('/api/feedback/' + feedback.feedbackId, {
+            const response = await fetch(new URL('api/feedback/' + feedback.feedbackId, location.href), {
               method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: reference.file,
               credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(30_000),
             });

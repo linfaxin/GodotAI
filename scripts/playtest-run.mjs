@@ -10,7 +10,7 @@ import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
 import { resolveBrowserExecutable } from './test/browser-launch.mjs';
-import { readPlaytestActions } from './playtest-action-script.mjs';
+import { playtestClickTarget, readPlaytestActions } from './playtest-action-script.mjs';
 import {
   assertNoPlaytestSwap, dryRunOutput, hasPlaytestSwap, markPlaytestDryRun, playtestSwapPath, readPlaytestDryRun,
   requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
@@ -149,12 +149,41 @@ async function writeRuntime(archive, site, target) {
   for (const asset of playtestRuntimeAssets(release, manifest)) await add(asset.path, asset.sha256);
 }
 
-export async function runRecordingScript(page, script, tickRate, signal) {
+export async function runRecordingScript(page, script, tickRate, signal, archive) {
   const wait = task => interruptible(task, signal);
+  const advance = step => wait(page.evaluate(step => globalThis.godotPlaytestCLI.stepRecording(step), step));
+  const committed = () => wait(page.evaluate(() => globalThis.godotPlaytestCLI.commitRecording()));
   if (script.kind === 'manual') {
     for (const step of script.steps) {
       signal.throwIfAborted();
-      const outcome = await wait(page.evaluate(step => globalThis.godotPlaytestCLI.stepRecording(step), step));
+      if (step.click !== undefined) {
+        const before = await committed();
+        const position = playtestClickTarget(archive.frameTarget('original', before).frame, step.click);
+        const expected = step.expectHit ?? step.click;
+        let through = before, actual = null;
+        if (position) {
+          const pointer = { device: 'mouse', id: 0, ...position };
+          const outcome = await advance({ steps: 1, pointers: [
+            { ...pointer, phase: 'down' }, { ...pointer, phase: 'up' },
+          ] });
+          if (!outcome) return 'capture-ended';
+          through = await committed();
+          const hit = archive.frameTarget('original', through).frame.native.uiHit;
+          if (typeof hit === 'string') actual = hit;
+        }
+        const { frameId } = archive.frameTarget('original', through);
+        const passed = !!position && actual === expected;
+        archive.addObservation('original', through, 'test-ui-click', { locator: step.click, position: position ?? null,
+          expected, actual, passed }, frameId);
+        if (!passed) {
+          if (through > 0) archive.addFeedback('original', through, position
+            ? 'Click on ' + step.click + ' hit ' + (actual ?? 'no control') + ', expected ' + expected
+            : 'No visible control for ' + step.click, frameId);
+          return position ? 'ui-hit-mismatch' : 'ui-target-unavailable';
+        }
+        continue;
+      }
+      const outcome = await advance(step);
       if (!outcome) return 'capture-ended';
       if (step.until && !outcome.matched) return 'state-condition-not-met';
     }
@@ -182,7 +211,7 @@ export async function runRecordingScript(page, script, tickRate, signal) {
   return 'complete';
 }
 
-export async function recordPlaytest(project, { site, entry, input, out, feedback, storeDelta, storage }) {
+export async function recordPlaytest(project, { site, entry, input, script: preparedInput, out, feedback, storeDelta, storage }) {
   const output = path.resolve(out);
   const feedbackNote = feedback ? { text: feedback } : undefined;
   if (feedbackNote) playtestObservationJSON(feedbackNote);
@@ -194,7 +223,7 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
   let outputSession;
   try {
     await requireNewPlaytestOutput(output);
-    const script = await readPlaytestActions(input);
+    const script = preparedInput ?? await readPlaytestActions(input);
     const initialStorage = storage && JSON.parse(await readFile(storage, 'utf8'));
     if (storage && !validPlaytestStorage(initialStorage)) throw Error('Invalid initial playtest storage');
     signal.throwIfAborted();
@@ -223,7 +252,7 @@ export async function recordPlaytest(project, { site, entry, input, out, feedbac
             return outputSession.archive.append('original', frames);
           }), signal);
           await interruptible(page.evaluate(manual => globalThis.godotPlaytestCLI.beginRecording(manual), script.kind === 'manual'), signal);
-          termination = await runRecordingScript(page, script, contract.tickRate, signal);
+          termination = await runRecordingScript(page, script, contract.tickRate, signal, outputSession.archive);
         } catch (error) {
           failure = error;
           termination = signal.aborted ? 'signal-interrupted' : 'recording-failed';

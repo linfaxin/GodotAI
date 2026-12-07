@@ -143,8 +143,9 @@ export class BrowserPlaytestStore {
       'open', { file, openSharedFeedback: true }, signal, progress);
   }
 
-  openFullArchive(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
-    return this.request<PlaytestArchiveOpenResult>('open', { file, openFullArchive: true }, signal, progress);
+  openFullArchive(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void,
+    expectedBuild?: { buildKey: string; artifactId: string }) {
+    return this.request<PlaytestArchiveOpenResult>('open', { file, openFullArchive: true, expectedBuild }, signal, progress);
   }
 
   openFeedbackClip(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void, feedbackId?: string) {

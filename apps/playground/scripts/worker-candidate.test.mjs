@@ -5,7 +5,7 @@ import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {canonical,digest,sitePayloads} from './site-evidence.mjs';
 import {WORKER_RUNTIME_ABI,assertWorkerRuntimeAbi} from '../../../scripts/release/engine-profiles.mjs';
-import {OBSERVATION_EXPORTS,OBSERVATION_SOURCE_PATHS,RUNTIME_WRITE_EXPORTS,assertRuntimeObservationBuildProof,assertRuntimeWriteBuildProof} from '../../../scripts/release/web-release-utils.mjs';
+import {OBSERVATION_EXPORTS,OBSERVATION_SOURCE_PATHS,RUNTIME_WRITE_EXPORTS,assertRuntimeObservationBuildProof,assertRuntimeWriteBuildProof,assertPlaytestReleaseBuildProof} from '../../../scripts/release/web-release-utils.mjs';
 import {WORKER_CANDIDATE_ASSETS,WORKER_NATIVE_PATCH_FILES,assertWorkerBuildProof,describeWorkerCandidate,assertWorkerCandidate,runConfigurationHash,workerAcceptancePlan} from './worker-candidate.mjs';
 import {assertWorkerSessionEvidence} from './runtime-evidence.mjs';
 import {workerRuntimeBuildProof} from '../../../scripts/release/patch-web-worker-runtime.mjs';
@@ -30,6 +30,20 @@ test('worker native proof retains its own implementation and seals all later sou
  assert.equal(proof.workerPatch.files[path],after);assert.doesNotThrow(()=>assertWorkerBuildProof(proof));
  const broken=structuredClone(proof);broken.recipe.patches.at(-1).beforeSha256=digest('unrelated source');broken.recipeSha256=digest(canonical(broken.recipe));assert.throws(()=>assertWorkerBuildProof(broken),/broken source chain/);assert.throws(()=>workerRuntimeBuildProof(broken.recipe.patches),/broken source chain/);
  const stale=structuredClone(proof);stale.workerPatch.files[path]=before;assert.throws(()=>assertWorkerBuildProof(stale),/E_WORKER_BUILD_PROOF_FILE/);
+});
+test('the standalone playtest scheduler needs a certified 2D release and a compiled patch receipt', () => {
+ const implementation = { path: 'scripts/release/patch-web-playtest.mjs', sha256: digest('playtest implementation') };
+ const receipt = { path: 'main/main.cpp', patchId: 'godotjs-web-playtest-release-v1', implementation,
+  beforeSha256: digest('original loop'), afterSha256: digest('patched loop') };
+ const recipe = { patches: [receipt] };
+ const report = { status: 'built', sourceCertified: true, runtimeProfile: 'engine-2d-v1', engineTarget: 'template_release',
+  resolvedBuildOptions: { target: 'template_release', threads: false }, runtimeAbi: { ...WORKER_RUNTIME_ABI, playtest: 1 },
+  source: { inputs: { [implementation.path]: implementation.sha256 } }, recipe, recipeSha256: digest(canonical(recipe)),
+  godotSource: { inputs: { [receipt.path]: receipt.afterSha256 } } };
+ assert.doesNotThrow(() => assertPlaytestReleaseBuildProof(report));
+ assert.throws(() => assertPlaytestReleaseBuildProof({ ...report, engineTarget: 'template_debug' }), /E_PLAYTEST_RELEASE_BUILD_PROOF/);
+ assert.throws(() => assertPlaytestReleaseBuildProof({ ...report, recipe: { patches: [] } }), /E_PLAYTEST_RELEASE_BUILD_PROOF/);
+ assert.throws(() => assertPlaytestReleaseBuildProof({ ...report, runtimeAbi: WORKER_RUNTIME_ABI }), /E_PLAYTEST_RELEASE_BUILD_PROOF/);
 });
 test('candidate binds host, worker and audio bytes without a manifest hash cycle',async t=>{
  const directory=await mkdtemp(path.join(tmpdir(),'worker-candidate-'));t.after(()=>rm(directory,{recursive:true,force:true}));

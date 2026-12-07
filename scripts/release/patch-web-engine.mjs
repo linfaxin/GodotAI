@@ -23,14 +23,15 @@ import {AUDIO_WORKLET_FINISH_PATH,patchAudioWorkletFinish,unpatchAudioWorkletFin
 
 import {GAME_PROBE_PATHS,GAME_PROBE_PATCH,GAME_PROBE_REMOVAL_PATCH,patchGameProbe,unpatchGameProbe} from './patch-web-game-probe.mjs';
 import {INPUT_SCRIPT_PATHS,INPUT_SCRIPT_PATCH,INPUT_SCRIPT_REMOVAL_PATCH,patchInputScript,unpatchInputScript} from './patch-web-input-script.mjs';
-import {PLAYTEST_PATCH,patchPlaytest,unpatchPlaytest} from './patch-web-playtest.mjs';
+import {PLAYTEST_PATCH,PLAYTEST_RELEASE_PATCH,patchPlaytest,unpatchPlaytest} from './patch-web-playtest.mjs';
 
 const repo=fileURLToPath(new URL('../../',import.meta.url));
 const execute=promisify(execFile),hash=value=>createHash('sha256').update(value).digest('hex');
-export async function applyWebEnginePatches(root,{python='python3',executionModel='window',gameProbe=true,inputScript=gameProbe}={}) {
+export async function applyWebEnginePatches(root,{python='python3',executionModel='window',gameProbe=true,inputScript=gameProbe,releasePlaytest=false}={}) {
  const planned=[];
  const enableGameProbe=executionModel==='window'&&gameProbe;
  const enableInputScript=enableGameProbe&&inputScript;
+ if(releasePlaytest&&(executionModel!=='window'||enableGameProbe))throw Error('E_PLAYTEST_TARGET: incompatible playtest patch options');
  const gameProbeImplementation='scripts/release/patch-web-game-probe.mjs';
  const inputScriptImplementation='scripts/release/patch-web-input-script.mjs';
  const playtestImplementation='scripts/release/patch-web-playtest.mjs';
@@ -137,9 +138,9 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
   const before=planned.findLast(item=>item.record.path===path)?.code??await readFile(resolve(root,path),'utf8');
   await add(path,patchGameProbe(path,before),GAME_PROBE_PATCH,gameProbeImplementation,before);
  }
- if(enableInputScript){
+ if(enableInputScript||releasePlaytest){
   const path='main/main.cpp',before=await plannedSource(path);
-  await add(path,patchPlaytest(before),PLAYTEST_PATCH,playtestImplementation,before);
+  await add(path,patchPlaytest(before,releasePlaytest),releasePlaytest?PLAYTEST_RELEASE_PATCH:PLAYTEST_PATCH,playtestImplementation,before);
  }
  const final=new Map(planned.map(item=>[item.record.path,item]));
  for(const [path,{code,record}]of final){

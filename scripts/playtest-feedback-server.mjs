@@ -10,6 +10,7 @@ import { playtestJSON } from '../packages/engine/dist/playtest/game.js';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const versionPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const hashPattern = /^[a-f0-9]{64}$/;
 const uploadLimit = 24 * 1024 * 1024;
 const inboxLimit = 256 * 1024 * 1024;
@@ -28,9 +29,10 @@ async function readAsset(root, name, sha256, byteLength) {
   const filename = path.join(root, name);
   if ((await stat(filename)).size > MAX_PLAYTEST_FILE_BYTES) throw Error('Published asset exceeds the budget for ' + name);
   const bytes = await readFile(filename);
+  const digest = await playtestDigest(bytes);
   if (bytes.length > MAX_PLAYTEST_FILE_BYTES || byteLength !== undefined && bytes.length !== byteLength
-    || await playtestDigest(bytes) !== sha256) throw Error('Published asset differs for ' + name);
-  return { path: name, bytes, sha256 };
+    || sha256 !== undefined && digest !== sha256) throw Error('Published asset differs for ' + name);
+  return { path: name, bytes, sha256: digest };
 }
 
 function respond(response, status, body) {
@@ -72,30 +74,35 @@ async function openFeedback(bytes, inspect) {
   }
 }
 
-/** Store only evidence; rebuild a portable archive from the deployment's immutable assets on request. */
-export async function createPlaytestFeedbackServer({ playerDir, previewDir, inboxDir, publicOrigin, editorOrigin, authorToken }) {
-  if (typeof authorToken !== 'string' || !/^[!-~]{24,512}$/.test(authorToken))
-    throw Error('Set a private feedback author token of 24–512 printable non-space ASCII characters');
-  const playerOrigin = trustedOrigin(publicOrigin);
-  const allowedEditor = editorOrigin ? trustedOrigin(editorOrigin) : playerOrigin;
-  const token = createHash('sha256').update('Bearer ' + authorToken).digest();
-  const player = await realpath(playerDir);
-  const preview = await realpath(previewDir);
-  await mkdir(inboxDir, { recursive: true, mode: 0o700 });
-  const inbox = await realpath(inboxDir);
-  if ([player, preview].some(root => { const relative = path.relative(root, inbox);
-    return !relative || relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
-  }))
-    throw Error('Keep the feedback inbox outside both static directories');
+function contains(root, file) {
+  const relative = path.relative(root, file);
+  return !relative || relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
+
+function publishedCompiler(compiled) {
+  const { generation: _generation, releaseContext, ...manifest } = compiled;
+  const { releaseRoot: _releaseRoot, ...context } = releaseContext ?? {};
+  return { ...manifest, releaseContext: context };
+}
+
+async function readPublication({ version, player, preview, source }, assetCache) {
   const launch = JSON.parse(await readFile(path.join(player, 'launch.json'), 'utf8'));
   if (launch.version !== 1 || !launch.onlineFeedback?.contract
     || !['descriptorHash', 'candidateId', 'buildKey', 'artifactId', 'releaseId'].every(key => hashPattern.test(launch[key]))
     || !Array.isArray(launch.packs) || !launch.packs.length || launch.packs.length > 512
     || launch.packs.some(value => !hashPattern.test(value)) || new Set(launch.packs).size !== launch.packs.length)
     throw Error('Expected a player packaged with --online-feedback');
-  const descriptor = await readAsset(preview, 'engine-release.json', launch.descriptorHash);
-  const manifest = await readAsset(preview, 'manifest.json', launch.candidateId);
-  const assets = [descriptor, manifest];
+  const load = async (root, name, digest, length) => {
+    const filename = await realpath(path.join(root, name));
+    if (!contains(root, filename)) throw Error('Published asset escapes its directory');
+    return readAsset(root, name, digest, length);
+  };
+  const descriptor = await load(preview, 'engine-release.json', launch.descriptorHash);
+  const manifest = await load(preview, 'manifest.json', launch.candidateId);
+  const assets = [
+    { root: preview, name: descriptor.path, sha256: descriptor.sha256, length: descriptor.bytes.length },
+    { root: preview, name: manifest.path, sha256: manifest.sha256, length: manifest.bytes.length },
+  ];
   let assetBytes = descriptor.bytes.length + manifest.bytes.length;
   const runtime = playtestRuntimeAssets(JSON.parse(new TextDecoder().decode(descriptor.bytes)),
     JSON.parse(new TextDecoder().decode(manifest.bytes)));
@@ -103,18 +110,82 @@ export async function createPlaytestFeedbackServer({ playerDir, previewDir, inbo
     ...runtime.map(asset => ({ ...asset, root: preview })),
     ...launch.packs.map(sha256 => ({ path: 'packs/' + sha256 + '.pck', sha256, root: player })),
   ]) {
-    const asset = await readAsset(root, name, sha256, bytes);
-    assetBytes += asset.bytes.length;
+    const key = path.join(root, name) + ':' + sha256;
+    let length = assetCache.get(key);
+    if (length === undefined) {
+      length = (await load(root, name, sha256, bytes)).bytes.length;
+      assetCache.set(key, length);
+    }
+    if (bytes !== undefined && bytes !== length) throw Error('Published asset length differs for ' + name);
+    assetBytes += length;
     if (assetBytes > MAX_PLAYTEST_FILE_BYTES - uploadLimit - 2 * 1024 * 1024)
       throw Error('Published assets leave insufficient space for a portable feedback archive');
-    assets.push(asset);
+    assets.push({ root, name, sha256, length });
   }
   const deployment = createHash('sha256').update(playtestJSON({ ...launch, previewBase: null })).digest('hex');
   const matches = header => ['releaseId', 'descriptorHash', 'candidateId', 'buildKey', 'artifactId', 'sourceRevision']
     .every(key => header[key] === launch[key]) && playtestJSON(header.packs) === playtestJSON(launch.packs)
-    && playtestJSON(header.compiled) === playtestJSON(launch.compiled)
+    && playtestJSON(publishedCompiler(header.compiled)) === playtestJSON(launch.compiled)
     && playtestJSON(header.artifactSet ?? null) === playtestJSON(launch.artifactSet ?? null)
     && playtestJSON(header.contract) === playtestJSON(launch.onlineFeedback.contract);
+  let checkpoint;
+  if (source) {
+    const file = await readAsset(path.dirname(source), path.basename(source));
+    const adoption = await openFeedback(file.bytes, async archive => {
+      if (archive.header.clip || !matches(archive.header)) throw Error('Version archive differs from the published build');
+      await archive.validatePortable();
+      const project = JSON.parse(archive.project());
+      if (project.schemaVersion !== 4 || !project.files || typeof project.files !== 'object')
+        throw Error('Version archive must contain an editable project');
+      const { items } = archive.observationsAt('original', 0, null);
+      const candidate = items.find(item => item.kind === 'saved-candidate')?.data;
+      const original = candidate?.source;
+      return candidate?.outcome === 'verified' && candidate.artifactId === launch.artifactId && candidate.buildKey === launch.buildKey
+        && [original?.sha256, original?.artifactId, original?.buildKey].every(value => typeof value === 'string' && hashPattern.test(value))
+        ? { buildKey: original.buildKey, artifactId: original.artifactId, sha256: original.sha256,
+          ...(typeof original.feedbackId === 'string' && idPattern.test(original.feedbackId) && { feedbackId: original.feedbackId }) } : null;
+    });
+    checkpoint = { filename: source, sha256: file.sha256, ...(adoption && { adoption }) };
+  }
+  const prefix = version ? '/versions/' + version + '/' : '/';
+  return { version, prefix, deployment, matches, assets, checkpoint, launch,
+    serve: createStaticServer(player, { urlPrefix: prefix }).listeners('request')[0] };
+}
+
+async function publicationPaths(project, playerDir, previewDir) {
+  if (!project) return [{ player: await realpath(playerDir), preview: await realpath(previewDir) }];
+  const filename = await realpath(project);
+  const config = JSON.parse(await readFile(filename, 'utf8'));
+  if (config.version !== 1 || !Array.isArray(config.releases) || !config.releases.length || config.releases.length > 32
+    || config.releases.some(item => !item || typeof item.id !== 'string' || !versionPattern.test(item.id)
+      || ![item.player, item.preview, item.archive].every(value => typeof value === 'string' && value.length))
+    || new Set(config.releases.map(item => item.id)).size !== config.releases.length)
+    throw Error('Expected a version 1 project with unique releases and private source archives');
+  const localPath = value => realpath(path.resolve(path.dirname(filename), value));
+  return Promise.all(config.releases.map(async ({ id, player, preview, archive }) => ({
+    version: id, player: await localPath(player), preview: await localPath(preview), source: await localPath(archive),
+  })));
+}
+
+/** Store only evidence; rebuild a portable archive from the deployment's immutable assets on request. */
+export async function createPlaytestFeedbackServer({ project, playerDir, previewDir, inboxDir, publicOrigin, editorOrigin, authorToken }) {
+  if (typeof authorToken !== 'string' || !/^[!-~]{24,512}$/.test(authorToken))
+    throw Error('Set a private feedback author token of 24–512 printable non-space ASCII characters');
+  const playerOrigin = trustedOrigin(publicOrigin);
+  const allowedEditor = editorOrigin ? trustedOrigin(editorOrigin) : playerOrigin;
+  const token = createHash('sha256').update('Bearer ' + authorToken).digest();
+  const paths = await publicationPaths(project, playerDir, previewDir);
+  const staticRoots = paths.flatMap(item => [item.player, item.preview]);
+  await mkdir(inboxDir, { recursive: true, mode: 0o700 });
+  const inbox = await realpath(inboxDir);
+  if (staticRoots.some(root => contains(root, inbox) || paths.some(item => item.source && contains(root, item.source))))
+    throw Error('Keep the feedback inbox and source archives outside the static directories');
+  const assetCache = new Map();
+  const releases = [];
+  for (const publication of paths) releases.push(await readPublication(publication, assetCache));
+  const byDeployment = new Map(releases.map(item => [item.deployment, item]));
+  const byVersion = new Map(releases.map(item => [item.version, item]));
+  if (byDeployment.size !== releases.length) throw Error('Each project release must pin a different build');
 
   const db = new DatabaseSync(path.join(inbox, 'feedback.sqlite'));
   try {
@@ -125,15 +196,34 @@ export async function createPlaytestFeedbackServer({ playerDir, previewDir, inbo
         id TEXT PRIMARY KEY, created_at TEXT NOT NULL, build_key TEXT NOT NULL,
         artifact_id TEXT NOT NULL, deployment TEXT NOT NULL, frame_id TEXT NOT NULL, step INTEGER NOT NULL,
         message TEXT NOT NULL, sha256 TEXT NOT NULL, clip BLOB NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS published_versions (
+        version TEXT PRIMARY KEY, deployment TEXT NOT NULL, archive_sha256 TEXT NOT NULL
       );`);
-    const list = db.prepare(`SELECT rowid, id, created_at AS createdAt, build_key AS buildKey, artifact_id AS artifactId,
+    if (project) {
+      const existing = db.prepare('SELECT deployment, archive_sha256 FROM published_versions WHERE version=?');
+      const register = db.prepare('INSERT INTO published_versions VALUES (?,?,?)');
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        for (const { version, deployment, checkpoint } of releases) {
+          const previous = existing.get(version);
+          if (!previous) register.run(version, deployment, checkpoint.sha256);
+          else if (previous.deployment !== deployment || previous.archive_sha256 !== checkpoint.sha256)
+            throw Error('Published version is already pinned: ' + version);
+        }
+        db.exec('COMMIT;');
+      } catch (error) { db.exec('ROLLBACK;'); throw error; }
+    }
+    const list = db.prepare(`SELECT rowid, deployment, id, created_at AS createdAt, build_key AS buildKey, artifact_id AS artifactId,
         frame_id AS frameId, step, message, length(clip) AS bytes
-        FROM feedback WHERE deployment=? AND (? IS NULL OR rowid < ?) ORDER BY rowid DESC LIMIT 101`);
+        FROM feedback WHERE deployment IN (${releases.map(() => '?').join(',')})
+        AND (? IS NULL OR rowid < ?) ORDER BY rowid DESC LIMIT 101`);
     const previous = db.prepare('SELECT sha256 FROM feedback WHERE id=?');
-    const clip = db.prepare('SELECT clip FROM feedback WHERE id=? AND deployment=?');
+    const clip = db.prepare('SELECT clip, deployment FROM feedback WHERE id=?');
+    const feedbackBuild = db.prepare('SELECT deployment FROM feedback WHERE id=?');
     const totals = db.prepare('SELECT count(*) AS entries, coalesce(sum(length(clip)), 0) AS bytes FROM feedback');
     const insert = db.prepare('INSERT INTO feedback VALUES (?,?,?,?,?,?,?,?,?,?)');
-    const save = (id, target, message, digest, bytes) => {
+    const save = ({ launch, deployment }, id, target, message, digest, bytes) => {
       db.exec('BEGIN IMMEDIATE;');
       try {
         const saved = previous.get(id);
@@ -148,16 +238,26 @@ export async function createPlaytestFeedbackServer({ playerDir, previewDir, inbo
       } catch (error) { db.exec('ROLLBACK;'); throw error; }
     };
 
-    const staticPlayer = createStaticServer(player).listeners('request')[0];
     let active = 0;
     const server = createServer(async (request, response) => {
       let url;
       try { url = new URL(request.url, playerOrigin); }
       catch { return respond(response, 400, { error: 'Invalid request path' }); }
-      if (!url.pathname.startsWith('/api/feedback')) return staticPlayer(request, response);
-      const match = /^\/api\/feedback\/([^/.]+)(\.godotrecord)?$/.exec(url.pathname);
+      const versionPath = project && /^\/versions\/([^/]+)(\/.*)?$/.exec(url.pathname);
+      const publication = byVersion.get(versionPath ? versionPath[1] : undefined);
+      const route = versionPath ? versionPath[2] ?? '/' : url.pathname;
+      if (!route.startsWith('/api/feedback') && !route.startsWith('/api/releases')) {
+        if (project && (url.pathname === '/' || versionPath && !versionPath[2] && publication)) {
+          response.writeHead(302, { Location: (publication ?? releases.at(-1)).prefix }).end();
+          return;
+        }
+        if (publication) return publication.serve(request, response);
+        return respond(response, 404, { error: 'Version not found' });
+      }
+      const match = /^\/api\/feedback\/([^/.]+)(\/source\.godotrecord|\.godotrecord)?$/.exec(route);
       const id = match && idPattern.test(match[1]) ? match[1] : null;
-      const atList = url.pathname === '/api/feedback';
+      const releaseTarget = /^\/api\/releases\/([^/.]+)\.godotrecord$/.exec(route);
+      const atList = route === '/api/feedback';
       if (request.headers.origin === allowedEditor) {
         response.setHeader('Access-Control-Allow-Origin', allowedEditor);
         response.setHeader('Vary', 'Origin');
@@ -174,13 +274,22 @@ export async function createPlaytestFeedbackServer({ playerDir, previewDir, inbo
           const before = raw === null ? null : Number(raw);
           if (before !== null && (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(before)))
             return respond(response, 400, { error: 'Invalid feedback cursor' });
-          const rows = list.all(deployment, before, before);
-          const items = rows.slice(0, 100).map(({ rowid: _rowid, ...item }) => item);
+          const rows = list.all(...byDeployment.keys(), before, before);
+          const items = rows.slice(0, 100).map(({ rowid: _rowid, deployment, ...item }) => {
+            const { version } = byDeployment.get(deployment);
+            return { ...item, ...(version && { version }) };
+          });
           return respond(response, 200, { items, nextBefore: rows.length > 100 ? rows[99].rowid : null });
         }
-        if (!id || !match[2]) return respond(response, 404, { error: 'Feedback not found' });
+        if (route === '/api/releases' && project) {
+          return respond(response, 200, { items: releases.map(({ version, launch, checkpoint, prefix }) => ({
+            version, playerPath: prefix, buildKey: launch.buildKey, artifactId: launch.artifactId,
+            ...(checkpoint.adoption && { adoption: checkpoint.adoption }),
+          })) });
+        }
+        if (!(id && match[2] || releaseTarget)) return respond(response, 404, { error: 'Feedback not found' });
       } else if (request.method === 'PUT') {
-        if (!id || match[2]) return respond(response, 404, { error: 'Feedback not found' });
+        if (!id || match[2] || !publication) return respond(response, 404, { error: 'Feedback not found' });
         if (request.headers.origin !== playerOrigin) return respond(response, 403, { error: 'A same-origin player is required' });
         if (request.headers['content-type'] !== 'application/octet-stream')
           return respond(response, 415, { error: 'Expected a binary feedback reference' });
@@ -194,7 +303,7 @@ export async function createPlaytestFeedbackServer({ playerDir, previewDir, inbo
             const target = archive.header.clip?.feedbackTarget;
             const timeline = archive.paths();
             if (!target || target.feedbackId !== id || archive.replayStart !== 0 || target.step !== archive.header.clip.last
-              || !matches(archive.header)
+              || !publication.matches(archive.header) || playtestJSON(archive.header.compiled) !== playtestJSON(publication.launch.compiled)
               || timeline.length !== 1 || timeline[0].state !== 'complete' || archive.assetEntries().length
               || !archive.project() || playtestJSON(JSON.parse(archive.project())) !== playerProject)
               throw Error('Feedback differs from the published build');
@@ -203,18 +312,32 @@ export async function createPlaytestFeedbackServer({ playerDir, previewDir, inbo
             if (note.text.length > 1000) throw Error('Feedback text exceeds the limit');
             return { target, message: note.text };
           });
-          save(id, target, message, await playtestDigest(bytes), bytes);
+          save(publication, id, target, message, await playtestDigest(bytes), bytes);
           respond(response, 201, { feedbackId: id, frameId: target.frameId, step: target.step, bytes: bytes.length });
         } else {
-          const saved = clip.get(id, deployment);
-          if (!saved) return respond(response, 404, { error: 'Feedback not found' });
-          const file = await openFeedback(saved.clip, async archive => {
-            for (const asset of assets) await archive.addAsset(asset);
-            await archive.validatePortable({ assetsAlreadyVerified: true });
-          });
+          let file, name, metadata;
+          if (releaseTarget || match[2] === '/source.godotrecord') {
+            const release = releaseTarget ? byVersion.get(releaseTarget[1]) : byDeployment.get(feedbackBuild.get(id)?.deployment);
+            const saved = release?.checkpoint;
+            if (!saved) return respond(response, 404, { error: 'Project checkpoint not found' });
+            file = (await readAsset(path.dirname(saved.filename), path.basename(saved.filename), saved.sha256)).bytes;
+            name = release.version;
+            metadata = { 'X-Playtest-Artifact': release.launch.artifactId, 'X-Playtest-Build': release.launch.buildKey,
+              'X-Playtest-Version': release.version, 'Access-Control-Expose-Headers': 'X-Playtest-Artifact, X-Playtest-Build, X-Playtest-Version' };
+          } else {
+            const saved = clip.get(id);
+            const release = saved && byDeployment.get(saved.deployment);
+            if (!release) return respond(response, 404, { error: 'Feedback not found' });
+            file = await openFeedback(saved.clip, async archive => {
+              for (const { root, name, sha256, length } of release.assets)
+                await archive.addAsset(await readAsset(root, name, sha256, length));
+              await archive.validatePortable({ assetsAlreadyVerified: true });
+            });
+            name = id;
+          }
           if (file.length > MAX_PLAYTEST_FILE_BYTES) throw Error('Portable feedback archive exceeds its size limit');
           response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',
-            'Content-Length': file.length, 'Content-Disposition': 'attachment; filename="' + id + '.godotrecord"' }).end(file);
+            'Content-Length': file.length, 'Content-Disposition': 'attachment; filename="' + name + '.godotrecord"', ...metadata }).end(file);
         }
       } catch (error) {
         respond(response, error.status ?? (request.method === 'PUT' ? 422 : 500),

@@ -57,7 +57,7 @@ const playtestCLI = {
         capture ? { playtestPurpose: 'capture' } : undefined);
       session = new PlaytestSession(runner, run.runId);
       const { contract, initial, controlled, recording, rollingCapture } = await readPlaytestBaseline(session, undefined, capture, header.initial?.storage);
-      if (!controlled) throw Error('Playtest requires a controlled 60 Hz project on a matching Full/debug Direct release');
+      if (!controlled) throw Error('Playtest requires a controlled 60 Hz project and a matching Direct preview');
       const { runId, workerId, runConfigurationHash } = run;
       return { contract, initial, recording, rollingCapture, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
     } catch (error) {
@@ -106,6 +106,13 @@ const playtestCLI = {
   },
 
   recordingThrough() { return recorder?.receivedThrough ?? 0; },
+
+  async commitRecording() {
+    const capture = recorder;
+    const through = capture?.receivedThrough ?? 0;
+    if (!capture || !await capture.waitForCommit(through)) throw Error('Recording did not commit the selected frame');
+    return through;
+  },
 
   recordingProgress(target: number) {
     return recorder?.stopping ? 'ended' : (recorder?.receivedThrough ?? 0) >= target ? 'reached' : false;

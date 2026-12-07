@@ -82,7 +82,8 @@ export function assertWorkerRuntimeAbi(value){
     (value.gameProbe!==undefined&&(value.gameProbe!==1||value.observation!==1||value.lifecycle!==1))||
     (value.inputScript!==undefined&&(value.inputScript!==1||value.lifecycle!==1))||
     (value.scriptDiagnostics!==undefined&&(value.scriptDiagnostics!==1||value.lifecycle!==1))||
-    Object.keys(value).some(key=>key!=='scriptDiagnostics'&&key!=='inputScript'&&key!=='gameProbe'&&key!=='observation'&&key!=='runtimeWrite'&&key!=='runtimeProperties'&&key!=='runtimeCall'&&!Object.hasOwn(WORKER_RUNTIME_ABI,key)))throw Error('E_WORKER_RUNTIME_ABI');
+    (value.playtest!==undefined&&(value.playtest!==1||value.lifecycle!==1))||
+    Object.keys(value).some(key=>key!=='playtest'&&key!=='scriptDiagnostics'&&key!=='inputScript'&&key!=='gameProbe'&&key!=='observation'&&key!=='runtimeWrite'&&key!=='runtimeProperties'&&key!=='runtimeCall'&&!Object.hasOwn(WORKER_RUNTIME_ABI,key)))throw Error('E_WORKER_RUNTIME_ABI');
  return value;
 }
 export function getEngineProfile(id=FULL_ENGINE_PROFILE){if(!isEngineProfile(id))throw Error('E_ENGINE_PROFILE: Unsupported official engine profile '+String(id));return ENGINE_PROFILES[id];}

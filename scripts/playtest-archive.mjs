@@ -190,7 +190,7 @@ node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotr
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
 node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--include-runtime] [--online-feedback]
-node scripts/playtest-archive.mjs serve-player --player DIR --preview DIR --inbox DIR --origin URL [--editor-origin URL] [--host HOST] [--port PORT]
+node scripts/playtest-archive.mjs serve-player (--player DIR --preview DIR | --project PROJECT.json) --inbox DIR --origin URL [--editor-origin URL] [--host HOST] [--port PORT]
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime] [--dry-run]
 node scripts/playtest-archive.mjs test TESTS.json --site DIRECTORY --out NEW_DIR
 node scripts/playtest-archive.mjs suite SUITE.json --site DIRECTORY --out NEW_DIR`;
@@ -380,15 +380,16 @@ async function playtestFeedbackCommand(operation, filename, args) {
 async function main([operation, filename, ...args]) {
   if (operation === 'serve-player') {
     const { values } = parseArgs({ args: [filename, ...args].filter(value => value !== undefined), options: {
-      player: { type: 'string' }, preview: { type: 'string' }, inbox: { type: 'string' }, origin: { type: 'string' },
+      player: { type: 'string' }, preview: { type: 'string' }, project: { type: 'string' }, inbox: { type: 'string' }, origin: { type: 'string' },
       'editor-origin': { type: 'string' }, host: { type: 'string', default: '127.0.0.1' },
       port: { type: 'string', default: '4173' },
     } });
     const port = integerOption(values, 'port');
-    if (!values.player || !values.preview || !values.inbox || !values.origin || port < 1 || port > 65535)
-      throw Error('serve-player requires --player DIR --preview DIR --inbox DIR --origin URL');
+    if ((values.project ? values.player || values.preview : !values.player || !values.preview)
+      || !values.inbox || !values.origin || port < 1 || port > 65535)
+      throw Error('serve-player requires a project or player and preview directories, an inbox and an origin');
     const { createPlaytestFeedbackServer } = await import('./playtest-feedback-server.mjs');
-    const server = await createPlaytestFeedbackServer({ playerDir: values.player, previewDir: values.preview, inboxDir: values.inbox,
+    const server = await createPlaytestFeedbackServer({ project: values.project, playerDir: values.player, previewDir: values.preview, inboxDir: values.inbox,
       publicOrigin: values.origin, editorOrigin: values['editor-origin'], authorToken: process.env.GODOTAI_PLAYTEST_AUTHOR_TOKEN });
     await new Promise((resolve, reject) => server.once('error', reject).listen(port, values.host, resolve));
     console.log(JSON.stringify({ player: values.origin, inbox: new URL('/api/feedback', values.origin).href }));
@@ -399,7 +400,9 @@ async function main([operation, filename, ...args]) {
     const { values } = parseArgs({ args, options: { site: { type: 'string' }, out: { type: 'string' } } });
     if (!filename || !values.site || !values.out) throw Error('test requires TESTS.json --site DIRECTORY --out NEW_DIR');
     const { runProjectPlaytests } = await import('./playtest-project-tests.mjs');
+    const { recordPlaytest } = await import('./playtest-run.mjs');
     const result = await runProjectPlaytests(filename, { ...values, execute: executePlaytest,
+      record: recordPlaytest,
       open: source => readPlaytestArchive(source, { stateOnly: true }),
       addFeedback: (source, step, message) => playtestFeedbackCommand('add', source, ['--step', String(step), '--text=' + message]) });
     console.log(JSON.stringify(result));

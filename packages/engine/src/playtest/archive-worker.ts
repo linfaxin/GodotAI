@@ -344,6 +344,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         if (request.selection !== undefined)
           return { summary: summary(target), ...selectFrame(target.archive, request.selection) };
         if (request.openFullArchive) {
+          const identity = request.expectedBuild;
+          if (identity && (target.archive.header.buildKey !== identity.buildKey || target.archive.header.artifactId !== identity.artifactId))
+            throw new PlaytestArchiveError('invalid_identity', '归档与指定发布构建不匹配');
           if (target.archive.header.clip) throw new PlaytestArchiveError('invalid_archive', '需要完整试玩归档');
           const document = summary(target);
           const branch = document.paths.find(path => path.id === document.activeTimeline);

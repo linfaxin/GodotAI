@@ -140,7 +140,7 @@ export function assembleFullEngineRelease({engine,ir,capture,irBytes,declaration
   if(runtimeAbi.runtimeWrite===1){
    build.runtimeWrite=engineBuildReport.runtimeWrite;
   }
-  if(runtimeAbi.scriptDiagnostics===1||runtimeAbi.runtimeProperties===1||runtimeAbi.runtimeCall===1||runtimeAbi.gameProbe===1)build.resolvedBuildOptions={...engineBuildReport.resolvedBuildOptions};
+  if(runtimeAbi.scriptDiagnostics===1||runtimeAbi.runtimeProperties===1||runtimeAbi.runtimeCall===1||runtimeAbi.gameProbe===1||runtimeAbi.playtest===1)build.resolvedBuildOptions={...engineBuildReport.resolvedBuildOptions};
   else if(runtimeAbi.runtimeWrite===1)build.resolvedBuildOptions={target:engineBuildReport.resolvedBuildOptions.target};
  }
  const definition=getEngineProfile(runtimeProfile);

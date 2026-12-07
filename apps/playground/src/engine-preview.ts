@@ -84,7 +84,8 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  const supportsRuntimeProperties=configuration?.presentationBackend==='direct'&&release.runtimeAbi?.runtimeProperties===1;
  const supportsScriptDiagnostics=release.runtimeAbi?.scriptDiagnostics===1&&configuration?.presentationBackend==='direct';
  const supportsInputExample=release.runtimeAbi?.gameProbe===1&&supportsInputScript(release,configuration?.presentationBackend,globalThis.navigator?.userAgent??'');
- return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsScriptDiagnostics,
+ const supportsArchivePlaytest=supportsInputExample||release.runtimeAbi?.playtest===1&&configuration?.presentationBackend==='direct';
+ return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsArchivePlaytest,supportsScriptDiagnostics,
  get state(){return archivedRunner?.state??runner.state;},
  async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal,playtestPurpose?:'capture'|'verify'){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
@@ -138,7 +139,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   loadPack:(sha256:string)=>Promise<Uint8Array>,signal:AbortSignal){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
   signal.throwIfAborted();
-  if(!supportsInputExample)throw Error('试玩归档需要 Chromium Full/debug Direct');
+  if(!supportsArchivePlaytest)throw Error('试玩归档需要支持受控步进的 Direct 预览');
   const operation=++operationSequence;
   const {siteManifestBytes}=await loadReleaseInputs();
   const decode=new TextDecoder();

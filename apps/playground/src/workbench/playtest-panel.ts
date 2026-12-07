@@ -8,7 +8,8 @@ import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
 import { readPlaytestBaseline, type PlaytestReleaseInputs } from '../playtest-preview-context';
-import { listOnlinePlaytestFeedback, readOnlinePlaytestFeedback, type PlaytestInbox } from '../playtest-online-feedback';
+import { listOnlinePlaytestFeedback, readOnlinePlaytestFeedback, readOnlinePlaytestProject,
+  type PlaytestInbox, type PlaytestPublishedProject } from '../playtest-online-feedback';
 import { createPlaytestReplayHtml, type PlaytestReplayImage } from './playtest-replay';
 
 export interface PlaytestRun {
@@ -227,7 +228,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let verified: { id: string; path: string; through: number } | undefined;
   let inboxBefore: number | null = null;
   type CandidateSource = { archiveId: string; path: string; buildKey: string; artifactId: string; releaseId: string;
-    digestThrough: number; sha256: string | null };
+    digestThrough: number; sha256: string | null; feedbackId?: string };
   let verifiedCandidate: { build: PlaytestBuildRun; baseline: PlaytestHeader['initial']; contract: PlaytestHeader['contract'];
     result: { source: CandidateSource; [field: string]: unknown } } | undefined;
   let observationPage: { archiveId: string; path: string; step: number; frameId?: string; payload: Record<string, unknown>;
@@ -296,6 +297,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     get<HTMLButtonElement>('playtest-save-candidate').disabled = busy || !verifiedCandidate
       || verifiedCandidate.result.source.archiveId !== summary?.id;
     get<HTMLButtonElement>('playtest-inbox-open').disabled = busy || !get<HTMLSelectElement>('playtest-inbox-feedback').value;
+    const inboxSelection = get<HTMLSelectElement>('playtest-inbox-feedback').selectedOptions[0];
+    get<HTMLButtonElement>('playtest-inbox-restore').disabled = busy || !inboxSelection?.dataset.version;
     get<HTMLButtonElement>('playtest-inbox-more').hidden = inboxBefore === null;
     viewScrubber.hidden = !viewing;
     pathControl.disabled = stepControl.disabled = viewSlider.disabled = frameIdControl.disabled = !!pending;
@@ -1793,6 +1796,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       archiveId: source.id, schemaVersion: source.schemaVersion, path: item.id, digestThrough: item.through,
       buildKey: source.header.buildKey, artifactId: source.header.artifactId, releaseId: source.header.releaseId,
       recordingRun: source.header.recordingRun, sha256: null as string | null,
+      ...(source.header.clip?.feedbackTarget && { feedbackId: source.header.clip.feedbackTarget.feedbackId }),
     };
     const report = {
       sourceTimelineSha256: null as string | null, source: sourceIdentity,
@@ -2738,6 +2742,32 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     return openFeedbackClip(operationSignal => readOnlinePlaytestFeedback(input, operationSignal), signal, input.feedbackId);
   }
 
+  async function restoreOnlineCheckpoint(input: PlaytestPublishedProject, signal: AbortSignal, source?: CandidateSource) {
+    const checkpoint = await readOnlinePlaytestProject(input, signal);
+    if (source && (checkpoint.buildKey !== source.buildKey || checkpoint.artifactId !== source.artifactId))
+      throw new PlaytestArchiveError('invalid_identity', '发布归档与候选验证来源不匹配');
+    await closeRun();
+    signal.throwIfAborted();
+    const storage = archive();
+    const previous = summary;
+    const { summary: restored } = await storage.openFullArchive(checkpoint.file, signal, undefined,
+      { buildKey: checkpoint.buildKey, artifactId: checkpoint.artifactId });
+    try {
+      const project = await storage.project();
+      if (!project || source?.releaseId && restored.header.releaseId !== source.releaseId)
+        throw new PlaytestArchiveError('invalid_identity', '发布归档缺少匹配的项目快照');
+      signal.throwIfAborted();
+      await bindings.newProject(JSON.parse(project));
+    } catch (error) {
+      if (previous) await storage.reopen(previous.id);
+      throw error;
+    }
+    const timeline = restored.paths.find(path => path.id === source?.path)?.id ?? restored.activeTimeline ?? 'original';
+    update(restored, timeline);
+    label('已恢复发布版本 ' + checkpoint.version + ' 的可编辑项目副本');
+    return { archiveId: restored.id, version: checkpoint.version, artifactId: checkpoint.artifactId, buildKey: checkpoint.buildKey };
+  }
+
   const inboxSettings = () => ({
     origin: get<HTMLInputElement>('playtest-inbox-origin').value.trim(),
     authorToken: get<HTMLInputElement>('playtest-inbox-token').value,
@@ -2758,7 +2788,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const current = inboxSettings();
     if (settings.origin !== current.origin || settings.authorToken !== current.authorToken) return;
     if (before === undefined) inboxFeedback.replaceChildren();
-    for (const item of items) inboxFeedback.add(new Option(`第 ${item.step} 步 · ${item.message}`, item.id));
+    for (const item of items) {
+      const option = new Option(`${item.version ? item.version + ' · ' : ''}第 ${item.step} 步 · ${item.message}`, item.id);
+      if (item.version) option.dataset.version = item.version;
+      inboxFeedback.add(option);
+    }
     inboxBefore = nextBefore;
     label(inboxFeedback.length ? '已读取 ' + inboxFeedback.length + ' 条反馈' : '暂无在线反馈');
   }
@@ -2770,6 +2804,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   get('playtest-inbox-open').onclick = () => {
     void openOnlineFeedback({ ...inboxSettings(), feedbackId: inboxFeedback.value }).catch(error => label(operationError(error)));
   };
+  bind('playtest-inbox-restore', async signal => {
+    show(await restoreOnlineCheckpoint({ ...inboxSettings(), feedbackId: inboxFeedback.value }, signal));
+  });
 
   async function shareRecording<T>(archiveId: string, share: (selection: { timeline: string; firstCaptureStep: number }) => Promise<T>) {
     if (summary?.id !== archiveId) return undefined;
@@ -2828,10 +2865,23 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       requireIdlePlaytest();
       return performOperation('playtest-save-candidate', operationSignal => saveCandidate(input, operationSignal), signal);
     },
-    rollbackCandidate(input: { archiveId: string; rollbackArchiveId?: string }, signal?: AbortSignal) {
+    rollbackCandidate(input: { archiveId: string; rollbackArchiveId?: string; inbox?: PlaytestInbox }, signal?: AbortSignal) {
       requireIdlePlaytest();
-      return performOperation('playtest-rollback-candidate', operationSignal =>
-        reopenCandidateSource(input.archiveId, input.rollbackArchiveId, true, operationSignal), signal);
+      return performOperation('playtest-rollback-candidate', async operationSignal => {
+        if (!input.inbox) return reopenCandidateSource(input.archiveId, input.rollbackArchiveId, true, operationSignal);
+        if (summary?.id !== input.archiveId) throw Error('请先打开已保存的候选归档');
+        const { items } = await archive().observationsAt(input.archiveId, 'original', 0, null, operationSignal);
+        const result = items.find(item => item.kind === 'saved-candidate')?.data as { source?: CandidateSource } | undefined;
+        if (!result?.source || !isPlaytestFeedbackId(result.source.feedbackId)) throw Error('候选归档没有在线反馈来源');
+        const restored = await restoreOnlineCheckpoint({ ...input.inbox, feedbackId: result.source.feedbackId }, operationSignal, result.source);
+        return { schema: 'godotai.playtest.candidate-rollback/1' as const, fromArchiveId: input.archiveId, ...restored };
+      }, signal);
+    },
+    restoreOnlineProject(input: PlaytestPublishedProject, signal?: AbortSignal) {
+      requireIdlePlaytest();
+      return performOperation('playtest-inbox-restore', async operationSignal => ({
+        schema: 'godotai.playtest.published-project/1' as const, ...await restoreOnlineCheckpoint(input, operationSignal),
+      }), signal);
     },
     deleteBranch,
     async frame(input: { archiveId: string } & PlaytestFrameSelector, signal?: AbortSignal) {
