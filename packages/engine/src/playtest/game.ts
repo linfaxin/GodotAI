@@ -641,7 +641,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     if (this.captureStateQueued || this.manualCapture || this.streamFailed
       || !['record', 'branch', 'takeover'].includes(this.mode)) return;
     this.captureStateQueued = true;
-    queueMicrotask(() => {
+    void Promise.resolve().then(() => {
       this.captureStateQueued = false;
       if (!this.manualCapture && !this.streamFailed && ['record', 'branch', 'takeover'].includes(this.mode))
         this.emit('capture-state-changed');

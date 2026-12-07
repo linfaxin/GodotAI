@@ -15,7 +15,7 @@ await mkdir(output, { recursive: true });
 
 let preview;
 const runtimeDirectory = path.join(output, 'bundle', 'preview');
-const editor = createStaticServer(site);
+const editor = createStaticServer(site), editorPreview = createStaticServer(site);
 const player = createStaticServer(path.join(output, 'bundle', 'player'));
 const servePreview = createStaticServer(runtimeDirectory);
 const origin = server => 'http://127.0.0.1:' + server.address().port;
@@ -23,9 +23,9 @@ const serveEditor = editor.listeners('request')[0];
 editor.removeAllListeners('request');
 editor.on('request', (request, response) => {
   if (request.url !== '/preview-config.json') return serveEditor(request, response);
-  response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(servePreview) }));
+  response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(editorPreview) }));
 });
-const servers = [editor, player, servePreview];
+const servers = [editor, editorPreview, player, servePreview];
 await Promise.all(servers.map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
 let browser;
 try {
