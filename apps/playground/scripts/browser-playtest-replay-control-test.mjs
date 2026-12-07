@@ -641,6 +641,12 @@ try {
   assert.match(quick.verification.source.sha256, /^[a-f0-9]{64}$/);
   const match = command('frame', 'evidence', branch, '--step', '450');
   assert.equal(quick.parked.frameId, match.frameId);
+  const prefixStart = performance.now();
+  await control('seek').click();
+  await page.waitForFunction(() => document.getElementById('playtest-status').textContent.includes('已核验并停在第 450 步'),
+    undefined, { timeout: 90_000 });
+  await page.waitForFunction(() => !document.getElementById('playtest-seek').disabled);
+  const prefixMs = performance.now() - prefixStart;
   const checked = unwrap(await call('checkout_playtest_branch', { ...address, timeline: 'alternate' }));
   assert.equal(checked.activeTimeline, 'alternate');
   assert.equal(checked.parked.step, 462);
@@ -651,7 +657,7 @@ try {
   const afterDelete = unwrap(await call('delete_playtest_branch', { archiveId: address.archiveId, plan }));
   assert.deepEqual(afterDelete.paths.map(path => path.id), ['original']);
   await writeFile(path.join(out, 'long-seek.json'), JSON.stringify({ retainedFrames: fullEnd, restoredFrom: 426,
-    verifiedThrough: 450, quickMs }, null, 2));
+    verifiedThrough: 450, quickMs, prefixMs }, null, 2));
   const window = await open(rolling);
   const retained = { ...position, archiveId: window.archiveId };
   assert.equal(window.retainedFrom, rollingEnd - 599);
