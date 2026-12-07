@@ -644,7 +644,7 @@ try {
   const reset = unwrap(await call('stop_playtest_replay', retained));
   const steppedFromReset = unwrap(await move(reset, 2));
   assert.equal(steppedFromReset.parked.step, window.retainedFrom + 2);
-  assert.deepEqual(reset.parked, steppedFromReset.parked);
+  assert.deepEqual(steppedFromReset.from, reset.parked);
   const retainedJump = unwrap(await move(steppedFromReset, -Number.MAX_SAFE_INTEGER));
   assert.equal(retainedJump.parked.step, window.retainedFrom);
   assert.equal(retainedJump.verification.restoredFrom, window.retainedFrom);
