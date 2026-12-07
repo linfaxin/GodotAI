@@ -352,9 +352,9 @@ node scripts/playtest-archive.mjs dry-run adopt branched.godotrecord
 node scripts/playtest-archive.mjs dry-run discard branched.godotrecord
 ```
 
-`adopt` 校验旁档的帧和执行资产，确认主档仍匹配试跑基线，收束两档的 SQLite 日志并关闭连接后原子替换主档。成功回执含 `adopted`、`archivePath`、`swapPath`、`schemaVersion` 和 `paths`，随后可在主档直接运行 `verify`。旁档过期会返回 `E_PLAYTEST_SWAP_STALE`。`discard` 删除当前旁档，支持丢弃过期试跑，回执含 `discarded`、`archivePath` 和 `swapPath`。两条命令共用 `step` 的跨进程写入锁，并处理锁内读到的已提交版本。旁档被采纳或丢弃后，已选中该旁档的在途试跑无法提交。
+`adopt` 校验旁档的帧和执行资产，确认主档仍匹配试跑基线（包括当前分支和导出停帧），收束两档的 SQLite 日志并关闭连接后原子替换主档。成功回执含 `adopted`、`archivePath`、`swapPath`、`schemaVersion` 和 `paths`，随后可在主档直接运行 `verify`。旁档过期会返回 `E_PLAYTEST_SWAP_STALE`。`discard` 删除当前旁档，支持丢弃过期试跑，回执含 `discarded`、`archivePath` 和 `swapPath`。两条命令共用 `step` 的跨进程写入锁，并处理锁内读到的已提交版本。旁档被采纳或丢弃后，已选中该旁档的在途试跑无法提交。
 
-运行前请停止用外部 SQLite 工具读写相关归档并关闭连接。遇到占用或未收束的 SQLite 日志会返回 `E_PLAYTEST_HEAD_BUSY`，释放后可重试。旁档已被采纳、丢弃或尚未创建时返回 `E_PLAYTEST_SWAP_MISSING`。
+旧版 CLI 创建的旁档需要重新试跑才能采纳，原旁档仍可查看或用 `recover` 导出。运行前请停止用外部 SQLite 工具读写相关归档并关闭连接。遇到占用或未收束的 SQLite 日志会返回 `E_PLAYTEST_HEAD_BUSY`，释放后可重试。旁档已被采纳、丢弃或尚未创建时返回 `E_PLAYTEST_SWAP_MISSING`。
 
 ## 归档格式与写入恢复
 
@@ -432,7 +432,7 @@ node scripts/playtest-archive.mjs serve-player --player player-release/player \
 
 在服务端环境变量 `GODOTAI_PLAYTEST_AUTHOR_TOKEN` 设置私有作者密钥，长度为 24 至 512 个非空白可打印 ASCII 字符。服务默认监听 `127.0.0.1`，生产环境由 HTTPS 反向代理暴露玩家站点根路径。让 SQLite 收件箱位于独立持久卷，保留固定的预览发行版和 PCK。每次上传最多 24 MiB，每个收件箱最多 2,000 条及 256 MiB 反馈数据。服务只接收匹配当前发布构建的片段，同一反馈编号和内容可安全重试。
 
-玩家提交时发送输入、帧状态、反馈文字和构建引用。引擎及 PCK 资产由部署共享，下载便携片段时才将它们写入文件。发送失败时可下载便携片段。作者在「在线反馈收件箱」填写服务地址和密钥，读取反馈并打开指定原帧。服务读取时补齐资产并提供可独立执行的归档。工作台必须使用匹配的当前预览，或配置下文的历史预览地址。
+玩家提交时发送输入、帧状态、反馈文字和构建引用。玩家页在试玩时准备构建固定的运行资产。资产准备完成后，即使预览源断开，也可下载包含运行资产的便携片段。作者在「在线反馈收件箱」填写服务地址和密钥，读取反馈并打开指定原帧。服务读取时补齐资产并提供可独立执行的归档。工作台必须使用匹配的当前预览，或配置下文的历史预览地址。
 
 Agent 可通过 `list_online_playtest_feedback({origin, authorToken, before})` 分页读取，后续页使用返回的 `nextBefore`。通过 `open_online_playtest_feedback({origin, authorToken, feedbackId})` 打开反馈并取得归档 ID 与停帧回执。编辑器载入候选后，可用同一输入前缀执行验证、采纳和回退。
 

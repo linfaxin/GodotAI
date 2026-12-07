@@ -1,7 +1,8 @@
 import { prepareWorkerRelease } from '@godot-js/engine/browser/release-adapter';
+import { fetchVerifiedAsset } from '@godot-js/engine/browser/verified-loader';
 import { WorkerPreviewRunner } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
-import { playtestRuntimeAssets, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestAssetBlob, type PlaytestFeedbackShare, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
+import { PLAYTEST_ASSET_BYTES, playtestRuntimeAssets, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestAssetBlob, type PlaytestFeedbackShare, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
 import { BrowserPlaytestStore } from '@godot-js/engine/playtest/browser-store';
 import { validPlaytestStorage } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
@@ -197,6 +198,28 @@ function setupPlayer(start: HTMLButtonElement) {
       const header: PlaytestHeader = { ...build, contract, initial, ...(artifactSet && { artifactSet: { ...artifactSet } }),
         recordingRun: { runId: run.runId, workerId: run.workerId, runConfigurationHash: run.runConfigurationHash },
         ...(window && { retentionSteps: window }) };
+      async function loadPortableAssets() {
+        const assets: PlaytestAssetBlob[] = [];
+        const add = (path: string, sha256: string, data: Uint8Array<ArrayBuffer>) => {
+          assets.push({ path, sha256, blob: new Blob([data]) });
+        };
+        add('engine-release.json', header.descriptorHash, descriptorBytes);
+        add('manifest.json', header.candidateId, siteManifestBytes);
+        const decode = new TextDecoder();
+        const receipts = playtestRuntimeAssets(JSON.parse(decode.decode(descriptorBytes)), JSON.parse(decode.decode(siteManifestBytes)));
+        const signal = AbortSignal.timeout(30_000);
+        for (const { path, sha256, bytes } of receipts) {
+          const data = await fetchVerifiedAsset({ url: new URL(path, root).href, sha256, bytes }, { signal, maxBytes: PLAYTEST_ASSET_BYTES });
+          add(path, sha256, data as Uint8Array<ArrayBuffer>);
+        }
+        for (const [sha256, data] of packs) add('packs/' + sha256 + '.pck', sha256, data);
+        return assets;
+      }
+      let portableAssets: Promise<PlaytestAssetBlob[]> | undefined;
+      const preparePortableAssets = () => portableAssets ??= loadPortableAssets().catch(error => {
+        portableAssets = undefined;
+        throw error;
+      });
       const archiveReady = store.create(header, JSON.stringify({ purpose: 'playtest-feedback' }))
         .then(() => store.completeRecording());
       void archiveReady.catch(() => {});
@@ -238,36 +261,30 @@ function setupPlayer(start: HTMLButtonElement) {
         return;
       }
 
-      void recording.result.then(result => {
-        unsubscribe();
-        if (result.reason !== 'complete') status.textContent = result.committedThrough > 0
-          ? '录制已停止，可以为已保存部分提交反馈。' : '录制未保存，请刷新页面重试。';
-      });
+      // Keep verified runtime bytes in this page for a later download, even if the preview goes offline.
+      const assetsReady = preparePortableAssets().catch(() => {});
+      if (!onlineFeedback) await assetsReady;
       form.hidden = false;
       if (onlineFeedback) submit.textContent = '提交反馈';
       status.textContent = onlineFeedback ? '点击游戏开始操作。提交反馈会将本次试玩的输入和状态发送给游戏作者。'
         : '点击游戏开始操作。完成后填写反馈并下载试玩片段。';
       status.dataset.state = 'playing';
+      void recording.result.then(result => {
+        unsubscribe();
+        if (result.reason !== 'complete') status.textContent = result.committedThrough > 0
+          ? '录制已停止，可以为已保存部分提交反馈。' : '录制未保存，请刷新页面重试。';
+      });
       let feedback: PlaytestFeedback | undefined;
       let reference: PlaytestFeedbackShare | undefined;
       const downloadClip = async () => {
         if (!feedback?.feedbackId) throw Error('未收到反馈 ID');
-        const assets: PlaytestAssetBlob[] = [];
-        const add = (path: string, sha256: string, data: Uint8Array<ArrayBuffer>) => {
-          assets.push({ path, sha256, blob: new Blob([data]) });
-        };
-        add('engine-release.json', header.descriptorHash, descriptorBytes);
-        add('manifest.json', header.candidateId, siteManifestBytes);
-        const decode = new TextDecoder();
-        for (const asset of playtestRuntimeAssets(JSON.parse(decode.decode(descriptorBytes)), JSON.parse(decode.decode(siteManifestBytes))))
-          add(asset.path, asset.sha256, await bytes(new URL(asset.path, root)));
-        for (const [sha256, data] of packs) add('packs/' + sha256 + '.pck', sha256, data);
         const share = await store.exportPlayerFeedback(archiveId, { timeline: 'original', feedbackId: feedback.feedbackId,
-          before: Math.min(599, 10 * contract.tickRate), after: 0, replayPrefix: !window }, assets);
+          before: Math.min(599, 10 * contract.tickRate), after: 0, replayPrefix: !window }, await preparePortableAssets());
         if (download.href.startsWith('blob:')) URL.revokeObjectURL(download.href);
         download.href = URL.createObjectURL(share.file);
         download.download = share.file.name;
         download.hidden = false;
+        portableAssets = undefined;
       };
       portable.onclick = async () => {
         portable.disabled = true;
@@ -321,6 +338,7 @@ function setupPlayer(start: HTMLButtonElement) {
             status.dataset.state = 'exported';
           }
           submit.hidden = true;
+          portableAssets = undefined;
           await store.remove(archiveId).catch(() => {});
           await close?.().catch(() => {});
         } catch (error) {

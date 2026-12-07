@@ -264,24 +264,26 @@ try {
   assert.equal(mixed.exact.error.code, 'busy');
   assert.equal(mixed.stopped.error.code, 'busy');
 
-  const inFlight = await page.evaluate(async address => {
+  const inFlight = await page.evaluate(async ({ address, last }) => {
     const api = globalThis.godotPlayground, status = document.getElementById('playtest-status');
     const starts = [];
-    let queued;
+    let queued, duplicate;
     const observer = new MutationObserver(() => {
       const match = /正在从起点核验至第 (\d+) 步/.exec(status.textContent);
       if (!match) return;
       starts.push(Number(match[1]));
       if (!queued && starts.at(-1) === 16)
-        queued = [13, 1000].map(step => api.scrub_playtest_replay({ ...address, step }));
+        queued = [13, last + 20].map(step => api.scrub_playtest_replay({ ...address, step }));
+      if (!duplicate && starts.at(-1) === last)
+        duplicate = api.scrub_playtest_replay({ ...address, step: last + 10 });
     });
     observer.observe(status, { childList: true });
     try {
       const first = await api.scrub_playtest_replay({ ...address, step: 16 });
-      if (!queued) throw Error('Scrub did not start a seek before settling');
-      return { starts, first, queued: await Promise.all(queued) };
+      if (!queued || !duplicate) throw Error('Scrub did not start both expected seeks before settling');
+      return { starts, first, queued: await Promise.all([...queued, duplicate]) };
     } finally { observer.disconnect(); }
-  }, position);
+  }, { address: position, last });
   assert.deepEqual(inFlight.starts, [16, last]);
   const upper = unwrap(inFlight.first);
   assert.equal(upper.parked.step, last);

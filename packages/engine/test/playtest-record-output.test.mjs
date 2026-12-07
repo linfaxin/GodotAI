@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -510,4 +510,37 @@ test('dry-run settlement protects the main archive from a damaged or stale trial
   assert.equal((await finishPlaytestDryRun(main, 'discard')).discarded, true);
   assert.deepEqual(await readFile(main), edited);
   await assert.rejects(finishPlaytestDryRun(main, 'discard'), { code: 'E_PLAYTEST_SWAP_MISSING' });
+});
+
+test('dry-run adoption refuses a source whose checkout or exported playhead changed', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-dry-run-position-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const main = path.join(directory, 'source.godotrecord');
+  const swap = main + '.swp';
+  const checked = path.join(directory, 'checked.godotrecord');
+  const data = await fixture();
+  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data));
+  try {
+    writer.archive.append('original', [data.frame]);
+    writer.archive.finish('original', 'complete');
+    writer.archive.forkAndAppendFirst('branch', 'original', 1, { ...data.frame, step: 2 });
+    writer.archive.finish('branch', 'complete');
+  } finally { writer.close(); }
+
+  await publishPlaytestCopy(main, swap, (_archive, db) => markPlaytestDryRun(db));
+  await publishPlaytestCopy(main, checked, archive => archive.checkoutBranch('branch'));
+  await rename(checked, main);
+  assert.equal(readPlaytestDryRun(main).stale, true);
+  await assert.rejects(finishPlaytestDryRun(main, 'adopt'), { code: 'E_PLAYTEST_SWAP_STALE' });
+  const checkedOut = await readPlaytestArchive(main, { stateOnly: true });
+  try { assert.equal(checkedOut.archive.branchState().activeTimeline, 'branch'); }
+  finally { checkedOut.close(); }
+  await finishPlaytestDryRun(main, 'discard');
+
+  await publishPlaytestCopy(main, swap, (_archive, db) => markPlaytestDryRun(db));
+  await writePlaytestArchive(main, archive => archive.setExportedPlayhead({ timeline: 'branch', step: 2 }));
+  const withPlayhead = await readFile(main);
+  assert.equal(readPlaytestDryRun(main).stale, true);
+  await assert.rejects(finishPlaytestDryRun(main, 'adopt'), { code: 'E_PLAYTEST_SWAP_STALE' });
+  assert.deepEqual(await readFile(main), withPlayhead);
 });

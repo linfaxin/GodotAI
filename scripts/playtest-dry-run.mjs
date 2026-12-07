@@ -11,6 +11,10 @@ const tables = [
   ['header', 'id'], ['initial_project', 'id'], ['assets', 'path'], ['paths', 'id'],
   ['frames', 'path, step'], ['observations', 'id'],
 ];
+const optionalTables = [
+  ['frame_ids', 'path, step'], ['path_retention', 'path'],
+  ['archive_checkout', 'id'], ['export_playhead', 'id'],
+];
 const baseTable = 'playtest_dry_run_base';
 const digestPattern = /^[a-f0-9]{64}$/;
 
@@ -77,11 +81,10 @@ function archiveDigest(db, check = () => {}) {
   checkArchiveBudget(db);
   const hash = createHash('sha256');
   const include = value => hash.update(JSON.stringify(value)).update('\n');
-  include([db.prepare('PRAGMA application_id').get().application_id, db.prepare('PRAGMA user_version').get().user_version]);
-  const archiveTables = [...tables];
+  // The previous digest did not include checkout and playhead state.
+  include([2, db.prepare('PRAGMA application_id').get().application_id, db.prepare('PRAGMA user_version').get().user_version]);
   const tableExists = db.prepare("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'");
-  if (tableExists.get('frame_ids')) archiveTables.push(['frame_ids', 'path, step']);
-  if (tableExists.get('path_retention')) archiveTables.push(['path_retention', 'path']);
+  const archiveTables = [...tables, ...optionalTables.filter(([table]) => tableExists.get(table))];
   for (const [table, order] of archiveTables) {
     include(table);
     for (const row of db.prepare('SELECT * FROM ' + table + ' ORDER BY ' + order).iterate()) {

@@ -212,7 +212,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let replayPositioning: AbortController | undefined;
   let scrubBatch: {
     archiveId: string;
-    pending: Set<PlaytestScrubInput>;
+    pending: Set<{ timeline: string; step: number }>;
     done: Promise<PositionReceipt | undefined>;
   } | undefined;
   let replayState: PlaytestReplayState | null = null;
@@ -1950,7 +1950,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       let target: PlaytestFrameSelector;
       if (exact) target = exact;
       else if (input.kind === 'step') {
-        if (!from || origin.timeline !== input.timeline || input.replayId === undefined &&
+        if (!from || origin?.timeline !== input.timeline || input.replayId === undefined &&
           (from.runId !== input.runId || input.step !== undefined && from.step !== input.step
             || input.frameId !== undefined && from.frameId !== input.frameId))
           throw new PlaytestArchiveError('not_ready', '指定的回放停帧已不可用');
@@ -1976,22 +1976,23 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const source = summary;
     if (source?.id !== input.archiveId) return undefined;
     if (input.capture || recording) throw new PlaytestArchiveError('busy', '请先结束录制，再拖动回放');
-    clampPosition(source, input.timeline, input.step);
+    const timeline = input.timeline;
+    const step = clampPosition(source, timeline, Math.round(input.step));
     if (!scrubBatch) {
       const playback = hostPlayback;
       if (!playback) requireIdlePlaytest();
       else if (replayPositioning) throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
       const abort = new AbortController();
-      const requests = new Set<PlaytestScrubInput>();
+      const requests = new Set<{ timeline: string; step: number }>();
       const latest = () => Array.from(requests).at(-1);
       replayPositioning = abort;
       const done = Promise.resolve().then(async () => {
         if (playback) await waitForReplayPause(playback, abort.signal);
         const receipt = await hostReplay(source.id, async (current, operationSignal) => {
           for (let request = latest(); request; request = latest()) {
-            const { timeline, step } = request;
-            const result = await parkReplay(current, { timeline, step: clampPosition(current, timeline, Math.round(step)) }, 'seek', operationSignal);
-            if (request === latest()) return result;
+            const result = await parkReplay(current, request, 'seek', operationSignal);
+            const next = latest();
+            if (next?.timeline === request.timeline && next.step === request.step) return result;
           }
         }, abort.signal, abort);
         if (receipt) reportPosition(receipt, playback);
@@ -2003,7 +2004,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const abort = replayPositioning!;
     if (batch.archiveId !== source.id || abort.signal.aborted)
       throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
-    const request = { ...input };
+    const request = { timeline, step };
     batch.pending.add(request);
     const result = await new Promise<PositionReceipt | undefined>((resolve, reject) => {
       const cancel = () => {

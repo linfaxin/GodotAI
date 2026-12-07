@@ -89,6 +89,11 @@ try {
   // Let the physical game consume the input and durably write frames.
   await page.waitForTimeout(500);
   const note = '固定构建试玩反馈';
+  let previewRequests = 0;
+  await page.route(origin(servePreview) + '/**', route => {
+    previewRequests++;
+    return route.abort('internetdisconnected');
+  });
   await page.locator('#player-message').fill(note);
   await page.locator('#player-submit').click();
   await page.waitForFunction(() => document.getElementById('status').dataset.state === 'exported'
@@ -98,6 +103,7 @@ try {
   await page.locator('#player-download').click();
   const file = path.join(output, 'player-feedback.godotrecord');
   await (await download).saveAs(file);
+  assert.equal(previewRequests, 0, 'Portable feedback uses the runtime already collected by the player');
   let interactions;
   if (pointer) {
     const saved = await page.evaluate(id => JSON.parse(localStorage.getItem('godotai.playtest.save/1:' + id)), build.artifactId);
