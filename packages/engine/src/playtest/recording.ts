@@ -46,6 +46,7 @@ export class PlaytestRecording {
   }
 
   get receivedThrough() { return this.acceptedThrough; }
+  get writtenThrough() { return this.committedThrough; }
   get stopping() { return this.terminal !== undefined; }
 
   /** Confirm a prefix of the open recording without finalizing its timeline. */

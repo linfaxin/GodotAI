@@ -705,6 +705,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.continueFromFrame(input, signal));
     }),
+    get_playtest_capture_state: tool('get_playtest_capture_state', async (input: PlaytestCaptureIdentity, signal?: AbortSignal) =>
+      !isId(input?.archiveId) || !validCaptureIdentity(input)
+        ? fail('invalid_input', '需要归档 ID、预览运行 ID 和录制代次')
+        : archivedEvidence(() => actions.playtestArchive?.()?.getCaptureState(input, signal), signal)),
     pause_playtest_capture: tool('pause_playtest_capture', (input: PlaytestCaptureIdentity, signal?: AbortSignal) =>
       controlCapture(input, true, signal)),
     resume_playtest_capture: tool('resume_playtest_capture', (input: PlaytestCaptureIdentity, signal?: AbortSignal) =>

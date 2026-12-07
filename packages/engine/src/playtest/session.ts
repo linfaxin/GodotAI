@@ -1,4 +1,4 @@
-import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON, validPlaytestCheckpoint, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
+import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON, validPlaytestCheckpoint, type PlaytestCaptureStatus, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
 import type { PlaytestHeader } from './archive.js';
 import { diffStoreValues } from './frame-selection.js';
 
@@ -23,6 +23,8 @@ export interface PlaytestSessionEvent {
   captureSeek?: boolean;
   capturePause?: boolean;
   capturePaused?: boolean;
+  captureStatus?: PlaytestCaptureStatus;
+  pendingEventCount?: number;
   playbackRate?: number;
   recording?: 'pending' | 'eligible' | 'unsupported';
   through?: number;

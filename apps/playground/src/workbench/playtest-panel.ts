@@ -2245,6 +2245,34 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     return { target, owner, current: recording };
   }
 
+  async function getCaptureState(input: PlaytestCaptureIdentity, signal?: AbortSignal) {
+    const { archiveId, runId, captureId } = input;
+    signal?.throwIfAborted();
+    if (summary?.id !== archiveId) return undefined;
+    const { target, owner, current } = expectCapture(input);
+    if (current.stopping) throw new PlaytestArchiveError('not_ready', '指定的试玩录制正在结束');
+    let reply: PlaytestSessionEvent;
+    try { reply = await owner.send('capture-state', { captureId }); }
+    catch (error) {
+      if (operationError(error) === 'unsupported-command')
+        throw new PlaytestArchiveError('unsupported', '当前录制驱动不支持读取录制状态');
+      throw new PlaytestArchiveError('not_ready', '录制状态未确认');
+    }
+    signal?.throwIfAborted();
+    expectCapture(input);
+    if (current.stopping) throw new PlaytestArchiveError('not_ready', '指定的试玩录制正在结束');
+    const { step, captureStatus: status, pendingEventCount } = reply;
+    if (reply.command !== 'capture-state' || reply.captureId !== captureId
+      || !status || !['waiting-input', 'recording', 'pausing', 'paused'].includes(status)
+      || typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0
+      || typeof pendingEventCount !== 'number' || !Number.isSafeInteger(pendingEventCount) || pendingEventCount < 0)
+      throw new PlaytestArchiveError('not_ready', '录制状态回执无效');
+    const committedThrough = current.writtenThrough;
+    const timeline = committedThrough < target.firstCaptureStep ? target.parent?.path ?? target.path() : target.path();
+    return { schema: 'godotai.playtest.capture-state/1' as const, archiveId, runId, captureId, timeline: timeline ?? null,
+      status, liveAdvancing: status === 'recording', step, receivedThrough: current.receivedThrough, committedThrough, pendingEventCount };
+  }
+
   async function controlCapture(input: PlaytestCaptureIdentity, paused: boolean, signal?: AbortSignal) {
     const { archiveId, runId, captureId } = input;
     if (summary?.id !== archiveId) return undefined;
@@ -2511,6 +2539,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     setReplayRate,
     stepReplay,
     continueFromFrame,
+    getCaptureState,
     controlCapture,
     finishCapture,
     openFrameLink,

@@ -619,6 +619,8 @@ test('a capture can confirm writes through a paused frame and keep appending to 
   }, 'original');
   try {
     recording.frame(frame(1));
+    assert.equal(recording.receivedThrough, 1);
+    assert.equal(recording.writtenThrough, 0);
     let confirmed = false;
     const paused = recording.waitForCommit(1).then(result => { confirmed = result; });
     await Promise.resolve();
@@ -626,6 +628,7 @@ test('a capture can confirm writes through a paused frame and keep appending to 
     release();
     await paused;
     assert.equal(confirmed, true);
+    assert.equal(recording.writtenThrough, 1);
     assert.deepEqual(committed, [1]);
     assert.deepEqual(finishes, []);
     assert.equal(recording.stopping, false);

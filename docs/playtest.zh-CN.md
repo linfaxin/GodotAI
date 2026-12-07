@@ -73,6 +73,10 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 `godotai.playtest.capture-control/1` 给出录制身份、动作确认时的 `step` 和 `paused`。暂停回执还给出 `committedThrough`，录制时间线保持打开。确认后的状态可从 `get_playtest_archive().result.capturePaused` 读取。发出暂停或恢复命令前可以取消。命令发出后会等待确认。无法确认暂停帧写入时返回 `write_unconfirmed`。
 
+`get_playtest_capture_state({archiveId, runId, captureId}, signal?)` 读取当前录制的 `godotai.playtest.capture-state/1` 快照。`status` 为 `waiting-input`、`recording`、`pausing` 或 `paused`，`liveAdvancing` 表示录制可以继续推进。`step` 是运行时已结算的末步，`receivedThrough` 是宿主已接收的末步，`committedThrough` 是归档已确认写入的末步。`pendingEventCount` 统计尚待后续物理步消费的输入边沿和 Store 效果。
+
+快照可在等待写入确认时读取。接管后尚未确认首个新帧时，`timeline` 指向来源时间线，写入进度从接管帧起算。新分支首帧确认写入后，`timeline` 更新为新分支。录制结束或代次失效时，旧身份返回 `not_ready`。旧驱动不支持此查询时返回 `unsupported`。
+
 宿主可调用 `seek_playtest_frame({archiveId, timeline, step?, frameId?}, signal?)`，在已打开的归档核验到指定录制帧。步号使用原时间线坐标，须在当前保留范围内且大于 0。同时提供步号和帧 ID 时，两者必须指向同一帧。`godotai.playtest.replay-seek/1` 回执包含目标、核验结果和实际停帧。`parked` 包含步号、可用的帧 ID 及预览运行 ID。
 
 播放中可在同一调用中传入 `replayId`。它必须匹配该归档及时间线的当前宿主续播。调用先确认目标存在，再停稳续播并核验目标帧。暂停前发现目标越界、已失效或步号与帧 ID 不匹配时，该请求返回 `not_found`。如果没有其他有效定位请求，续播会继续。过期的续播 ID 返回 `not_ready`。等待停稳时取消整个批次会保留实际暂停帧。定位回执带上 `replayId`，状态订阅报告核验后的停帧。

@@ -11,7 +11,8 @@ const option = (name, fallback) => process.argv.includes(name) ? process.argv[pr
 const site = path.resolve(option('--site', defaultTestDirectory()));
 const output = path.resolve(option('--out', '.artifacts/playtest-live-capture'));
 const rolling = process.argv.includes('--rolling');
-const pauseCapture = process.argv.includes('--pause-capture');
+const captureStateTest = process.argv.includes('--capture-state');
+const pauseCapture = captureStateTest || process.argv.includes('--pause-capture');
 const stopCapture = process.argv.includes('--stop-capture');
 const mixedCapture = !stopCapture && process.argv.includes('--mixed-capture');
 const stepCapture = !stopCapture && (mixedCapture || process.argv.includes('--step-capture'));
@@ -83,6 +84,15 @@ try {
           globalThis.liveCaptureWire.push({id: data.id, op, kind: 'reply', through: data.value?.through, error: data.error, at: performance.now()});
         });
         this.addEventListener('message', event => {
+          if (this.heldAppendId !== undefined && event.data.id === this.heldAppendId && !event.data.progress) {
+            this.heldAppendId = undefined;
+            if (event.data.error) return;
+            const { data } = event;
+            event.stopImmediatePropagation();
+            globalThis.heldAppendThrough = data.value.through;
+            globalThis.releaseAppendReceipt = () => this.dispatchEvent(new MessageEvent('message', { data }));
+            return;
+          }
           if (this.seekTargetId !== undefined && event.data.id === this.seekTargetId) {
             this.seekTargetId = undefined;
             if (event.data.error) return;
@@ -109,6 +119,10 @@ try {
         }
         if (this.operations && (message.op === 'append' || message.op === 'finish' || message.op === 'export-live-capture-share')) {
           this.operations.set(message.id, message.op);
+          if (message.op === 'append' && globalThis.holdAppendReceipt) {
+            this.heldAppendId = message.id;
+            globalThis.holdAppendReceipt = false;
+          }
           globalThis.liveCaptureWire.push({id: message.id, op: message.op, kind: 'request', at: performance.now(),
             recentSteps: message.selection?.recentSteps, path: message.path});
           if (message.op === 'finish' && globalThis.dropFinishReceipt) {
@@ -241,6 +255,32 @@ try {
     return receipt;
   };
   const appendRequests = () => player.evaluate(() => globalThis.liveCaptureWire.filter(event => event.op === 'append' && event.kind === 'request').length);
+  const readCaptureState = async () => {
+    const reply = await player.evaluate(archiveId => {
+      const api = globalThis.godotPlayground;
+      return api.get_playtest_capture_state({ archiveId, ...api.get_playtest_archive().result.capture });
+    }, archiveId);
+    assert(reply.ok, JSON.stringify(reply));
+    assert.equal(reply.result.schema, 'godotai.playtest.capture-state/1');
+    assert.equal(reply.result.archiveId, archiveId);
+    return reply.result;
+  };
+  let captureStates;
+  if (captureStateTest) {
+    const waiting = await readCaptureState();
+    assert.equal(waiting.status, 'waiting-input');
+    assert.equal(waiting.liveAdvancing, false);
+    assert.equal(waiting.timeline, 'original');
+    assert.deepEqual([waiting.step, waiting.receivedThrough, waiting.committedThrough, waiting.pendingEventCount], [0, 0, 0, 0]);
+    const errors = await player.evaluate(input => {
+      const api = globalThis.godotPlayground;
+      return Promise.all([api.get_playtest_capture_state({ ...input, captureId: input.captureId + 1 }),
+        api.get_playtest_capture_state({ ...input, captureId: 0 }),
+        api.get_playtest_capture_state(input, AbortSignal.abort())]);
+    }, waiting);
+    assert.deepEqual(errors.map(reply => reply.error?.code), ['not_ready', 'invalid_input', 'cancelled']);
+    captureStates = { waiting };
+  }
   let capturePause;
   if (pauseCapture) {
     const rejected = await player.evaluate(archiveId => {
@@ -255,6 +295,14 @@ try {
     await player.keyboard.press('Space', {delay: 45});
     await player.waitForTimeout(200);
     assert.equal(await appendRequests(), 0);
+    if (captureStates) {
+      const queuedInput = await readCaptureState();
+      assert.equal(queuedInput.status, 'paused');
+      assert.equal(queuedInput.liveAdvancing, false);
+      assert.equal(queuedInput.pendingEventCount, 2);
+      assert.equal(queuedInput.committedThrough, 0);
+      captureStates.queuedInput = queuedInput;
+    }
     const resumed = await controlCapture(false);
     assert.equal(resumed.step, paused.step);
     assert.equal(resumed.runId, paused.runId);
@@ -264,6 +312,32 @@ try {
     await player.keyboard.press('Space', {delay: 45});
   }
   await waitForCommit(32);
+  if (captureStates) {
+    await player.evaluate(() => { globalThis.holdAppendReceipt = true; });
+    const heldThrough = await (await player.waitForFunction(() => globalThis.heldAppendThrough)).jsonValue();
+    try {
+      const writing = await readCaptureState();
+      assert.equal(writing.status, 'recording');
+      assert.equal(writing.liveAdvancing, true);
+      assert.equal(writing.pendingEventCount, 0);
+      assert(writing.step >= writing.receivedThrough);
+      assert(writing.receivedThrough >= heldThrough && writing.committedThrough < heldThrough, JSON.stringify(writing));
+      captureStates.writing = { ...writing, heldThrough };
+      await player.evaluate(input => {
+        globalThis.pauseWaitingForWrite = globalThis.godotPlayground.pause_playtest_capture(input);
+      }, writing);
+      await player.waitForFunction(() => globalThis.godotPlayground.get_playtest_archive().result.capturePaused === true);
+      const pausedBeforeCommit = await readCaptureState();
+      assert.equal(pausedBeforeCommit.status, 'paused');
+      assert(pausedBeforeCommit.committedThrough < pausedBeforeCommit.receivedThrough, JSON.stringify(pausedBeforeCommit));
+      captureStates.pausedBeforeCommit = pausedBeforeCommit;
+    } finally {
+      await player.evaluate(() => globalThis.releaseAppendReceipt());
+    }
+    const pause = await player.evaluate(() => globalThis.pauseWaitingForWrite);
+    assert(pause.ok, JSON.stringify(pause));
+    assert.equal(pause.result.committedThrough, captureStates.pausedBeforeCommit.step);
+  }
   if (capturePause) {
     const { result: first } = await player.evaluate(archiveId => globalThis.godotPlayground.read_playtest_frame({
       archiveId, timeline: 'original', step: 1,
@@ -272,6 +346,14 @@ try {
     assert.equal(first.frame.store.count, 1);
     const pauseAtFrame = await controlCapture(true);
     assert(pauseAtFrame.step >= 32);
+    if (captureStates) {
+      const paused = await readCaptureState();
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.liveAdvancing, false);
+      assert.deepEqual([paused.step, paused.receivedThrough, paused.committedThrough], Array(3).fill(pauseAtFrame.step));
+      assert.equal(paused.pendingEventCount, 0);
+      captureStates.confirmed = paused;
+    }
     const requests = await appendRequests();
     await player.waitForTimeout(200);
     assert.equal(await appendRequests(), requests);
@@ -474,6 +556,10 @@ try {
   assert(finalCapture.committedThrough >= playerRange.last + 12);
   const context = await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result);
   assert.equal(context.capture, undefined);
+  if (captureStates) {
+    const ended = await player.evaluate(input => globalThis.godotPlayground.get_playtest_capture_state(input), captureStates.waiting);
+    assert.equal(ended.error?.code, 'not_ready');
+  }
   let retainedFrom;
   if (rolling) {
     retainedFrom = finalCapture.committedThrough - windowSteps + 1;
@@ -569,6 +655,13 @@ try {
   assert.equal(oldCapture.error?.code, 'not_ready', JSON.stringify(oldCapture));
   await player.evaluate(() => { globalThis.liveCaptureWire = []; });
   await player.locator('#preview iframe').contentFrame().locator('canvas').focus();
+  if (captureStates) {
+    const takeover = await readCaptureState();
+    assert.equal(takeover.status, 'waiting-input');
+    assert.equal(takeover.timeline, 'original');
+    assert.deepEqual([takeover.step, takeover.receivedThrough, takeover.committedThrough], [cut, cut, cut]);
+    captureStates.takeover = takeover;
+  }
   const takeoverPause = pauseCapture ? await controlCapture(true) : undefined;
   await player.keyboard.press('Space', {delay: 45});
   if (takeoverPause) {
@@ -587,6 +680,13 @@ try {
     return receipt;
   }, archiveId);
   assert.match(branchRange.timeline, /^branch-/);
+  if (captureStates) {
+    const branch = await readCaptureState();
+    assert.equal(branch.status, 'recording');
+    assert.equal(branch.timeline, branchRange.timeline);
+    assert(branch.committedThrough >= branchRange.range.last);
+    captureStates.branch = branch;
+  }
   assert.equal(branchRange.range.first, cut + 1);
   assert(branchRange.range.last >= cut + 8);
   let rollingBranchShare;
@@ -848,6 +948,7 @@ try {
   }
   const report = {snapshot: snapshot.receipt, continuedDuringExport, finalCapture, branchRange, replay: replay.result, frozenDigest,
     ...(capturePause && { capturePause: { ...capturePause, takeoverPause } }),
+    ...(captureStates && { captureStates }),
     hostFinish: {root: rootFinish, emptyBranch: emptyBranchFinish, branch: branchFinish, recoveredFinishReceipt: true},
     liveSeek: { expired: expiredCaptureSeek },
     ...(stopCapture ? { liveStop: { branch: branchSeek, empty: emptyCaptureStop, emptyTakeover: emptyTakeoverStop } }

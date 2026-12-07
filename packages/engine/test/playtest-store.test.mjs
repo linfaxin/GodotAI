@@ -308,6 +308,9 @@ test('pausing an in-flight capture confirms its frame and preserves the next inp
   const owner = fixture();
   owner.record();
   owner.controller.advance(1 / 60);
+  owner.send('capture-state');
+  assert.deepEqual(owner.events.at(-1), { channel: PLAYTEST_CHANNEL, kind: 'ack', command: 'capture-state',
+    request: null, step: 0, captureStatus: 'recording', pendingEventCount: 1 });
   owner.controller.input('count', false);
   owner.controller.input('count', true);
   owner.controller.input('count', false);
@@ -316,11 +319,17 @@ test('pausing an in-flight capture confirms its frame and preserves the next inp
   owner.send('pause-capture', { request: 1 });
   assert.equal(owner.paused(), false);
   assert(!owner.events.some(event => event.request === 1));
+  owner.send('capture-state');
+  assert.equal(owner.events.at(-1).captureStatus, 'pausing');
+  assert.equal(owner.events.at(-1).pendingEventCount, 6);
   owner.controller.postStep(clock(1));
   const [frameEvent, pause] = owner.events.slice(-2);
   assert.equal(frameEvent.frame.step, 1);
   assert.deepEqual(pause, { channel: PLAYTEST_CHANNEL, kind: 'ack', command: 'pause-capture', request: 1, step: 1, capturePaused: true });
   assert(owner.paused());
+  owner.send('capture-state');
+  assert.equal(owner.events.at(-1).captureStatus, 'paused');
+  assert.equal(owner.events.at(-1).pendingEventCount, 6);
   owner.controller.advance(1 / 60);
   owner.controller.postStep(clock(2));
   assert.equal(owner.store.step, 1);
@@ -345,6 +354,10 @@ test('pausing an in-flight capture confirms its frame and preserves the next inp
   assert.deepEqual(owner.events.at(-1).frame.input, []);
   assert.deepEqual(owner.events.at(-1).frame.effects, []);
   assert.equal(owner.store.value.count, 2);
+  owner.send('capture-state');
+  assert.equal(owner.events.at(-1).captureStatus, 'recording');
+  assert.equal(owner.events.at(-1).step, 3);
+  assert.equal(owner.events.at(-1).pendingEventCount, 0);
 });
 
 test('a qualified step publishes after native observation and records no-change timer and native effects', () => {

@@ -6,7 +6,7 @@ type CaptureCommand='record'|'takeover';
 type DrawCommand='view-frame'|'restore-checkpoint';
 type Operation={command:CaptureCommand|DrawCommand;request:number;owner:object|undefined};
 const captureCommand=(value:unknown):value is CaptureCommand=>value==='record'||value==='takeover';
-const captureControl=(value:unknown)=>value==='pause-capture'||value==='resume-capture';
+const captureSessionCommand=(value:unknown)=>value==='capture-state'||value==='pause-capture'||value==='resume-capture';
 const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||value==='restore-checkpoint';
 
 export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,options:{
@@ -44,7 +44,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       if(command==='capture-step'&&(!activeCapture?.manual||activeCapture.owner!==owner)){
         reject(command,request,'playtest-manual-capture-unavailable');return false;
       }
-      if(captureControl(command)&&(!activeCapture||activeCapture.owner!==owner||activeCapture.manual||value.captureId!==activeCapture.id)){
+      if(captureSessionCommand(command)&&(!activeCapture||activeCapture.owner!==owner||activeCapture.manual||value.captureId!==activeCapture.id)){
         reject(command,request,'capture-not-active');return false;
       }
       if(captureCommand(command)){
@@ -94,7 +94,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         activeCapture=undefined;
         return ended;
       }
-      if(value.kind==='ack'&&captureControl(value.command))
+      if(value.kind==='ack'&&captureSessionCommand(value.command))
         return !!activeCapture&&activeCapture.owner===owner&&options.post({...value,captureId:activeCapture.id});
       if(response&&value.command==='end-recording'&&value.kind==='ack')activeCapture=undefined;
       if(value.kind==='ack'&&value.command==='describe'){

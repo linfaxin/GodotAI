@@ -66,6 +66,12 @@ test('pausing and resuming preserve the active input generation and reject stale
   assert.equal(outgoing.at(-1).captureId,captureId);
   assert(runtime.acceptsInput(captureId));
   assert.equal(runtime.acceptsScriptedInput(),false);
+  assert.equal(harness.command('capture-state',5,()=>assert.fail('stale query delivered'),{captureId:captureId+1}),false);
+  assert.equal(outgoing.at(-1).reason,'capture-not-active');
+  assert(harness.command('capture-state',6,value=>value===owner,{captureId}));
+  assert.equal(harness.event({kind:'ack',command:'capture-state',request:6,captureStatus:'recording',step:5},{}),false);
+  assert(harness.event({kind:'ack',command:'capture-state',request:6,captureStatus:'recording',step:5},owner));
+  assert.equal(outgoing.at(-1).captureId,captureId);
 });
 
 test('ending capture restores scripted input while late physical packets still need the capture identity',()=>{

@@ -279,6 +279,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   get step(): number { return this.#step; }
   get native(): Readonly<PlaytestObject> { return this.#native; }
   get hasPendingEffects() { return this.#pending.length > 0; }
+  get pendingEffectCount() { return (this.#draft?.pending ?? this.#pending).length; }
 
   captureCheckpoint(held: ReadonlySet<string>): PlaytestCheckpoint {
     if (this.#draft) throw Error('Checkpoint requires a settled Store');
@@ -571,6 +572,7 @@ export function playtestDifferences(expected: PlaytestFrame, actual: PlaytestFra
 }
 
 type Mode = 'idle' | 'presenting' | 'viewing' | 'live' | 'record' | 'preparing' | 'replay' | 'buffering' | 'parked' | 'takeover' | 'branch' | 'failed';
+export type PlaytestCaptureStatus = 'waiting-input' | 'recording' | 'pausing' | 'paused';
 
 type PendingStep = {
   step: number;
@@ -730,6 +732,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     if (!this.initial) { reject('baseline-unavailable'); return true; }
     if (this.mode === 'presenting' && command !== 'describe') { reject('presentation-pending'); return true; }
     if ((this.pendingStep || this.settling) && command !== 'describe' && command !== 'pause-replay' && command !== 'pause-capture'
+      && command !== 'capture-state'
       && command !== 'set-replay-rate') { reject('step-settling'); return true; }
     if (this.mode === 'viewing' && command !== 'describe' && command !== 'view-frame') { reject('view-only'); return true; }
     const rollingCapture = this.game.contract.checkpointTakeover === true && this.game.contract.checkpointRetention === true;
@@ -835,10 +838,20 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         this.game.pause(false);
         break;
       }
+      case 'capture-state':
       case 'pause-capture':
       case 'resume-capture': {
         if (!['record', 'branch', 'takeover'].includes(this.mode) || this.manualCapture || this.streamFailed) {
           reject('capture-not-active'); break;
+        }
+        if (command === 'capture-state') {
+          const captureStatus: PlaytestCaptureStatus = this.capturePaused ? 'paused' : this.capturePauseRequest ? 'pausing'
+            : this.mode === 'takeover' || this.waitingForFirstInput ? 'waiting-input' : 'recording';
+          // The current solve has already consumed its input even before its frame is published.
+          const pendingEventCount = this.inputs.length - (this.pendingStep?.consumedInput ?? 0)
+            + this.inputEffects.size + this.game.store.pendingEffectCount;
+          acknowledge({ step: this.settled, captureStatus, pendingEventCount });
+          break;
         }
         if (this.capturePauseRequest) { reject('capture-pause-pending'); break; }
         if (command === 'pause-capture') {
