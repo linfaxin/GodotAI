@@ -12,7 +12,8 @@ const site = path.resolve(option('--site', defaultTestDirectory()));
 const output = path.resolve(option('--out', '.artifacts/playtest-live-capture'));
 const rolling = process.argv.includes('--rolling');
 const stopCapture = process.argv.includes('--stop-capture');
-const stepCapture = !stopCapture && process.argv.includes('--step-capture');
+const mixedCapture = !stopCapture && process.argv.includes('--mixed-capture');
+const stepCapture = !stopCapture && (mixedCapture || process.argv.includes('--step-capture'));
 const windowSteps = 600;
 const branchWindowSteps = rolling && process.argv.includes('--override-window') ? 1800 : windowSteps;
 await mkdir(output, { recursive: true });
@@ -559,6 +560,35 @@ try {
     return { stale, invalid, before, stillRecording, capture, competing: await competing,
       replies: [stopped], abortedAfterStop: abort.signal.aborted };
   }, {address: {archiveId, timeline: branchRange.timeline}, first: seekWindow.range.last})
+    : mixedCapture ? await player.evaluate(async ({ address, first, rolling }) => {
+    const api = globalThis.godotPlayground;
+    const { capture } = api.get_playtest_archive().result;
+    const input = { ...address, capture };
+    const stepAddress = { archiveId: address.archiveId, capture };
+    const stale = await api.seek_playtest_frame({ ...input, step: first, capture: { ...capture, captureId: capture.captureId + 1 } });
+    const invalid = await api.step_playtest_replay({ ...input, delta: 1 });
+    const preStop = new AbortController();
+    const preStopRequest = api.seek_playtest_frame({ ...input, step: first }, preStop.signal);
+    preStop.abort();
+    const before = await preStopRequest;
+    await api.read_playtest_frame({ ...address, step: first });
+    const stillRecording = api.get_playtest_archive().result.capture;
+    const abort = new AbortController();
+    let lateStep;
+    globalThis.onCaptureFinish = () => {
+      lateStep = api.step_playtest_replay({ ...stepAddress, delta: rolling ? 2 : -2 });
+      abort.abort();
+    };
+    globalThis.dropFinishReceipt = true;
+    const exact = api.seek_playtest_frame({ ...input, step: first }, abort.signal);
+    const scrub = api.scrub_playtest_replay({ ...input, step: rolling ? -100_000 : 100_000 });
+    const removed = new AbortController();
+    const removedStep = api.step_playtest_replay({ ...stepAddress, delta: 11 }, removed.signal);
+    removed.abort();
+    const sought = await exact;
+    return { stale, invalid, before, stillRecording, capture, cancelled: await removedStep,
+      replies: [await lateStep, sought, await scrub], abortedAfterStop: abort.signal.aborted };
+  }, {address: {archiveId, timeline: branchRange.timeline}, first: seekWindow.range.last, rolling})
     : await player.evaluate(async ({ address, first, final, relative, rolling }) => {
     const api = globalThis.godotPlayground;
     const capture = api.get_playtest_archive().result.capture;
@@ -601,10 +631,19 @@ try {
   if (stopCapture) assert.equal(capturePosition.competing.error?.code, 'busy');
   else assert.equal(capturePosition.cancelled.error?.code, 'cancelled');
   assert.equal(capturePosition.abortedAfterStop, true);
-  assert.equal(capturePosition.replies.length, stopCapture ? 1 : stepCapture && rolling ? 4 : 3);
+  assert.equal(capturePosition.replies.length, stopCapture ? 1 : stepCapture && rolling && !mixedCapture ? 4 : 3);
   const [positioned, ...otherReplies] = capturePosition.replies;
   assert(positioned.ok, JSON.stringify(positioned));
-  for (const reply of otherReplies) assert.deepEqual(reply, positioned);
+  if (mixedCapture) {
+    for (const reply of otherReplies) {
+      assert(reply.ok, JSON.stringify(reply));
+      assert.equal(reply.result.schema, 'godotai.playtest.replay-seek/1');
+      assert.deepEqual(reply.result.parked, positioned.result.parked);
+      assert.deepEqual(reply.result.capture, positioned.result.capture);
+    }
+  } else {
+    for (const reply of otherReplies) assert.deepEqual(reply, positioned);
+  }
   const branchSeek = positioned.result;
   const branchFinish = { ...branchSeek.capture, parked: branchSeek.parked };
   const branchCapture = branchFinish.recording;
