@@ -541,6 +541,8 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
   const validPosition = (input: {timeline?: unknown; step?: unknown; frameId?: unknown} | undefined) => isId(input?.timeline) && validAddress(input);
   const validRecordedPosition = (input: PlaytestReplayInput) => validPosition(input) && isId(input?.archiveId)
     && input.step !== 0 && !input.frameId?.startsWith('initial:');
+  const validCaptureIdentity = (input: {runId?: unknown; captureId?: unknown} | undefined) =>
+    isId(input?.runId) && isRevision(input?.captureId) && input?.captureId !== 0;
   const validReplayStepOrigin = (input: PlaytestStepReplayInput) => input?.replayId === undefined
     ? validRecordedPosition(input) && isId(input.runId)
     : isId(input.archiveId) && isId(input.timeline) && isId(input.replayId)
@@ -645,10 +647,14 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       !isId(input?.archiveId) || !Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > MAX_PLAYTEST_STORE_TASKS
         ? fail('invalid_input', '需要归档 ID 及 1–' + MAX_PLAYTEST_STORE_TASKS + ' 项 Store 查询或比较任务')
         : archivedEvidence(() => actions.playtestArchive?.()?.storePlan(input, signal), signal)),
-    seek_playtest_frame: tool('seek_playtest_frame', async (input: PlaytestSeekReplayInput, signal?: AbortSignal) =>
-      !validRecordedPosition(input) || input.replayId !== undefined && !isId(input.replayId)
-        ? fail('invalid_input', '需要归档、时间线及录制帧地址。提供的续播 ID 必须有效')
-        : archivedEvidence(() => actions.playtestArchive?.()?.seekFrame(input, signal), signal)),
+    seek_playtest_frame: tool('seek_playtest_frame', async (input: PlaytestSeekReplayInput, signal?: AbortSignal) => {
+      if (!validRecordedPosition(input) || (input.capture === undefined
+        ? input.replayId !== undefined && !isId(input.replayId)
+        : input.replayId !== undefined || !validCaptureIdentity(input.capture)))
+        return fail('invalid_input', '需要归档、时间线及录制帧地址。续播 ID 和录制身份只能选用一个');
+      if (signal?.aborted) return fail('cancelled', '操作已取消');
+      return archivedEvidence(() => actions.playtestArchive?.()?.seekFrame(input, signal), input.capture ? undefined : signal);
+    }),
     scrub_playtest_replay: tool('scrub_playtest_replay', async (input: PlaytestScrubInput, signal?: AbortSignal) =>
       !isId(input?.archiveId) || !isId(input.timeline) || !Number.isFinite(input.step)
         ? fail('invalid_input', '需要归档、时间线及有限步号')
@@ -679,7 +685,7 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       return archivedEvidence(() => actions.playtestArchive?.()?.continueFromFrame(input, signal));
     }),
     finish_playtest_capture: tool('finish_playtest_capture', async (input: PlaytestCaptureIdentity, signal?: AbortSignal) => {
-      if (!isId(input?.archiveId) || !isId(input.runId) || !isRevision(input.captureId) || input.captureId === 0)
+      if (!isId(input?.archiveId) || !validCaptureIdentity(input))
         return fail('invalid_input', '需要归档 ID、预览运行 ID 和录制代次');
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.finishCapture(input, signal));

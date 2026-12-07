@@ -453,6 +453,30 @@ test('finishing a Store capture validates its run and returns the confirmed resu
   assert.deepEqual(calls.at(-1), {input, signal: controller.signal});
 });
 
+test('seeking during Store capture validates the capture identity and returns the durable receipt', async () => {
+  const controller = new AbortController(), calls = [];
+  const receipt = {schema: 'godotai.playtest.replay-seek/1', capture: {range: {first: 1, last: 22}}, parked: {step: 8}};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async seekFrame(input, signal) {
+        calls.push({input, signal});
+        if (input.capture.runId === 'stale') throw new PlaytestArchiveError('not_ready', 'No matching capture');
+        controller.abort();
+        return receipt;
+      },
+    }),
+  });
+  const input = {archiveId: 'opened', timeline: 'original', step: 8, capture: {runId: 'recording-run', captureId: 2}};
+  for (const capture of [null, {}, {runId: '', captureId: 2}, {runId: 'recording-run', captureId: 0}])
+    assert.equal((await api.seek_playtest_frame({...input, capture})).error.code, 'invalid_input');
+  assert.equal((await api.seek_playtest_frame({...input, replayId: 'playing'})).error.code, 'invalid_input');
+  assert.equal((await api.seek_playtest_frame(input, AbortSignal.abort())).error.code, 'cancelled');
+  assert.equal(calls.length, 0);
+  assert.equal((await api.seek_playtest_frame({...input, capture: {...input.capture, runId: 'stale'}})).error.code, 'not_ready');
+  assert.deepEqual(unwrap(await api.seek_playtest_frame(input, controller.signal)), receipt);
+  assert.deepEqual(calls.at(-1), {input, signal: controller.signal});
+});
+
 test('Summer project context reports the active run and its observed capabilities', () => {
   let observation = {supported: null, ready: false};
   const {agent, api, recorder, start} = fixture(undefined, {observationState: () => observation});

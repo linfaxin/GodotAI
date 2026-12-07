@@ -73,6 +73,10 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 播放中可在同一调用中传入 `replayId`。它必须匹配该归档及时间线的当前宿主续播。调用先确认目标存在，再停稳续播并核验到该帧。暂停前发现目标越界、已失效或步号与帧 ID 不匹配时，返回 `not_found`，当前续播会继续。过期的续播 ID 返回 `not_ready`。同一续播已有定位请求在等待停稳时，其他定位请求返回 `busy`。等待停稳时取消定位会保留实际暂停帧。定位回执带上 `replayId`，状态订阅报告核验后的停帧。
 
+录制中可在同一调用中传入 `capture: {runId, captureId}`，其值来自 `get_playtest_archive().result.capture`。调用先确认目标已写入，随后停稳该录制，提交剩余帧并按裁剪后的范围重新核验原目标。仍有未消费的输入或 Store 效果时返回 `busy`，这些输入继续由录制消费。旧项目驱动缺少安全停录能力时返回 `unsupported`。在发出停录命令前可以取消。命令发出后，调用会等待收尾结果。
+
+录制定位的回执包含 `capture`，其中的 `recording` 和 `range` 给出最终写入结果及保留范围。如果目标在收尾时被裁剪，回执保留这份写入结果，`targetError` 为 `frame_unavailable`，`parked` 为 `null`。写入状态无法确认时返回 `write_unconfirmed`。
+
 拖动进度条时，宿主可连续调用 `scrub_playtest_replay({archiveId, timeline, step}, signal?)`。`step` 使用录制时的绝对步号，四舍五入到整数，再限制在所选时间线当前保留的录制帧范围内。正在核验的目标可以完成，排队中的目标合并为最新请求。同一批次未取消的调用收到最终目标的 `godotai.playtest.replay-seek/1` 回执，可用其中的 `parked` 继续回放或单步。取消单次调用会从这一批次移除该请求。正在续播时，先停下宿主续播再定位。录制中返回 `busy`。
 
 宿主可把回放回执中的 `parked` 坐标和运行 ID 传给 `read_playtest_render_evidence({archiveId, timeline, runId, step?, frameId?}, signal?)`。`godotai.playtest.render-evidence/1` 回执包含归档帧、构建和运行身份、渲染序号、`image.bytes` 中的 PNG（`ArrayBuffer`）、场景树采样，以及项目 `probes` 声明的属性。PNG 最长边上限为 960 像素，场景树按深度 4、最多 200 节点采样。截图和采样来自同一次渲染探针。用 `frameId` 可稳定寻址，也可用录制步号读取旧归档的停帧。读取期间继续播放、切换停帧或关闭预览会使旧请求返回 `not_ready`。该接口使用 Chromium Full/debug Direct 的探针能力。

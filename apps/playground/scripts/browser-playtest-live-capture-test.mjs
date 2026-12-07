@@ -79,6 +79,15 @@ try {
           globalThis.liveCaptureWire.push({id: data.id, op, kind: 'reply', through: data.value?.through, error: data.error, at: performance.now()});
         });
         this.addEventListener('message', event => {
+          if (this.seekTargetId !== undefined && event.data.id === this.seekTargetId) {
+            this.seekTargetId = undefined;
+            if (event.data.error) return;
+            const { data } = event;
+            event.stopImmediatePropagation();
+            globalThis.heldSeekTarget = data.value.step;
+            globalThis.releaseSeekTarget = () => this.dispatchEvent(new MessageEvent('message', { data }));
+            return;
+          }
           if (this.lostFinishId === undefined || event.data.id !== this.lostFinishId || event.data.error || event.data.progress) return;
           this.lostFinishId = undefined;
           event.stopImmediatePropagation();
@@ -86,6 +95,10 @@ try {
         });
       }
       postMessage(message, ...transfer) {
+        if (this.operations && message.op === 'frame-target' && globalThis.holdSeekTarget) {
+          this.seekTargetId = message.id;
+          globalThis.holdSeekTarget = false;
+        }
         if (this.operations && message.op === 'export-live-snapshot' && globalThis.holdFullSnapshot) {
           globalThis.holdFullSnapshot = false;
           super.postMessage({snapshotTest: 'arm'});
@@ -97,6 +110,11 @@ try {
           if (message.op === 'finish' && globalThis.dropFinishReceipt) {
             this.lostFinishId = message.id;
             globalThis.dropFinishReceipt = false;
+          }
+          if (message.op === 'finish' && globalThis.abortCaptureSeek) {
+            const abort = globalThis.abortCaptureSeek;
+            globalThis.abortCaptureSeek = undefined;
+            abort();
           }
         }
         return super.postMessage(message, ...transfer);
@@ -317,7 +335,35 @@ try {
   const stale = await player.evaluate(archiveId =>
     globalThis.godotPlayground.finish_playtest_capture({archiveId, runId: 'stale-run', captureId: 1}), archiveId);
   assert.equal(stale.error?.code, 'not_ready');
-  const rootFinish = await finishCapture({abort: true});
+  let rootFinish, expiredCaptureSeek;
+  if (rolling) {
+    const oldStep = await player.evaluate(archiveId => {
+      const api = globalThis.godotPlayground;
+      const { capture, retainedFrom } = api.get_playtest_archive().result;
+      const step = retainedFrom + 60;
+      globalThis.holdSeekTarget = true;
+      globalThis.expiringSeek = api.seek_playtest_frame({archiveId, timeline: 'original', step, capture})
+        .then(result => (globalThis.expiringSeekResult = result));
+      return step;
+    }, archiveId);
+    const heldStep = await player.waitForFunction(() => globalThis.heldSeekTarget ?? globalThis.expiringSeekResult);
+    assert.equal(await heldStep.jsonValue(), oldStep);
+    await waitForCommit(oldStep + windowSteps + 4);
+    const expired = await player.evaluate(async () => {
+      globalThis.releaseSeekTarget();
+      return globalThis.expiringSeek;
+    });
+    assert(expired.ok, JSON.stringify(expired));
+    expiredCaptureSeek = expired.result;
+    assert.equal(expiredCaptureSeek.target.step, oldStep);
+    assert.equal(expiredCaptureSeek.targetError, 'frame_unavailable');
+    assert.equal(expiredCaptureSeek.parked, null);
+    assert(expiredCaptureSeek.capture.range.first > oldStep);
+    const tail = await player.evaluate(input => globalThis.godotPlayground.seek_playtest_frame(input),
+      {archiveId, timeline: 'original', step: expiredCaptureSeek.capture.range.last});
+    assert(tail.ok, JSON.stringify(tail));
+    rootFinish = { ...expiredCaptureSeek.capture, parked: tail.result.parked };
+  } else rootFinish = await finishCapture({abort: true});
   const finalCapture = rootFinish.recording;
   assert.equal(finalCapture.reason, 'complete');
   assert.equal(rootFinish.timeline, 'original');
@@ -426,20 +472,45 @@ try {
 
 
   }
-  const branchFinish = await finishCapture({dropReceipt: true});
+  const seekWindow = rollingBranchShare ?? branchRange;
+  await waitForCommit(seekWindow.range.last + 8);
+  const captureSeek = await player.evaluate(async input => {
+    const api = globalThis.godotPlayground;
+    const capture = api.get_playtest_archive().result.capture;
+    const stale = await api.seek_playtest_frame({ ...input, capture: { ...capture, captureId: capture.captureId + 1 } });
+    const unavailable = await api.seek_playtest_frame({ ...input, step: 100_000, capture });
+    const before = await api.seek_playtest_frame({ ...input, capture }, AbortSignal.abort());
+    const abort = new AbortController();
+    globalThis.abortCaptureSeek = () => abort.abort();
+    globalThis.dropFinishReceipt = true;
+    const seek = await api.seek_playtest_frame({ ...input, capture }, abort.signal);
+    return { stale, unavailable, before, seek, abortedAfterStop: abort.signal.aborted };
+  }, {archiveId, timeline: branchRange.timeline, frameId: seekWindow.range.lastFrameId});
+  assert.equal(captureSeek.stale.error?.code, 'not_ready');
+  assert.equal(captureSeek.unavailable.error?.code, 'not_found');
+  assert.equal(captureSeek.before.error?.code, 'cancelled');
+  assert.equal(captureSeek.abortedAfterStop, true);
+  assert(captureSeek.seek.ok, JSON.stringify(captureSeek.seek));
+  const branchSeek = captureSeek.seek.result;
+  const branchFinish = { ...branchSeek.capture, parked: branchSeek.parked };
   const branchCapture = branchFinish.recording;
   assert.equal(branchFinish.timeline, branchRange.timeline);
   assert.equal(branchFinish.runId, emptyBranchFinish.runId);
   assert(branchFinish.captureId > emptyBranchFinish.captureId);
   assert.equal(branchFinish.range.last, branchCapture.committedThrough);
-  assert.equal(branchFinish.parked.step, branchCapture.committedThrough);
+  assert.equal(branchCapture.reason, 'complete');
+  assert.equal(branchCapture.acceptedThrough, branchCapture.committedThrough);
+  assert.equal(branchFinish.parked.step, seekWindow.range.last);
+  assert(branchFinish.parked.step < branchCapture.committedThrough);
+  assert.equal(branchSeek.verification.verifiedThrough, seekWindow.range.last);
+  assert.equal(branchFinish.parked.frameId, seekWindow.range.lastFrameId);
   assert.deepEqual(await player.evaluate(() => globalThis.liveCaptureWire.filter(event => event.op === 'finish' && event.kind === 'request')
     .map(event => event.path)), [branchFinish.timeline, branchFinish.timeline]);
   const parkedFrame = await player.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input), {
     archiveId, timeline: branchFinish.timeline, frameId: branchFinish.parked.frameId,
   });
   assert.equal(parkedFrame.ok, true, JSON.stringify(parkedFrame));
-  assert.equal(parkedFrame.result.step, branchCapture.committedThrough);
+  assert.equal(parkedFrame.result.step, seekWindow.range.last);
   let rollingResult;
   if (rolling) {
     const branchFirst = branchCapture.committedThrough - branchWindowSteps + 1;
@@ -516,6 +587,7 @@ try {
   }
   const report = {snapshot: snapshot.receipt, continuedDuringExport, finalCapture, branchRange, replay: replay.result, frozenDigest,
     hostFinish: {root: rootFinish, emptyBranch: emptyBranchFinish, branch: branchFinish, recoveredFinishReceipt: true},
+    liveSeek: { branch: branchSeek, expired: expiredCaptureSeek },
     playerShare: {range: playerRange, resumedKeyboardInput: true, replay: playerReplay.result}, ...(rollingResult && { rolling: rollingResult }), liveFullSnapshot};
   await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report));

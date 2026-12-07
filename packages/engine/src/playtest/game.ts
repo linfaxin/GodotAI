@@ -278,6 +278,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   get value(): StoreSnapshot<State> { return this.#value; }
   get step(): number { return this.#step; }
   get native(): Readonly<PlaytestObject> { return this.#native; }
+  get hasPendingEffects() { return this.#pending.length > 0; }
 
   captureCheckpoint(held: ReadonlySet<string>): PlaytestCheckpoint {
     if (this.#draft) throw Error('Checkpoint requires a settled Store');
@@ -731,7 +732,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     switch (command) {
       case 'describe':
         acknowledge({ contract: this.game.contract, initial: this.initial, step: this.step, mode: this.mode,
-          controlled: this.configured, playbackRate: this.playbackRate, ...(rollingCapture && { rollingCapture: true }) });
+          controlled: this.configured, playbackRate: this.playbackRate, captureSeek: true, ...(rollingCapture && { rollingCapture: true }) });
         break;
       case 'view-frame': {
         const presenter = this.game.restore;
@@ -830,6 +831,18 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         break;
       }
       case 'end-recording':
+        if (message.forSeek === true) {
+          if (!['record', 'branch', 'takeover'].includes(this.mode)) { reject('capture-not-active'); break; }
+          if (this.step !== this.settled) { reject('step-settling'); break; }
+          if (this.inputs.length || this.inputEffects.size || this.captureStep || this.game.store.hasPendingEffects) {
+            reject('capture-input-pending'); break;
+          }
+          this.manualCapture = this.transfer = this.waitingForFirstInput = false;
+          this.mode = 'parked';
+          this.game.pause(true);
+          acknowledge({ step: this.settled, captureSeek: true });
+          break;
+        }
         if (this.mode === 'record' || this.mode === 'branch') {
           if (this.manualCapture) this.endManualCapture('recording-ended', false);
           this.mode = 'live';

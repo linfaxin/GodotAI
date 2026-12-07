@@ -20,6 +20,7 @@ export interface PlaytestSessionEvent {
   streaming?: boolean;
   controlled?: boolean;
   rollingCapture?: boolean;
+  captureSeek?: boolean;
   playbackRate?: number;
   recording?: 'pending' | 'eligible' | 'unsupported';
   through?: number;

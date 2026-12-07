@@ -377,6 +377,37 @@ test('ending manual recording resumes live play and releases scripted actions', 
   assert.equal(owner.events.filter(event => event.kind === 'frame').length, 1);
 });
 
+test('ending capture for a seek waits for queued input and Store effects before parking', () => {
+  const owner = project();
+  owner.command('describe');
+  assert.equal(owner.events.at(-1).captureSeek, true);
+  owner.command('record');
+  owner.controller.input('right', true);
+  assert.equal(owner.controller.inputEffect('host-input', 4), true);
+  assert.equal(owner.store.enqueue('deferred-result', 5), true);
+  owner.command('end-recording', { forSeek: true });
+  assert.equal(owner.events.at(-1).reason, 'capture-input-pending');
+  owner.tick();
+  owner.tick();
+  const recorded = owner.events.at(-1).frame;
+  assert.deepEqual(recorded.input, [{ action: 'right', pressed: true }]);
+  assert.deepEqual(recorded.effects, [
+    { kind: 'external', name: 'deferred-result', value: 5 }, { kind: 'external', name: 'host-input', value: 4 },
+  ]);
+  owner.store.enqueue('new-result', 6);
+  owner.command('end-recording', { forSeek: true });
+  assert.equal(owner.events.at(-1).reason, 'capture-input-pending');
+  owner.tick();
+  assert.deepEqual(owner.events.at(-1).frame.effects, [{ kind: 'external', name: 'new-result', value: 6 }]);
+  owner.command('end-recording', { forSeek: true });
+  assert.deepEqual(owner.events.at(-1), { channel: PLAYTEST_CHANNEL, kind: 'ack', command: 'end-recording',
+    request: null, step: 2, captureSeek: true });
+  assert(owner.paused());
+  owner.controller.input('left', true);
+  owner.tick();
+  assert.equal(owner.store.step, 2);
+});
+
 test('controller parks at a prefix end, releases historical input on takeover and stops on divergence', () => {
   const owner = project();
   owner.command('prepare', { contract, initial: state(0), steps: 2 });

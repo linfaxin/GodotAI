@@ -58,7 +58,9 @@ type ReplayProgress = Partial<Pick<PlaytestReplayState, 'status' | 'runId' | 've
 type ReplayControl = { signal?: AbortSignal; from: number; report: (change: ReplayProgress) => void;
   rate?: { bind: (owner: PlaytestSession) => Promise<void>; release: (owner: PlaytestSession) => void } };
 export type PlaytestReplayInput = { archiveId: string } & PlaytestFrameSelector;
-export type PlaytestSeekReplayInput = PlaytestReplayInput & { replayId?: string };
+export type PlaytestSeekReplayInput = PlaytestReplayInput & (
+  { replayId?: string; capture?: never } | { replayId?: never; capture: Omit<PlaytestCaptureIdentity, 'archiveId'> }
+);
 export type PlaytestScrubInput = { archiveId: string; timeline: string; step: number };
 export type PlaytestStepReplayInput = { delta: number } & (
   (PlaytestReplayInput & { runId: string; replayId?: never })
@@ -570,13 +572,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     refreshReplayControls();
     return current;
   }
-  async function finishRecording(reason = 'complete') {
+  async function finishRecording(reason = 'complete', stopped?: Pick<PlaytestSessionEvent, 'step'>) {
     const current = recording, target = recordingTarget, owner = recordingOwner;
     if (!current || !target) return;
     let terminal = reason;
     if (owner && !current.stopping) {
       try {
-        const reply = await owner.send('end-recording');
+        const reply = stopped ?? await owner.send('end-recording');
         if (terminal === 'complete' && reply.step !== current.receivedThrough) terminal = 'sequence-gap';
       }
       catch { if (terminal === 'complete') terminal = 'runtime-unconfirmed'; }
@@ -1714,7 +1716,16 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       target: { step: target.step, frameId: target.frameId }, parked: replayParked(position, verification), verification };
   }
 
-  async function seekFrame({ archiveId, replayId, ...selector }: PlaytestSeekReplayInput, signal?: AbortSignal) {
+  function readSeekTarget(source: PlaytestArchiveSummary, selector: PlaytestFrameSelector, signal?: AbortSignal) {
+    const { timeline, step } = selector;
+    const item = source.paths.find(path => path.id === timeline);
+    if (!item || (step !== undefined && (step < firstVisibleStep(source, timeline) || step > item.through)))
+      throw new PlaytestArchiveError('frame_unavailable', '指定帧不在时间线当前保留范围内');
+    return readTarget(source, selector, signal);
+  }
+
+  async function seekFrame({ archiveId, replayId, capture, ...selector }: PlaytestSeekReplayInput, signal?: AbortSignal) {
+    if (capture) return seekFrameDuringCapture({ archiveId, runId: capture.runId, captureId: capture.captureId }, selector, signal);
     const { timeline } = selector;
     let address: PlaytestFrameSelector = selector;
     if (replayId !== undefined) {
@@ -1725,14 +1736,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (!playback || playback.archiveId !== archiveId || playback.replayId !== replayId || playback.timeline !== timeline)
         throw new PlaytestArchiveError('not_ready', '指定的续播已不可用');
       if (replayHandoff || replayScrub || replaySteps) throw new PlaytestArchiveError('busy', '请先完成当前回放定位');
-      const item = source.paths.find(path => path.id === timeline);
-      if (!item || (selector.step !== undefined && (selector.step < firstVisibleStep(source, timeline) || selector.step > item.through)))
-        throw new PlaytestArchiveError('frame_unavailable', '指定帧不在时间线当前保留范围内');
-
       replayHandoff = true;
       try {
         // Resolve the exact frame before interrupting playback, then keep its identity across the pause.
-        const target = await readTarget(source, address, signal);
+        const target = await readSeekTarget(source, address, signal);
         address = { timeline, step: target.step, frameId: target.frameId };
         await waitForReplayPause(playback, signal);
       } finally {
@@ -2156,27 +2163,95 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }, signal);
   }
 
-  async function finishCapture({ archiveId, runId, captureId: requestedCaptureId }: PlaytestCaptureIdentity, signal?: AbortSignal) {
+  function expectCapture({ runId, captureId: requestedCaptureId }: PlaytestCaptureIdentity) {
+    const target = recordingTarget, owner = recordingOwner;
+    if (!target || !recording || !owner || owner !== session || active?.runId !== runId || captureId !== requestedCaptureId)
+      throw new PlaytestArchiveError('not_ready', '指定的试玩录制已不可用');
+    return { target, owner };
+  }
+
+  async function commitCapture(target: RecordingTarget, runId: string, stopped?: Pick<PlaytestSessionEvent, 'step'>) {
+    label('正在写入剩余录制帧…');
+    const finished = await finishRecording('complete', stopped) ?? (stopped ? await target.finished : undefined);
+    if (!finished) throw new PlaytestArchiveError('not_ready', '指定预览已结束录制');
+    const { archive: source, result } = finished;
+    const { committedThrough, reason } = result;
+    const emptyBranch = target.parent && committedThrough < target.firstCaptureStep ? target.parent : undefined;
+    const item = source?.paths.find(path => path.id === (emptyBranch?.path ?? target.path()));
+    if (!source || !item || reason === 'write-unconfirmed' || reason === 'write-conflict'
+      || reason === 'finalize-failed' || result.finalizationError
+      || !emptyBranch && (item.through !== committedThrough || item.state !== reason)) {
+      if (active?.runId === runId) await stopPreview().catch(() => {});
+      throw new PlaytestWriteUnconfirmedError('归档最终写入或时间线状态待确认');
+    }
+    return { source, result, item, emptyBranch, range: { first: retainedStart(source, item.id), last: item.through } };
+  }
+
+  async function seekFrameDuringCapture(input: PlaytestCaptureIdentity, selector: PlaytestFrameSelector, signal?: AbortSignal) {
+    const { archiveId, runId } = input;
+    if (summary?.id !== archiveId) return undefined;
+    if (pending || continuation || liveSharing) throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
+    const { target, owner } = expectCapture(input);
+    return performOperation('playtest-replay-seek-capture', async operationSignal => {
+      let selected: PlaytestFrameTarget;
+      try {
+        operationSignal.throwIfAborted();
+        const current = await archive().summary();
+        if (current.id !== archiveId || summary?.id !== archiveId) throw new PlaytestArchiveError('not_ready', '当前归档已切换');
+        selected = await readSeekTarget(current, selector, operationSignal);
+        const driver = await owner.send('describe');
+        if (driver.captureSeek !== true) throw new PlaytestArchiveError('unsupported', '当前录制驱动不支持安全定位');
+        expectCapture(input);
+        if (recording?.stopping) throw new PlaytestArchiveError('not_ready', '指定的试玩录制正在结束');
+        operationSignal.throwIfAborted();
+      } catch (error) {
+        if (operationSignal.aborted) throw new DOMException('操作已取消', 'AbortError');
+        throw error;
+      }
+
+      let stopped: PlaytestSessionEvent;
+      try {
+        stopped = await owner.send('end-recording', { forSeek: true });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : '';
+        if (reason === 'capture-input-pending' || reason === 'step-settling')
+          throw new PlaytestArchiveError('busy', '请等待当前录制消费已接收的输入');
+        if (reason === 'capture-not-active') throw new PlaytestArchiveError('not_ready', '指定的试玩录制已不可用');
+        throw new PlaytestWriteUnconfirmedError('未能确认录制已安全停稳', { cause: error });
+      }
+      if (stopped.captureSeek !== true || !Number.isSafeInteger(stopped.step))
+        throw new PlaytestWriteUnconfirmedError('录制停帧回执无效');
+
+      // The driver has closed this capture. Confirm its writes and report the outcome even after caller cancellation.
+      const { source, item, range, result } = await commitCapture(target, runId, stopped);
+      if (result.reason !== 'complete' || result.committedThrough !== stopped.step)
+        throw new PlaytestWriteUnconfirmedError('未能确认全部已录制帧的写入');
+      const capture = { ...input, timeline: item.id, range, recording: result };
+      const { timeline, step, frameId } = selected;
+      const address = { timeline, step, frameId };
+      try {
+        const replaySignal = new AbortController().signal;
+        const receipt = await seekReceipt(source, await readSeekTarget(source, address, replaySignal), replaySignal);
+        return { ...receipt, capture };
+      } catch (error) {
+        label('录制已写入 · ' + operationError(error));
+        const receipt = { schema: 'godotai.playtest.replay-seek/1' as const, archiveId, timeline,
+          target: { step, frameId }, parked: null, verification: null, capture };
+        return unavailableFrame(error) ? { ...receipt, targetError: 'frame_unavailable' as const }
+          : { ...receipt, parkingError: operationError(error) };
+      }
+    }, signal);
+  }
+
+  async function finishCapture(input: PlaytestCaptureIdentity, signal?: AbortSignal) {
+    const { archiveId, runId, captureId: requestedCaptureId } = input;
     if (summary?.id !== archiveId) return undefined;
     if (pending || continuation) throw new PlaytestArchiveError('busy', '请先完成当前试玩操作');
-    const target = recordingTarget;
-    if (!target || !recording || active?.runId !== runId || captureId !== requestedCaptureId)
-      throw new PlaytestArchiveError('not_ready', '指定的试玩录制已不可用');
+    const { target } = expectCapture(input);
     return performOperation('playtest-host-finish', async operationSignal => {
       if (operationSignal.aborted) throw new DOMException('操作已取消', 'AbortError');
-      label('正在写入剩余录制帧…');
-      const finished = await finishRecording();
-      if (!finished) throw new PlaytestArchiveError('not_ready', '指定预览已结束录制');
-      const { archive: source, result } = finished;
-      const { committedThrough, reason } = result;
-      const emptyBranch = target.parent && committedThrough < target.firstCaptureStep ? target.parent : undefined;
-      const item = source?.paths.find(path => path.id === (emptyBranch?.path ?? target.path()));
-      if (!source || !item || reason === 'write-unconfirmed' || reason === 'write-conflict'
-        || reason === 'finalize-failed' || result.finalizationError
-        || !emptyBranch && (item.through !== committedThrough || item.state !== reason)) {
-        if (active?.runId === runId) await stopPreview().catch(() => {});
-        throw new PlaytestWriteUnconfirmedError('归档最终写入或时间线状态待确认');
-      }
+      const { source, result, item, emptyBranch, range } = await commitCapture(target, runId);
+      const { committedThrough } = result;
 
       // The owned capture is already closed. Finish restoring the committed frame even if the caller aborts.
       const replaySignal = new AbortController().signal;
@@ -2201,7 +2276,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         label('录制已写入 · 无法停在最后提交的帧');
       }
       return { schema: 'godotai.playtest.capture-finish/1' as const, archiveId, runId, captureId: requestedCaptureId, timeline: item.id,
-        range: { first: retainedStart(source, item.id), last: item.through }, recording: result, parked: position,
+        range, recording: result, parked: position,
         ...(parkingError === undefined ? {} : { parkingError }) };
     }, signal);
   }
