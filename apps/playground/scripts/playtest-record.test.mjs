@@ -3,6 +3,7 @@ import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { queuePlayerSave } from '../src/playtest-player-save.ts';
 import { recordPlaytest, runRecordingScript } from '../../../scripts/playtest-run.mjs';
 
 test('raw keyboard capture fails when the key release does not reach the page', async () => {
@@ -34,4 +35,28 @@ test('oversized encoded feedback is rejected before opening a project or creatin
     site: missing, input: missing, out, feedback: '"'.repeat(33_000),
   }), /Playtest observation exceeds budget/);
   await assert.rejects(stat(out), { code: 'ENOENT' });
+});
+
+test('a player save buffers only the latest snapshot while archive writes can continue', async () => {
+  const written = [];
+  const first = Promise.withResolvers();
+  const latest = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const save = queuePlayerSave({ slot: 0 }, async value => {
+    written.push(value.slot);
+    if (value.slot === 1) {
+      first.resolve();
+      await release.promise;
+    } else latest.resolve();
+  });
+
+  assert.equal(save({ slot: 1 }), undefined);
+  assert.deepEqual(written, []);
+  await first.promise;
+  assert.equal(save({ slot: 2 }), undefined);
+  assert.equal(save({ slot: 3 }), undefined);
+  assert.deepEqual(written, [1]);
+  release.resolve();
+  await latest.promise;
+  assert.deepEqual(written, [1, 3]);
 });

@@ -21,6 +21,17 @@ const check = (...args) => {
   assert.equal(report.ok, true, result.stdout);
   return report;
 };
+const predicateMiss = (through, ...args) => {
+  const result = run(...args);
+  assert.equal(result.status, 1, result.error?.message ?? result.stderr);
+  assert.equal(result.stderr, '');
+  const report = JSON.parse(result.stdout);
+  const { ok, reason, committedThrough, acceptedThrough, firstMissing } = report;
+  assert.deepEqual({ ok, reason, committedThrough, acceptedThrough, firstMissing }, {
+    ok: false, reason: 'state-condition-not-met', committedThrough: through, acceptedThrough: through, firstMissing: through + 1,
+  });
+  return report;
+};
 const script = async (filename, steps) => {
   const target = path.join(output, filename + '.json');
   await writeFile(target, JSON.stringify({ steps }));
@@ -72,6 +83,27 @@ assert.equal(originalVerification.sourceTimelineSha256, recorded.sourceTimelineS
 assert.equal(branchVerification.sourceTimelineSha256, branch.timelineSha256);
 console.log('手动分支保留原始数据并独立重放', { cut: branch.cut, through: branch.committedThrough });
 
+const checkedOut = path.join(output, 'checked-out.godotrecord');
+const checkout = run('branches', branched, 'checkout', '--timeline', 'manual', '--out', checkedOut);
+assert.equal(checkout.status, 0, checkout.stderr);
+const head = JSON.parse(checkout.stdout).head;
+assert.equal(head.timeline, 'manual');
+const frames = check('frame', 'list', checkedOut, '--limit', '1');
+assert.equal(frames.timeline, 'manual');
+assert.equal(frames.committedThrough, 5);
+assert.equal(check('frame', 'query', checkedOut, '--step', '4', '--timeline', 'original').value.count, 2);
+assert.equal(check('frame', 'query', checkedOut, '--frame-id', head.frameId).timeline, 'manual');
+assert.equal(check('frame', 'diff', checkedOut, '--from', '3', '--to', '5', '--field', '/count').from.timeline, 'manual');
+const planFile = path.join(output, 'active-branch-plan.json');
+await writeFile(planFile, JSON.stringify([{ op: 'query', at: { frameId: head.frameId }, field: '/count' }]));
+const plan = run('frame', 'plan', checkedOut, '--plan-file', planFile);
+assert.equal(plan.status, 0, plan.stderr);
+assert.equal(JSON.parse(plan.stdout).results[0].timeline, 'manual');
+const note = check('feedback', 'add', checkedOut, '--frame-id', head.frameId, '--text', 'Active branch ending');
+assert.equal(note.timeline, 'manual');
+assert.equal(check('feedback', 'list', checkedOut, '--frame-id', head.frameId).items[0].text, 'Active branch ending');
+assert.equal(check('extract', checkedOut, '--from', '4', '--to', '5', '--out', path.join(output, 'active-branch.json')).timeline, 'manual');
+
 const nestedInput = await script('nested-input', [{ steps: 2, input: [action(true)] }]);
 const nestedFile = path.join(output, 'nested.godotrecord');
 const nested = check('branch', branched, '--timeline', 'manual', '--name', 'nested', '--input', nestedInput, '--out', nestedFile);
@@ -80,12 +112,27 @@ assert.equal(nested.committedThrough, 7);
 assert.equal(nested.sourceTimelineSha256, branch.timelineSha256);
 assert.equal(check('verify', nestedFile, '--timeline', 'nested').sourceTimelineSha256, nested.timelineSha256);
 
-const unmet = await script('unmet-input', [{ steps: 1 }, { steps: 2, until: { field: '/count', equals: 99 } }]);
-const failure = path.join(output, 'unpublished.godotrecord');
-const failed = run('branch', source, '--step', '2', '--input', unmet, '--out', failure);
-assert.equal(failed.status, 1, failed.error?.message ?? failed.stderr);
-assert.match(failed.stderr, /state-condition-not-met/);
-await assert.rejects(stat(failure), { code: 'ENOENT' });
+const unmet = await script('unmet-input', [
+  { steps: 1 }, { steps: 2, until: { field: '/count', equals: 99 } }, { steps: 1, input: [action(true)] },
+]);
+const partialBranch = path.join(output, 'partial-branch.godotrecord');
+const branchMiss = predicateMiss(5, 'branch', source, '--step', '2', '--name', 'unmet', '--input', unmet, '--out', partialBranch);
+assert.equal(branchMiss.sourceTimelineSha256, branch.sourceTimelineSha256);
+const partial = await readPlaytestArchive(partialBranch);
+try {
+  const unmatched = partial.archive.paths().find(item => item.id === 'unmet');
+  assert.equal(unmatched.state, 'state-condition-not-met');
+  assert.equal(unmatched.through, 5);
+  assert.deepEqual(partial.archive.frames('unmet', 3, 5).map(frame => frame.store.count), [1, 1, 1]);
+} finally { partial.close(); }
+assert.equal(check('verify', partialBranch, '--timeline', 'original').sourceTimelineSha256, recorded.sourceTimelineSha256);
+assert.equal(check('verify', partialBranch, '--timeline', 'unmet').sourceTimelineSha256, branchMiss.timelineSha256);
+const runtimeFailure = await script('invalid-input-clock', [{ steps: 1 }, { steps: 1, inputTimeMs: 0 }]);
+const unpublished = path.join(output, 'unpublished.godotrecord');
+const failedBranch = run('branch', source, '--step', '2', '--input', runtimeFailure, '--out', unpublished);
+assert.equal(failedBranch.status, 1, failedBranch.error?.message ?? failedBranch.stderr);
+assert.match(failedBranch.stderr, /invalid-input-time/);
+await assert.rejects(stat(unpublished), { code: 'ENOENT' });
 assert.equal(await digest(source), sourceDigest);
 
 const stepped = path.join(output, 'stepped.godotrecord');
@@ -112,19 +159,27 @@ assert.equal(winner.previousHead, 9);
 assert.equal(winner.committedThrough, 11);
 
 const beforeFailedStep = await digest(stepped);
-const failedStep = run('step', stepped, '--timeline', 'manual', '--expect-head', '11', '--input', unmet);
+const failedStep = run('step', stepped, '--timeline', 'manual', '--expect-head', '11', '--input', runtimeFailure);
 assert.equal(failedStep.status, 1, failedStep.error?.message ?? failedStep.stderr);
-assert.match(failedStep.stderr, /state-condition-not-met/);
+assert.match(failedStep.stderr, /invalid-input-time/);
 assert.equal(await digest(stepped), beforeFailedStep);
+const stepMiss = predicateMiss(14, 'step', stepped, '--timeline', 'manual', '--expect-head', '11', '--input', unmet);
+assert.equal(stepMiss.previousHead, 11);
+assert.equal(stepMiss.sourceTimelineSha256, winner.timelineSha256);
 const headVerification = check('verify', stepped, '--timeline', 'manual');
-assert.equal(headVerification.sourceTimelineSha256, winner.timelineSha256);
+assert.equal(headVerification.sourceTimelineSha256, stepMiss.timelineSha256);
 assert.equal(check('verify', stepped, '--timeline', 'original').sourceTimelineSha256, originalVerification.sourceTimelineSha256);
 const appended = await readPlaytestArchive(stepped);
 try {
-  assert.deepEqual(appended.archive.paths().map(path => [path.id, path.through]), [['manual', 11], ['original', 4]]);
-  assert.deepEqual(appended.archive.frames('manual', 6, 11).map(frame => frame.store.count), [3, 3, 4, 4, 5, 5]);
-  assert.deepEqual(appended.archive.observations('manual').filter(item => item.kind === 'head-append').map(item => item.step), [6, 8, 10]);
+  assert.deepEqual(appended.archive.paths().map(path => [path.id, path.through, path.state]),
+    [['manual', 14, 'state-condition-not-met'], ['original', 4, 'complete']]);
+  assert.deepEqual(appended.archive.frames('manual', 6, 14).map(frame => frame.store.count), [3, 3, 4, 4, 5, 5, 5, 5, 5]);
+  assert.deepEqual(appended.archive.observations('manual').filter(item => item.kind === 'head-append').map(item => item.step), [6, 8, 10, 12]);
 } finally { appended.close(); }
+const resumed = check(...stepArgs(14));
+assert.equal(resumed.committedThrough, 16);
+assert.equal(resumed.sourceTimelineSha256, stepMiss.timelineSha256);
+assert.equal(check('verify', stepped, '--timeline', 'manual').sourceTimelineSha256, resumed.timelineSha256);
 
 const empty = path.join(output, 'empty.godotrecord');
 const invalidInput = await script('invalid-action', [{ steps: 1, input: [{ action: 'unknown-action', pressed: true }] }]);
@@ -144,7 +199,9 @@ assert.equal(check('verify', empty).sourceTimelineSha256, initialStep.timelineSh
 const report = { source, branched, nestedFile, originalVerifiedThrough: originalVerification.through,
   branchVerifiedThrough: branchVerification.through, cut: branch.cut, nestedCut: nested.cut,
   nestedVerifiedThrough: nested.committedThrough, sourceUnchanged: true, failedBranchUnpublished: true,
-  step: { filename: stepped, heads: [5, 7, 9, 11], concurrentWriters: 2, acceptedWriters: winners.length,
-    verifiedThrough: headVerification.through, failedStepUnchanged: true, verifiedFromZeroThrough: initialStep.committedThrough } };
+  partialBranch: { filename: partialBranch, through: branchMiss.committedThrough, reason: branchMiss.reason },
+  step: { filename: stepped, heads: [5, 7, 9, 11, 14, 16], concurrentWriters: 2, acceptedWriters: winners.length,
+    predicateMissVerifiedThrough: headVerification.through, predicateMissReason: stepMiss.reason, failedStepUnchanged: true,
+    resumedThrough: resumed.committedThrough, verifiedFromZeroThrough: initialStep.committedThrough } };
 await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2));
 console.log('分支 HEAD 续录和未完成输出校验', report);

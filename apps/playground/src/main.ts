@@ -683,6 +683,7 @@ async function start(){
   else{
    sessionReleaseContext=await loadReleaseContext();if(sessionReleaseContext.engineProfile!==siteEngineProfile)throw Error('E_SITE_ENGINE_PROFILE');
    const manifest=await loadEngineRelease();
+   $('playtest-jolt-template').hidden=!manifest.build?.engineRecipe?.patches?.some(patch=>patch.patchId==='godotjs-playtest-jolt-v1');
    methodExampleAvailable=manifest.api.authoring?.runtimeMethod===true&&manifest.runtimeAbi?.runtimeCall===1 &&
     new URL(location.href).searchParams.get('presentationBackend')!=='bitmap';
    debugRecorder.setContext({release:{status:'available',value:debugRelease(sessionReleaseContext)}});

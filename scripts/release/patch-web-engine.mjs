@@ -24,14 +24,17 @@ import {AUDIO_WORKLET_FINISH_PATH,patchAudioWorkletFinish,unpatchAudioWorkletFin
 import {GAME_PROBE_PATHS,GAME_PROBE_PATCH,GAME_PROBE_REMOVAL_PATCH,patchGameProbe,unpatchGameProbe} from './patch-web-game-probe.mjs';
 import {INPUT_SCRIPT_PATHS,INPUT_SCRIPT_PATCH,INPUT_SCRIPT_REMOVAL_PATCH,patchInputScript,unpatchInputScript} from './patch-web-input-script.mjs';
 import {PLAYTEST_PATCH,PLAYTEST_RELEASE_PATCH,patchPlaytest,unpatchPlaytest} from './patch-web-playtest.mjs';
+import {PLAYTEST_PHYSICS_2D_PATCH,PLAYTEST_PHYSICS_2D_PATHS,patchPlaytestPhysics2D} from './patch-playtest-physics-2d.mjs';
+import {PLAYTEST_JOLT_PATCH,PLAYTEST_JOLT_PATHS,patchPlaytestJolt} from './patch-playtest-jolt.mjs';
 
 const repo=fileURLToPath(new URL('../../',import.meta.url));
 const execute=promisify(execFile),hash=value=>createHash('sha256').update(value).digest('hex');
-export async function applyWebEnginePatches(root,{python='python3',executionModel='window',gameProbe=true,inputScript=gameProbe,releasePlaytest=false}={}) {
+export async function applyWebEnginePatches(root,{python='python3',executionModel='window',gameProbe=true,inputScript=gameProbe,releasePlaytest=false,experimentalPhysics=false}={}) {
  const planned=[];
  const enableGameProbe=executionModel==='window'&&gameProbe;
  const enableInputScript=enableGameProbe&&inputScript;
  if(releasePlaytest&&(executionModel!=='window'||enableGameProbe))throw Error('E_PLAYTEST_TARGET: incompatible playtest patch options');
+ if(experimentalPhysics&&!enableInputScript&&!releasePlaytest)throw Error('E_PLAYTEST_TARGET: experimental physics requires a controlled Web playtest build');
  const gameProbeImplementation='scripts/release/patch-web-game-probe.mjs';
  const inputScriptImplementation='scripts/release/patch-web-input-script.mjs';
  const playtestImplementation='scripts/release/patch-web-playtest.mjs';
@@ -142,6 +145,19 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
   const path='main/main.cpp',before=await plannedSource(path);
   await add(path,patchPlaytest(before,releasePlaytest),releasePlaytest?PLAYTEST_RELEASE_PATCH:PLAYTEST_PATCH,playtestImplementation,before);
  }
+ for(const path of PLAYTEST_PHYSICS_2D_PATHS){
+  const before=await plannedSource(path);
+  const code=patchPlaytestPhysics2D(path,before,experimentalPhysics);
+  if(code!==before||experimentalPhysics)await add(path,code,
+   experimentalPhysics?PLAYTEST_PHYSICS_2D_PATCH:PLAYTEST_PHYSICS_2D_PATCH+'-removal','scripts/release/patch-playtest-physics-2d.mjs',before);
+ }
+ const enableJoltCheckpoints=experimentalPhysics&&enableInputScript;
+ for(const path of PLAYTEST_JOLT_PATHS){
+  const before=await plannedSource(path);
+  const code=patchPlaytestJolt(path,before,enableJoltCheckpoints);
+  if(code!==before||enableJoltCheckpoints)await add(path,code,
+   enableJoltCheckpoints?PLAYTEST_JOLT_PATCH:PLAYTEST_JOLT_PATCH+'-removal','scripts/release/patch-playtest-jolt.mjs',before);
+ }
  const final=new Map(planned.map(item=>[item.record.path,item]));
  for(const [path,{code,record}]of final){
   const initial=planned.find(item=>item.record.path===path).record;
@@ -150,6 +166,6 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
  return planned.map(({record})=>record);
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
- if(!process.argv[2])throw Error('Usage: node patch-web-engine.mjs <godot-source>');
- console.log(JSON.stringify(await applyWebEnginePatches(resolve(process.argv[2]))));
+ if(!process.argv[2])throw Error('Usage: node patch-web-engine.mjs <godot-source> [--experimental-playtest-physics]');
+ console.log(JSON.stringify(await applyWebEnginePatches(resolve(process.argv[2]),{experimentalPhysics:process.argv.includes('--experimental-playtest-physics')})));
 }

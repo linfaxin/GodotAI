@@ -9,6 +9,7 @@ export interface EngineRelease {
  schemaVersion:2;runtimeAbi?:VerifiedRelease['runtimeAbi'];runtimeProfile:string;id:string;candidateId?:string;engineId?:string;extensionId?:string;artifactReceiptVersion?:2;
  engine:{javascript:ReleaseAsset;wasm:ReleaseAsset;host?:ReleaseAsset;worklets?:ReleaseAsset[];execution?:ExecutionContract;workerAssets?:Array<ReleaseAsset&{role?:string}>};
  execution?:ExecutionContract;
+ build?:{engineRecipe?:{patches?:{patchId:string}[]}};
  api:{ir:ReleaseAsset;typeSnapshot:ReleaseAsset;authoring?:{version:1;runtimeMethod:boolean};declarations?:unknown;hash?:string;bindingVersion?:string;namingProfiles?:Partial<Record<'snake'|'camel',{typeSnapshot:ReleaseAsset}>>};
  sdk:{vendor:ReleaseAsset;vendors?:Partial<Record<'development'|'production',ReleaseAsset>>;runtimeModules:Record<string,ReleaseAsset>};
 }

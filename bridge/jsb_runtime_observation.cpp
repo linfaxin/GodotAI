@@ -9,6 +9,7 @@
 #include "core/os/os.h"
 #include "main/main.h"
 #include "scene/2d/node_2d.h"
+#include "scene/gui/control.h"
 #include "scene/main/scene_tree.h"
 #include "scene/main/window.h"
 #include <cstring>
@@ -299,6 +300,29 @@ CharString execute_runtime_write(const char* request, uint32_t size) {
 } // namespace jsb
 
 
+namespace jsb::game_probe {
+bool valid_hit_coordinate(double value) { return value >= 0.0 && value < 1.0; }
+
+Dictionary hit_control(const SceneTree* tree, double x, double y) {
+    const auto root = tree->get_root();
+    const Rect2 viewport = root->get_visible_rect();
+    const Vector2 point = viewport.position + Vector2(x, y) * viewport.size;
+    Dictionary result;
+    result["point"] = runtime_access::coordinates(point);
+    result["viewport"] = runtime_access::coordinates(viewport.size);
+    result["target"] = Variant();
+    if (viewport.has_point(point)) {
+        if (const Control* control = root->gui_find_control(point)) {
+            Dictionary target;
+            target["path"] = String(control->get_path());
+            target["type"] = control->get_class();
+            result["target"] = target;
+        }
+    }
+    return result;
+}
+} // namespace jsb::game_probe
+
 #if JSB_WITH_WEB && !defined(THREADS_ENABLED)
 namespace jsb::game_probe {
 namespace {
@@ -313,6 +337,9 @@ struct ProbeProperty {
 struct ProbeQuery {
     bool rendered = false;
     bool tree = false;
+    bool hit = false;
+    double hit_x = 0.0;
+    double hit_y = 0.0;
     String tree_path;
     Vector<String> tree_components;
     int depth = 2;
@@ -339,7 +366,7 @@ unsigned commits = 0;
 
 bool read_query(const Dictionary& input, ProbeQuery& query) {
     int max_dimension;
-    if (!keys(input, {"screenshot", "props", "maxDimension"}, {"tree"}) ||
+    if (!keys(input, {"screenshot", "props", "maxDimension"}, {"tree", "hit"}) ||
         input["screenshot"].get_type() != Variant::BOOL || input["props"].get_type() != Variant::ARRAY ||
         !read_integer(input, "maxDimension", 1024, 16, 1024, max_dimension))
         return false;
@@ -356,6 +383,15 @@ bool read_query(const Dictionary& input, ProbeQuery& query) {
         for (const ProbeProperty& previous : query.properties)
             if (previous.path == property.path && previous.name == property.name) return false;
         query.properties.push_back(std::move(property));
+    }
+    if (input.has("hit")) {
+        if (query.rendered || input["hit"].get_type() != Variant::DICTIONARY) return false;
+        const Dictionary hit = input["hit"];
+        if (!keys(hit, {"x", "y"}) || !hit["x"].is_num() || !hit["y"].is_num()) return false;
+        query.hit_x = hit["x"];
+        query.hit_y = hit["y"];
+        if (!valid_hit_coordinate(query.hit_x) || !valid_hit_coordinate(query.hit_y)) return false;
+        query.hit = true;
     }
     if (input.has("tree")) {
         if (input["tree"].get_type() != Variant::DICTIONARY) return false;
@@ -435,6 +471,10 @@ Dictionary snapshot(const SceneTree* tree, uint32_t iteration, uint32_t serial) 
     if (serial) result["renderSerial"] = serial;
     result["properties"] = properties;
     result["tree"] = sampled_tree;
+    if (pending.query.hit) {
+        if (!tree->is_paused()) return error_reply("not_ready", "A parked viewport is required");
+        result["hit"] = hit_control(tree, pending.query.hit_x, pending.query.hit_y);
+    }
     return success_reply(result);
 }
 } // namespace

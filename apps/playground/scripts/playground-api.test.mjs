@@ -370,6 +370,7 @@ test('Store replay rates validate input and acknowledge archived driver capabili
   });
   const set = {archiveId: 'opened', replayId: 'playing', rate: 4};
   const resume = {archiveId: 'opened', timeline: 'original', step: 9, runId: 'parked-run', rate: 0.25};
+  const queuedResume = {archiveId: 'opened', timeline: 'original', rate: 0.25};
   for (const rate of [0, 0.24, 4.01, NaN, Infinity, '2']) {
     assert.equal((await api.set_playtest_replay_rate({...set, rate})).error.code, 'invalid_input');
     assert.equal((await api.resume_playtest_replay({...resume, rate})).error.code, 'invalid_input');
@@ -382,7 +383,9 @@ test('Store replay rates validate input and acknowledge archived driver capabili
   assert.equal((await api.set_playtest_replay_rate({...set, archiveId: 'legacy'})).error.code, 'unsupported');
   assert.deepEqual(unwrap(await api.set_playtest_replay_rate(set)), set);
   assert.deepEqual(unwrap(await api.resume_playtest_replay(resume)), resume);
-  assert.deepEqual(calls.slice(-2), [set, resume]);
+  assert.equal((await api.resume_playtest_replay({...queuedResume, step: 9})).error.code, 'invalid_input');
+  assert.deepEqual(unwrap(await api.resume_playtest_replay(queuedResume)), queuedResume);
+  assert.deepEqual(calls.slice(-3), [set, resume, queuedResume]);
 });
 
 test('Store pause and relative stepping validate active and parked playback addresses', async () => {
@@ -405,6 +408,7 @@ test('Store pause and relative stepping validate active and parked playback addr
   const playback = {archiveId: 'opened', replayId: 'playing'};
   const input = {archiveId: 'opened', timeline: 'original', runId: 'parked-run', step: 8, delta: 1};
   const active = {...playback, timeline: input.timeline, delta: -4};
+  const queued = {archiveId: input.archiveId, timeline: input.timeline, delta: -1};
   assert.equal((await api.pause_playtest_replay({archiveId: playback.archiveId})).error.code, 'invalid_input');
   assert.equal((await api.pause_playtest_replay(playback, AbortSignal.abort())).error.code, 'cancelled');
   for (const delta of [undefined, 0, 0.5, -1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, '1'])
@@ -421,7 +425,8 @@ test('Store pause and relative stepping validate active and parked playback addr
   const jumps = [1, -2, 8, Number.MAX_SAFE_INTEGER].map(delta => ({...input, delta}));
   for (const jump of jumps) assert.deepEqual(unwrap(await api.step_playtest_replay(jump, signal)), step);
   assert.deepEqual(unwrap(await api.step_playtest_replay(active, signal)), step);
-  assert.deepEqual(calls.slice(1), [playback, ...jumps, active].map(input => ({input, signal})));
+  assert.deepEqual(unwrap(await api.step_playtest_replay(queued, signal)), step);
+  assert.deepEqual(calls.slice(1), [playback, ...jumps, active, queued].map(input => ({input, signal})));
 });
 
 test('Store capture steps infer the recorded timeline and return the result after a late abort', async () => {

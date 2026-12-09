@@ -1,0 +1,201 @@
+import { createRuntimeBinding, type ProjectData } from '../packages/engine/src/runtime-host.js';
+import { PLAYTEST_CHANNEL, PLAYTEST_GROUP, playtestDifferences, playtestJSON, type PlaytestFrame, type PlaytestStepRequest } from '../packages/engine/src/playtest/game.js';
+import { readPlaytestFrameHit } from '../packages/engine/src/playtest/frame-hit.js';
+import { PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '../packages/engine/src/playtest/session.js';
+
+const G = require('godot');
+const native = require('godot-jsb').internal.native_runtime;
+const config = JSON.parse(G.FileAccess.get_file_as_string(G.OS.get_environment('GODOTAI_NATIVE_PLAYTEST_CONFIG')));
+
+async function readFrames(first: number, last: number): Promise<PlaytestFrame[]> {
+  const firstPage = Math.floor((first - config.first) / 32);
+  const lastPage = Math.floor((last - config.first) / 32);
+  const frames: PlaytestFrame[] = [];
+  for (let page = firstPage; page <= lastPage; page++) {
+    const file = config.framesDirectory + '/' + page + '.json';
+    frames.push(...JSON.parse(G.FileAccess.get_file_as_string(file))
+      .filter((frame: PlaytestFrame) => frame.step >= first && frame.step <= last));
+  }
+  return frames;
+}
+
+export default class NativePlaytestDriver extends G.Node {
+  private started = false;
+  private finished = false;
+  private priorPhysicsFrame?: number;
+  private runId = 'native-playtest';
+  private session?: PlaytestSession;
+  private binding?: ReturnType<typeof createRuntimeBinding>;
+  private deliver?: (value: ProjectData) => void;
+
+  _ready() {
+    try {
+      const tree = this.get_tree();
+      tree.paused = true;
+      const epoch = 'native:' + native.environmentId;
+      const binding = createRuntimeBinding({
+        sessionId: this.runId, role: 'engine',
+        onDiagnostic: diagnostic => { this.finish({ ok: false, reason: diagnostic.message }); },
+        onPlaytest: value => { this.deliver?.(value); },
+      });
+      if (typeof native.setCleanupHandlers !== 'function' || !native.environmentId || !native.worldId
+        || (globalThis as any).__godotjsRuntimeHost) throw Error('A compatible isolated GodotJS native runtime is required');
+      binding.beginNativeEpoch(epoch);
+      (globalThis as any).__godotjsRuntimeHost = this.binding = binding;
+      native.setCleanupHandlers(() => binding.beginClose('native-quit'), () => {
+        void binding.drainClose();
+        const progress = binding.closeProgress();
+        return binding.failure ? { ...progress, status: 'failed' } : progress;
+      }, () => binding.endNativeEpoch(epoch));
+      tree.process_frame.connect(G.Callable.create(() => this.settle()));
+      if (tree.change_scene_to_file(G.ProjectSettings.get_setting('application/run/main_scene')) !== 0)
+        throw Error('Cannot load the archived main scene');
+    } catch (error) { this.finish({ ok: false, reason: String(error) }); }
+  }
+
+  private settle() {
+    if (this.finished) return;
+    try {
+      const tree = this.get_tree();
+      const owner = this.binding?.playtestStatus();
+      if (!owner?.ready) {
+        if (this.started) throw Error('The native playtest entry closed before verification');
+        return;
+      }
+      const driver = tree.get_first_node_in_group(PLAYTEST_GROUP);
+      if (!driver?.has_method('_godotai_playtest_settled') || tree.get_node_count_in_group(PLAYTEST_GROUP) !== 1)
+        throw Error('The project needs one native playtest driver');
+      const physicsFrame = Number(G.Engine.get_physics_frames());
+      if (this.priorPhysicsFrame !== undefined && physicsFrame !== this.priorPhysicsFrame + 1)
+        throw Error('The native process did not settle exactly one physics frame');
+      this.priorPhysicsFrame = physicsFrame;
+      driver.call('_godotai_playtest_settled');
+      if (!this.started) {
+        this.started = true;
+        void this.verify(owner.identity).catch(error => this.finish({ ok: false, reason: String(error) }));
+      }
+    } catch (error) { this.finish({ ok: false, reason: String(error) }); }
+  }
+
+  private async verify(owner: object) {
+    const transport: PlaytestTransport = {
+      command: value => this.binding!.receivePlaytestCommand(value, owner),
+      subscribe: listener => {
+        this.deliver = value => listener({ type: 'project', runId: this.runId, data: value });
+        return () => { this.deliver = undefined; };
+      },
+    };
+    const session = this.session = new PlaytestSession(transport, this.runId);
+    const storage = config.initial?.storage ?? config.initialStorage;
+    if (storage !== undefined) await session.send('seed-storage', { storage });
+    const declaration = await session.send('describe');
+    if (!declaration.controlled || !declaration.initial || !declaration.contract || config.initial
+      && (playtestJSON(declaration.initial) !== playtestJSON(config.initial) || playtestJSON(declaration.contract) !== playtestJSON(config.contract))) throw Error('Archive baseline or contract differs on the native runtime');
+
+    const terminal = new Promise<PlaytestSessionEvent>(resolve => {
+      session.subscribe(event => {
+        if (event.kind === 'parked' || event.kind === 'replay-ended' || event.kind === 'run-exited') resolve(event);
+      });
+    });
+    const checkpoint = config.checkpoint as PlaytestFrame | undefined;
+    let event: PlaytestSessionEvent | undefined;
+    if (config.target === 0) {
+      if (!config.advances) throw Error('Native verification needs a recorded frame');
+    } else if (checkpoint) {
+      try { await session.restoreState(checkpoint, config.target, readFrames, { history: config.history }); }
+      catch (error) { this.finish({ ok: false, checkpointFailed: true, reason: String(error) }); return; }
+      if (checkpoint.step === config.target) event = { channel: PLAYTEST_CHANNEL, kind: 'parked', step: checkpoint.step, frame: checkpoint };
+      else { await session.send('resume'); event = await terminal; }
+    } else {
+      await session.prepare(config, config.target, config.target, readFrames, { single: true });
+      event = await terminal;
+    }
+    if (config.target !== 0) {
+      if (event?.kind !== 'parked' || event.step !== config.target || !event.frame) {
+        this.finish({ ok: false, event, checkpointFailed: !!checkpoint, reason: event?.reason ?? 'Native replay did not reach the requested frame' });
+        return;
+      }
+      const differences = playtestDifferences(config.expected, event.frame);
+      if (differences.length) { this.finish({ ok: false, event, differences, reason: 'Native replay differs' }); return; }
+    }
+    if (config.advances) {
+      const capture = await this.capture(session, config.advances);
+      this.finish({ ok: true, event, restoredFrom: checkpoint?.step, ...capture,
+        contract: declaration.contract, initial: declaration.initial, storeHistoryDurationMs: declaration.storeHistoryDurationMs,
+        displayDriver: G.DisplayServer.get_name() });
+      return;
+    }
+    if (config.screenshot) {
+      if (G.DisplayServer.get_name() === 'headless') throw Error('Native screenshot requires a graphical Godot display driver');
+      await session.send('present-parked', { step: config.target });
+      await new Promise<void>((resolve, reject) => {
+        const drawn = () => {
+          try {
+            const image = this.get_tree().root.get_texture().get_image();
+            if (!image || image.is_empty() || image.save_png(config.screenshot) !== 0)
+              throw Error('Could not save the verified native viewport');
+            resolve();
+          } catch (error) { reject(error); }
+        };
+        G.RenderingServer.frame_post_draw.connect(G.Callable.create(drawn), G.Object.ConnectFlags.CONNECT_ONE_SHOT);
+        G.RenderingServer.force_draw(false);
+      });
+    }
+    let hit;
+    if (config.hit) {
+      if (typeof native.playtestHit !== 'function') throw Error('This GodotJS build does not support viewport hit queries');
+      await session.send('present-parked', { step: config.target });
+      hit = readPlaytestFrameHit(JSON.parse(native.playtestHit(config.hit.x, config.hit.y)));
+      if (!hit) throw Error('Native viewport hit query returned an invalid viewport or target');
+    }
+    const { storeHistoryLength } = await session.send('describe');
+    this.finish({ ok: true, event, restoredFrom: checkpoint?.step, storeHistoryLength, hit, displayDriver: G.DisplayServer.get_name() });
+  }
+
+  private async capture(session: PlaytestSession, advances: PlaytestStepRequest[]) {
+    const output = G.FileAccess.open(config.capturedFrames, G.FileAccess.ModeFlags.WRITE);
+    if (!output) throw Error('Could not create the native capture transcript');
+    let through = config.target;
+    let captureReason: 'complete' | 'state-condition-not-met' = 'complete';
+    let failure: string | undefined;
+    const unsubscribe = session.subscribe(event => {
+      if (event.kind === 'capture-ended') failure = event.reason ?? 'Native capture ended';
+      if (event.kind !== 'frame' || !event.frame) return;
+      if (event.frame.step !== through + 1) { failure = 'Native capture skipped a frame'; return; }
+      try {
+        output.store_line(JSON.stringify(event.frame));
+        if (output.get_error() !== 0) throw Error('Native capture write failed');
+        through = event.frame.step;
+      } catch (error) { failure = String(error); }
+    });
+    try {
+      const command = config.target ? 'takeover' : 'record';
+      const capture = await session.send(command, { manual: true, rolling: config.rolling === true });
+      if (capture.manual !== true || config.target && capture.step !== config.target)
+        throw Error('Native runtime did not confirm the recording boundary');
+      for (const advance of advances) {
+        const receipt = await session.captureStep(advance);
+        if (failure || receipt.step !== through)
+          throw Error(failure ?? 'Native capture did not settle at the acknowledged frame');
+        if (advance.until && !receipt.matched) {
+          captureReason = 'state-condition-not-met';
+          break;
+        }
+      }
+      const stop = await session.send('end-recording');
+      if (stop.step !== through || through === config.target) throw Error('Native capture did not record a complete suffix');
+      return { capturedThrough: through, captureReason };
+    } finally { unsubscribe(); output.close(); }
+  }
+
+  private finish(result: object) {
+    if (this.finished) return;
+    this.finished = true;
+    this.session?.close();
+    const output = G.FileAccess.open(config.result, G.FileAccess.ModeFlags.WRITE);
+    if (!output) { this.get_tree().quit(1); return; }
+    output.store_string(JSON.stringify(result));
+    output.close();
+    this.get_tree().quit('ok' in result && result.ok ? 0 : 1);
+  }
+}

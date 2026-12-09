@@ -332,7 +332,7 @@ try {
   await status('接管未确认，预览已停止');
   assert(await input('dialog').evaluate(dialog => dialog.open));
   assert(await input('takeover').isDisabled());
-  assert.equal(await page.locator('#preview iframe').count(), 0);
+  await page.locator('#preview iframe').waitFor({ state: 'detached' });
   await page.evaluate(() => { globalThis.dropTakeover = false; });
   check('接管无回执时终止 Worker，保持面板打开');
 
@@ -424,7 +424,23 @@ try {
   await shared.evaluate(step => { location.hash = 'step=' + step; }, anchor);
   await drawn(anchor);
   assert.notDeepEqual(await shared.locator('#viewport').screenshot(), frameZero);
-  await shared.locator('#play').click();
+  const playbackStart = await shared.evaluate(async step => {
+    const slider = document.getElementById('step'), viewport = document.getElementById('viewport');
+    const setInterval = window.setInterval;
+    return new Promise(resolve => {
+      window.setInterval = function (callback, delay) {
+        window.setInterval = setInterval;
+        resolve({ selected: slider.valueAsNumber, drawn: Number(viewport.dataset.step) });
+        return setInterval(callback, delay);
+      };
+      slider.value = String(step - 5);
+      slider.dispatchEvent(new Event('input'));
+      document.getElementById('next').click();
+      document.getElementById('next').click();
+      document.getElementById('play').click();
+    });
+  }, anchor);
+  assert.deepEqual(playbackStart, { selected: anchor - 3, drawn: anchor - 3 });
   await drawn(anchor + 10);
   assert.deepEqual(external, []);
   await shared.route('**/launch.json', route => route.fulfill({ json: { ...launch, candidateId: '0'.repeat(64) } }));
@@ -498,8 +514,13 @@ try {
   const previousProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
   await page.locator('#import').setInputFiles({ name: 'native-floor-cache.json', mimeType: 'application/json',
     buffer: Buffer.from(JSON.stringify(nativeProject)) });
-  await page.waitForFunction(previous => globalThis.godotPlayground.get_project_context().result.projectId !== previous
-    && !document.querySelector('#run').disabled, previousProject);
+  await page.waitForFunction(previous => {
+    const api = globalThis.godotPlayground;
+    const { projectId, activeRunId } = api.get_project_context().result;
+    if (projectId === previous || !activeRunId || document.querySelector('#run').disabled) return false;
+    const run = api.get_run({ runId: activeRunId }).result;
+    return run?.projectId === projectId && run?.state === 'running';
+  }, previousProject);
   await panel();
   await press('record');
   await status('正在录制。', 90_000);
@@ -583,8 +604,10 @@ try {
   await status('已恢复第 ' + nativeCut);
   await clearCommands();
   await press('takeover');
-  await status('重跑停止 · diverged');
-  assert.equal((await evidence()).input.observedThrough, 1);
+  await status('无法核验接管所需的原输入');
+  const divergence = await evidence();
+  assert.equal(divergence.reason, 'diverged');
+  assert.equal(divergence.input.observedThrough, 1);
   assert(!(await commands()).some(command => command.command === 'takeover'));
   assert.equal(await input('path').locator('option').count(), 1);
   check('目标帧可以绘制但原生前缀不符时拒绝接管', { target: nativeCut, mismatch: 1 });

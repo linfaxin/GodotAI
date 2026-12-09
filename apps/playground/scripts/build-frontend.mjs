@@ -26,8 +26,9 @@ export async function buildFrontend(dist,mainSource,options={}){
  for(const demo of demos)await fs.writeFile(path.join(dist,'examples',demo.id+'.project.json'),JSON.stringify(demoProject(demo,runtimeProfile),null,2)+'\n');
  const common={bundle:true,format:'iife',platform:'browser',target:'es2022',minify:true,sourcemap:true,define:{'process.env.NODE_ENV':'"production"'}};
  const playtestDirectory=path.resolve(app,'../../packages/engine/src/playtest');
- const [playtestSource,storeSource]=await Promise.all(['game.ts','store.ts'].map(name=>fs.readFile(path.join(playtestDirectory,name),'utf8')));
- const playtestFiles={'/src/Playtest.ts':playtestSource,'/src/store.ts':storeSource};
+ const playtestFiles=Object.fromEntries(await Promise.all([
+  ['Playtest.ts','game.ts'],...['store.ts','store-history.ts','playtest-data.ts','archive-store-codec.ts'].map(name=>[name,name]),
+ ].map(async ([output,source])=>['/src/'+output,await fs.readFile(path.join(playtestDirectory,source),'utf8')])));
  const counterFiles={...playtestFiles,...await readProjectFiles('playtest-starter',{
   '/src/Counter.ts':'Counter.ts','/src/mount-counter.ts':'mount-counter.ts','/counter.tscn':'counter.tscn',
  })};
@@ -40,7 +41,7 @@ export async function buildFrontend(dist,mainSource,options={}){
  const levelEntry=await fs.readFile(path.join(app,'playtest-starter/start-level.ts'),'utf8');
  const nativeEntry=await fs.readFile(path.join(app,'playtest-starter/start-native.ts'),'utf8');
  await fs.writeFile(path.join(dist,'playtest','native-template.json'),JSON.stringify({
-  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  schemaVersion:4,runtime:'engine',engineProfile:runtimeProfile,
   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/Counter.ts',mode:'production'},
   files:{...counterFiles,'/src/start.ts':nativeEntry,'/package.json':JSON.stringify({private:true}),
    '/project.godot':'config_version=5\n\n[application]\nconfig/name="Godot Store playtest"\n\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n',
@@ -48,18 +49,29 @@ export async function buildFrontend(dist,mainSource,options={}){
  }));
  const jointFiles={...playtestFiles,...await readProjectFiles('playtest-template-joints',{
   '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/JointRig.ts':'JointRig.ts','/src/start.ts':'start.ts','/README.md':'README.md',
+  '/src/PhysicsCheckpoint2D.ts':'PhysicsCheckpoint2D.ts',
  })};
  await fs.writeFile(path.join(dist,'playtest','joint-template.json'),JSON.stringify({
-  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  schemaVersion:4,runtime:'engine',engineProfile:runtimeProfile,
   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/JointRig.ts',mode:'production'},
   files:{...jointFiles,'/package.json':JSON.stringify({private:true})},
  }));
+ if(runtimeProfile==='full-engine-v1'&&options.executionModel!=='proxy-pthread'){
+  const joltFiles=await readProjectFiles('playtest-template-jolt',{
+   '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/JoltRig.ts':'JoltRig.ts','/src/start.ts':'start.ts','/README.md':'README.md',
+  });
+  await fs.writeFile(path.join(dist,'playtest','jolt-template.json'),JSON.stringify({
+   schemaVersion:4,runtime:'engine',engineProfile:runtimeProfile,
+   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/JoltRig.ts',mode:'production'},
+   files:{...playtestFiles,...joltFiles,'/package.json':JSON.stringify({private:true})},
+  }));
+ }else await fs.rm(path.join(dist,'playtest','jolt-template.json'),{force:true});
  const scrollSource=(await fs.readFile(path.join(playtestDirectory,'scroll.ts'),'utf8')).replace("'./game.js'","'./Playtest.js'");
  const scrollFiles=await readProjectFiles('playtest-template-scroll',{
   '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/ScrollDemo.ts':'ScrollDemo.ts','/src/start.ts':'start.ts','/README.md':'README.md',
  });
  await fs.writeFile(path.join(dist,'playtest','scroll-template.json'),JSON.stringify({
-  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  schemaVersion:4,runtime:'engine',engineProfile:runtimeProfile,
   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/ScrollDemo.ts',mode:'production'},
   files:{...playtestFiles,...scrollFiles,'/src/scroll.ts':scrollSource,'/package.json':JSON.stringify({private:true})},
  }));
@@ -68,7 +80,7 @@ export async function buildFrontend(dist,mainSource,options={}){
   '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/RigidPair.ts':'RigidPair.ts','/src/start.ts':'start.ts','/README.md':'README.md',
  });
  await fs.writeFile(path.join(dist,'playtest','rigid-body-template.json'),JSON.stringify({
-  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  schemaVersion:4,runtime:'engine',engineProfile:runtimeProfile,
   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/RigidPair.ts',mode:'production'},
   files:{...playtestFiles,...rigidBodyFiles,'/src/rigid-body.ts':rigidBodySource,'/package.json':JSON.stringify({private:true})},
  }));
@@ -84,7 +96,7 @@ export async function buildFrontend(dist,mainSource,options={}){
   '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/MovingPlatform.ts':'MovingPlatform.ts','/src/start.ts':'start.ts','/README.md':'README.md',
  });
  await fs.writeFile(path.join(dist,'playtest','platform-template.json'),JSON.stringify({
-  schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  schemaVersion:4,runtime:'engine',engineProfile:runtimeProfile,
   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/MovingPlatform.ts',mode:'production'},
   files:{...playtestFiles,...platformFiles,'/package.json':JSON.stringify({private:true})},
  }));
@@ -95,7 +107,7 @@ export async function buildFrontend(dist,mainSource,options={}){
   Object.assign(files,playtestFiles);
   files['/src/start.ts']=levelEntry;
   files['/package.json']=JSON.stringify({private:true,dependencies:{react:'19.3.1','@godot-js/react':'0.1.0'}});
-  await fs.writeFile(path.join(dist,'playtest',name+'.json'),JSON.stringify({schemaVersion:4,runtime:'engine',engineProfile:'full-engine-v1',
+  await fs.writeFile(path.join(dist,'playtest',name+'.json'),JSON.stringify({schemaVersion:4,runtime:'engine',engineProfile:runtimeProfile,
    launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/Player.ts',mode:'production'},files}));
  }
  const sqlite=path.dirname(createRequire(path.join(app,'package.json')).resolve('@sqlite.org/sqlite-wasm'));

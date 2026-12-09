@@ -118,8 +118,10 @@ async function branchEvidence(filename, timeline) {
     const branch = archive.paths().find(path => path.id === timeline);
     const observations = archive.observations(branch.id);
     const frames = archive.frames(branch.id, branch.cut + 1, branch.through);
-    // Independent Workers have different absolute clock readings.
-    return { frames: frames.map(({ clock, ...frame }) => frame), observations };
+    // Independent Workers have different absolute clock readings and commit timestamps.
+    return { frames: frames.map(({ clock, storeCommits, ...frame }) => ({ ...frame,
+      ...(storeCommits === undefined ? {} : { storeCommits: storeCommits.map(({ timestamp, ...commit }) => commit) }),
+    })), observations };
   } finally { close(); }
 }
 const coldBranch = await branchEvidence(coldArchive, branchName);

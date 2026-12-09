@@ -12,6 +12,7 @@ export interface PlaytestArchiveSummary {
   schemaVersion: PlaytestArchiveVersion;
   header: PlaytestHeader;
   paths: PlaytestPath[];
+  updatedAt?: string;
   retainedFrom?: number;
   activeTimeline?: string;
 }
@@ -30,9 +31,11 @@ export interface PlaytestArchiveSnapshot {
   recordingRunId: string;
   schemaVersion: PlaytestArchiveVersion;
   paths: PlaytestPath[];
+  updatedAt?: string;
   playhead: PlaytestFramePosition | null;
 }
-type Result<T> = { id: number; value?: T; error?: string; unconfirmed?: boolean; code?: PlaytestArchiveError['code']; progress?: { completed: number; total: number } };
+type ArchiveTimestamp = { archiveId: string; updatedAt: string };
+type Result<T> = { id: number; value?: T; archiveTimestamp?: ArchiveTimestamp; error?: string; unconfirmed?: boolean; code?: PlaytestArchiveError['code']; progress?: { completed: number; total: number } };
 const archiveWriteTimeout = 5_000;
 const archiveOperationTimeout = 120_000;
 
@@ -43,8 +46,13 @@ export class BrowserPlaytestStore {
     progress?: (completed: number, total: number) => void;
   }>();
   private closed = false;
+  private archiveTimestamp?: ArchiveTimestamp;
 
   get available() { return !this.closed; }
+
+  committedUpdatedAt(archiveId: string) {
+    if (this.archiveTimestamp?.archiveId === archiveId) return this.archiveTimestamp.updatedAt;
+  }
 
   constructor(private readonly worker: Worker) {
     worker.addEventListener('message', ({ data }: MessageEvent<Result<unknown> | { startupError: string }>) => {
@@ -55,7 +63,10 @@ export class BrowserPlaytestStore {
       const call = this.pending.get(data.id);
       if (!call) return;
       if (data.progress) call.progress?.(data.progress.completed, data.progress.total);
-      else call.finish(data);
+      else {
+        if (data.archiveTimestamp) this.archiveTimestamp = data.archiveTimestamp;
+        call.finish(data);
+      }
     });
     worker.addEventListener('error', () => this.close('Playtest archive Worker failed'));
     worker.addEventListener('messageerror', () => this.close('Playtest archive Worker response could not be read'));
@@ -167,6 +178,10 @@ export class BrowserPlaytestStore {
     return this.request<ReturnType<PlaytestArchive['branchState']>>('branches', { expectedArchiveId }, signal);
   }
 
+  createBranch(expectedArchiveId: string, name: string, source: Parameters<PlaytestArchive['createBranch']>[1], signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['createBranch']>>('create-branch', { expectedArchiveId, name, source }, signal);
+  }
+
   checkoutBranch(expectedArchiveId: string, timeline: string, signal?: AbortSignal) {
     return this.request<ReturnType<PlaytestArchive['checkoutBranch']>>('checkout-branch', { expectedArchiveId, timeline }, signal);
   }
@@ -177,6 +192,15 @@ export class BrowserPlaytestStore {
 
   deleteBranch(expectedArchiveId: string, plan: ReturnType<PlaytestArchive['planBranchDeletion']>, signal?: AbortSignal) {
     return this.request<PlaytestArchiveSummary>('delete-branch', { expectedArchiveId, plan }, signal);
+  }
+
+  planBranchTruncation(expectedArchiveId: string, timeline: string, step: number, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['planBranchTruncation']>>('plan-branch-truncation',
+      { expectedArchiveId, timeline, step }, signal);
+  }
+
+  truncateBranch(expectedArchiveId: string, plan: ReturnType<PlaytestArchive['planBranchTruncation']>, signal?: AbortSignal) {
+    return this.request<PlaytestArchiveSummary>('truncate-branch', { expectedArchiveId, plan }, signal);
   }
 
   project() { return this.request<string | null>('project'); }
@@ -216,6 +240,10 @@ export class BrowserPlaytestStore {
 
   clipCheckpoint(expectedArchiveId: string, signal?: AbortSignal, timeline?: string) {
     return this.request<PlaytestFrame | undefined>('clip-checkpoint', { expectedArchiveId, timeline }, signal);
+  }
+
+  checkpointStoreHistory(expectedArchiveId: string, at: PlaytestFrameSelector, signal?: AbortSignal) {
+    return this.request<string | undefined>('checkpoint-store-history', { expectedArchiveId, ...at }, signal);
   }
 
   frameTarget(expectedArchiveId: string, position: PlaytestFrameSelector, signal?: AbortSignal) {

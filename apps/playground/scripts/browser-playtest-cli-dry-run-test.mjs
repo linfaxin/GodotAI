@@ -24,6 +24,17 @@ const reject = (code, ...args) => {
   assert.equal(result.status, 1, result.error?.message ?? result.stdout);
   assert.equal(JSON.parse(result.stderr).code, code);
 };
+const predicateMiss = (through, ...args) => {
+  const result = run(...args);
+  assert.equal(result.status, 1, result.error?.message ?? result.stderr);
+  assert.equal(result.stderr, '');
+  const report = JSON.parse(result.stdout);
+  const { ok, reason, committedThrough, acceptedThrough, firstMissing } = report;
+  assert.deepEqual({ ok, reason, committedThrough, acceptedThrough, firstMissing }, {
+    ok: false, reason: 'state-condition-not-met', committedThrough: through, acceptedThrough: through, firstMissing: through + 1,
+  });
+  return report;
+};
 const hash = async filename => createHash('sha256').update(await readFile(filename)).digest('hex');
 const frameIdAt = (filename, step, ...flags) => {
   const { frameId } = check('frame', 'evidence', filename, '--step', String(step), ...flags);
@@ -62,11 +73,19 @@ assert.equal(check('inspect', main).paths[0].through, 2);
 reject('E_PLAYTEST_SWAP_EXISTS', 'step', main, '--input', input);
 assert.equal(await hash(main), mainHash);
 
-const beforeFailure = await hash(swap);
-const failed = run('step', main, '--dry-run', '--expect-head', '6', '--input', unmet);
-assert.equal(failed.status, 1);
-assert.match(failed.stderr, /state-condition-not-met/);
-assert.equal(await hash(swap), beforeFailure);
+const originalSwapHash = await hash(swap);
+const partialTrial = path.join(output, 'partial-trial.godotrecord');
+await copyFile(main, partialTrial);
+await copyFile(swap, partialTrial + '.swp');
+const unmatchedTrial = predicateMiss(8, 'step', partialTrial, '--dry-run', '--expect-head', '6', '--input', unmet);
+assert.equal(unmatchedTrial.effectivePath, partialTrial + '.swp');
+assert.equal(unmatchedTrial.sourceTimelineSha256, second.timelineSha256);
+assert.equal(check('inspect', partialTrial, '--dry-run').paths[0].state, 'state-condition-not-met');
+assert.equal(check('inspect', partialTrial).paths[0].through, 2);
+assert.equal(await hash(partialTrial), mainHash);
+assert.equal(check('dry-run', 'adopt', partialTrial).paths[0].through, 8);
+assert.equal(check('verify', partialTrial).sourceTimelineSha256, unmatchedTrial.timelineSha256);
+assert.equal(await hash(swap), originalSwapHash);
 
 const accepted = path.join(output, 'adopted.godotrecord');
 await copyFile(main, accepted);
@@ -119,13 +138,18 @@ reject('frame_unavailable', 'verify', historical, '--dry-run', '--step', '2', '-
 reject('frame_unavailable', 'verify', historical, '--dry-run', '--frame-id', retiredId);
 reject('frame_unavailable', 'step', historical, '--dry-run', '--frame-id', retiredId, '--input', idle);
 assert.equal(await hash(historical), historicalMainHash);
-const historicalTrialHash = await hash(historicalSwap);
-const abortedReplacement = run('step', historical, '--dry-run', '--from', '2', '--expect-head', '4', '--input', unmet);
-assert.equal(abortedReplacement.status, 1);
-assert.match(abortedReplacement.stderr, /state-condition-not-met/);
-assert.equal(await hash(historicalSwap), historicalTrialHash);
-assert.equal(check('dry-run', 'adopt', historical).paths[0].through, 4);
-assert.equal(check('verify', historical, '--frame-id', newHeadId).sourceTimelineSha256, replaced.timelineSha256);
+const historicalUnmet = path.join(output, 'historical-unmet.json');
+await writeFile(historicalUnmet, JSON.stringify({ steps: [{ steps: 1, until: { field: '/count', equals: 99 } }] }));
+const partialReplacement = predicateMiss(3, 'step', historical, '--dry-run', '--from', '2', '--frame-id', retainedId,
+  '--expect-head', '4', '--input', historicalUnmet);
+assert.equal(partialReplacement.replacedSteps, 2);
+assert.equal(partialReplacement.frameId, retainedId);
+assert.equal(check('inspect', historical, '--dry-run').paths[0].state, 'state-condition-not-met');
+assert.equal(frameIdAt(historical, 2, '--dry-run'), retainedId);
+reject('frame_unavailable', 'verify', historical, '--dry-run', '--frame-id', newHeadId);
+assert.equal(await hash(historical), historicalMainHash);
+assert.equal(check('dry-run', 'adopt', historical).paths[0].through, 3);
+assert.equal(check('verify', historical, '--frame-id', frameIdAt(historical, 3)).sourceTimelineSha256, partialReplacement.timelineSha256);
 
 const shared = path.join(output, 'shared-suffix.godotrecord');
 reject('frame_unavailable', 'branch', historical, '--frame-id', retiredId, '--input', idle, '--out', shared);
@@ -185,7 +209,7 @@ assert.equal(query.value, 3);
 assert.equal(Object.hasOwn(query, 'stale'), false);
 assert.equal(check('inspect', main, '--dry-run').stale, true);
 reject('E_PLAYTEST_SWAP_STALE', 'step', main, '--dry-run', '--expect-head', '6', '--input', input);
-assert.equal(await hash(swap), beforeFailure);
+assert.equal(await hash(swap), originalSwapHash);
 const verification = check('verify', main, '--dry-run');
 assert.equal(verification.ok, true);
 assert.equal(verification.effectivePath, swap);
@@ -193,16 +217,17 @@ assert.equal(verification.sourceTimelineSha256, second.timelineSha256);
 const editedMainHash = await hash(main);
 reject('E_PLAYTEST_SWAP_STALE', 'dry-run', 'adopt', main);
 assert.equal(await hash(main), editedMainHash);
-assert.equal(await hash(swap), beforeFailure);
+assert.equal(await hash(swap), originalSwapHash);
 assert.equal(check('dry-run', 'discard', main).discarded, true);
 assert.equal(await hash(main), editedMainHash);
 assert.equal(check('inspect', main).paths[0].through, 2);
 reject('E_PLAYTEST_SWAP_MISSING', 'inspect', main, '--dry-run');
 assert.equal(check('step', main, '--expect-head', '2', '--input', input).committedThrough, 4);
 
-const report = { heads: [2, 4, 6], main, mainUnchangedBeforeExternalWrite: true, failedTrialUnchanged: true,
+const report = { heads: [2, 4, 6], main, mainUnchangedBeforeExternalWrite: true,
+  partialTrial: { filename: partialTrial, priorHead: 6, adoptedThrough: unmatchedTrial.committedThrough, reason: unmatchedTrial.reason },
   historical: { previousHead: replaced.previousHead, from: replaced.from, replacedSteps: replaced.replacedSteps,
-    adoptedThrough: replaced.committedThrough, failedTrialUnchanged: true, sharedSuffixUnchanged: true, inheritedStartRejected: true },
+    adoptedThrough: partialReplacement.committedThrough, reason: partialReplacement.reason, sharedSuffixUnchanged: true, inheritedStartRejected: true },
   frameTargets: { retainedId, retiredId, newHeadId, verifiedThrough: trialVerification.through, branchCut: branched.cut,
     mismatchedStepRejected: true, retiredIdRejected: true, siblingFrameRejected: true },
   conflictingWritersAccepted: 1, raceWinner: normal.status === 'fulfilled' ? 'main' : 'dry-run',

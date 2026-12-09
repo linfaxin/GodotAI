@@ -305,7 +305,7 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
   await assert.rejects(writePlaytestArchive(filename, archive => archive.appendAtHead(head, prefixSha256, 35, (first, last) => {
     if (first === 35) return [];
     return read(first, last);
-  }, origin)), /Incomplete playtest HEAD append/);
+  }, origin, undefined, head.through, undefined, 0, 'state-condition-not-met')), /Incomplete playtest HEAD append/);
   const afterFailure = await readPlaytestArchive(filename);
   try {
     assert.deepEqual(afterFailure.archive.paths().find(item => item.id === head.id), head);
@@ -327,7 +327,13 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
     assert.equal(archive.observations(head.id)[0].kind, 'head-append');
     assert.deepEqual(archive.frames('original', 1, 1), [data.frame]);
     assert.deepEqual(archive.frames(head.id, 2, 4).map(frame => frame.store.count), [99, 3, 4]);
-    assert.equal(archive.paths().find(item => item.id === 'branch').state, 'complete');
+    const nextHead = archive.paths().find(item => item.id === 'branch');
+    assert.equal(nextHead.state, 'complete');
+    const nextDigest = await archive.timelineDigest(nextHead.id, nextHead.through);
+    await archive.appendAtHead(nextHead, nextDigest, 6, read, origin, undefined, nextHead.through, undefined, 0, 'state-condition-not-met');
+    assert.equal(archive.paths().find(item => item.id === 'branch').state, 'state-condition-not-met');
+    const result = archive.observations(nextHead.id, 0, 6).find(note => note.kind === 'recording-result');
+    assert.deepEqual(result.data, { ok: false, reason: 'state-condition-not-met', committedThrough: 6, acceptedThrough: 6, firstMissing: 7 });
   });
 });
 

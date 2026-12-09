@@ -15,6 +15,24 @@ test('probe validates and owns a bounded query before dispatch', () => {
   assert.equal(prepareGameProbe({runId: 'run', screenshot: false}, AbortSignal.abort()).error.code, 'cancelled');
 });
 
+test('state probes bind a viewport hit or miss to the requested query', () => {
+  const hit = {x: 0.5, y: 0.25};
+  const {query} = prepareGameProbe({runId: 'run', screenshot: false, hit}).result;
+  hit.x = 1;
+  assert.equal(query.hit.x, 0.5);
+  assert.equal(prepareGameProbe({runId: 'run', screenshot: false, hit}).error.code, 'invalid_input');
+  assert.equal(prepareGameProbe({runId: 'run', hit: query.hit}).error.code, 'invalid_input');
+  const sample = {point: {x: 320, y: 90}, viewport: {x: 640, y: 360}, target: {path: '/root/Game/Button', type: 'Button'}};
+  const result = {mode: 'state', frame: {iteration: 4}, image: null, properties: [], tree: {status: 'not_requested'}, hit: sample};
+  assert.deepEqual(readGameProbeWireResult(query, {ok: true, result})?.result.hit, sample);
+  result.hit = {...sample, target: null};
+  assert.equal(readGameProbeWireResult(query, {ok: true, result})?.result.hit.target, null);
+  result.hit = {...sample, target: {path: 'Button', type: 'Button'}};
+  assert.equal(readGameProbeWireResult(query, {ok: true, result}), undefined);
+  delete result.hit;
+  assert.equal(readGameProbeWireResult(query, {ok: true, result}), undefined);
+});
+
 test('probe replies bind the actual state and PNG to one accepted frame and geometry', () => {
   const {query} = prepareGameProbe({runId: 'run', props: [position], maxDimension: 64}).result;
   // A 64 × 32 RGBA capture with IHDR, zlib-compressed IDAT, and terminal IEND.

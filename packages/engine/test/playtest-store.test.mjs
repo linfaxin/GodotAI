@@ -1,6 +1,239 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController } from '../dist/playtest/game.js';
+import { ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController, readPlaytestStoreCommits } from '../dist/playtest/game.js';
+
+test('settled Store history retains two writes in one step without publishing the intermediate state', () => {
+  const store = new ControlledPlaytestStore('history-v1', { count: 0 }, undefined, { maxHistoryDuration: 40 });
+  const history = store.storeHistory;
+  const changes = [];
+  store.reader.subscribe(() => changes.push(store.value.count));
+  store.begin(1);
+  store.commitChange('damage', draft => { draft.count--; });
+  store.commitChange('heal', draft => { draft.count++; });
+  assert.equal(history.getHistoryLength(), 1);
+  store.finish();
+  assert.deepEqual(changes, []);
+  assert.deepEqual(history.dumpRange(1).frames.map(item => [item.reason, item.state.count]), [['damage', -1], ['heal', 0]]);
+  assert.deepEqual(readPlaytestStoreCommits({ step: 1, store: store.value, storeCommits: store.frameStoreCommits(store.value) })
+    .map(item => [item.reason, item.store.count]), [['damage', -1], ['heal', 0]]);
+
+  history.travelToIndex(1);
+  assert.deepEqual(changes, [-1]);
+  const epoch = history.getPruneEpoch();
+  store.begin(2);
+  store.commitChange('recover', draft => { draft.count = 5; });
+  store.finish();
+  assert.equal(history.getPruneEpoch(), epoch + 1);
+  assert.equal(history.getFrameInfoAt(2).reason, 'recover');
+  const dump = history.dump();
+  assert.throws(() => history.restoreFromDump({ ...dump, currentFrameIndex: -1 }), /Invalid Store history/);
+  assert.equal(store.value.count, 5);
+
+  const updated = new ControlledPlaytestStore('history-v2', { count: 0, lives: 3 });
+  assert.equal(updated.storeHistory.mergeFrom(dump), true);
+  assert.deepEqual(updated.value, { count: 5, lives: 3 });
+  updated.storeHistory.onSeek(history.getFrameInfoAt(1).tickedTimeMs);
+  assert.deepEqual(updated.value, { count: -1, lives: 3 });
+  for (let step = 3; step <= 6; step++) {
+    store.begin(step);
+    store.commitChange('tick', draft => { draft.count++; });
+    store.finish();
+  }
+  assert(history.getPruneEpoch() > epoch + 1);
+  assert(history.getHistoryDuration() < 60);
+});
+
+test('history migration replays a recorded reset and preserves newly added nested defaults', () => {
+  const original = new ControlledPlaytestStore('v1', { count: 0, profile: { stage: 0 } });
+  const expected = [[1, 'increment', 1], [2, 'reset', 0]];
+  for (const [step, reason, count] of expected) {
+    original.begin(step);
+    original.commitChange(reason, draft => { draft.count = count; draft.profile.stage = count; });
+    original.finish();
+  }
+  const updated = new ControlledPlaytestStore('v2', { count: 10, profile: { stage: 10, active: true } });
+  assert.equal(updated.storeHistory.mergeFrom(original.storeHistory), true);
+  assert.deepEqual(updated.storeHistory.dump().frames.map(({ reason, state }) => [reason, state.count, state.profile]), [
+    ['init', 10, { stage: 10, active: true }], ['increment', 1, { stage: 1, active: true }], ['reset', 0, { stage: 0, active: true }],
+  ]);
+});
+
+test('history migration preserves writes already present in the first retained state', () => {
+  const original = new ControlledPlaytestStore('v1', { score: 0 });
+  original.begin(1);
+  original.update(draft => { draft.score = 5; });
+  original.finish();
+  for (let step = 2; step <= 602; step++) {
+    original.begin(step);
+    original.finish(true);
+  }
+  const dump = original.storeHistory.dump();
+  assert.equal(dump.frames[0].state.score, 5);
+  const updated = new ControlledPlaytestStore('v2', { score: 1, lives: 3 });
+  assert(updated.storeHistory.mergeFrom(dump));
+  assert.deepEqual(updated.value, { score: 5, lives: 3 });
+});
+
+test('a host storage binding commits with its Store and receives an absolute checkpoint replacement', () => {
+  let saved = { slot: 3 };
+  let failWrite = false;
+  const store = new ControlledPlaytestStore('host-kv-v1', { count: 0 }, undefined, { storageBinding: {
+    snapshot: () => ({ ...saved }),
+    replace(next, expected) {
+      assert.deepEqual(saved, expected);
+      assert(Object.isFrozen(next));
+      if (failWrite) throw Error('Host storage unavailable');
+      saved = { ...next };
+    },
+  } });
+  store.seedStorage({ slot: 7 });
+  store.begin(1);
+  store.commitChange('collect', draft => { draft.count++; });
+  store.writeStorage('slot', 8);
+  failWrite = true;
+  assert.throws(() => store.finish(), /Host storage unavailable/);
+  store.abort();
+  assert.deepEqual(saved, { slot: 7 });
+  assert.deepEqual(store.value, { count: 0 });
+  assert.equal(store.storeHistory.getHistoryLength(), 1);
+  failWrite = false;
+  store.restoreCheckpoint(5, { count: 2 }, { timers: [], pending: [], heldOrder: [] }, {}, { slot: 9 });
+  assert.deepEqual(saved, { slot: 9 });
+  assert.deepEqual(store.value, { count: 2 });
+});
+
+test('input frames replay independent of physics, including scoped host mutations and held input', () => {
+  const create = () => {
+    const store = new ControlledPlaytestStore('input-store-v1', { value: 0 }, undefined, { scopedStorage: true });
+    const events = [], simulated = [];
+    const game = new PlaytestController({ store, staged: {}, contract: { version: 1, stateVersion: store.stateVersion,
+      tickRate: 60, inputFrames: true, storage: true, scopedStorage: true, checkpointVersion: 1,
+      actions: ['add'], assertions: { reached: 'target' } },
+    pause() {}, publish(event) { events.push(event); return true; }, observe: state => ({ native: {}, assertions: { reached: state.value > 0 } }),
+    applyInput(step, input, held, inputTimeMs) {
+      assert([20, 40].includes(inputTimeMs));
+      assert.equal(held.has('add'), input[0]?.pressed ?? held.has('add'));
+      if (input[0]?.pressed) {
+        store.schedule('due', step + 1);
+        store.commitChange('accepted', draft => { draft.value = store.storageScope('chapter').get('score'); });
+      }
+    },
+    advance(step, _input, held, _delta, inputTimeMs) {
+      simulated.push(step);
+      assert.equal(inputTimeMs, 20);
+      assert(held.has('add'));
+      assert(store.timerDue('due'));
+      store.commitChange('integrated', draft => { draft.value++; });
+    }, restore: { validate: () => true, present() {} } });
+    const send = (command, values = {}) => game.command({ channel: PLAYTEST_CHANNEL, command, request: events.length + 1, ...values });
+    game.ready();
+    game.postStep({ physicsFrame: 10, iteration: 10, rendersBeforeStep: 10 });
+    return { game, store, events, simulated, send };
+  };
+  const source = create();
+  source.send('record', { manual: true });
+  source.send('capture-step', { advance: { steps: 1, inputOnly: true, inputTimeMs: 20, input: [{ action: 'add', pressed: true }], storage: [
+    { scope: 'chapter', key: 'score', op: 'set', value: 4 }, { scope: 'other', key: 'score', op: 'set', value: null },
+  ] } });
+  assert.deepEqual(source.simulated, []);
+  source.send('capture-step', { advance: { steps: 1, inputOnly: true, inputTimeMs: 19 } });
+  assert.equal(source.events.at(-1).reason, 'invalid-input-time');
+  source.send('capture-step', { advance: { steps: 1 } });
+  source.game.advance(1 / 60);
+  source.game.postStep({ physicsFrame: 11, iteration: 11, rendersBeforeStep: 11 });
+  source.send('capture-step', { advance: { steps: 1, inputOnly: true, inputTimeMs: 40, input: [{ action: 'add', pressed: false }],
+    storage: [{ op: 'replace-all', value: { other: { score: null } } }] } });
+  const [initial] = source.events;
+  const frames = source.events.filter(event => event.kind === 'frame').map(event => event.frame);
+  assert.deepEqual(frames.map(frame => [frame.step, frame.simulationStep, frame.clock.physicsFrame, frame.kind]), [
+    [1, 0, 10, 'input-only'], [2, 1, 11, 'tick'], [3, 1, 11, 'input-only'],
+  ]);
+  assert.deepEqual(frames[0].checkpoint.timers, [['due', 1]]);
+  assert.deepEqual(frames.map(frame => frame.inputTimeMs), [20, 20, 40]);
+  assert.deepEqual(frames[2].storage, { other: { score: null } });
+  source.send('read-storage', { scope: 'other', key: 'score' });
+  assert.equal(source.events.at(-1).found, true);
+  assert.equal(source.events.at(-1).value, null);
+
+  const replay = create();
+  replay.send('prepare', { contract: initial.contract, initial: initial.initial, steps: 3 });
+  replay.send('source', { frames });
+  replay.send('seek', { step: 1 });
+  assert(replay.events.some(event => event.kind === 'parked' && event.step === 1));
+  assert.deepEqual(replay.simulated, []);
+  replay.send('resume');
+  replay.game.advance(1 / 60);
+  replay.game.postStep({ physicsFrame: 111, iteration: 111, rendersBeforeStep: 111 });
+  assert.equal(replay.events.at(-1).kind, 'parked');
+  assert.equal(replay.events.at(-1).step, 3);
+  assert.deepEqual(replay.simulated, [1]);
+  assert.deepEqual(replay.store.value, { value: 5 });
+  assert.deepEqual(replay.store.storageSnapshot(), frames[2].storage);
+
+  const restored = create();
+  restored.send('restore-checkpoint', { frame: frames[0], steps: 3 });
+  assert.equal(restored.store.step, 0);
+  assert.equal(restored.store.storageScope('chapter').get('score'), 4);
+});
+
+test('live storage writes settle after an in-flight solve without consuming game inputs', () => {
+  // Use a scoped fixture whose gameplay input handler would produce a Store commit.
+  const store = new ControlledPlaytestStore('live-store-v1', { count: 0 }, undefined, { scopedStorage: true });
+  const times = [], events = [];
+  let scale = 1;
+  const contract = { version: 1, stateVersion: store.stateVersion, tickRate: 60, actions: ['count'],
+    assertions: { recorded: 'target' }, storage: true, scopedStorage: true, inputFrames: true, variableDelta: true };
+  const create = (store, publish, steps) => new PlaytestController({ store, contract, staged: {},
+    pause() {}, setPhysicsTimeScale(value) { scale = value; },
+    advance(step, edges, _held, delta) { steps.push([step, delta, edges.map(edge => edge.pressed)]); },
+    applyInput() { throw Error('Storage writes must not send gameplay input'); },
+    publish(event) { publish(event); return true; },
+    observe: () => ({ native: {}, assertions: { recorded: true } }),
+  });
+  const controller = create(store, event => events.push(event), times);
+  const send = (command, values = {}) => controller.command({ channel: PLAYTEST_CHANNEL, command, request: events.length + 1, ...values });
+  controller.ready();
+  controller.postStep(clock(0));
+  send('record');
+  controller.input('count', true);
+  controller.postStep(clock(0));
+  controller.advance(1 / 60);
+  controller.input('count', false);
+  send('capture-storage', { changes: [{ op: 'set', scope: 'save', key: 'slot', value: 7 }] });
+  assert.equal(store.storageScope('save').get('slot'), undefined);
+  controller.postStep(clock(1));
+  assert.equal(events.at(-1).command, 'capture-storage');
+  assert.equal(events.at(-1).capturePaused, false);
+  assert.equal(events.at(-1).step, 2);
+  const write = events.find(event => event.frame?.storageOnly).frame;
+  assert.equal(write.deltaMs, 0);
+  assert.equal(write.simulationTimeMs, 1000 / 60);
+  assert.deepEqual(write.input, []);
+  assert.deepEqual(write.held, ['count']);
+  send('capture-storage', { changes: ['a', 'b'].map(key => ({ op: 'set', scope: 'save', key, value: 'A'.repeat(5000) })) });
+  assert.equal(events.at(-1).kind, 'rejected');
+  assert.equal(events.at(-1).reason, 'storage-write-failed');
+  assert.deepEqual(store.storageScope('save').keys(), ['slot']);
+  controller.advance(1 / 60);
+  controller.postStep(clock(2));
+  assert.deepEqual(times, [[1, 1 / 60, [true]], [2, 1 / 60, [false]]]);
+  assert.equal(store.storageScope('save').get('slot'), 7);
+  const frames = events.filter(event => event.kind === 'frame').map(event => event.frame);
+  const replay = create(new ControlledPlaytestStore('live-store-v1', { count: 0 }, undefined, { scopedStorage: true }),
+    event => events.push(event), []);
+  replay.ready();
+  replay.postStep(clock(0));
+  const replayCommand = (command, values) => replay.command({ channel: PLAYTEST_CHANNEL, command, request: events.length + 1, ...values });
+  replayCommand('prepare', { contract, initial: events.find(event => event.kind === 'ready').initial, steps: frames.length });
+  replayCommand('source', { frames });
+  replayCommand('seek', { step: frames.length });
+  replay.advance(scale / 60);
+  replay.postStep(clock(1), 60, 1, scale);
+  replay.advance(scale / 60);
+  replay.postStep(clock(2), 60, 1, scale);
+  assert.equal(events.at(-1).kind, 'parked');
+  assert.equal(events.at(-1).step, 3);
+});
 
 test('preparing a full commit reuses its immutable snapshot', () => {
   const store = new ControlledPlaytestStore('commit-v1', { count: 0 });
@@ -253,9 +486,9 @@ test('Store canonicalizes own data and rejects accessor side effects and cyclic 
 
 const clock = frame => ({ physicsFrame: frame, iteration: frame, rendersBeforeStep: 0 });
 
-function fixture({ failObserve = false, failUpdate = false, asynchronous = false } = {}) {
+function fixture({ failObserve = false, failUpdate = false, asynchronous = false, rebuild, maxHistoryDuration } = {}) {
   const events = [];
-  const store = new ControlledPlaytestStore('stage-v1', { count: 0 }, 19);
+  const store = new ControlledPlaytestStore('stage-v1', { count: 0 }, 19, { maxHistoryDuration });
   const scope = store.createScope(state => state);
   const writebacks = [];
   let shown = 0, paused = false, finishPresentation, deferredEffect;
@@ -263,6 +496,7 @@ function fixture({ failObserve = false, failUpdate = false, asynchronous = false
   const contract = {
     version: 1, stateVersion: store.stateVersion, tickRate: 60, checkpointVersion: 1,
     seed: store.seed, randomAlgorithm: 'xorshift32-v1', actions: ['count'], assertions: { counted: 'target' },
+    ...(rebuild && { checkpointTakeover: true }),
   };
   const controller = new PlaytestController({
     contract, store,
@@ -285,7 +519,7 @@ function fixture({ failObserve = false, failUpdate = false, asynchronous = false
     },
     pause: value => { paused = value; },
     publish: value => { events.push(value); return true; },
-    restore: { validate: state => Number.isSafeInteger(state.count), present: state => {
+    restore: { validate: state => Number.isSafeInteger(state.count), ...(rebuild && { rebuild }), present: state => {
       shown = state.count;
       store.enqueue('native-added', 7, 'native');
       deferredEffect = store.bindEffect('native');
@@ -362,6 +596,108 @@ test('pausing an in-flight capture confirms its frame and preserves the next inp
   assert.equal(owner.events.at(-1).captureStatus, 'recording');
   assert.equal(owner.events.at(-1).step, 3);
   assert.equal(owner.events.at(-1).pendingEventCount, 0);
+});
+
+test('a fresh checkpoint restores the Store history at the saved frame', () => {
+  const original = fixture();
+  original.record();
+  original.controller.advance(1 / 60);
+  original.controller.postStep(clock(1));
+  const frame = original.events.at(-1).frame;
+  const history = original.store.storeHistory.dump();
+
+  const restored = fixture({ rebuild: () => true });
+  restored.controller.postStep(clock(0));
+  restored.send('restore-checkpoint', { frame, steps: frame.step, history: JSON.stringify(history) });
+  assert.equal(restored.events.at(-1).kind, 'ack');
+  assert.deepEqual(restored.store.value, frame.store);
+  assert.deepEqual(restored.store.storeHistory.dump(), history);
+
+  const shortHistory = fixture({ rebuild: () => true, maxHistoryDuration: 0 });
+  shortHistory.controller.postStep(clock(0));
+  shortHistory.send('restore-checkpoint', { frame, steps: frame.step, history: JSON.stringify(history) });
+  assert.equal(shortHistory.events.at(-1).kind, 'ack');
+  assert.deepEqual(shortHistory.store.storeHistory.dump().frames, history.frames.slice(-1));
+  assert.equal(shortHistory.store.storeHistory.getTickedTimeMs(), history.tickedTimeMs);
+});
+
+test('ordinary replay parks a deeply nested Store frame without encoding diagnostic commits again', t => {
+  const tree = Array.from({ length: 14 }).reduce(value => ({ nested: value }), 0);
+  const contract = { version: 1, stateVersion: 'deep-store', tickRate: 60, actions: ['count'], assertions: { ok: 'invariant' } };
+  const initial = { store: { count: 0, tree }, native: {}, assertions: { ok: true } };
+  const create = () => {
+    const store = new ControlledPlaytestStore(contract.stateVersion, initial.store);
+    const events = [];
+    const game = new PlaytestController({ contract, store, staged: {}, pause() {},
+      observe: () => ({ native: {}, assertions: { ok: true } }),
+      publish(event) { events.push(event); return true; },
+      advance() { store.update(draft => { draft.count++; }); },
+    });
+    game.ready();
+    game.postStep(clock(0));
+    return { store, events, send: (command, data) => game.command({ channel: PLAYTEST_CHANNEL, command, request: 1, ...data }),
+      tick() { game.advance(1 / 60); game.postStep(clock(1)); } };
+  };
+
+  const recording = create();
+  recording.send('record', { manual: true });
+  recording.send('capture-step', { advance: { steps: 1 } });
+  recording.tick();
+  const { frame } = recording.events.find(event => event.kind === 'frame');
+  assert.equal(frame.storeCommits.length, 1);
+
+  const replay = create();
+  const encode = t.mock.method(replay.store, 'frameStoreCommits');
+  replay.send('prepare', { contract, initial, steps: 1 });
+  replay.send('source', { frames: [{ ...frame, storeCommits: [{ ...frame.storeCommits[0], reason: 'recorded update' }] }] });
+  replay.send('seek', { step: 1 });
+  replay.tick();
+  assert.equal(replay.events.at(-1).kind, 'parked');
+  assert.deepEqual(replay.events.at(-1).frame.store, frame.store);
+  assert.equal(encode.mock.callCount(), 0);
+
+  const candidate = create();
+  candidate.send('prepare', { contract, initial, steps: 1, mode: 'candidate' });
+  candidate.send('source', { frames: [frame] });
+  candidate.send('seek', { step: 1 });
+  candidate.tick();
+  assert.equal(candidate.events.find(event => event.kind === 'frame')?.frame.storeCommits.length, 1);
+});
+
+test('a frame still records when its intermediate Store history exceeds archive limits', () => {
+  const deepValue = Array.from({ length: 15 }).reduce(value => ({ nested: value }), 1);
+  for (const [updates, textSize, deep] of [[65, 0, false], [3, 12_000, false], [2, 0, true]]) {
+    const store = new ControlledPlaytestStore('history-budget', { count: 0, text: '' });
+    const events = [];
+    const game = new PlaytestController({
+      contract: { version: 1, tickRate: 60, stateVersion: store.stateVersion, actions: ['advance'], assertions: { valid: 'invariant' } },
+      store, staged: {}, pause() {},
+      observe: () => ({ native: {}, assertions: { valid: true } }),
+      publish(event) { events.push(event); return true; },
+      advance() {
+        for (let index = 0; index < updates; index++)
+          store.update(draft => {
+            draft.count++;
+            draft.text = String.fromCharCode(65 + index % 26).repeat(textSize);
+            if (deep && index === 0) draft.extra = deepValue;
+            else if (deep) delete draft.extra;
+          });
+      },
+    });
+    game.ready();
+    game.postStep(clock(0));
+    game.command({ channel: PLAYTEST_CHANNEL, command: 'record', manual: true, request: 1 });
+    game.command({ channel: PLAYTEST_CHANNEL, command: 'capture-step', advance: { steps: 1 }, request: 2 });
+    game.advance(1 / 60);
+    game.postStep(clock(1));
+    const frame = events.find(event => event.kind === 'frame')?.frame;
+    assert.equal(frame?.step, 1);
+    assert.deepEqual(frame.store, store.value);
+    assert.equal(frame.store.count, updates);
+    assert(!Object.hasOwn(frame, 'storeCommits'));
+    assert.equal(events.at(-1).step, 1);
+    assert.equal(store.storeHistory.getCurrentStateDetail().count, updates);
+  }
 });
 
 test('a qualified step publishes after native observation and records no-change timer and native effects', () => {

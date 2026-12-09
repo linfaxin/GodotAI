@@ -1,5 +1,5 @@
 import { Engine, InputEvent, InputEventKey, Key, Node } from 'godot';
-import { ControlledPlaytestStore, PLAYTEST_GROUP, PlaytestController } from './Playtest';
+import { ControlledPlaytestStore, PLAYTEST_GROUP, PlaytestController, type PlaytestInput } from './Playtest';
 
 export default class Counter extends Node {
   private readonly store = new ControlledPlaytestStore('counter-v1', { count: 0 });
@@ -10,7 +10,7 @@ export default class Counter extends Node {
   readonly playtest = new PlaytestController({
     contract: {
       version: 1, stateVersion: this.store.stateVersion, tickRate: 60, checkpointVersion: 1, checkpointTakeover: true,
-      checkpointRetention: true,
+      checkpointRetention: true, inputFrames: true,
       actions: ['increment'], assertions: { counted: 'target', validCount: 'invariant' },
     },
     store: this.store,
@@ -20,10 +20,9 @@ export default class Counter extends Node {
       native: {},
       assertions: { counted: state.count >= 1, validCount: this.validCount(state.count) },
     }),
-    advance: (_step, input) => {
-      const count = input.filter(edge => edge.action === 'increment' && edge.pressed).length;
-      this.store.update(draft => { draft.count += count; });
-    },
+    setPhysicsTimeScale: scale => { Engine.time_scale = scale; },
+    advance: (_step, input) => this.applyButtons(input),
+    applyInput: (_step, input) => this.applyButtons(input),
     publish: value => this.publish(value),
     restore: {
       validate: state => this.validCount(state.count),
@@ -32,6 +31,11 @@ export default class Counter extends Node {
       present: () => this.present(),
     },
   });
+
+  private applyButtons(input: readonly PlaytestInput[]) {
+    const count = input.filter(edge => edge.action === 'increment' && edge.pressed).length;
+    this.store.update(draft => { draft.count += count; });
+  }
 
   _ready() {
     this.process_mode = Node.ProcessMode.PROCESS_MODE_ALWAYS;

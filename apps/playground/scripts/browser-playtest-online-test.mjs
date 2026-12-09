@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { bundlePlaytestReplay, readPlaytestArchive, verifyPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { createPlaytestFeedbackServer } from '../../../scripts/playtest-feedback-server.mjs';
 import { recordPlaytest } from '../../../scripts/playtest-run.mjs';
-import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
+import { defaultTestDirectory, launchBrowser, readPlaytestPlayerSave } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 
 const { values } = parseArgs({ options: { archive: { type: 'string' }, site: { type: 'string' },
@@ -48,6 +48,7 @@ async function submitFeedback({ url, endpoint, artifactId, message, slot, retry 
     assert(box);
     await page.mouse.click(box.x + box.width / 4, box.y + box.height / 2, { delay: 150 });
     await page.waitForTimeout(settle);
+    assert.deepEqual(await readPlaytestPlayerSave(page, artifactId), { slot });
     await page.locator('#player-message').fill(message);
     if (retry) {
       await page.route(endpoint + '/*', route => route.fulfill({ status: 503 }), { times: 1 });
@@ -61,7 +62,6 @@ async function submitFeedback({ url, endpoint, artifactId, message, slot, retry 
     const receipt = await submitted.json();
     assert.equal(submitted.status(), 201, JSON.stringify(receipt));
     await page.waitForFunction(() => document.getElementById('status').dataset.state === 'submitted');
-    assert.deepEqual(await page.evaluate(id => JSON.parse(localStorage.getItem('godotai.playtest.save/1:' + id)), artifactId), { slot });
     return receipt;
   } finally { await page.close(); }
 }

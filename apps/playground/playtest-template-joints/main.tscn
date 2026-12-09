@@ -1,9 +1,12 @@
-[gd_scene load_steps=3 format=3]
+[gd_scene load_steps=4 format=3]
 
 [ext_resource type="Script" path="res://src/JointRig.ts" id="1"]
 
 [sub_resource type="CircleShape2D" id="body"]
 radius = 14.0
+
+[sub_resource type="RectangleShape2D" id="floor"]
+size = Vector2(140, 12)
 
 [node name="JointRig" type="Node2D"]
 script = ExtResource("1")
@@ -34,3 +37,18 @@ freeze = true
 
 [node name="Shape" type="CollisionShape2D" parent="Right"]
 shape = SubResource("body")
+
+
+[node name="Block" type="RigidBody2D" parent="."]
+position = Vector2(510, 170)
+can_sleep = false
+freeze = true
+
+[node name="Shape" type="CollisionShape2D" parent="Block"]
+shape = SubResource("body")
+
+[node name="Floor" type="StaticBody2D" parent="."]
+position = Vector2(530, 216)
+
+[node name="Shape" type="CollisionShape2D" parent="Floor"]
+shape = SubResource("floor")

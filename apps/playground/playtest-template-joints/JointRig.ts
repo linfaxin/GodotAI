@@ -1,15 +1,16 @@
 import {
   Color, Engine, InputEvent, InputEventKey, Key, Node, Node2D, NodePath, PhysicsServer2D,
-  PinJoint2D, RigidBody2D, Transform2D, Vector2,
+  PinJoint2D, RigidBody2D, StaticBody2D, Transform2D, Vector2,
 } from 'godot';
 import {
   ControlledPlaytestStore, PLAYTEST_GROUP, PlaytestController, type PlaytestInput, type PlaytestNativeSnapshot, type PlaytestObject,
 } from './Playtest';
+import { capturePhysicsCheckpoint2D, restorePhysicsCheckpoint2D, supportsPhysicsCheckpoint2D } from './PhysicsCheckpoint2D';
 
 type Phase = 'ready' | 'latched' | 'moving';
 type RigState = { phase: Phase };
 type Pose = { x: number; y: number; angle: number; vx: number; vy: number; spin: number; frozen: boolean };
-type RigSample = { left: Pose; right: Pose; pin: { x: number; y: number } | null };
+type RigSample = { left: Pose; right: Pose; block: Pose; pin: { x: number; y: number } | null; solver?: string };
 
 const { BODY_STATE_TRANSFORM, BODY_STATE_LINEAR_VELOCITY, BODY_STATE_ANGULAR_VELOCITY } = PhysicsServer2D.BodyState;
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
@@ -19,7 +20,8 @@ function validPose(value: unknown): value is Pose {
   return [pose.x, pose.y, pose.angle, pose.vx, pose.vy, pose.spin].every(finite) && typeof pose.frozen === 'boolean';
 }
 function validSample(value: PlaytestNativeSnapshot | undefined): value is RigSample {
-  if (!value || !validPose(value.left) || !validPose(value.right)) return false;
+  if (!value || !validPose(value.left) || !validPose(value.right) || !validPose(value.block)
+    || value.solver !== undefined && typeof value.solver !== 'string') return false;
   if (value.pin === null) return true;
   const point = value.pin as Partial<NonNullable<RigSample['pin']>> | undefined;
   return finite(point?.x) && finite(point?.y);
@@ -29,12 +31,16 @@ export default class JointRig extends Node2D {
   private readonly store = new ControlledPlaytestStore<RigState>('joint-rig-v1', { phase: 'ready' });
   private left!: RigidBody2D;
   private right!: RigidBody2D;
+  private block!: RigidBody2D;
+  private floor!: StaticBody2D;
+  private readonly activeCheckpoints = supportsPhysicsCheckpoint2D();
   private joint?: PinJoint2D;
   private shown?: RigSample;
   publish: (message: PlaytestObject) => boolean = () => false;
 
   readonly playtest = new PlaytestController({
     contract: { version: 1, checkpointVersion: 1, stateVersion: this.store.stateVersion,
+      ...(this.activeCheckpoints && { checkpointTakeover: true }),
       tickRate: 60, actions: ['latch', 'push'], assertions: { connected: 'checkpoint', driven: 'target' } },
     store: this.store,
     staged: {},
@@ -54,9 +60,20 @@ export default class JointRig extends Node2D {
         this.queue_redraw();
       },
       rebuild: (state, native) => {
-        // A frozen latch is a deliberate solver reset boundary. Active pins have warm-start state.
-        if (state.phase !== 'latched' || !validSample(native) || !native.pin
-          || !native.left.frozen || !native.right.frozen || this.joint) return false;
+        if (!validSample(native) || (state.phase === 'ready') !== (native.pin === null)) return false;
+        if (this.activeCheckpoints && native.solver) {
+          this.left.freeze = native.left.frozen;
+          this.right.freeze = native.right.frozen;
+          this.block.freeze = native.block.frozen;
+          if (native.pin && !this.joint) this.pin(native.pin.x, native.pin.y);
+          else if (!native.pin && this.joint) {
+            this.remove_child(this.joint);
+            this.joint.queue_free();
+            this.joint = undefined;
+          }
+          return restorePhysicsCheckpoint2D(this.physicsBodies(), this.joint ? [this.joint] : [], native.solver);
+        }
+        if (state.phase !== 'latched' || !native.pin || !native.left.frozen || !native.right.frozen || this.joint) return false;
         this.place(this.left, native.left);
         this.place(this.right, native.right);
         this.pin(native.pin.x, native.pin.y);
@@ -69,6 +86,8 @@ export default class JointRig extends Node2D {
     this.add_to_group(PLAYTEST_GROUP);
     this.left = this.get_node(new NodePath('Left')) as RigidBody2D;
     this.right = this.get_node(new NodePath('Right')) as RigidBody2D;
+    this.block = this.get_node(new NodePath('Block')) as RigidBody2D;
+    this.floor = this.get_node(new NodePath('Floor')) as StaticBody2D;
   }
 
   _input(event: InputEvent) {
@@ -98,11 +117,13 @@ export default class JointRig extends Node2D {
 
   _draw() {
     if (!this.left || !this.right) return;
-    const { left, right, pin } = this.shown ?? this.sample();
+    const { left, right, block, pin } = this.shown ?? this.sample();
     const a = new Vector2(left.x, left.y), b = new Vector2(right.x, right.y);
     if (pin) this.draw_line(a, b, new Color(0.72, 0.78, 0.84), 3, true);
     this.drawBody(a, left.angle, new Color(0.36, 0.8, 0.95));
     this.drawBody(b, right.angle, new Color(0.95, 0.68, 0.36));
+    this.draw_line(new Vector2(460, 210), new Vector2(600, 210), new Color(0.72, 0.78, 0.84), 3, true);
+    this.drawBody(new Vector2(block.x, block.y), block.angle, new Color(0.60, 0.91, 0.69));
   }
 
   private drawBody(center: Vector2, angle: number, color: Color) {
@@ -120,9 +141,13 @@ export default class JointRig extends Node2D {
       frozen: body.freeze };
   }
 
+  private physicsBodies() { return [this.left, this.right, this.block, this.floor]; }
+
   private sample(): RigSample {
-    return { left: this.pose(this.left), right: this.pose(this.right),
-      pin: this.joint ? { x: this.joint.position.x, y: this.joint.position.y } : null };
+    const solver = this.activeCheckpoints
+      ? capturePhysicsCheckpoint2D(this.physicsBodies(), this.joint ? [this.joint] : []) : undefined;
+    return { left: this.pose(this.left), right: this.pose(this.right), block: this.pose(this.block),
+      pin: this.joint ? { x: this.joint.position.x, y: this.joint.position.y } : null, ...(solver && { solver }) };
   }
 
   private place(body: RigidBody2D, pose: Pose) {
@@ -158,6 +183,8 @@ export default class JointRig extends Node2D {
       } else if (edge.action === 'push' && phase === 'latched') {
         this.left.freeze = false;
         this.right.freeze = false;
+        this.block.freeze = false;
+        this.block.apply_impulse(new Vector2(100, 50), new Vector2(-4, 0));
         this.left.apply_impulse(new Vector2(0, -175), new Vector2(-10, 0));
         phase = 'moving';
       }

@@ -257,8 +257,8 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         request.sample = result.result;
         capture.finishProbe(request.requestId);
       } else {
-        const {iteration, properties, tree} = result.result;
-        finishProbe(request.requestId, {ok: true, result: {mode: 'state', frame: {iteration}, image: null, properties, tree}});
+        const {iteration, properties, tree, hit} = result.result;
+        finishProbe(request.requestId, {ok: true, result: {mode: 'state', frame: {iteration}, image: null, properties, tree, ...(hit && {hit})}});
       }
     } catch { cancelProbe('probe_failed'); }
   }

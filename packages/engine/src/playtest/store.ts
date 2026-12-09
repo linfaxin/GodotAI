@@ -27,6 +27,7 @@ export interface GameStoreReader<T> {
 export interface StoreScope<T> {
   read(): StoreSnapshot<T>;
   update(recipe: StoreRecipe<T>): void;
+  commitChange(reason: string, recipe: StoreRecipe<T>): void;
 }
 
 type StoreDraft<T> = { -readonly [K in keyof T]: StoreDraft<T[K]> };
@@ -51,6 +52,7 @@ export interface GameStoreScope<T extends object> {
   readonly reader: GameStoreReader<T | undefined>;
   read(): StoreSnapshot<T> | undefined;
   update(recipe: StoreRecipe<StoreDraft<T>>): void;
+  commitChange(reason: string, recipe: StoreRecipe<StoreDraft<T>>): void;
   /** Apply fields in the current step. A receipt confirms only after publication. */
   writeback(patch: Partial<StoreSnapshot<T>>, options?: StoreWritebackOptions<T>): StoreWritebackReceipt;
   createScope<U extends object>(select: StoreSelector<T, U>): GameStoreScope<U>;
@@ -280,7 +282,7 @@ export type StageStoreWriteback<State> = (snapshot: StoreSnapshot<State>) => {
 
 export function createGameStoreScope<State extends object, Slice extends object>(
   root: GameStoreReader<State>, readRoot: () => StoreSnapshot<State>,
-  editRoot: (change: (value: StoreSnapshot<State>) => StoreSnapshot<State>) => void,
+  editRoot: (change: (value: StoreSnapshot<State>) => StoreSnapshot<State>, reason?: string) => void,
   writebackRoot: (stage: StageStoreWriteback<State>) => StoreWritebackReceipt,
   select: StoreSelector<State, Slice>,
 ): GameStoreScope<Slice> {
@@ -308,16 +310,16 @@ export function createGameStoreScope<State extends object, Slice extends object>
         });
       },
     });
+    const update = (recipe: StoreRecipe<StoreDraft<T>>, reason?: string) => editRoot(snapshot => {
+      const location = locate(snapshot);
+      if (!location) throw Error('Store scope is unavailable');
+      return updateStoreScope<State, StoreDraft<T>>(snapshot, location.path, recipe);
+    }, reason);
     return Object.freeze({
       reader,
       read: () => locate(readRoot())?.value,
-      update(recipe: StoreRecipe<StoreDraft<T>>) {
-        editRoot(snapshot => {
-          const location = locate(snapshot);
-          if (!location) throw Error('Store scope is unavailable');
-          return updateStoreScope<State, StoreDraft<T>>(snapshot, location.path, recipe);
-        });
-      },
+      update: (recipe: StoreRecipe<StoreDraft<T>>) => update(recipe),
+      commitChange: (reason: string, recipe: StoreRecipe<StoreDraft<T>>) => update(recipe, reason),
       writeback(patch: Partial<StoreSnapshot<T>>, options?: StoreWritebackOptions<T>) {
         return writebackRoot(snapshot => {
           const location = locate(snapshot);

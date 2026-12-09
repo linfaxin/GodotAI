@@ -3,7 +3,7 @@ import { chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promise
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
+import { buildPlaytestBrowserEntry, buildPlaytestNativeDriver, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
 
 const { values } = parseArgs({ options: { out: { type: 'string' } } });
 if (!values.out) throw Error('Expected --out NEW_DIRECTORY');
@@ -38,6 +38,7 @@ try {
     await copyFile(new URL('scripts/' + name, playtestApplication), path.join(app, 'scripts', name));
   await Promise.all(['cli', 'player', 'playtest-archive.worker'].map(async name =>
     writeFile(path.join(app, 'playtest-bundles', name + '.js'), await buildPlaytestBrowserEntry(name))));
+  await writeFile(path.join(app, 'playtest-bundles', 'native.js'), await buildPlaytestNativeDriver());
   const { ['@godot-js/engine']: _engine, ...compilerDependencies } = projectTools.dependencies;
   const manifest = { name: '@godot-js/playtest', version: engine.version, type: 'module', license: 'MIT',
     description: 'Controlled GodotAI playtest archives and deterministic project regression tests',

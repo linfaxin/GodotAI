@@ -60,6 +60,11 @@ const player = String.raw`
     let timer = 0;
     let playing = false;
     const show = (id, value) => { el(id).textContent = value === undefined ? '—' : JSON.stringify(value, null, 2); };
+    const simulationTimeAt = step => {
+      if (step === 0) return 0;
+      const frame = clip.frames[step - Math.max(first, 1)];
+      return frame.simulationTimeMs ?? (frame.simulationStep ?? step) * (1000 / tickRate);
+    };
     function render(next) {
       step = next;
       slider.value = step;
@@ -111,12 +116,14 @@ const player = String.raw`
     el('play').onclick = () => {
       if (playing) { stop(); return; }
       if (step === last) render(first);
-      const initialStep = step, start = performance.now();
+      const initialTime = simulationTimeAt(step), start = performance.now();
       playing = true;
       el('play').textContent = '暂停';
       function advance() {
         const now = performance.now();
-        const next = Math.min(last, initialStep + Math.floor((now - start) * tickRate / 1000));
+        const due = initialTime + (now - start);
+        let next = step;
+        while (next < last && simulationTimeAt(next + 1) <= due) next++;
         if (next !== step) render(next);
         if (next === last) stop();
         else timer = setTimeout(advance, 1000 / tickRate);

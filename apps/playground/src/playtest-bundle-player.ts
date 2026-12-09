@@ -4,9 +4,10 @@ import { WorkerPreviewRunner } from '@godot-js/engine/browser/dedicated/worker-r
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
 import { PLAYTEST_ASSET_BYTES, playtestRuntimeAssets, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestAssetBlob, type PlaytestFeedbackShare, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
 import { BrowserPlaytestStore } from '@godot-js/engine/playtest/browser-store';
-import { validPlaytestStorage } from '@godot-js/engine/playtest/game';
+import { playtestSimulationTimeMs, validPlaytestStorage } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
 import { readPlaytestBaseline } from './playtest-preview-context';
+import { openPlayerSave, queuePlayerSave } from './playtest-player-save';
 import { PlaytestSession } from '@godot-js/engine/playtest/session';
 import { prepareBrowserArtifact } from '@godot-js/project-tools/browser';
 
@@ -90,6 +91,7 @@ async function main() {
   const { first, last, anchor, tickRate } = clip.range;
   const frames = new Map(clip.frames.map(frame => [frame.step, frame]));
   const frameAt = (step: number) => step === 0 ? clip.baseline : frames.get(step);
+  const simulationTimeAt = (step: number) => step === 0 ? 0 : playtestSimulationTimeMs(frames.get(step)!);
   element('feedback').textContent = clip.feedback.text;
   element('timeline').textContent = clip.timeline.path + ' · 反馈位于第 ' + anchor + ' 步';
   Object.assign(slider, { min: String(first), max: String(last), disabled: false });
@@ -97,6 +99,7 @@ async function main() {
   let viewer: Awaited<ReturnType<typeof startViewer>> | undefined;
   let requested: number | undefined;
   let drawing = false;
+  let playRequested = false;
   let playback: ReturnType<typeof setInterval> | undefined;
   const parsedStep = () => Number(/^#step=(\d+)$/.exec(location.hash)?.[1] ?? anchor);
   const fallback = (error: unknown) => {
@@ -126,7 +129,10 @@ async function main() {
       viewer.session.close();
       void viewer.runner.dispose().catch(() => {});
       viewer = undefined;
-    } finally { drawing = false; }
+    } finally {
+      drawing = false;
+      startPlaybackWhenReady();
+    }
   }
   function select(step: number) {
     selected = Math.min(last, Math.max(first, step));
@@ -142,21 +148,31 @@ async function main() {
   function stop() {
     clearInterval(playback);
     playback = undefined;
+    playRequested = false;
     play.textContent = '播放';
+  }
+  function startPlaybackWhenReady() {
+    if (!playRequested || viewer && (drawing || requested !== undefined)) return;
+    playRequested = false;
+    const start = simulationTimeAt(selected), startedAt = performance.now();
+    play.textContent = '暂停';
+    playback = setInterval(() => {
+      const due = start + (performance.now() - startedAt);
+      let step = selected;
+      while (step < last && simulationTimeAt(step + 1) <= due) step++;
+      if (step !== selected) select(step);
+      if (step === last) stop();
+    }, 1000 / tickRate);
   }
   slider.oninput = () => { stop(); select(slider.valueAsNumber); };
   previous.onclick = () => { stop(); select(selected - 1); };
   next.onclick = () => { stop(); select(selected + 1); };
   play.onclick = () => {
-    if (playback !== undefined) { stop(); return; }
-    if (selected === last) select(first);
-    const start = selected, startedAt = performance.now();
+    if (playback !== undefined || playRequested) { stop(); return; }
+    playRequested = true;
     play.textContent = '暂停';
-    playback = setInterval(() => {
-      const step = Math.min(last, start + Math.floor((performance.now() - startedAt) * tickRate / 1000));
-      if (step !== selected) select(step);
-      if (step === last) stop();
-    }, 1000 / tickRate);
+    if (selected === last) select(first);
+    startPlaybackWhenReady();
   };
   window.addEventListener('hashchange', () => { stop(); select(parsedStep()); });
   select(parsedStep());
@@ -178,25 +194,30 @@ function setupPlayer(start: HTMLButtonElement) {
     viewport.inert = true;
     status.textContent = '正在校验游戏构建…';
     let close: (() => Promise<void>) | undefined;
+    let playerSave: Awaited<ReturnType<typeof openPlayerSave>> | undefined;
     try {
       const launch = await (await read('./launch.json')).json() as ReplayLaunch;
       const { runner, session, run, root, descriptorBytes, siteManifestBytes, packs, playWithoutRecording } = await startPinnedRun(launch, true);
       const store = new BrowserPlaytestStore(new Worker(new URL('./playtest-archive.worker.js', location.href), { type: 'module' }));
-      close = async () => { store.close(); session.close(); await runner.dispose(); };
+      close = async () => { playerSave?.close(); store.close(); session.close(); await runner.dispose(); };
       let baseline = await readPlaytestBaseline(session, undefined, true);
       const saveKey = 'godotai.playtest.save/1:' + launch.artifactId;
       if (baseline.contract.storage) {
-        let saved: unknown;
-        try { saved = JSON.parse(localStorage.getItem(saveKey) ?? 'null'); } catch { /* Storage is optional for the player. */ }
+        playerSave = await openPlayerSave(saveKey).catch(() => undefined);
+        let saved = await playerSave?.read().catch(() => undefined);
+        if (saved === undefined) {
+          try { saved = JSON.parse(localStorage.getItem(saveKey) ?? 'null'); } catch { /* Storage is optional for the player. */ }
+        }
         if (validPlaytestStorage(saved)) baseline = await readPlaytestBaseline(session, undefined, true, saved);
       }
-      const { contract, initial, rollingCapture } = baseline;
+      const { contract, initial, rollingCapture, storeHistoryDurationMs } = baseline;
       // Online feedback retains the initial input prefix for a candidate on a different build.
       const window = !launch.onlineFeedback && rollingCapture && contract.checkpointTakeover && contract.checkpointRetention
         ? 30 * contract.tickRate : 0;
       const { version: _version, previewBase: _previewBase, onlineFeedback, artifactSet, ...build } = launch;
       const header: PlaytestHeader = { ...build, contract, initial, ...(artifactSet && { artifactSet: { ...artifactSet } }),
         recordingRun: { runId: run.runId, workerId: run.workerId, runConfigurationHash: run.runConfigurationHash },
+        ...(storeHistoryDurationMs !== undefined && { storeHistoryDurationMs }),
         ...(window && { retentionSteps: window }) };
       async function loadPortableAssets() {
         const assets: PlaytestAssetBlob[] = [];
@@ -224,8 +245,17 @@ function setupPlayer(start: HTMLButtonElement) {
         .then(() => store.completeRecording());
       void archiveReady.catch(() => {});
       const endRecording = () => session.send('end-recording');
+      const savePlayerStorage = queuePlayerSave(initial.storage, (storage, json) => {
+        if (playerSave) return playerSave.write(storage);
+        localStorage.setItem(saveKey, json);
+      });
       const recording = new PlaytestRecording({
-        append: async (path, frames) => store.append(path, frames, (await archiveReady).id, window),
+        append: async (path, frames) => {
+          const receipt = await store.append(path, frames, (await archiveReady).id, window);
+          const storage = frames.at(-1)?.storage;
+          if (contract.storage && storage) savePlayerStorage(storage);
+          return receipt;
+        },
         finish: async (path, state) => store.finish(path, state, (await archiveReady).id, window),
       }, 'original', 0, () => { void endRecording().catch(() => {}); });
       let captureId: number | undefined;
@@ -308,12 +338,6 @@ function setupPlayer(start: HTMLButtonElement) {
           const result = await recording.result;
           if (!result.committedThrough) throw Error('录制没有可用于反馈的已保存帧');
           if (result.finalizationError) throw Error(result.finalizationError);
-          if (contract.storage && result.reason === 'complete') {
-            const frame = await store.frameTarget(archiveId, { timeline: 'original', step: result.committedThrough });
-            if (frame.frame.storage) {
-              try { localStorage.setItem(saveKey, JSON.stringify(frame.frame.storage)); } catch { /* The archive remains downloadable. */ }
-            }
-          }
           feedback ??= await store.addFeedback(archiveId, { timeline: 'original', step: result.committedThrough }, message.value.trim());
           message.readOnly = true;
           if (!feedback.feedbackId) throw Error('未收到反馈 ID');

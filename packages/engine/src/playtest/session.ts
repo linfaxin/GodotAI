@@ -1,9 +1,15 @@
+import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_INLINE_BYTES } from './store-history.js';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON, validPlaytestCheckpoint, type PlaytestCaptureStatus, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
 import type { PlaytestHeader } from './archive.js';
 import { diffStoreValues } from './frame-selection.js';
 
 export interface PlaytestSessionEvent {
   channel: typeof PLAYTEST_CHANNEL;
+  checkpointHistory?: true;
+  afterDraw?: true;
+  captureStorage?: true;
+  storeHistoryLength?: number;
+  storeHistoryDurationMs?: number;
   kind: string;
   command?: string;
   captureId?: number;
@@ -23,6 +29,7 @@ export interface PlaytestSessionEvent {
   captureSeek?: boolean;
   capturePause?: boolean;
   capturePaused?: boolean;
+  parkedDraw?: boolean;
   captureStatus?: PlaytestCaptureStatus;
   pendingEventCount?: number;
   playbackRate?: number;
@@ -32,6 +39,9 @@ export interface PlaytestSessionEvent {
   geometryEpoch?: number;
   manual?: boolean;
   matched?: boolean;
+  found?: boolean;
+  keys?: string[];
+  value?: PlaytestValue;
 }
 
 export type PlaytestRunnerEvent = { type: string; runId?: string; state?: string; report?: { runId?: string }; data?: unknown };
@@ -41,7 +51,7 @@ export interface PlaytestTransport {
 }
 
 type ReadFrames = (first: number, last: number) => Promise<PlaytestFrame[]>;
-type SourceOptions = { signal?: AbortSignal; progress?: (step: number, target: number) => void };
+type SourceOptions = { signal?: AbortSignal; progress?: (step: number, target: number) => void; history?: string };
 
 export type PlaytestCandidateMode = 'regression' | 'repair';
 
@@ -147,6 +157,7 @@ export class PlaytestSession {
   private readonly unbind: () => void;
   private readonly pending = new Map<number, { finish: (message?: PlaytestSessionEvent) => void }>();
   private readonly listeners = new Set<(event: PlaytestSessionEvent) => void>();
+  private releaseSource?: () => void;
 
   constructor(private readonly runner: PlaytestTransport, private readonly runId: string) {
     this.unbind = runner.subscribe(event => {
@@ -167,6 +178,7 @@ export class PlaytestSession {
   close() {
     if (this.cancelled) return;
     this.cancelled = true;
+    this.releaseSource?.();
     this.unbind();
     for (const call of this.pending.values()) call.finish();
     this.listeners.clear();
@@ -218,33 +230,75 @@ export class PlaytestSession {
     return { step: receipt.step, matched: receipt.matched };
   }
 
-  private async show(command: 'view-frame' | 'restore-checkpoint', step: number, payload: Record<string, unknown>) {
+  private async show(command: 'view-frame' | 'restore-checkpoint' | 'present-parked', step: number, payload: Record<string, unknown>) {
     const receipt = await this.send(command, payload, 8000);
     if (receipt.step !== step || !Number.isSafeInteger(receipt.renderSerial) || receipt.renderSerial! < 1
       || !Number.isSafeInteger(receipt.geometryEpoch) || receipt.geometryEpoch! < 0) throw Error('Playtest frame was not drawn');
     return receipt;
   }
 
+  confirmParkedDraw(step: number) {
+    return this.show('present-parked', step, { step });
+  }
+
   view(step: number, store: PlaytestState['store'], native?: PlaytestState['native']) {
     return this.show('view-frame', step, { step, store, ...(native === undefined ? {} : { native }) });
   }
 
-  async restore(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions = {}) {
+  private async checkpointHistoryPayload(history?: string, signal?: AbortSignal) {
+    if (history === undefined) return {};
+    if (playtestBytes(JSON.stringify(history)) <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES) return { history };
+    const capabilities = await this.send('describe');
+    if (capabilities.checkpointHistory !== true) return {};
+    let index = 0;
+    for (let start = 0; start < history.length;) {
+      signal?.throwIfAborted();
+      let end = Math.min(start + CHECKPOINT_HISTORY_CHUNK_CHARS, history.length);
+      // Keep surrogate pairs in one message so the payload's UTF-8 length stays exact.
+      if (end < history.length && /[\uD800-\uDBFF]/.test(history[end - 1])) end--;
+      await this.send('checkpoint-history-chunk', { index, chunk: history.slice(start, end) });
+      start = end;
+      index++;
+    }
+    return { stagedHistory: true };
+  }
+
+  restore(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions = {}) {
+    return this.installCheckpoint(frame, steps, read, options, true);
+  }
+
+  /** Native logic hosts confirm the settled state even when no display is available. */
+  restoreState(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions = {}) {
+    return this.installCheckpoint(frame, steps, read, options, false);
+  }
+
+  private async installCheckpoint(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions, requireDraw: boolean) {
     if (!validPlaytestCheckpoint(frame) || !Number.isSafeInteger(frame.step) || frame.step < 1
       || !Number.isSafeInteger(steps) || steps < frame.step)
       throw Error('Invalid playtest checkpoint');
     options.signal?.throwIfAborted();
-    const receipt = await this.show('restore-checkpoint', frame.step, { frame, steps });
+    const history = await this.checkpointHistoryPayload(options.history, options.signal);
+    options.signal?.throwIfAborted();
+    const payload = { frame, steps, ...history };
+    const receipt = requireDraw ? await this.show('restore-checkpoint', frame.step, payload)
+      : await this.send('restore-checkpoint', payload, 8000);
+    if (receipt.step !== frame.step || !requireDraw && receipt.afterDraw !== true) throw Error('Playtest checkpoint did not settle');
     options.signal?.throwIfAborted();
     this.attachSource(frame.step, steps, frame.step, read, options);
     return receipt;
   }
 
   private attachSource(start: number, steps: number, target: number, read: ReadFrames, options: SourceOptions) {
+    this.releaseSource?.();
+    let current = true;
     let sent = start;
+    const check = () => {
+      options.signal?.throwIfAborted();
+      if (!current) throw Error('Playtest source replaced');
+    };
     const load = async (through: number) => {
       while (sent < through) {
-        options.signal?.throwIfAborted();
+        check();
         const first = sent + 1;
         const end = Math.min(first + 31, through);
         const frames = await read(first, end);
@@ -253,14 +307,15 @@ export class PlaytestSession {
         let packet: PlaytestFrame[] = [];
         let size = 0;
         const flush = async () => {
-          options.signal?.throwIfAborted();
+          check();
           const receipt = await this.send('source', { frames: packet });
           sent += packet.length;
           if (receipt.step !== sent) throw Error('Unexpected playtest source acknowledgement');
           packet = [];
           size = 0;
         };
-        for (const frame of frames) {
+        // Keep diagnostic history in the archive so pinned drivers also verify settled frames.
+        for (const { storeCommits: _history, ...frame } of frames) {
           const length = playtestBytes(JSON.stringify(frame)) + 1;
           if (size + length > 120 * 1024 || packet.length >= 24) await flush();
           packet.push(frame);
@@ -269,7 +324,7 @@ export class PlaytestSession {
         if (packet.length) await flush();
       }
     };
-    this.subscribe(event => {
+    const unsubscribe = this.subscribe(event => {
       if (event.kind !== 'source-needed') return;
       const through = event.through;
       if (event.step !== sent || !Number.isSafeInteger(through) || through! <= sent || through! > Math.min(steps, sent + 32)) {
@@ -277,9 +332,11 @@ export class PlaytestSession {
         return;
       }
       options.progress?.(sent, sent >= target ? steps : target);
-      void load(through!).then(() => this.send('source-ready')).catch(error =>
-        this.send('source-failed', { reason: error instanceof Error ? error.message.slice(0, 256) : 'source-unavailable' }).catch(() => {}));
+      void load(through!).then(async () => { if (current) await this.send('source-ready'); }).catch(error => {
+        if (current) void this.send('source-failed', { reason: error instanceof Error ? error.message.slice(0, 256) : 'source-unavailable' }).catch(() => {});
+      });
     });
+    this.releaseSource = () => { current = false; unsubscribe(); };
     return load;
   }
 }

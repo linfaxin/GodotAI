@@ -73,12 +73,13 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   let staged: OpenArchive | undefined;
   let liveExport: { id: number; pinsFrames: boolean; done: Promise<void>; snapshotName?: string } | undefined;
 
-  const post = (id: number, value: unknown) => scope.postMessage({ id, value });
   const progress = (id: number, completed: number, total: number) => scope.postMessage({ id, progress: { completed, total } });
   const check = (id: number) => { if (cancelled.has(id)) throw Error('Playtest archive operation cancelled'); };
   const summary = ({ name, archive }: OpenArchive) => {
     const { branches: paths, activeTimeline } = archive.branchState();
+    const updatedAt = archive.updatedAt;
     return { id: name, schemaVersion: archive.schemaVersion, header: archive.header, paths,
+      ...(updatedAt !== undefined && { updatedAt }),
       ...(activeTimeline && activeTimeline !== 'original' && { activeTimeline }),
       ...(archive.hasRollingRetention && { retainedFrom: archive.visibleStart }) };
   };
@@ -424,7 +425,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
-    if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
+    if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'checkpoint-store-history', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
       'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share',
       'export-live-capture-share', 'export-snapshot', 'export-live-snapshot', 'prepare-live-assets'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
@@ -467,7 +468,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         const filename = 'playtest-' + first + '-' + last + PLAYTEST_EXTENSION;
         const file = name ? await copyFile(sqlite, clipDb, id, op === 'export-feedback-clip' ? undefined : filename)
           : new File([sqlite.capi.sqlite3_js_db_export(clipDb.pointer!)], filename, { type: 'application/octet-stream' });
+        const updatedAt = output.updatedAt;
         return { file, recordingRunId: archive.header.recordingRun.runId, timeline: clip.timeline,
+          ...(updatedAt !== undefined && { updatedAt }),
           range: { first, last }, replayPrefix: clip.replayPrefix === true };
       } finally {
         try { clipDb?.close(); } finally { if (name) await discard(name); }
@@ -477,14 +480,20 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'complete-build':
       case 'summary': return summary(current);
       case 'branches':
+      case 'create-branch':
       case 'checkout-branch':
       case 'plan-branch-deletion':
+      case 'plan-branch-truncation':
+      case 'truncate-branch':
       case 'delete-branch': {
         if (request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
         if (op === 'branches') return archive.branchState();
         if (op === 'checkout-branch') return archive.checkoutBranch(request.timeline);
+        if (op === 'create-branch') return archive.createBranch(request.name, request.source);
         if (op === 'plan-branch-deletion') return archive.planBranchDeletion(request.timeline);
-        archive.deleteBranch(request.plan);
+        if (op === 'plan-branch-truncation') return archive.planBranchTruncation(request.timeline, request.step);
+        if (op === 'truncate-branch') archive.truncateBranch(request.plan);
+        else archive.deleteBranch(request.plan);
         return summary(current);
       }
       case 'project': return archive.project();
@@ -515,6 +524,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'replay-frames': return archive.replayFrames(request.path, request.first, request.last, request.anchor);
       case 'clip-checkpoint': return archive.clipCheckpoint(request.timeline);
       case 'frame-target': return archive.frameTarget(request.timeline, request.step, request.frameId);
+      case 'checkpoint-store-history': return archive.checkpointStoreHistory(request.timeline, request.step, request.frameId);
       case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step, request.frameId);
       case 'frame-diff': return archive.diffFrames(request.from, request.to, request.field);
       case 'store-plan': return archive.storePlan(request.tasks);
@@ -556,9 +566,11 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
             throw new PlaytestArchiveError('not_ready', '当前录制尚未提交可导出的帧');
         } else await archive.validatePortable(options);
         const selection: PlaytestFramePosition | null = request.playhead;
-        const details = (copy: PlaytestArchive, playhead: PlaytestFramePosition | null) => ({
-          schemaVersion: copy.schemaVersion, recordingRunId: copy.header.recordingRun.runId,
-          paths: copy.paths(), playhead });
+        const details = (copy: PlaytestArchive, playhead: PlaytestFramePosition | null) => {
+          const updatedAt = copy.updatedAt;
+          return { schemaVersion: copy.schemaVersion, recordingRunId: copy.header.recordingRun.runId,
+            paths: copy.paths(), ...(updatedAt !== undefined && { updatedAt }), playhead };
+        };
         const filename = 'playtest' + PLAYTEST_EXTENSION;
         if (!live && !selection) return { ...details(archive, null), file: await copyFile(sqlite, db, id, filename) };
         await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
@@ -600,9 +612,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           const { before, after } = selection as PlaytestFeedbackShareSelection;
           if (![before, after].every(value => Number.isSafeInteger(value) && value >= 0 && value < MAX_PLAYTEST_EXCERPT_POSITIONS))
             throw Error('回放选区的前后步数无效');
-          const through = archive.paths().find(path => path.id === timeline)!.through;
-          first = Math.max(archive.visibleStartFor(timeline), step - before);
-          last = Math.min(through, step + after);
+          ({ first, last } = archive.feedbackRange(timeline, step, before, after));
           if (last - first + 1 > MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('回放最多包含 600 个位置，请缩短区间');
         }
         const feedbackTarget = { step, frameId, feedbackId };
@@ -616,16 +626,21 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         let selection: PlaytestCaptureShareSelection;
         let lastObservationId: number | undefined;
         if (op === 'export-live-capture-share') {
-          const { timeline, firstCaptureStep, recentSteps = archive.header.contract.tickRate * 30, replayPrefix }:
+          const { timeline, firstCaptureStep, recentSteps, recentSeconds = 30, replayPrefix }:
             PlaytestLiveCaptureShareSelection & { timeline: string; firstCaptureStep: number } = request.selection;
-          if (!Number.isSafeInteger(recentSteps) || recentSteps < 1 || recentSteps > MAX_PLAYTEST_STEPS
+          const simulationSteps = recentSeconds * archive.header.contract.tickRate;
+          const window = recentSteps ?? simulationSteps;
+          if (!Number.isSafeInteger(window) || window < 1 || window > MAX_PLAYTEST_STEPS
+            || request.selection.recentSeconds !== undefined && recentSteps !== undefined
             || !Number.isSafeInteger(firstCaptureStep) || firstCaptureStep < 1)
             throw Error('录制快照窗口无效');
           const path = archive.paths().find(path => path.id === timeline);
           if (path?.state !== 'recording' || path.through < firstCaptureStep)
             throw new PlaytestArchiveError('not_ready', '当前录制尚未提交可分享的帧');
-          selection = { timeline, from: { step: Math.max(firstCaptureStep, archive.visibleStartFor(timeline), path.through - recentSteps + 1) },
-            to: { step: path.through }, replayPrefix };
+          const first = recentSteps === undefined
+            ? archive.recentCaptureStart(timeline, firstCaptureStep, path.through, simulationSteps)
+            : Math.max(firstCaptureStep, archive.visibleStartFor(timeline), path.through - recentSteps + 1);
+          selection = { timeline, from: { step: first }, to: { step: path.through }, replayPrefix };
           lastObservationId = archive.observationHead();
         } else selection = request.selection;
         const { timeline, from, to, replayPrefix } = selection;
@@ -640,11 +655,17 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   }
 
   async function respond(data: Request) {
+    const before = current;
+    const previousUpdatedAt = before?.archive.committedUpdatedAt;
     try {
       const result = await dispatch(data);
+      const updatedAt = current?.archive.committedUpdatedAt;
+      const archiveTimestamp = current && updatedAt !== undefined && (current !== before || updatedAt !== previousUpdatedAt)
+        ? { archiveId: current.name, updatedAt } : undefined;
+      const receipt = { id: data.id, value: result, ...(archiveTimestamp && { archiveTimestamp }) };
       if (data.op === 'asset' && result && typeof result === 'object' && 'bytes' in result && result.bytes instanceof Uint8Array)
-        scope.postMessage({ id: data.id, value: result }, [result.bytes.buffer as ArrayBuffer]);
-      else post(data.id, result);
+        scope.postMessage(receipt, [result.bytes.buffer as ArrayBuffer]);
+      else scope.postMessage(receipt);
     } catch (error) {
       scope.postMessage({ id: data.id, error: error instanceof Error ? error.message : String(error),
         ...(error instanceof PlaytestArchiveError ? { code: error.code } : {}) });

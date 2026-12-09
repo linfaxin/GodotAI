@@ -61,10 +61,12 @@ const playtestCLI = {
       const run = await runner.run({ ...artifact, manifest: { ...manifest, releaseContext } },
         capture ? { playtestPurpose: 'capture' } : undefined);
       session = new PlaytestSession(runner, run.runId);
-      const { contract, initial, controlled, recording, rollingCapture } = await readPlaytestBaseline(session, undefined, capture, header.initial?.storage);
+      const { contract, initial, controlled, recording, rollingCapture, storeHistoryDurationMs } =
+        await readPlaytestBaseline(session, undefined, capture, header.initial?.storage);
       if (!controlled) throw Error('Playtest requires a controlled 60 Hz project and a matching Direct preview');
       const { runId, workerId, runConfigurationHash } = run;
-      return { contract, initial, recording, rollingCapture, identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
+      return { contract, initial, recording, rollingCapture, storeHistoryDurationMs,
+        identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
     } catch (error) {
       if (!recent.length) throw error;
       throw Error(String(error) + '\n' + recent.join('\n'), { cause: error });
@@ -136,6 +138,7 @@ const playtestCLI = {
     timeout: number;
     single?: boolean;
     checkpoint?: PlaytestFrame;
+    history?: string;
     save?: boolean;
     candidate?: { assertion: string; preserveThrough: number; mode: PlaytestCandidateMode; initial: PlaytestState };
   }) {
@@ -173,7 +176,7 @@ const playtestCLI = {
     let restoredFrom: number | undefined;
     try {
       if (options.checkpoint) {
-        const receipt = await session.restore(options.checkpoint, target, readFrames, { signal });
+        const receipt = await session.restore(options.checkpoint, target, readFrames, { signal, history: options.history });
         restoredFrom = options.checkpoint.step;
         if (target === restoredFrom) return { event: receipt, restoredFrom };
         await session.send('resume');
@@ -187,6 +190,33 @@ const playtestCLI = {
       dispose();
       operation.abort();
     }
+  },
+
+  async hit(runId: string, step: number, point: { x: number; y: number }) {
+    await session.confirmParkedDraw(step);
+    const capture = await runner?.gameProbe({ runId, hit: point, screenshot: false });
+    if (!capture?.ok || !capture.result.hit)
+      throw Error('Frame hit requires a matching Web runtime with viewport hit support: ' +
+        (capture?.ok ? 'missing_result' : capture?.error.code ?? 'no-run'));
+    if (capture.result.run.runId !== runId) throw Error('Frame hit does not match the parked run');
+    return { step, releaseId: capture.result.releaseId, runId, ...capture.result.hit };
+  },
+
+  async screenshot(runId: string, step: number) {
+    const drawn = await session.confirmParkedDraw(step);
+    const capture = await runner?.screenshot({ runId });
+    if (!capture?.ok) throw Error('Frame screenshot unavailable: ' + (capture?.error.code ?? 'no-run'));
+    const image = capture.result;
+    if (image.run.runId !== runId || image.renderSerial < drawn.renderSerial! || image.geometry.epoch < drawn.geometryEpoch!)
+      throw Error('Frame screenshot does not match the parked frame');
+    const dataURL = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(new Blob([image.bytes], { type: image.mimeType }));
+    });
+    return { step, releaseId: image.releaseId, runId, renderSerial: image.renderSerial,
+      width: image.width, height: image.height, png: dataURL.slice('data:image/png;base64,'.length) };
   },
 
   async close() {

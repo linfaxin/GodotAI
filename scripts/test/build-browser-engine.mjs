@@ -250,7 +250,8 @@ export async function buildBrowserEngine(configuration) {
     fail('E_PLAYTEST_TARGET', '--playtest requires a source-certified 2D release and window execution');
   const patches = await applyWebEnginePatches(destination, { python: configuration.python ?? 'python3', executionModel: execution.executionModel,
     gameProbe: runtimeProfile === 'full-engine-v1' && target === 'template_debug',
-    inputScript: sourceCertified && runtimeProfile === 'full-engine-v1' && target === 'template_debug', releasePlaytest });
+    inputScript: sourceCertified && runtimeProfile === 'full-engine-v1' && target === 'template_debug', releasePlaytest,
+    experimentalPhysics: configuration['experimental-playtest-physics'] === true });
   const lifecycleProof=webLifecycleBuildProof(patches);
   const artifactSetProof={...artifactSetMountBuildProof(patches),...nativeObserverBuildProof(patches),...hostResourceBuildProof(patches),...managedShutdownBuildProof(patches)};
   execution={...execution,lifecycleAbi:lifecycleProof.lifecycleAbi,artifactSetAbi:artifactSetProof.artifactSetAbi,hostResourceAbi:artifactSetProof.hostResourceAbi,shutdownQueueAbi:artifactSetProof.shutdownQueueAbi};
@@ -305,6 +306,6 @@ export async function buildBrowserEngine(configuration) {
   } catch (error) { report.status = 'failed'; report.error = error.message; await writeJson(reportFile, report); throw error; }
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { console.log(JSON.stringify(await buildBrowserEngine(options(process.argv.slice(2), ['--development', '--snapshot-only', '--playtest'])))); }
+  try { console.log(JSON.stringify(await buildBrowserEngine(options(process.argv.slice(2), ['--development', '--snapshot-only', '--playtest', '--experimental-playtest-physics'])))); }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }

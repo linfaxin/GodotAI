@@ -3,11 +3,11 @@ import type {RuntimePlaytestStatus} from '../../runtime-host.js';
 
 type Packet=Record<string,unknown>;
 type CaptureCommand='record'|'takeover';
-type DrawCommand='view-frame'|'restore-checkpoint';
+type DrawCommand='view-frame'|'restore-checkpoint'|'present-parked';
 type Operation={command:CaptureCommand|DrawCommand;request:number;owner:object|undefined};
 const captureCommand=(value:unknown):value is CaptureCommand=>value==='record'||value==='takeover';
-const captureSessionCommand=(value:unknown)=>value==='capture-state'||value==='pause-capture'||value==='resume-capture';
-const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||value==='restore-checkpoint';
+const captureSessionCommand=(value:unknown)=>value==='capture-state'||value==='pause-capture'||value==='resume-capture'||value==='capture-input-frame'||value==='capture-storage';
+const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||value==='restore-checkpoint'||value==='present-parked';
 
 export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,options:{
   status():RuntimePlaytestStatus|undefined;
@@ -55,10 +55,11 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         capture={command,request,owner};
       }
       if(drawCommand(command)){
-        const step=command==='view-frame'?value.step:
+        const step=command==='view-frame'||command==='present-parked'?value.step:
           value.frame&&typeof value.frame==='object'&&'step' in value.frame?value.frame.step:undefined;
         if(typeof step!=='number'||!Number.isSafeInteger(step)||step<0){reject(command,request,'invalid-presentation-target');return false;}
-        draw={command,request,owner,step};presentationUnconfirmed=true;
+        draw={command,request,owner,step};
+        presentationUnconfirmed=true;
       }
       if(deliver(owner))return true;
       if(capture?.request===request)capture=undefined;

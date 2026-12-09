@@ -45,14 +45,16 @@ export async function publishPlaytestArtifact(output, bytes) {
 }
 
 export async function publishPlaytestClip(output, prepare, verify) {
-  let clip, verification;
+  let clip, verification, updatedAt;
   await stageOutput(output, async temporary => {
     const db = new DatabaseSync(temporary);
     try {
       db.exec(configure);
       const database = adaptPlaytestDatabase(db);
       clip = await prepare(database);
-      await PlaytestArchive.open(database).validatePortable({ assetsAlreadyVerified: true });
+      const archive = PlaytestArchive.open(database);
+      await archive.validatePortable({ assetsAlreadyVerified: true });
+      updatedAt = archive.updatedAt;
     } finally { db.close(); }
     verification = await verify(temporary);
     if (!verification.ok) throw Object.assign(Error('Playtest clip did not verify through step ' + clip.last), {
@@ -61,6 +63,8 @@ export async function publishPlaytestClip(output, prepare, verify) {
   });
   return { ok: true, out: output, schemaVersion: PLAYTEST_SCHEMA_VERSION, clip,
     verifiedThrough: verification.through, ...(verification.original.restoredFrom !== undefined && { restoredFrom: verification.original.restoredFrom }),
+    ...(verification.execution && { execution: verification.execution }),
+    ...(updatedAt !== undefined && { updatedAt }),
     timelineSha256: verification.sourceTimelineSha256 };
 }
 

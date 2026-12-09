@@ -2,9 +2,15 @@
 #define JSB_RUNTIME_GAME_PROBE_H
 
 #include "core/templates/rid.h"
+#include "core/variant/dictionary.h"
 #include <cstdint>
 
+class SceneTree;
+
 namespace jsb::game_probe {
+
+bool valid_hit_coordinate(double value);
+Dictionary hit_control(const SceneTree* tree, double x, double y);
 
 void arm_draw();
 bool take_draw();

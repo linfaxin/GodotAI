@@ -7,13 +7,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
-  MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestExcerptJSON, playtestRuntimeAssets,
+  MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestDigest, playtestExcerptJSON, playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
-import { materializePlaytest, publishPlaytestArtifact, publishPlaytestClip, publishPlaytestCopy, writePlaytestArchive } from './playtest-record-output.mjs';
+import { readPlaytestFrameHit, readPlaytestHitPoint } from '../packages/engine/dist/playtest/frame-hit.js';
+import { playtestJSON } from '../packages/engine/dist/playtest/game.js';
+import { materializePlaytest, publishPlaytestArtifact, publishPlaytestClip, publishPlaytestCopy, requireNewPlaytestOutput, writePlaytestArchive } from './playtest-record-output.mjs';
 import {
   assertNoPlaytestSwap, assertPlaytestDryRunSnapshot, dryRunOutput, finishPlaytestDryRun, hasPlaytestSwap, markPlaytestDryRun,
   playtestSwapPath, readPlaytestDryRun, requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
 } from './playtest-dry-run.mjs';
+import { parsePlaytestActions } from './playtest-action-script.mjs';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
 
@@ -45,10 +48,10 @@ export async function readPlaytestArchive(filename, {
 
 async function extractPlaytestRange(filename, args) {
   const { values } = parseArgs({ args, options: {
-    out: { type: 'string' }, timeline: { type: 'string', default: 'original' },
+    out: { type: 'string' }, timeline: { type: 'string' },
     from: { type: 'string' }, to: { type: 'string' }, 'dry-run': { type: 'boolean' }, timeout: { type: 'string' },
     'from-frame-id': { type: 'string' }, 'to-frame-id': { type: 'string' },
-    'replay-prefix': { type: 'boolean' },
+    'replay-prefix': { type: 'boolean' }, godot: { type: 'string' },
   } });
   const fromStep = integerOption(values, 'from');
   const toStep = integerOption(values, 'to');
@@ -59,14 +62,15 @@ async function extractPlaytestRange(filename, args) {
     || !['.html', '.json', '.godotrecord'].includes(extension))
     throw Error('extract requires FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord');
   const out = path.resolve(values.out);
-  const timeline = values.timeline;
   const open = () => readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
   const resolveRange = archive => {
+    const timeline = archive.resolveTimeline(values.timeline);
     const from = archive.frameTarget(timeline, fromStep, fromFrameId);
     const to = archive.frameTarget(timeline, toStep, toFrameId);
-    return { fromStep: from.step, toStep: to.step, fromFrameId: from.frameId, toFrameId: to.frameId };
+    return { timeline, fromStep: from.step, toStep: to.step, fromFrameId: from.frameId, toFrameId: to.frameId };
   };
   if (extension === '.godotrecord') {
+    if (values.godot === '') throw Error('--godot requires an executable');
     const timeout = timeoutOption(values);
     let trial, coordinates;
     const result = await publishPlaytestClip(out, async database => {
@@ -74,19 +78,21 @@ async function extractPlaytestRange(filename, args) {
       trial = source.trial;
       try {
         coordinates = resolveRange(source.archive);
-        return await source.archive.extractClip(database, timeline, coordinates.fromStep, coordinates.toStep,
+        return await source.archive.extractClip(database, coordinates.timeline, coordinates.fromStep, coordinates.toStep,
           { replayPrefix: values['replay-prefix'] });
       } finally { source.close(); }
-    }, temporary => verifyPlaytestArchive(temporary, { timeout }));
-    return withDryRun({ ...result, ...coordinates }, trial);
+    }, temporary => verifyPlaytestArchive(temporary, { timeout, godot: values.godot }));
+    const { timeline: sourceTimeline, ...range } = coordinates;
+    return withDryRun({ ...result, ...range, sourceTimeline }, trial);
   }
   if (values['replay-prefix']) throw Error('--replay-prefix applies to executable .godotrecord clips');
   if (values.timeout !== undefined) throw Error('--timeout applies to executable .godotrecord clips');
+  if (values.godot !== undefined) throw Error('--godot applies to executable .godotrecord clips');
   const { archive, close, trial } = await open();
   let clip, coordinates;
   try {
     coordinates = resolveRange(archive);
-    clip = await archive.rangeExcerpt(timeline, coordinates.fromStep, coordinates.toStep);
+    clip = await archive.rangeExcerpt(coordinates.timeline, coordinates.fromStep, coordinates.toStep);
   } finally { close(); }
   let payload;
   if (extension === '.html') {
@@ -96,10 +102,11 @@ async function extractPlaytestRange(filename, args) {
   } else payload = playtestExcerptJSON(clip);
   await publishPlaytestArtifact(out, payload);
   return withDryRun({ ok: true, out, schemaVersion: archive.schemaVersion, build: clip.build, originalRunId: clip.originalRunId,
+    ...(clip.updatedAt !== undefined && { updatedAt: clip.updatedAt }),
     timeline: clip.timeline, range: clip.range, positions: clip.range.last - clip.range.first + 1, ...coordinates }, trial);
 }
 
-export async function bundlePlaytestReplay(archive, { out, timeline = 'original', step, frameId, feedbackId,
+export async function bundlePlaytestReplay(archive, { out, timeline: requestedTimeline, step, frameId, feedbackId,
   before = 180, after = 120, previewBase, includeRuntime = false, playerCapture = false, onlineFeedback = false }) {
   if (onlineFeedback && !playerCapture) throw Error('Online feedback requires bundle-player');
   if (!out || !previewBase) throw Error('Choose --out NEW_DIR and --preview-base URL');
@@ -114,6 +121,7 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
   if (!root.pathname.endsWith('/')) root.pathname += '/';
   let clip;
   if (!playerCapture) {
+    const timeline = archive.resolveTimeline(requestedTimeline);
     const feedback = feedbackId === undefined
       ? archive.feedbackAt(timeline, frameId === undefined ? step : archive.frameTarget(timeline, step, frameId).step, null).items[0]
       : archive.feedbackById(timeline, feedbackId, { step, frameId });
@@ -172,28 +180,35 @@ export async function bundlePlaytestReplay(archive, { out, timeline = 'original'
 
 const usage = `node scripts/playtest-archive.mjs inspect FILE [--dry-run]
 node scripts/playtest-archive.mjs frames|observations|materialize FILE [path or destination] [first] [last]
-node scripts/playtest-archive.mjs frame list FILE [--timeline original] [--from N] [--to N] [--from-frame-id ID] [--to-frame-id ID] [--limit N] [--dry-run]
-node scripts/playtest-archive.mjs frame query FILE (--step N | --frame-id ID) [--timeline original] [--field JSON_POINTER] [--dry-run]
-node scripts/playtest-archive.mjs frame evidence FILE (--step N | --frame-id ID) [--timeline original] [--dry-run]
-node scripts/playtest-archive.mjs frame diff FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline original] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
+node scripts/playtest-archive.mjs frame list FILE [--timeline ID] [--from N] [--to N] [--from-frame-id ID] [--to-frame-id ID] [--limit N] [--dry-run]
+node scripts/playtest-archive.mjs frame query FILE (--step N | --frame-id ID) [--timeline ID] [--field JSON_POINTER] [--dry-run]
+node scripts/playtest-archive.mjs frame hit FILE --point X,Y [--step N | --frame-id ID] [--timeline ID] [--godot EXECUTABLE] [--timeout MS] [--dry-run]
+node scripts/playtest-archive.mjs frame evidence FILE (--step N | --frame-id ID) [--timeline ID] [--dry-run]
+node scripts/playtest-archive.mjs frame screenshot FILE [--step N | --frame-id ID] --out FRAME.png [--timeline ID] [--godot EXECUTABLE] [--offline] [--cache NEW_FILE.godotrecord]
+node scripts/playtest-archive.mjs frame history FILE (--step N | --frame-id ID) [--timeline ID] [--dry-run]
+node scripts/playtest-archive.mjs frame storage FILE (--step N | --frame-id ID) --scope SCOPE [--key KEY] [--timeline ID] [--dry-run]
+node scripts/playtest-archive.mjs frame history-dump FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--dry-run]
+node scripts/playtest-archive.mjs frame diff FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run]
-node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--feedback-id ID] [--timeline original] [--dry-run]
-node scripts/playtest-archive.mjs feedback update FILE (--step N | --frame-id ID) --feedback-id ID --text TEXT [--timeline original] [--dry-run]
-node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline original] [--before-id N] [--dry-run]
+node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--feedback-id ID] [--timeline ID] [--dry-run]
+node scripts/playtest-archive.mjs feedback update FILE (--step N | --frame-id ID) --feedback-id ID --text TEXT [--timeline ID] [--dry-run]
+node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline ID] [--before-id N] [--dry-run]
 node scripts/playtest-archive.mjs branches FILE
+node scripts/playtest-archive.mjs branches FILE create --name ID [--timeline ID] [--step N | --frame-id ID] [--out NEW_FILE.godotrecord | --dry-run]
 node scripts/playtest-archive.mjs branches FILE checkout --timeline ID --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs branches FILE delete --timeline ID [--out NEW_FILE.godotrecord]
-node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline original] [--dry-run] [--replay-prefix] [--timeout MS]
-node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json] [--store-delta]
-node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
-node scripts/playtest-archive.mjs step FILE --input SCRIPT.json [--timeline original] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix]
+node scripts/playtest-archive.mjs branches FILE truncate --timeline ID --step N [--out NEW_FILE.godotrecord]
+node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline ID] [--dry-run] [--replay-prefix] [--timeout MS] [--godot EXECUTABLE]
+node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--godot EXECUTABLE] [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json] [--store-delta]
+node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
+node scripts/playtest-archive.mjs step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix]
 node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
-node scripts/playtest-archive.mjs verify FILE.godotrecord [--timeline original] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
+node scripts/playtest-archive.mjs verify FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
 node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--include-runtime] [--online-feedback]
 node scripts/playtest-archive.mjs serve-player (--player DIR --preview DIR | --project PROJECT.json) --inbox DIR --origin URL [--editor-origin URL] [--host HOST] [--port PORT]
-node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline original] [--before 180] [--after 120] [--include-runtime] [--dry-run]
+node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline ID] [--before 180] [--after 120] [--include-runtime] [--dry-run]
 node scripts/playtest-archive.mjs test TESTS.json --site DIRECTORY --out NEW_DIR
 node scripts/playtest-archive.mjs suite SUITE.json --site DIRECTORY --out NEW_DIR`;
 
@@ -220,10 +235,11 @@ async function executePlaytest(operation, filename, args) {
   if (operation === 'record') {
     const { values } = parseArgs({ args, options: {
       site: { type: 'string' }, entry: { type: 'string' }, input: { type: 'string' },
-      out: { type: 'string' }, feedback: { type: 'string' }, storage: { type: 'string' }, 'store-delta': { type: 'boolean' },
+      out: { type: 'string' }, feedback: { type: 'string' }, storage: { type: 'string' }, 'store-delta': { type: 'boolean' }, godot: { type: 'string' },
     } });
     if (!values.site || !values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('record requires --site, --input and --out FILE.godotrecord');
+    if (values.godot === '') throw Error('--godot requires an executable');
     const { recordPlaytest } = await import('./playtest-run.mjs');
     return recordPlaytest(filename, values);
   }
@@ -231,10 +247,11 @@ async function executePlaytest(operation, filename, args) {
     const { values } = parseArgs({ args, options: {
       timeline: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' }, name: { type: 'string' },
       input: { type: 'string' }, out: { type: 'string' }, timeout: { type: 'string' }, 'replay-prefix': { type: 'boolean' },
-      'retain-seconds': { type: 'string' },
+      'retain-seconds': { type: 'string' }, godot: { type: 'string' },
     } });
     if (!values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('branch requires FILE.godotrecord --input SCRIPT.json --out NEW_FILE.godotrecord');
+    if (values.godot === '') throw Error('--godot requires an executable');
     const { branchPlaytest } = await import('./playtest-run.mjs');
     return branchPlaytest(filename, { ...values, frameId: values['frame-id'], replayPrefix: values['replay-prefix'],
       step: integerOption(values, 'step'), timeout: timeoutOption(values), retentionSeconds: retentionOption(values) });
@@ -242,22 +259,29 @@ async function executePlaytest(operation, filename, args) {
   if (operation === 'step') {
     const { values } = parseArgs({ args, options: {
       timeline: { type: 'string' }, from: { type: 'string' }, 'frame-id': { type: 'string' }, 'expect-head': { type: 'string' },
-      input: { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'replay-prefix': { type: 'boolean' },
-      'retain-seconds': { type: 'string' },
+      input: { type: 'string' }, ms: { type: 'string' }, repeat: { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'replay-prefix': { type: 'boolean' },
+      'retain-seconds': { type: 'string' }, godot: { type: 'string' },
     } });
-    if (!values.input) throw Error('step requires FILE.godotrecord --input SCRIPT.json');
+    if (Boolean(values.input) === (values.ms !== undefined) || values.repeat !== undefined && values.ms === undefined)
+      throw Error('Choose --input SCRIPT.json or --ms MS with optional --repeat N');
+    if (values.godot === '') throw Error('--godot requires an executable');
+    const script = values.ms === undefined ? undefined : parsePlaytestActions({
+      steps: [{ steps: integerOption(values, 'repeat') ?? 1, deltaMs: Number(values.ms) }],
+    });
     const { stepPlaytest } = await import('./playtest-run.mjs');
-    return stepPlaytest(filename, { timeline: values.timeline, input: values.input, dryRun: values['dry-run'], replayPrefix: values['replay-prefix'],
+    return stepPlaytest(filename, { timeline: values.timeline, input: values.input, script, godot: values.godot, dryRun: values['dry-run'], replayPrefix: values['replay-prefix'],
       from: integerOption(values, 'from'), frameId: values['frame-id'], expectHead: integerOption(values, 'expect-head'),
       timeout: timeoutOption(values), retentionSeconds: retentionOption(values) });
   }
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' },
     single: { type: 'boolean' }, 'restore-from': { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' },
-    candidate: { type: 'string' }, site: { type: 'string' }, entry: { type: 'string' },
+    candidate: { type: 'string' }, site: { type: 'string' }, entry: { type: 'string' }, godot: { type: 'string' },
     assertion: { type: 'string' }, 'preserve-through': { type: 'string' }, 'candidate-mode': { type: 'string' },
   } });
   if (values['restore-from'] !== undefined && values.candidate) throw Error('Choose a checkpoint or candidate verification');
+  if (values.godot !== undefined && (!values.godot || values.candidate))
+    throw Error('--godot requires an executable and applies to archived replay verification');
   if (values.candidate ? !values.site || !values.assertion :
     values.site || values.entry || values.assertion || values['preserve-through'] !== undefined || values['candidate-mode'] !== undefined)
     throw Error('Candidate options require --candidate, --site and --assertion');
@@ -267,6 +291,22 @@ async function executePlaytest(operation, filename, args) {
 }
 
 export async function verifyPlaytestArchive(filename, options = {}) {
+  if (options.godot === '' || options.godot && options.candidate)
+    throw Error('--godot requires an executable and applies to archived replay verification');
+  if (options.godot) {
+    const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: options.dryRun });
+    try {
+      const { verifyNativePlaytest } = await import('./playtest-native-run.mjs');
+      const report = await verifyNativePlaytest(archive, options);
+      if (!report.ok || options.restoreFrom === undefined) return withDryRun(report, trial);
+      try {
+        const replay = await verifyNativePlaytest(archive, { ...options, checkpointStep: options.restoreFrom });
+        return withDryRun({ ...report, ok: replay.ok, checkpoint: { from: options.restoreFrom, matched: replay.ok, replay } }, trial);
+      } catch (error) {
+        return withDryRun({ ...report, ok: false, checkpoint: { from: options.restoreFrom, matched: false, reason: String(error) } }, trial);
+      }
+    } finally { close(); }
+  }
   const { verifyPlaytest } = await import('./playtest-run.mjs');
   const scratch = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-'));
   try {
@@ -279,18 +319,124 @@ export async function verifyPlaytestArchive(filename, options = {}) {
   }
 }
 
+async function screenshotFrame(filename, args) {
+  const { values } = parseArgs({ args, options: { timeline: { type: 'string' }, step: { type: 'string' },
+    'frame-id': { type: 'string' }, out: { type: 'string' }, offline: { type: 'boolean' }, cache: { type: 'string' }, godot: { type: 'string' },
+    timeout: { type: 'string' },
+  } });
+  if (!values.out?.endsWith('.png') || values.cache !== undefined && !values.cache.endsWith('.godotrecord'))
+    throw Error('Choose --out FRAME.png and an optional --cache NEW_FILE.godotrecord');
+  await requireNewPlaytestOutput(path.resolve(values.out));
+  if (values.cache) await requireNewPlaytestOutput(path.resolve(values.cache));
+  const requested = integerOption(values, 'step');
+  const frameId = values['frame-id'];
+  if (values.godot === '') throw Error('--godot requires an executable');
+  const nativeBinary = values.godot && await (await import('./playtest-native-run.mjs')).nativePlaytestBinaryDigest(values.godot);
+  const resolve = async (archive, timeline, step) => {
+    const target = archive.frameTarget(timeline, step, frameId);
+    const { buildKey, artifactId, releaseId, descriptorHash, candidateId } = archive.header;
+    const key = await playtestDigest(Buffer.from(playtestJSON({
+      buildKey, artifactId, releaseId, descriptorHash, candidateId, frame: target.frame, frameId: target.frameId ?? null,
+    })));
+    const nativePrefix = 'evidence/native/' + key + '-';
+    const path = nativeBinary ? nativePrefix + nativeBinary + '.png' : 'evidence/' + key + '.png';
+    return { target, path, nativePrefix };
+  };
+  const { archive, close } = await readPlaytestArchive(filename, { stateOnly: true });
+  let timeline, position, cached;
+  try {
+    timeline = archive.resolveTimeline(values.timeline);
+    const head = archive.paths().find(branch => branch.id === timeline);
+    if (!head) throw Error('Choose an available playtest branch');
+    position = await resolve(archive, timeline, requested ?? (frameId === undefined ? head.through : undefined));
+    try { cached = await archive.asset(position.path); }
+    catch (error) {
+      if (error.code !== 'missing_asset') throw error;
+      if (values.offline && !nativeBinary) {
+        const available = archive.assetEntries().filter(asset => asset.path.startsWith(position.nativePrefix));
+        if (available.length > 1) throw Error('Choose a native screenshot build with --godot');
+        if (available.length) cached = await archive.asset(available[0].path);
+      }
+    }
+  } finally { close(); }
+  const { step, frameId: resolvedId } = position.target;
+  let bytes = cached && Buffer.from(cached.bytes);
+  if (!bytes) {
+    if (values.offline) throw Error('No cached screenshot for the selected frame');
+    const report = await verifyPlaytestArchive(filename, { timeline, step, frameId: resolvedId, screenshot: true,
+      expectedFrame: playtestJSON(position.target.frame), godot: values.godot, timeout: timeoutOption(values) });
+    if (!report.ok || !report.original.image?.png)
+      throw Error(report.original?.reason ?? 'Could not verify and capture the selected frame');
+    if (nativeBinary && report.execution?.binarySha256 !== nativeBinary) throw Error('Native Godot executable changed before capture');
+    bytes = Buffer.from(report.original.image.png, 'base64');
+  }
+  if (bytes.length < 33 || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    || bytes.toString('ascii', 12, 16) !== 'IHDR') throw Error('Invalid screenshot PNG');
+  const sha256 = await playtestDigest(bytes);
+  if (values.cache) await publishPlaytestCopy(filename, values.cache, async copy => {
+    const current = await resolve(copy, timeline, step);
+    if (current.path !== position.path) throw Error('Frame changed before screenshot caching');
+    if (!cached) await copy.addAsset({ path: position.path, sha256, bytes });
+    await copy.validatePortable();
+  });
+  await publishPlaytestArtifact(values.out, bytes);
+  return { ok: true, timeline, step, frameId: resolvedId, out: path.resolve(values.out), width: bytes.readUInt32BE(16),
+    height: bytes.readUInt32BE(20), sha256, source: cached ? 'cached' : 'rendered',
+    backend: nativeBinary || cached?.path.startsWith(position.nativePrefix) ? 'native' : 'web', ...(values.cache && { cache: path.resolve(values.cache) }) };
+}
+
+async function hitFrame(filename, args) {
+  const { values } = parseArgs({ args, options: {
+    point: { type: 'string' }, timeline: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' },
+    godot: { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' },
+  } });
+  const coordinates = values.point?.split(',').map(value => value.trim());
+  const normalized = coordinates?.length === 2 && coordinates.every(value => /^\d*\.?\d+$/.test(value))
+    && readPlaytestHitPoint({ x: Number(coordinates[0]), y: Number(coordinates[1]) });
+  if (!normalized) throw Error('Expected --point X,Y with normalized viewport coordinates in [0,1)');
+  const report = await verifyPlaytestArchive(filename, { timeline: values.timeline, step: integerOption(values, 'step'),
+    frameId: values['frame-id'], godot: values.godot, timeout: timeoutOption(values), dryRun: values['dry-run'], hit: normalized });
+  const hit = readPlaytestFrameHit(report.original?.hit);
+  if (!report.ok || !hit) throw Error(report.original?.reason ?? report.original?.event?.reason ?? 'Could not query the verified playtest frame');
+  const { timeline, through, frameId, execution, source, sourceTimelineSha256 } = report;
+  return { ok: true, timeline, step: through, frameId, backend: execution?.backend ?? 'web', ...(execution && { execution }),
+    buildKey: source.buildKey, artifactId: source.artifactId, releaseId: source.releaseId, sourceTimelineSha256,
+    normalized, ...hit, ...(report.dryRun && { dryRun: true, archivePath: report.archivePath, effectivePath: report.effectivePath, stale: report.stale }) };
+}
+
 async function readFrameCommand(operation, filename, args) {
-  if (!filename || !['list', 'query', 'diff', 'evidence', 'plan'].includes(operation)) throw Error(usage);
+  if (operation === 'screenshot' && filename) return screenshotFrame(filename, args);
+  if (operation === 'hit' && filename) return hitFrame(filename, args);
+  if (!filename || !['list', 'query', 'diff', 'evidence', 'history', 'storage', 'history-dump', 'plan'].includes(operation)) throw Error(usage);
+  if (operation === 'history-dump') {
+    const { values } = parseArgs({ args, options: {
+      timeline: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, 'dry-run': { type: 'boolean' },
+      'from-frame-id': { type: 'string' }, 'to-frame-id': { type: 'string' },
+    } });
+    const from = integerOption(values, 'from'), to = integerOption(values, 'to');
+    const fromId = values['from-frame-id'], toId = values['to-frame-id'];
+    if (from === undefined && fromId === undefined || to === undefined && toId === undefined)
+      throw Error('frame history-dump requires start and end coordinates');
+    const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
+    try {
+      const timeline = archive.resolveTimeline(values.timeline);
+      const first = archive.frameTarget(timeline, from, fromId);
+      const last = archive.frameTarget(timeline, to, toId);
+      return withDryRun({ ...archive.storeHistoryDump(timeline, first.step, last.step),
+        fromFrameId: first.frameId, toFrameId: last.frameId }, trial);
+    }
+    finally { close(); }
+  }
   if (operation === 'list') {
     const { values } = parseArgs({ args, options: {
-      timeline: { type: 'string', default: 'original' }, 'dry-run': { type: 'boolean' },
+      timeline: { type: 'string' }, 'dry-run': { type: 'boolean' },
       from: { type: 'string' }, to: { type: 'string' }, limit: { type: 'string' },
       'from-frame-id': { type: 'string' }, 'to-frame-id': { type: 'string' },
     } });
     const from = integerOption(values, 'from'), to = integerOption(values, 'to'), limit = integerOption(values, 'limit');
     const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
     try {
-      return withDryRun(archive.frameList(values.timeline, { from, to, limit,
+      return withDryRun(archive.frameList(archive.resolveTimeline(values.timeline), { from, to, limit,
         fromFrameId: values['from-frame-id'], toFrameId: values['to-frame-id'] }), trial);
     } finally { close(); }
   }
@@ -299,13 +445,14 @@ async function readFrameCommand(operation, filename, args) {
     if (!values['plan-file']) throw Error('frame plan requires --plan-file TASKS.json');
     const tasks = JSON.parse(await readFile(values['plan-file'], 'utf8'));
     const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
-    try { return withDryRun(archive.storePlan(tasks), trial); }
+    try { return withDryRun(archive.storePlan(tasks, () => archive.resolveTimeline()), trial); }
     finally { close(); }
   }
   const isDiff = operation === 'diff';
   const { values } = parseArgs({ args, options: {
-    timeline: { type: 'string', default: 'original' }, 'dry-run': { type: 'boolean' },
-    ...(operation === 'evidence' ? {} : { field: { type: 'string', default: '' } }),
+    timeline: { type: 'string' }, 'dry-run': { type: 'boolean' },
+    ...(['query', 'diff'].includes(operation) && { field: { type: 'string', default: '' } }),
+    ...(operation === 'storage' && { scope: { type: 'string' }, key: { type: 'string' } }),
     ...(!isDiff ? { step: { type: 'string' }, 'frame-id': { type: 'string' } } : {
       from: { type: 'string' }, to: { type: 'string' }, 'from-timeline': { type: 'string' },
       'from-frame-id': { type: 'string' }, 'to-frame-id': { type: 'string' },
@@ -320,59 +467,76 @@ async function readFrameCommand(operation, filename, args) {
     }
     return { timeline, step, ...(frameId === undefined ? {} : { frameId }) };
   };
-  const to = position(values.timeline, isDiff ? 'to' : 'step', isDiff ? 'to-frame-id' : 'frame-id');
-  const from = isDiff ? position(values['from-timeline'] ?? values.timeline, 'from', 'from-frame-id') : undefined;
   const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
   try {
+    const timeline = archive.resolveTimeline(values.timeline);
+    const to = position(timeline, isDiff ? 'to' : 'step', isDiff ? 'to-frame-id' : 'frame-id');
+    const from = isDiff ? position(values['from-timeline'] ?? timeline, 'from', 'from-frame-id') : undefined;
+    if (operation === 'storage') {
+      const { scope, key } = values;
+      if (!scope || key === '') throw Error('Expected a storage --scope and optional non-empty --key');
+      if (!archive.header.contract.scopedStorage) throw Error('Playtest archive does not use scoped storage');
+      const { frame, step, frameId } = archive.frameTarget(to.timeline, to.step, to.frameId);
+      const entries = Object.hasOwn(frame.storage, scope) ? frame.storage[scope] : {};
+      const found = key !== undefined && Object.hasOwn(entries, key);
+      return withDryRun({ ok: true, timeline: to.timeline, step, frameId, scope,
+        ...(key === undefined ? { keys: Object.keys(entries).sort() } : { key, found, ...(found && { value: entries[key] }) }),
+      }, trial);
+    }
     const result = operation === 'evidence' ? archive.frameEvidence(to.timeline, to.step, to.frameId)
+      : operation === 'history' ? archive.frameStoreHistory(to.timeline, to.step, to.frameId)
       : isDiff ? archive.diffFrames(from, to, values.field) : archive.queryFrame(to.timeline, to.step, values.field, to.frameId);
     return withDryRun(result, trial);
   } finally { close(); }
 }
 
-async function writePlaytestFeedback(filename, { operation, timeline, step, frameId, feedbackId, text, dryRun }) {
+async function editPlaytestArchive(filename, dryRun, save) {
   const { main, trialRequested } = await resolvePlaytestWriteTarget(filename, dryRun);
-  const save = archive => operation === 'update' ? archive.updateFeedback(timeline, step, text, feedbackId, frameId)
-    : archive.addFeedback(timeline, step, text, frameId, feedbackId);
   return withPlaytestTargetLock(main, async () => {
     if (!trialRequested) {
       assertNoPlaytestSwap(main);
-      return { ok: true, timeline, feedback: await writePlaytestArchive(main, save) };
+      return await writePlaytestArchive(main, save);
     }
     if (!hasPlaytestSwap(main)) {
-      const feedback = await publishPlaytestCopy(main, playtestSwapPath(main), async (archive, db) => {
+      const result = await publishPlaytestCopy(main, playtestSwapPath(main), async (archive, db) => {
         markPlaytestDryRun(db);
-        const note = save(archive);
+        const result = save(archive);
         await archive.validatePortable();
-        return note;
+        return result;
       });
-      return withDryRun({ ok: true, timeline, feedback, swapCreated: true }, readPlaytestDryRun(main));
+      return withDryRun({ ...result, swapCreated: true }, readPlaytestDryRun(main));
     }
     const trial = readPlaytestDryRun(main);
     requireFreshPlaytestDryRun(trial);
-    const feedback = await writePlaytestArchive(trial.effectivePath, save);
-    return withDryRun({ ok: true, timeline, feedback, swapCreated: false }, trial);
+    const result = await writePlaytestArchive(trial.effectivePath, save);
+    return withDryRun({ ...result, swapCreated: false }, trial);
   });
 }
 
 async function playtestFeedbackCommand(operation, filename, args) {
   if (!filename || !['add', 'list', 'update'].includes(operation)) throw Error(usage);
   const { values } = parseArgs({ args, options: {
-    timeline: { type: 'string', default: 'original' }, 'dry-run': { type: 'boolean' },
+    timeline: { type: 'string' }, 'dry-run': { type: 'boolean' },
     step: { type: 'string' }, 'frame-id': { type: 'string' },
     ...(operation === 'list' ? { 'before-id': { type: 'string' } } : { text: { type: 'string' }, 'feedback-id': { type: 'string' } }),
   } });
-  const { timeline, text, 'frame-id': frameId, 'feedback-id': feedbackId, 'dry-run': dryRun } = values;
+  const { text, 'frame-id': frameId, 'feedback-id': feedbackId, 'dry-run': dryRun } = values;
   const step = integerOption(values, 'step');
   if (step === undefined && frameId === undefined) throw Error('Feedback requires --step N or --frame-id ID');
   if (operation !== 'list') {
     if (!text?.trim()) throw Error('feedback ' + operation + ' requires nonempty --text');
     if (operation === 'update' && feedbackId === undefined) throw Error('feedback update requires --feedback-id');
-    return writePlaytestFeedback(filename, { operation, timeline, step, frameId, feedbackId, text, dryRun });
+    return editPlaytestArchive(filename, dryRun, archive => {
+      const timeline = archive.resolveTimeline(values.timeline);
+      return { ok: true, timeline, feedback: operation === 'update'
+        ? archive.updateFeedback(timeline, step, text, feedbackId, frameId)
+        : archive.addFeedback(timeline, step, text, frameId, feedbackId) };
+    });
   }
   const beforeId = integerOption(values, 'before-id') ?? null;
   const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun });
   try {
+    const timeline = archive.resolveTimeline(values.timeline);
     const target = archive.frameTarget(timeline, step, frameId);
     const notes = archive.feedbackAt(timeline, target.step, beforeId);
     return withDryRun({ ok: true, timeline, step: target.step, frameId: target.frameId, ...notes }, trial);
@@ -439,17 +603,37 @@ async function main([operation, filename, ...args]) {
   }
   if (operation === 'branches' && filename) {
     const [action, ...flags] = args;
-    const { values } = parseArgs({ args: flags, options: { timeline: { type: 'string' }, out: { type: 'string' } } });
-    if (action === 'checkout' ? !values.timeline || !values.out : action === 'delete' ? !values.timeline : action !== undefined || !!values.out || !!values.timeline)
+    if (action === 'create') {
+      const { values } = parseArgs({ args: flags, options: { name: { type: 'string' }, timeline: { type: 'string' },
+        step: { type: 'string' }, 'frame-id': { type: 'string' }, out: { type: 'string' }, 'dry-run': { type: 'boolean' } } });
+      if (!values.name || values.out !== undefined && (!values.out.endsWith('.godotrecord') || values['dry-run']))
+        throw Error(usage);
+      const step = integerOption(values, 'step');
+      const save = archive => {
+        const timeline = archive.resolveTimeline(values.timeline);
+        return { ok: true, ...archive.createBranch(values.name, { timeline, step, frameId: values['frame-id'] }) };
+      };
+      const result = values.out ? await publishPlaytestCopy(filename, values.out, save)
+        : await editPlaytestArchive(filename, values['dry-run'], save);
+      console.log(JSON.stringify(result));
+      return;
+    }
+    const { values } = parseArgs({ args: flags, options: { timeline: { type: 'string' }, out: { type: 'string' }, step: { type: 'string' } } });
+    const step = integerOption(values, 'step');
+    if (action === 'checkout' ? !values.timeline || !values.out || step !== undefined
+      : action === 'delete' ? !values.timeline || step !== undefined
+      : action === 'truncate' ? !values.timeline || step === undefined
+      : action !== undefined || !!values.out || !!values.timeline || step !== undefined)
       throw Error(usage);
     if (values.out && !values.out.endsWith('.godotrecord')) throw Error('Choose a new .godotrecord output');
     const { archive, close } = await readPlaytestArchive(filename, { stateOnly: true });
     let result;
-    try { result = action === 'delete' ? archive.planBranchDeletion(values.timeline) : archive.branchState(); }
+    try { result = action === 'delete' ? archive.planBranchDeletion(values.timeline)
+      : action === 'truncate' ? archive.planBranchTruncation(values.timeline, step) : archive.branchState(); }
     finally { close(); }
     if (values.out) {
       result = await publishPlaytestCopy(filename, values.out, copy => action === 'checkout'
-        ? copy.checkoutBranch(values.timeline) : copy.deleteBranch(result));
+        ? copy.checkoutBranch(values.timeline) : action === 'truncate' ? copy.truncateBranch(result) : copy.deleteBranch(result));
     }
     console.log(JSON.stringify(result));
     return;
@@ -472,7 +656,7 @@ async function main([operation, filename, ...args]) {
   if (['bundle-player', 'bundle-replay'].includes(operation) && filename) {
     const { values } = parseArgs({ args, options: {
       out: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' }, 'feedback-id': { type: 'string' },
-      timeline: { type: 'string', default: 'original' }, before: { type: 'string' }, after: { type: 'string' },
+      timeline: { type: 'string' }, before: { type: 'string' }, after: { type: 'string' },
       'preview-base': { type: 'string' }, 'include-runtime': { type: 'boolean' }, 'online-feedback': { type: 'boolean' }, 'dry-run': { type: 'boolean' },
     } });
     const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
@@ -495,7 +679,11 @@ async function main([operation, filename, ...args]) {
       : { stateOnly: true, dryRun: inspectOptions && inspectOptions['dry-run'], checkDryRunFreshness: true });
   try {
     let result;
-    if (operation === 'inspect') result = { schemaVersion: archive.schemaVersion, header: archive.header, paths: archive.paths(), assets: archive.assetEntries() };
+    if (operation === 'inspect') {
+      const updatedAt = archive.updatedAt;
+      result = { schemaVersion: archive.schemaVersion, header: archive.header, paths: archive.paths(), assets: archive.assetEntries(),
+        ...(updatedAt !== undefined && { updatedAt }) };
+    }
     else if (operation === 'frames') result = archive.frames(timeline, Number(from), Number(to ?? from));
     else if (operation === 'observations') result = archive.observations(timeline, Number(from ?? 0));
     else result = extracted;

@@ -11,6 +11,8 @@ import {digest,canonical,assertSourcePatchChains} from '../../../scripts/release
 import {GAME_PROBE_PATCH,GAME_PROBE_PATHS,GAME_PROBE_REMOVAL_PATCH} from '../../../scripts/release/patch-web-game-probe.mjs';
 import {INPUT_SCRIPT_PATCH,INPUT_SCRIPT_PATHS,INPUT_SCRIPT_REMOVAL_PATCH,unpatchInputScript} from '../../../scripts/release/patch-web-input-script.mjs';
 import {PLAYTEST_PATCH} from '../../../scripts/release/patch-web-playtest.mjs';
+import {PLAYTEST_PHYSICS_2D_PATCH,PLAYTEST_PHYSICS_2D_PATHS} from '../../../scripts/release/patch-playtest-physics-2d.mjs';
+import {PLAYTEST_JOLT_PATCH,PLAYTEST_JOLT_PATHS} from '../../../scripts/release/patch-playtest-jolt.mjs';
 import {THREADLESS_GROUP_WAIT_ORIGINAL} from '../../../scripts/release/patch-web-threadless-groups.mjs';
 import {PROXY_ENTRY_ORIGINAL,patchProxyEntry} from '../../../scripts/release/patch-web-proxy-entry.mjs';
 import {patchShaderUtf8} from '../../../scripts/release/patch-web-shader-utf8.mjs';
@@ -25,6 +27,20 @@ async function fixture(root){
   'scene/main/node.h':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-node.h',import.meta.url),'utf8'),
   'scene/main/node.cpp':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-node.cpp',import.meta.url),'utf8'),
   'core/object/object.cpp':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-object.cpp',import.meta.url),'utf8'),
+  'servers/physics_2d/physics_server_2d.h':'\tvirtual PhysicsDirectBodyState2D *body_get_direct_state(RID p_body) = 0;',
+  'servers/physics_2d/physics_server_2d.cpp':'void PhysicsServer2D::_bind_methods() {',
+  'servers/physics_2d/physics_server_2d_wrap_mt.h':'\t/* JOINT API */',
+  'modules/godot_physics_2d/godot_physics_server_2d.h':'\tvirtual void step(real_t p_step) override;',
+  'modules/godot_physics_2d/godot_physics_server_2d.cpp':'#include "godot_collision_solver_2d.h"',
+  'modules/godot_physics_2d/godot_body_2d.h':'class GodotBody2D : public GodotCollisionObject2D {',
+  'modules/godot_physics_2d/godot_joints_2d.h':['GodotPinJoint2D','GodotGrooveJoint2D','GodotDampedSpringJoint2D'].map(name=>`class ${name} : public GodotJoint2D {`).join('\n'),
+  'modules/godot_physics_2d/godot_constraint_2d.h':'class GodotConstraint2D {\n\tvirtual bool setup(real_t p_step) = 0;',
+  'modules/godot_physics_2d/godot_body_pair_2d.h':'class GodotBodyPair2D : public GodotConstraint2D {\n\tvirtual bool setup(real_t p_step) override;',
+  'servers/physics_3d/physics_server_3d.h':'\tvirtual PhysicsDirectBodyState3D *body_get_direct_state(RID p_body) = 0;',
+  'servers/physics_3d/physics_server_3d.cpp':'void PhysicsServer3D::_bind_methods() {',
+  'servers/physics_3d/physics_server_3d_wrap_mt.h':'\t/* JOINT API */',
+  'modules/jolt_physics/jolt_physics_server_3d.h':'\tvirtual void step(real_t p_step) override;',
+  'modules/jolt_physics/jolt_physics_server_3d.cpp':'#include "spaces/jolt_space_3d.h"',
   'core/input/input.h':'class Input : public Object {\n\tvoid _parse_input_event_impl(const Ref<InputEvent> &p_event, bool p_is_emulated);\n\tvoid release_pressed_events();\n\tvoid flush_buffered_events();\n};\n',
   'core/input/input.cpp':[
    'void Input::_parse_input_event_impl(const Ref<InputEvent> &p_event, bool p_is_emulated) {',
@@ -91,6 +107,8 @@ test('local patch CLI and the actual CI snapshot builder produce identical engin
  await buildBrowserEngine({'godot-source':source,'build-dir':built,out,'snapshot-only':true,scons:process.execPath,emcc:process.execPath});
  const report=JSON.parse(await readFile(out,'utf8'));
  assert.equal(report.status,'snapshotted');assert.equal(report.recipe.patches.length,49);
+ assert(!report.recipe.patches.some(record=>record.patchId===PLAYTEST_PHYSICS_2D_PATCH));
+ assert(!report.recipe.patches.some(record=>record.patchId===PLAYTEST_JOLT_PATCH));
  const playtest=report.recipe.patches.filter(record=>record.patchId===PLAYTEST_PATCH);
  assert.deepEqual(playtest.map(record=>record.path),['main/main.cpp']);
  assert.equal(report.godotSource.inputs['main/main.cpp'],playtest[0].afterSha256);
@@ -231,7 +249,9 @@ test('2D release strips the Game Probe and Input Script patches from a previousl
  const root=await mkdtemp(join(tmpdir(),'engine-game-probe-profile-'));t.after(()=>rm(root,{recursive:true,force:true}));
  const clean=join(root,'clean'),source=join(root,'patched'),built=join(root,'build'),out=join(root,'report.json');
  await fixture(clean);await cp(clean,source,{recursive:true});
- await applyWebEnginePatches(source);
+ const experiment=await applyWebEnginePatches(source,{experimentalPhysics:true});
+ assert.deepEqual(experiment.filter(record=>record.patchId===PLAYTEST_PHYSICS_2D_PATCH).map(record=>record.path),PLAYTEST_PHYSICS_2D_PATHS);
+ assert.deepEqual(experiment.filter(record=>record.patchId===PLAYTEST_JOLT_PATCH).map(record=>record.path),PLAYTEST_JOLT_PATHS);
  await applyWebEnginePatches(clean,{gameProbe:false});
 
  await buildBrowserEngine({'godot-source':source,'build-dir':built,out,profile:'engine-2d-v1',target:'template_release',
@@ -242,6 +262,9 @@ test('2D release strips the Game Probe and Input Script patches from a previousl
  assert.deepEqual(removed.map(patch=>patch.path),GAME_PROBE_PATHS);
  assert(!report.recipe.patches.some(patch=>patch.patchId===INPUT_SCRIPT_PATCH));
  assert.deepEqual(report.recipe.patches.filter(patch=>patch.patchId===INPUT_SCRIPT_REMOVAL_PATCH).map(patch=>patch.path),INPUT_SCRIPT_PATHS);
+ assert(!report.recipe.patches.some(patch=>patch.patchId===PLAYTEST_JOLT_PATCH||patch.patchId===PLAYTEST_PHYSICS_2D_PATCH));
+ assert.deepEqual(report.recipe.patches.filter(patch=>patch.patchId===PLAYTEST_PHYSICS_2D_PATCH+'-removal').map(patch=>patch.path),PLAYTEST_PHYSICS_2D_PATHS);
+ assert.deepEqual(report.recipe.patches.filter(patch=>patch.patchId===PLAYTEST_JOLT_PATCH+'-removal').map(patch=>patch.path),PLAYTEST_JOLT_PATHS);
  assertSourcePatchChains(report);
  for(const path of new Set([...GAME_PROBE_PATHS,...INPUT_SCRIPT_PATHS])){
   const original=await readFile(join(source,path));

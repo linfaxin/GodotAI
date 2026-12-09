@@ -10,8 +10,8 @@ import type {WorkerRunIdentity} from '@godot-js/engine/browser/dedicated/worker-
 import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
   type PlaytestArchive, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
   type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
-import {MAX_PLAYTEST_STEPS, isPlaytestReplayRate} from '@godot-js/engine/playtest/game';
-import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestCaptureObserver, PlaytestContinuationInput, PlaytestReplayInput, PlaytestReplayObserver, PlaytestScrubInput, PlaytestSeekReplayInput, PlaytestStepReplayInput, PlaytestStopReplayInput} from './workbench/playtest-panel';
+import {MAX_PLAYTEST_STEPS, isPlaytestReplayRate, validPlaytestStep, type PlaytestStepRequest} from '@godot-js/engine/playtest/game';
+import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestCaptureObserver, PlaytestContinuationInput, PlaytestReplayInput, PlaytestReplayObserver, PlaytestResumeReplayInput, PlaytestScrubInput, PlaytestSeekReplayInput, PlaytestStepReplayInput, PlaytestStopReplayInput} from './workbench/playtest-panel';
 import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
@@ -541,18 +541,19 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
   const validAddress = (input: {step?: unknown; frameId?: unknown} | undefined) => !!input
     && (input.frameId === undefined ? isRevision(input.step) : isPlaytestFrameId(input.frameId) && (input.step === undefined || isRevision(input.step)));
   const validPosition = (input: {timeline?: unknown; step?: unknown; frameId?: unknown} | undefined) => isId(input?.timeline) && validAddress(input);
-  const validRecordedPosition = (input: PlaytestReplayInput) => validPosition(input) && isId(input?.archiveId)
+  const validRecordedPosition = (input: { archiveId: string; timeline?: string; step?: number; frameId?: string }) => validPosition(input) && isId(input?.archiveId)
     && input.step !== 0 && !input.frameId?.startsWith('initial:');
   const validCaptureIdentity = (input: {runId?: unknown; captureId?: unknown} | undefined) =>
     isId(input?.runId) && isRevision(input?.captureId) && input?.captureId !== 0;
+  const validCurrentReplayPosition = (input: PlaytestResumeReplayInput | undefined) => !!input && isId(input.archiveId) && isId(input.timeline)
+    && input.runId === undefined && input.step === undefined && input.frameId === undefined;
   function validReplayStepOrigin(input: PlaytestStepReplayInput) {
     if (input?.capture !== undefined) return isId(input.archiveId) && validCaptureIdentity(input.capture)
       && input.timeline === undefined && input.replayId === undefined
       && input.runId === undefined && input.step === undefined && input.frameId === undefined;
-    return input?.replayId === undefined
-      ? validRecordedPosition(input) && isId(input.runId)
-      : isId(input.archiveId) && isId(input.timeline) && isId(input.replayId)
-        && input.runId === undefined && input.step === undefined && input.frameId === undefined;
+    return input?.runId === undefined
+      ? validCurrentReplayPosition(input) && (input?.replayId === undefined || isId(input.replayId))
+      : input.replayId === undefined && validRecordedPosition(input) && isId(input.runId);
   }
   const validPlaytestFile = (file: unknown): file is File => file instanceof File && file.size >= 512 && file.size <= MAX_PLAYTEST_FILE_BYTES;
   function summarizeFileExport<T extends {file: File}>(reply: ToolError | {ok: true; result: T}) {
@@ -674,6 +675,11 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.seekFrame(input, signal), input.capture ? undefined : signal);
     }),
+    restore_playtest_checkpoint: tool('restore_playtest_checkpoint',
+      (input: {archiveId: string} & PlaytestFrameSelector, signal?: AbortSignal) =>
+        !isId(input?.archiveId) || !validRecordedPosition(input)
+          ? fail('invalid_input', '需要归档 ID、时间线及录制帧地址')
+          : archivedEvidence(() => actions.playtestArchive?.()?.restoreCheckpoint(input, signal), signal)),
     scrub_playtest_replay: tool('scrub_playtest_replay', async (input: PlaytestScrubInput, signal?: AbortSignal) => {
       if (!isId(input?.archiveId) || !isId(input.timeline) || !Number.isFinite(input.step)
         || input.capture !== undefined && !validCaptureIdentity(input.capture))
@@ -681,9 +687,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.scrubReplay(input, signal), input.capture ? undefined : signal);
     }),
-    resume_playtest_replay: tool('resume_playtest_replay', async (input: PlaytestReplayInput & {runId: string; rate?: number}, signal?: AbortSignal) =>
-      !validRecordedPosition(input) || !isId(input.runId) || input.rate !== undefined && !isPlaytestReplayRate(input.rate)
-        ? fail('invalid_input', '需要归档、时间线、停帧运行和有效的回放倍率')
+    resume_playtest_replay: tool('resume_playtest_replay', async (input: PlaytestResumeReplayInput, signal?: AbortSignal) =>
+      !(validCurrentReplayPosition(input) || validRecordedPosition(input) && isId(input.runId))
+        || input.rate !== undefined && !isPlaytestReplayRate(input.rate)
+        ? fail('invalid_input', '需要归档及时间线。固定停帧时需要有效的运行和帧地址')
         : archivedEvidence(() => actions.playtestArchive?.()?.resumeReplay(input, signal), signal)),
     pause_playtest_replay: tool('pause_playtest_replay', async (input: {archiveId: string; replayId: string}, signal?: AbortSignal) => {
       if (!isId(input?.archiveId) || !isId(input.replayId)) return fail('invalid_input', '需要归档 ID 和续播 ID');
@@ -725,6 +732,30 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       controlCapture(input, true, signal)),
     resume_playtest_capture: tool('resume_playtest_capture', (input: PlaytestCaptureIdentity, signal?: AbortSignal) =>
       controlCapture(input, false, signal)),
+    capture_playtest_input_frame: tool('capture_playtest_input_frame',
+      (input: PlaytestCaptureIdentity & Pick<PlaytestStepRequest, 'input' | 'inputTimeMs' | 'pointers' | 'storage'>, signal?: AbortSignal) => {
+        const advance = { steps: 1, inputOnly: true,
+          ...(input?.input !== undefined && { input: input.input }), ...(input?.pointers !== undefined && { pointers: input.pointers }),
+          ...(input?.inputTimeMs !== undefined && { inputTimeMs: input.inputTimeMs }),
+          ...(input?.storage !== undefined && { storage: input.storage }) } as const;
+        if (!isId(input?.archiveId) || !validCaptureIdentity(input) || !validPlaytestStep(advance))
+          return fail('invalid_input', '需要录制身份和输入时间、输入事件或存档变更');
+        if (signal?.aborted) return fail('cancelled', '操作已取消');
+        return archivedEvidence(() => actions.playtestArchive?.()?.captureInputFrame(input, advance, signal));
+      }),
+    write_playtest_storage: tool('write_playtest_storage',
+      (input: PlaytestCaptureIdentity & { changes: NonNullable<PlaytestStepRequest['storage']> }, signal?: AbortSignal) => {
+        const advance = { steps: 1, inputOnly: true, storage: input?.changes } as const;
+        if (!isId(input?.archiveId) || !validCaptureIdentity(input) || !validPlaytestStep(advance))
+          return fail('invalid_input', '需要录制身份及有效的分域存档写入');
+        if (signal?.aborted) return fail('cancelled', '操作已取消');
+        return archivedEvidence(() => actions.playtestArchive?.()?.writeStorage(input, input.changes, signal));
+      }),
+    read_playtest_storage: tool('read_playtest_storage',
+      (input: { archiveId: string; runId: string; scope: string; key?: string }, signal?: AbortSignal) =>
+        !isId(input?.archiveId) || !isId(input.runId) || !isId(input.scope) || input.key !== undefined && !isId(input.key)
+          ? fail('invalid_input', '需要归档、预览运行 ID 和存档域')
+          : archivedEvidence(() => actions.playtestArchive?.()?.readStorage(input, signal), signal)),
     finish_playtest_capture: tool('finish_playtest_capture', async (input: PlaytestCaptureIdentity, signal?: AbortSignal) => {
       if (!isId(input?.archiveId) || !validCaptureIdentity(input))
         return fail('invalid_input', '需要归档 ID、预览运行 ID 和录制代次');
@@ -734,6 +765,12 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     list_playtest_branches: tool('list_playtest_branches', async (input: {archiveId: string}, signal?: AbortSignal) =>
       !isId(input?.archiveId) ? fail('invalid_input', '需要归档 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.branches(input.archiveId, signal), signal)),
+    create_playtest_branch: tool('create_playtest_branch',
+      (input: {archiveId: string; name: string; timeline: string; step?: number; frameId?: string}, signal?: AbortSignal) =>
+        !isId(input?.archiveId) || !isId(input.name) || !isId(input.timeline)
+          || (input.step !== undefined || input.frameId !== undefined) && !validAddress(input)
+          ? fail('invalid_input', '需要归档 ID、分支名和有效的来源位置')
+          : archivedEvidence(() => actions.playtestArchive?.()?.createBranch(input, signal), signal)),
     checkout_playtest_branch: tool('checkout_playtest_branch', async (input: {archiveId: string; timeline: string}, signal?: AbortSignal) =>
       !isId(input?.archiveId) || !isId(input.timeline) ? fail('invalid_input', '需要归档 ID 和时间线')
         : archivedEvidence(() => actions.playtestArchive?.()?.checkoutBranch(input.archiveId, input.timeline, signal), signal)),
@@ -748,6 +785,20 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
           || plan.frameId !== null && !isPlaytestFrameId(plan.frameId) || !isRevision(plan.frames) || !isRevision(plan.observations))
           return fail('invalid_input', '需要归档 ID 和有效的分支删除预览');
         return archivedEvidence(() => actions.playtestArchive?.()?.deleteBranch(input.archiveId, plan, signal), signal);
+      }),
+    plan_playtest_branch_truncation: tool('plan_playtest_branch_truncation',
+      (input: {archiveId: string; timeline: string; step: number}, signal?: AbortSignal) =>
+        !isId(input?.archiveId) || !isId(input.timeline) || !isRevision(input.step)
+          ? fail('invalid_input', '需要归档 ID、时间线和目标步')
+          : archivedEvidence(() => actions.playtestArchive?.()?.planBranchTruncation(input.archiveId, input.timeline, input.step, signal), signal)),
+    truncate_playtest_branch: tool('truncate_playtest_branch',
+      (input: {archiveId: string; plan: ReturnType<PlaytestArchive['planBranchTruncation']>}, signal?: AbortSignal) => {
+        const plan = input?.plan;
+        if (!isId(input?.archiveId) || !plan || !isId(plan.timeline) || !isRevision(plan.step) || !isRevision(plan.head)
+          || !isRevision(plan.removed) || plan.frameId !== undefined && !isPlaytestFrameId(plan.frameId)
+          || plan.headFrameId !== undefined && !isPlaytestFrameId(plan.headFrameId))
+          return fail('invalid_input', '需要归档 ID 和有效的截断预览');
+        return archivedEvidence(() => actions.playtestArchive?.()?.truncateBranch(input.archiveId, plan, signal), signal);
       }),
     verify_playtest_candidate: tool('verify_playtest_candidate',
       async (input: {archiveId: string; timeline: string; assertion: string; preserveThrough: number; mode: 'repair' | 'regression'},
@@ -820,6 +871,7 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       async (input: {archiveId: string} & PlaytestLiveCaptureShareSelection, signal?: AbortSignal) => {
         if (!isId(input?.archiveId)
           || input.recentSteps !== undefined && (!isRevision(input.recentSteps) || input.recentSteps < 1 || input.recentSteps > MAX_PLAYTEST_STEPS)
+          || input.recentSeconds !== undefined && (input.recentSteps !== undefined || !isRevision(input.recentSeconds) || input.recentSeconds < 1)
           || input.replayPrefix !== undefined && typeof input.replayPrefix !== 'boolean')
           return fail('invalid_input', '需要归档 ID 及有效的录制快照窗口');
         return archivedEvidence(() => actions.playtestArchive?.()?.exportLiveCaptureShare(input, signal), signal);

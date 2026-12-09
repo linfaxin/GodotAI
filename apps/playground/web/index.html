@@ -176,6 +176,7 @@
     <button id="playtest-store-template" data-playtest-operation type="button">打开 Store 试玩模板</button>
     <button id="playtest-native-template" data-playtest-operation type="button">打开原生 Store 试玩模板</button>
     <button id="playtest-joint-template" data-playtest-operation type="button">打开关节 Store 模板</button>
+    <button id="playtest-jolt-template" data-playtest-operation type="button" hidden>打开 3D Jolt 检查点模板</button>
     <button id="playtest-scroll-template" data-playtest-operation type="button">打开滚动 Store 模板</button>
     <button id="playtest-rigid-body-template" data-playtest-operation type="button">打开刚体 Store 模板</button>
     <button id="playtest-pointer-template" data-playtest-operation type="button">打开指针与存档模板</button>
@@ -213,6 +214,8 @@
   </details>
   <div class="playtest-controls">
     <label>时间线 <select id="playtest-path"></select></label>
+    <input id="playtest-branch-name" aria-label="新分支名称" placeholder="新分支名称" maxlength="80">
+    <button id="playtest-create-branch" data-playtest-operation type="button">在所选帧建分支</button>
     <button id="playtest-checkout" data-playtest-operation type="button">设为活动时间线</button>
     <button id="playtest-delete-branch" data-playtest-operation type="button">预览删除分支</button>
     <label>物理步 <input id="playtest-step" type="number" value="1" min="0"></label>

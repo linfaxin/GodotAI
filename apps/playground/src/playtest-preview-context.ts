@@ -35,7 +35,7 @@ export async function readPlaytestBaseline(session:PlaytestSession,signal?:Abort
       continue;
      }
      return {contract:status.contract,initial:status.initial,controlled:true,recording:status.recording,
-      rollingCapture:status.rollingCapture===true};
+      rollingCapture:status.rollingCapture===true,storeHistoryDurationMs:status.storeHistoryDurationMs};
     }
    }
   }catch(error){

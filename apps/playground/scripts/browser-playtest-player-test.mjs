@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { bundlePlaytestReplay, readPlaytestArchive, verifyPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
-import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
+import { defaultTestDirectory, launchBrowser, readPlaytestPlayerSave } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
@@ -68,9 +68,20 @@ try {
   await secondCanvas.click();
   await second.keyboard.press('Space');
   await second.close();
+  await page.bringToFront();
 
   const canvas = page.frameLocator('#viewport iframe').locator('canvas').first();
   if (pointer) {
+    const waitForSavedSlot = async slot => {
+      const deadline = Date.now() + 10_000;
+      let saved;
+      do {
+        saved = await readPlaytestPlayerSave(page, build.artifactId);
+        if (saved?.slot === slot) return;
+        await page.waitForTimeout(50);
+      } while (Date.now() < deadline);
+      assert.deepEqual(saved, { slot });
+    };
     const box = await canvas.boundingBox();
     assert(box);
     const y = box.y + box.height / 2;
@@ -79,15 +90,16 @@ try {
     await page.waitForTimeout(120);
     await page.mouse.move(box.x + box.width * 0.75, y, { steps: 5 });
     await page.mouse.up();
-    await page.waitForTimeout(200);
+    await waitForSavedSlot(1);
     await page.touchscreen.tap(box.x + box.width / 4, y);
+    await waitForSavedSlot(3);
   } else {
     await canvas.click();
     await page.keyboard.press('Space');
     await page.keyboard.press('ArrowRight');
+    // Let the physical game consume the input and durably write frames.
+    await page.waitForTimeout(500);
   }
-  // Let the physical game consume the input and durably write frames.
-  await page.waitForTimeout(500);
   const note = '固定构建试玩反馈';
   let previewRequests = 0;
   await page.route(origin(servePreview) + '/**', route => {
@@ -106,13 +118,14 @@ try {
   assert.equal(previewRequests, 0, 'Portable feedback uses the runtime already collected by the player');
   let interactions;
   if (pointer) {
-    const saved = await page.evaluate(id => JSON.parse(localStorage.getItem('godotai.playtest.save/1:' + id)), build.artifactId);
-    assert.deepEqual(saved, { slot: 3 });
     const { archive, close } = await readPlaytestArchive(file, { stateOnly: true });
     try {
       const { first, last } = archive.header.clip;
-      interactions = archive.frames('original', Math.max(first, 1), last).flatMap(frame => frame.effects)
-        .filter(effect => effect.name === 'playtest-pointer').map(effect => effect.value);
+      interactions = [];
+      for (let step = Math.max(first, 1); step <= last; step += 32) {
+        const effects = archive.frames('original', step, Math.min(step + 31, last)).flatMap(frame => frame.effects);
+        interactions.push(...effects.filter(effect => effect.name === 'playtest-pointer').map(effect => effect.value));
+      }
       for (const [device, phase] of [['mouse', 'down'], ['mouse', 'move'], ['mouse', 'up'], ['touch', 'down'], ['touch', 'up']])
         assert(interactions.some(event => event.device === device && event.phase === phase), JSON.stringify(interactions));
     } finally { close(); }

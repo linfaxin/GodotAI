@@ -671,7 +671,7 @@ test('windowed replay seeks without loading the suffix and continues past the pr
   const runId = 'windowed-replay';
   const padding = 'x'.repeat(29_500);
   const observed = step => ({ ...state(step), store: { step, padding } });
-  const source = step => ({ ...frame(step), ...observed(step) });
+  const source = step => ({ ...frame(step), ...observed(step), storeCommits: [{ reason: 'update', timestamp: 0 }] });
   const store = new ControlledPlaytestStore(contract.stateVersion, { step, padding }, contract.seed);
   const controller = new PlaytestController({
     contract, store, pause(value) { paused = value; }, observe: () => observed(step),
@@ -681,7 +681,10 @@ test('windowed replay seeks without loading the suffix and continues past the pr
   controller.ready();
   controller.postStep(clock(0));
   const session = new PlaytestSession({
-    command: data => controller.command(data),
+    command(data) {
+      if (data.command === 'source') assert(data.frames.every(frame => !Object.hasOwn(frame, 'storeCommits')));
+      return controller.command(data);
+    },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   }, runId);
   const parked = [], progress = [];

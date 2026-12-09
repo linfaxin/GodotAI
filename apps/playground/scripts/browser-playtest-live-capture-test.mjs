@@ -109,7 +109,7 @@ try {
             globalThis.holdAppendReceipt = false;
           }
           globalThis.liveCaptureWire.push({id: message.id, op: message.op, kind: 'request', at: performance.now(),
-            recentSteps: message.selection?.recentSteps, path: message.path});
+            recentSteps: message.selection?.recentSteps, recentSeconds: message.selection?.recentSeconds, path: message.path});
           if (message.op === 'finish' && globalThis.dropFinishReceipt) {
             this.lostFinishId = message.id;
             globalThis.dropFinishReceipt = false;
@@ -485,7 +485,7 @@ try {
   await sharedDownload.saveAs(playerFile);
   const playerShareRequest = await player.evaluate(() => globalThis.liveCaptureWire.findLast(event =>
     event.op === 'export-live-capture-share' && event.kind === 'request'));
-  assert.equal(playerShareRequest.recentSteps, rolling ? 3600 : windowSteps);
+  assert.equal(playerShareRequest.recentSeconds, rolling ? 60 : windowSteps / 60);
   let playerRange;
   const openedByPlayer = await readPlaytestArchive(playerFile);
   try {

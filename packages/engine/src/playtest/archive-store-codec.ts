@@ -1,4 +1,4 @@
-import { MAX_PLAYTEST_DATA_DEPTH, playtestBytes, type PlaytestObject, type PlaytestValue } from './game.js';
+import { MAX_PLAYTEST_DATA_DEPTH, playtestBytes, type PlaytestObject, type PlaytestValue } from './playtest-data.js';
 
 export const MAX_PLAYTEST_STORE_DELTA_CHAIN = 63;
 const maxOperations = 128;

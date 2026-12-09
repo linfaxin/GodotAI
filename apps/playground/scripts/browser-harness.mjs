@@ -197,3 +197,18 @@ export async function withAcceptanceContext(report,{directory,browser,testMode='
  }
  return {...report,...identity,runId:expected?.runId??randomUUID(),testMode,browser:browserInfo};
 }
+
+
+// Read the committed player snapshot without stopping the active recording.
+export function readPlaytestPlayerSave(page, artifactId) {
+  return page.evaluate(id => new Promise((resolve, reject) => {
+    const request = indexedDB.open('godotai.playtest.player-saves', 1);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const get = db.transaction('latest').objectStore('latest').get('godotai.playtest.save/1:' + id);
+      get.onsuccess = () => { resolve(get.result); db.close(); };
+      get.onerror = () => { reject(get.error); db.close(); };
+    };
+  }), artifactId);
+}

@@ -1,6 +1,8 @@
 #include "jsb_native_world.h"
 #include "jsb_environment.h"
 #include "jsb_type_convert.h"
+#include "jsb_runtime_game_probe.h"
+#include "core/io/json.h"
 #include "scene/main/node.h"
 #include "scene/main/scene_tree.h"
 #include "core/version.h"
@@ -30,7 +32,7 @@ void put(const v8::Local<v8::Context>& context, const v8::Local<v8::Object>& obj
     object->Set(context, impl::Helper::new_string_ascii(context->GetIsolate(), name), value).Check();
 }
 v8::Local<v8::String> number(v8::Isolate* isolate, uint64_t value) { return impl::Helper::new_string(isolate, uitos(value)); }
-enum Op { ACQUIRE, OPEN, WATCH, CLAIM, RETIRE, RELINQUISH, CLOSE, TAKE, STATUS, CHECKPOINT, SET_CLEANUP, VALIDATE_ENTRY, SCHEDULE_CHECKPOINT, FORMAT_STACK, RELEASE_BATCH };
+enum Op { ACQUIRE, OPEN, WATCH, CLAIM, RETIRE, RELINQUISH, CLOSE, TAKE, STATUS, CHECKPOINT, SET_CLEANUP, VALIDATE_ENTRY, SCHEDULE_CHECKPOINT, FORMAT_STACK, RELEASE_BATCH, PLAYTEST_HIT };
 void release_batch(const v8::FunctionCallbackInfo<v8::Value>& info, Environment* env, const std::shared_ptr<NativeWorld>& world) {
     auto* isolate = info.GetIsolate(); auto context = isolate->GetCurrentContext();
     auto fail = [&](const char* message) { impl::Helper::throw_error(isolate, message); };
@@ -184,6 +186,27 @@ void dispatch(const v8::FunctionCallbackInfo<v8::Value>& info) {
 #endif
     if (!Thread::is_main_thread()) { fail("E_NATIVE_WORLD_THREAD: Node observation requires the main owner"); return; }
     if (op == RELEASE_BATCH) { release_batch(info, env, world); return; }
+    if (op == PLAYTEST_HIT) {
+        const SceneTree* tree = SceneTree::get_singleton();
+        if (!tree || !tree->get_root() || !tree->is_paused() || !world->can_commit() ||
+            NativeWorld::inside_interop() || Engine::get_singleton()->is_in_physics_frame()) {
+            fail("E_PLAYTEST_HIT: a parked viewport is required");
+            return;
+        }
+        if (info.Length() != 2 || !info[0]->IsNumber() || !info[1]->IsNumber()) {
+            fail("E_PLAYTEST_HIT: expected normalized viewport coordinates");
+            return;
+        }
+        const double x = info[0].As<v8::Number>()->Value();
+        const double y = info[1].As<v8::Number>()->Value();
+        if (!game_probe::valid_hit_coordinate(x) || !game_probe::valid_hit_coordinate(y)) {
+            fail("E_PLAYTEST_HIT: expected normalized viewport coordinates");
+            return;
+        }
+        const String result = JSON::stringify(game_probe::hit_control(tree, x, y), "", false, true);
+        info.GetReturnValue().Set(impl::Helper::new_string(isolate, result));
+        return;
+    }
     if (op == OPEN) {
         auto* scope = world->open_scope(env->binding_epoch());
         if (!scope) { fail("E_NATIVE_WORLD_SEALED"); return; }
@@ -489,6 +512,9 @@ void NativeWorld::install(Environment* environment, const v8::Local<v8::Context>
     for (const auto& method : {std::pair<const char*,int>{"acquireRendererWorld",ACQUIRE},{"openScope",OPEN},{"watch",WATCH},{"claim",CLAIM},{"requestRelease",RETIRE},{"relinquish",RELINQUISH},{"closeScope",CLOSE},{"takeChanges",TAKE},{"status",STATUS},{"checkpoint",CHECKPOINT},{"setCleanupHandlers",SET_CLEANUP}})
         put(context, api, method.first, JSB_NEW_FUNCTION(context, dispatch, v8::Int32::New(isolate, method.second)));
     put(context, internal, "native_runtime", api);
+#if !JSB_WITH_WEB
+    put(context, api, "playtestHit", JSB_NEW_FUNCTION(context, dispatch, v8::Int32::New(isolate, PLAYTEST_HIT)));
+#endif
     put(context, api, "requestReleaseBatch", JSB_NEW_FUNCTION(context, dispatch, v8::Int32::New(isolate, RELEASE_BATCH)));
 #if JSB_WITH_WEB
     put(context, api, "scheduleCheckpoint", JSB_NEW_FUNCTION(context, dispatch, v8::Int32::New(isolate, SCHEDULE_CHECKPOINT)));

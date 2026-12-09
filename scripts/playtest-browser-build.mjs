@@ -21,3 +21,14 @@ export async function buildPlaytestBrowserEntry(name) {
   });
   return outputFiles[0].contents;
 }
+
+export async function buildPlaytestNativeDriver() {
+  try { return await readFile(new URL('playtest-bundles/native.js', playtestApplication)); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const { build } = requirePlaytestDependency('esbuild');
+  const { outputFiles } = await build({
+    entryPoints: [fileURLToPath(new URL('./playtest-native-driver.ts', import.meta.url))],
+    bundle: true, write: false, platform: 'neutral', format: 'cjs', target: 'es2022', external: ['godot', 'godot-jsb'],
+  });
+  return outputFiles[0].contents;
+}
