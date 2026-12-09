@@ -300,8 +300,8 @@ export async function verifyPlaytestArchive(filename, options = {}) {
       const report = await verifyNativePlaytest(archive, options);
       if (!report.ok || options.restoreFrom === undefined) return withDryRun(report, trial);
       try {
-        const replay = await verifyNativePlaytest(archive, { ...options, checkpointStep: options.restoreFrom });
-        return withDryRun({ ...report, ok: replay.ok, checkpoint: { from: options.restoreFrom, matched: replay.ok, replay } }, trial);
+        const { recoveryEvidence, ...replay } = await verifyNativePlaytest(archive, { ...options, checkpointStep: options.restoreFrom });
+        return withDryRun({ ...report, ok: replay.ok, checkpoint: { from: options.restoreFrom, matched: replay.ok, replay, recoveryEvidence } }, trial);
       } catch (error) {
         return withDryRun({ ...report, ok: false, checkpoint: { from: options.restoreFrom, matched: false, reason: String(error) } }, trial);
       }
@@ -366,7 +366,7 @@ async function screenshotFrame(filename, args) {
     const report = await verifyPlaytestArchive(filename, { timeline, step, frameId: resolvedId, screenshot: true,
       expectedFrame: playtestJSON(position.target.frame), godot: values.godot, timeout: timeoutOption(values) });
     if (!report.ok || !report.original.image?.png)
-      throw Error(report.original?.reason ?? 'Could not verify and capture the selected frame');
+      throw Error(report.original?.reason ?? report.original?.event?.reason ?? 'Could not verify and capture the selected frame');
     if (nativeBinary && report.execution?.binarySha256 !== nativeBinary) throw Error('Native Godot executable changed before capture');
     bytes = Buffer.from(report.original.image.png, 'base64');
   }

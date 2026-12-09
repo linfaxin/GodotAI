@@ -57,9 +57,12 @@ export async function publishPlaytestClip(output, prepare, verify) {
       updatedAt = archive.updatedAt;
     } finally { db.close(); }
     verification = await verify(temporary);
-    if (!verification.ok) throw Object.assign(Error('Playtest clip did not verify through step ' + clip.last), {
-      code: 'E_PLAYTEST_CLIP_VERIFICATION', diagnostics: verification,
-    });
+    if (!verification.ok) {
+      const reason = verification.original?.reason ?? verification.original?.event?.reason;
+      throw Object.assign(Error('Playtest clip did not verify through step ' + clip.last + (reason ? ' (' + reason + ')' : '')), {
+        code: 'E_PLAYTEST_CLIP_VERIFICATION', diagnostics: verification,
+      });
+    }
   });
   return { ok: true, out: output, schemaVersion: PLAYTEST_SCHEMA_VERSION, clip,
     verifiedThrough: verification.through, ...(verification.original.restoredFrom !== undefined && { restoredFrom: verification.original.restoredFrom }),

@@ -659,7 +659,7 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     };
     if (!options?.output) {
       const result = await replay(false);
-      if (!screenshot && !hit) return result;
+      if (result.event.kind === 'rejected' || !screenshot && !hit) return result;
       if (!reachedTarget(result)) throw Error('Frame observation requires a verified replay boundary');
       if (hit) {
         const sample = await page.evaluate(({ runId, step, point }) => globalThis.godotPlaytestCLI.hit(runId, step, point),
@@ -713,7 +713,8 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
       const sourceFrame = playtestParkedFrame(original.event, through);
       const frame = playtestParkedFrame(replay.event, through);
       const matched = !!sourceFrame && !!frame && playtestDifferences(sourceFrame, frame).length === 0;
-      return { ...report, ok: matched, checkpoint: { from: restoreFrom, matched, replay, recoveryEvidence: evidence(qualification.step, replay) } };
+      return { ...report, ok: matched, checkpoint: { from: restoreFrom, matched, replay,
+        recoveryEvidence: evidence(qualification.step, replay), ...(!matched && replay.event.reason && { reason: replay.event.reason }) } };
     } catch (error) {
       return { ...report, ok: false, checkpoint: { from: restoreFrom, matched: false, reason: String(error) } };
     }

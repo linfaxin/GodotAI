@@ -100,7 +100,9 @@ try {
 } finally { database.close(); }
 const failure = run('extract', damaged, '--from', String(leaveAt - 1), '--to', String(last), '--out', unpublished);
 assert.equal(failure.status, 1, failure.error?.message ?? failure.stdout);
-assert.match(JSON.parse(failure.stderr).error, /checkpoint-failed/);
+const extractionError = JSON.parse(failure.stderr);
+assert.match(extractionError.error, /checkpoint-failed/);
+assert.equal(extractionError.diagnostics.recoveryEvidence.targetReadback, null);
 await assert.rejects(stat(unpublished), { code: 'ENOENT' });
 console.log('CLI cold restore and rejected contact mismatch', { clips, inheritedVx: rider(leaveAt).vx });
 
@@ -171,6 +173,16 @@ await writeFile(refusingProject, JSON.stringify(template));
 const refusingArchive = path.join(directory, 'refusing.godotrecord');
 assert.equal(check('record', refusingProject, '--site', site, '--input', input, '--out', refusingArchive,
   '--store-delta').committedThrough, last);
+const refusedThrough = turnAt + 8;
+const qualification = run('verify', refusingArchive, '--step', String(refusedThrough), '--restore-from', String(turnAt));
+assert.equal(qualification.status, 1, qualification.error?.message ?? qualification.stderr);
+const qualificationReport = JSON.parse(qualification.stdout);
+assert.equal(qualificationReport.checkpoint.matched, false);
+assert.equal(qualificationReport.checkpoint.reason, 'checkpoint-unavailable');
+assert.deepEqual(qualificationReport.recoveryEvidence.replayed, { first: 1, last: refusedThrough });
+assert.deepEqual(qualificationReport.checkpoint.recoveryEvidence.strategy, { kind: 'checkpoint', from: turnAt });
+assert.equal(qualificationReport.checkpoint.recoveryEvidence.targetReadback, null);
+assert.equal(qualificationReport.checkpoint.recoveryEvidence.replayed, null);
 const fallbackArchive = path.join(directory, 'fallback-branch.godotrecord');
 const fallback = check('branch', refusingArchive, ...branchRange, '--out', fallbackArchive);
 assert.equal(fallback.restoredFrom, undefined);
@@ -272,8 +284,14 @@ try {
   const refusingClip = path.join(directory, 'refusing-clip.godotrecord');
   const { archive: refusing, close: closeRefusing } = await readPlaytestArchive(refusingArchive);
   const clipDb = new DatabaseSync(refusingClip);
-  try { await refusing.extractClip(adaptPlaytestDatabase(clipDb), 'original', turnAt, turnAt + 8); }
+  try { await refusing.extractClip(adaptPlaytestDatabase(clipDb), 'original', turnAt, refusedThrough); }
   finally { clipDb.close(); closeRefusing(); }
+
+  const clipVerification = run('verify', refusingClip, '--step', String(refusedThrough));
+  assert.equal(clipVerification.status, 1, clipVerification.error?.message ?? clipVerification.stderr);
+  const clipReport = JSON.parse(clipVerification.stdout);
+  assert.equal(clipReport.original.event.reason, 'checkpoint-unavailable');
+  assert.deepEqual(clipReport.recoveryEvidence, { ...qualificationReport.checkpoint.recoveryEvidence, takeover: 'ineligible' });
 
   await control('file').setInputFiles(refusingClip);
   const refused = await page.evaluate(step => globalThis.godotPlayground.open_playtest_capture_clip({
