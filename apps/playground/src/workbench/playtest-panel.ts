@@ -62,6 +62,7 @@ export type PlaytestReplayState = Readonly<{
 }>;
 export type PlaytestReplayObserver = (state: PlaytestReplayState | null) => void;
 type ReplayProgress = Partial<Pick<PlaytestReplayState, 'status' | 'runId' | 'verifiedThrough' | 'rate'>>;
+type ReplayCheckpoint = { step: number; restoredFrom?: number };
 type ReplayControl = { signal?: AbortSignal; from: number; report: (change: ReplayProgress) => void;
   rate?: { bind: (owner: PlaytestSession) => Promise<void>; release: (owner: PlaytestSession) => void } };
 export type PlaytestReplayInput = { archiveId: string } & PlaytestFrameSelector;
@@ -853,8 +854,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
   async function finishReplay(source: PlaytestArchiveSummary, item: { id: string; through: number }, run: PlaytestRun | undefined,
     first: number, anchor: FrameAnchor, phase: ReplayPhase, terminal: PlaytestSessionEvent,
-    signal?: AbortSignal, checkpoint?: number) {
+    signal?: AbortSignal, checkpointAttempt?: ReplayCheckpoint) {
     const { step: target, frameId } = anchor;
+    const checkpoint = checkpointAttempt?.restoredFrom;
     const frame = playtestParkedFrame(terminal, target);
     if (frame && run) {
       if (frameId !== undefined) {
@@ -875,7 +877,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const digestFrom = suffixOnly ?? retainedFrom;
     const canTakeOver = !source.header.clip && (checkpoint === undefined || source.header.contract.checkpointTakeover === true);
     const recoveryEvidence = createPlaytestRecoveryEvidence({ host: 'browser', target, terminal, targetFrame: frame,
-      takeover: canTakeOver ? 'unconfirmed' : 'ineligible', checkpoint, checkpointReadback: checkpoint,
+      takeover: canTakeOver ? 'unconfirmed' : 'ineligible', checkpoint: checkpointAttempt?.step, checkpointReadback: checkpoint,
       baselineReadback: !!frame && target === 0, replayFrom: first - 1 });
     const evidence = {
       run: run?.identity ?? null, phase, outcome, input: { first, target, observedThrough: through }, verifiedThrough,
@@ -910,7 +912,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
   async function settleReplay(source: PlaytestArchiveSummary, item: { id: string; through: number }, run: PlaytestRun | undefined,
     first: number, anchor: FrameAnchor, phase: ReplayPhase, terminal: PlaytestSessionEvent,
-    signal: AbortSignal, checkpoint?: number, control?: ReplayControl): Promise<ReplayResult> {
+    signal: AbortSignal, checkpoint?: ReplayCheckpoint, control?: ReplayControl): Promise<ReplayResult> {
     if (control?.signal && (terminal.kind === 'pause-rebuild' || terminal.kind === 'parked' && terminal.reason === 'paused')) {
       const step = Math.max(control.from, Math.min(anchor.step, terminal.step ?? control.from));
       try { anchor = await readTarget(source, { timeline: item.id, step }, signal); }
@@ -1667,7 +1669,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (attemptedRequestedCheckpoint && result.kind !== 'parked' && !signal.aborted)
       return seekArchive(source, item, anchor, signal, phase, control, {});
     const replay = await settleReplay(source, item, run, restoredFrom === undefined ? 1 : Math.min(target, restoredFrom + 1),
-      anchor, phase, result, signal, restoredFrom, control);
+      anchor, phase, result, signal, checkpoint && { step: checkpoint.step, restoredFrom }, control);
     if (restore && checkpoint?.step === target && replay.position && session)
       await noteCheckpoint(source, item.id, { step: target, frameId, frame: checkpoint }, result, session);
     return replay;
@@ -1785,7 +1787,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     } catch (error) {
       result = { channel: PLAYTEST_CHANNEL, kind: 'unavailable', reason: String(error) };
     }
-    const playback = await settleReplay(source, item, run, step + 1, end, 'resume', result, signal, checkpoint, control);
+    const playback = await settleReplay(source, item, run, step + 1, end, 'resume', result, signal,
+      checkpoint === undefined ? undefined : { step: checkpoint, restoredFrom: checkpoint }, control);
     if (!source.header.clip && checkpoint !== undefined && result.kind === 'replay-ended' && result.reason === 'diverged'
       && !signal.aborted && summary?.id === source.id) {
       const recovery = await seekArchive(source, item, end, signal, 'resume-recovery', control);

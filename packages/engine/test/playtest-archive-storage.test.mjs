@@ -1169,8 +1169,7 @@ test('finish confirms the actual terminal state and never prunes a replayed or c
     const archive = PlaytestArchive.create(adapt(sqlite), { ...header, contract: { ...contract, checkpointTakeover: true, checkpointRetention: true } });
     archive.append('original', Array.from({ length: 64 }, (_, i) => frame(i + 1)));
     archive.append('original', Array.from({ length: 64 }, (_, i) => frame(i + 65)));
-    const frameId = archive.frameTarget('original', 128).frameId;
-    const receipt = { path: 'original', state: 'interrupted', through: 128, frameId };
+    const receipt = { path: 'original', state: 'interrupted', through: 128 };
     assert.deepEqual(archive.finish('original', 'interrupted'), receipt);
     assert.deepEqual(archive.finish('original', 'interrupted', 64), receipt);
     assert.throws(() => archive.finish('original', 'complete', 64), { code: 'E_PLAYTEST_WRITE_CONFLICT' });
@@ -1315,7 +1314,8 @@ test('deleting a non-leaf moves the shared prefix once and keeps the surviving f
       { reason: 'damage', timestamp: 100, state: { kind: 'full', json: '{"count":1}' } },
       { reason: 'heal', timestamp: 101 },
     ] };
-    archive.forkAndAppendFirst('removed', 'original', 1, second);
+    const origin = { run: archive.header.recordingRun, captureId: 1 };
+    archive.forkAndAppendFirst('removed', 'original', 1, second, origin);
     archive.append('removed', [frame(3), frame(4)]);
     archive.finish('removed', 'complete');
     const feedback = archive.addFeedback('removed', 2, 'Shared feedback');
@@ -1343,6 +1343,10 @@ test('deleting a non-leaf moves the shared prefix once and keeps the surviving f
     assert.deepEqual(reopened.paths().map(path => [path.id, path.parent, path.cut]), [
       ['longer', 'original', 1], ['original', null, 0], ['shorter', 'longer', 2],
     ]);
+    const reuseName = () => reopened.forkAndAppendFirst('removed', 'original', 2, frame(3), { ...origin, captureId: 2 });
+    assert.deepEqual(reuseName(), { through: 3 });
+    assert.deepEqual(reuseName(), { through: 3 });
+    reopened.finish('removed', 'complete');
     await reopened.validatePortable();
 
     assert.throws(() => reopened.planBranchTruncation('longer', 1), /branches at step 2/);

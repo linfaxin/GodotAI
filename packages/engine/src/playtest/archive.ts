@@ -1984,8 +1984,10 @@ export class PlaytestArchive {
       if (playtestJSON(recorded) !== json) throw conflict();
       return { path, through: current.through };
     };
-    const saved = this.db.all(`SELECT path,step,kind,json FROM observations WHERE kind IN ('branch-origin','head-replace','head-append')
-      AND json_extract(json,'$.continuationId')=? LIMIT 2`, id);
+    // A deleted branch's origin can survive as history on its promoted child.
+    const saved = this.db.all(`SELECT path,step,kind,json FROM observations
+      WHERE (kind IN ('head-replace','head-append') OR (kind='branch-origin' AND path=?))
+        AND json_extract(json,'$.continuationId')=? LIMIT 2`, id, id);
     if (saved.length) {
       const { path, step, kind, json: payload } = saved[0];
       const replacing = expected && source.step < expected.through;
@@ -2188,8 +2190,7 @@ export class PlaytestArchive {
         if (retention && this.hasRollingRetention) this.pruneWindow(path, retention);
         this.db.exec("UPDATE paths SET state=? WHERE id=? AND state='recording'", state, path);
       }
-      const frameId = this.frameTarget(path, through).frameId;
-      return { path, state, through, ...(frameId && { frameId }) };
+      return { path, state, through };
     });
   }
 

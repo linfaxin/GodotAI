@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { adaptPlaytestDatabase } from '../../../scripts/playtest-sqlite.mjs';
 import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 
@@ -266,6 +267,25 @@ try {
     workbench = { browser: browser.version(), restoredFrom: grounded.step, originalJump: airborne.step, branchJump: step,
       inheritedVx: newFrame.native.rider.vx, resumed };
   } finally { closeExported(); }
+
+  // A clip made during capture can carry a checkpoint that the game later refuses to restore.
+  const refusingClip = path.join(directory, 'refusing-clip.godotrecord');
+  const { archive: refusing, close: closeRefusing } = await readPlaytestArchive(refusingArchive);
+  const clipDb = new DatabaseSync(refusingClip);
+  try { await refusing.extractClip(adaptPlaytestDatabase(clipDb), 'original', turnAt, turnAt + 8); }
+  finally { clipDb.close(); closeRefusing(); }
+
+  await control('file').setInputFiles(refusingClip);
+  const refused = await page.evaluate(step => globalThis.godotPlayground.open_playtest_capture_clip({
+    file: document.getElementById('playtest-file').files[0], startAt: { step },
+  }), turnAt);
+  assert.equal(refused.ok, true, JSON.stringify(refused));
+  assert.equal(refused.result.parked, null);
+  const verification = refused.result.verification;
+  assert.equal(verification.reason, 'checkpoint-unavailable');
+  assert.deepEqual(verification.recoveryEvidence.strategy, { kind: 'checkpoint', from: turnAt });
+  assert.equal(verification.recoveryEvidence.targetReadback, null);
+  assert.equal(verification.recoveryEvidence.replayed, null);
 } finally {
   await browser?.close();
   await Promise.all([editor, preview].map(server => new Promise(resolve => server.close(resolve))));
