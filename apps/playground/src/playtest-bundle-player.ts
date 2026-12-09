@@ -5,7 +5,7 @@ import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
 import { PLAYTEST_ASSET_BYTES, playtestRuntimeAssets, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestAssetBlob, type PlaytestFeedbackShare, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
 import { BrowserPlaytestStore } from '@godot-js/engine/playtest/browser-store';
 import { playtestSimulationTimeMs, validPlaytestStorage } from '@godot-js/engine/playtest/game';
-import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
+import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
 import { readPlaytestBaseline } from './playtest-preview-context';
 import { openPlayerSave, queuePlayerSave } from './playtest-player-save';
 import { PlaytestSession } from '@godot-js/engine/playtest/session';
@@ -198,7 +198,8 @@ function setupPlayer(start: HTMLButtonElement) {
     try {
       const launch = await (await read('./launch.json')).json() as ReplayLaunch;
       const { runner, session, run, root, descriptorBytes, siteManifestBytes, packs, playWithoutRecording } = await startPinnedRun(launch, true);
-      const store = new BrowserPlaytestStore(new Worker(new URL('./playtest-archive.worker.js', location.href), { type: 'module' }));
+      const openArchiveStore = () => new BrowserPlaytestStore(new Worker(new URL('./playtest-archive.worker.js', location.href), { type: 'module' }));
+      let store = openArchiveStore();
       close = async () => { playerSave?.close(); store.close(); session.close(); await runner.dispose(); };
       let baseline = await readPlaytestBaseline(session, undefined, true);
       const saveKey = 'godotai.playtest.save/1:' + launch.artifactId;
@@ -249,16 +250,38 @@ function setupPlayer(start: HTMLButtonElement) {
         if (playerSave) return playerSave.write(storage);
         localStorage.setItem(saveKey, json);
       });
+      const token = crypto.randomUUID();
+      let captureId: number | undefined;
+      let claimed: Promise<void> | undefined;
+      async function captureWriter() {
+        const { id } = await archiveReady;
+        if (captureId === undefined) throw Error('录制写入代次未确认');
+        await (claimed ??= store.claimCapture(id, { token, runId: run.runId, captureId,
+          requestedPath: 'original', destination: 'original', cut: 0 }));
+        return id;
+      }
       const recording = new PlaytestRecording({
         append: async (path, frames) => {
-          const receipt = await store.append(path, frames, (await archiveReady).id, window);
+          const receipt = await store.append(path, frames, await captureWriter(), window, token);
           const storage = frames.at(-1)?.storage;
-          if (contract.storage && storage) savePlayerStorage(storage);
+          if (receipt?.through === frames.at(-1)?.step && contract.storage && storage) savePlayerStorage(storage);
           return receipt;
         },
-        finish: async (path, state) => store.finish(path, state, (await archiveReady).id, window),
+        finish: async (path, state, through) => store.finish(path, state, await captureWriter(), window, token, through),
+        async reopen() {
+          try {
+            const { id } = await archiveReady;
+            if (!store.available) {
+              store = openArchiveStore();
+              claimed = undefined;
+            }
+            await store.reopen(id);
+          } catch (error) { throw new PlaytestWriteUnconfirmedError('归档重开失败，提交结果待确认', { cause: error }); }
+        },
       }, 'original', 0, () => { void endRecording().catch(() => {}); });
-      let captureId: number | undefined;
+      void recording.result.then(async () => {
+        if (claimed && store.available) await store.releaseCapture((await archiveReady).id, token);
+      }).catch(() => {});
       const unsubscribe = session.subscribe(event => {
         if (event.kind === 'ack' && event.command === 'record') captureId = event.captureId;
         if (captureId !== undefined && event.captureId === captureId) {

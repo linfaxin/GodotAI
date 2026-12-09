@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '../dist/playtest/recording.js';
+import { PlaytestCaptureWrites } from '../dist/playtest/capture-writes.js';
 
 function frame(step) {
   return {
@@ -110,6 +111,40 @@ test('a lost first-frame acknowledgement reopens the archive and retries the sam
   assert.equal((await recorder.end()).committedThrough, 5);
   assert.equal(attempts, 2);
   assert.equal(reopens, 1);
+});
+
+test('a malformed write acknowledgement reopens once and waits for the same committed frame', async () => {
+  const events = [];
+  const recorder = initialRecorder({
+    async appendInitial(_path, _cut, first) {
+      events.push(first.step);
+      return events.length === 1 ? {} : { through: first.step };
+    },
+    async reopen() { events.push('reopen'); },
+    async finish(_path, state, through) { return { state, through }; },
+  });
+  recorder.frame(frame(5));
+  assert.equal((await recorder.end()).committedThrough, 5);
+  assert.deepEqual(events, [5, 'reopen', 5]);
+});
+
+test('capture ownership rejects delayed first writes, appends and finalization from a prior generation', () => {
+  const writes = new PlaytestCaptureWrites();
+  const lease = { token: 'old', runId: 'runtime', captureId: 1, cut: 4, parent: 'original', requestedPath: 'branch' };
+  writes.claim(lease);
+  const owner = writes.initial('old', 'branch', 'original', 4, 'runtime', 1);
+  owner.destination = 'original';
+  assert.equal(writes.path('old', 'original'), owner);
+  owner.finished = true;
+  assert.throws(() => writes.path('old', 'original'), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
+  assert.equal(writes.path('old', 'original', true), owner);
+  writes.release('old');
+  writes.claim({ ...lease, token: 'new', captureId: 2, destination: 'original' });
+  writes.release('old');
+  assert.throws(() => writes.initial('old', 'branch', 'original', 4, 'runtime', 1), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
+  assert.throws(() => writes.path('old', 'original'), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
+  assert.throws(() => writes.path('old', 'original', true), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
+  assert.equal(writes.path('new', 'original').captureId, 2);
 });
 
 test('an absent first commit gets one exact retry and can finish', async () => {

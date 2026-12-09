@@ -1,6 +1,7 @@
 import type { default as sqlite3InitModule, Database, OpfsSAHPoolDatabase, SAHPoolUtil } from '@sqlite.org/sqlite-wasm';
 import {
   MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, PLAYTEST_EXTENSION, PlaytestArchive, PlaytestArchiveError,
+  PlaytestContinuationError, PlaytestHeadChangedError, PlaytestWriteConflictError,
   isPlaytestFeedbackId, isPlaytestFrameId, type PlaytestDatabase, type PlaytestFeedbackClipSelection,
   type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
   type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestClipFeedbackTarget,
@@ -8,6 +9,8 @@ import {
 } from './archive.js';
 import type { PlaytestFramePosition } from './frame-selection.js';
 import { MAX_PLAYTEST_STEPS } from './game.js';
+import { PlaytestCaptureChangedError, PlaytestCaptureWrites } from './capture-writes.js';
+import type { PlaytestCaptureFrame } from './browser-store.js';
 
 type SQLite = Awaited<ReturnType<typeof sqlite3InitModule>>;
 type Scope = {
@@ -68,10 +71,12 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   const cancelled = new Set<number>();
   let queue = Promise.resolve();
   const pending = new Set<number>();
+  let pendingCaptureRead: number | undefined;
   type OpenArchive = { name: string; db: OpfsSAHPoolDatabase; archive: PlaytestArchive; executionVerified?: boolean };
   let current: OpenArchive | undefined;
   let staged: OpenArchive | undefined;
   let liveExport: { id: number; pinsFrames: boolean; done: Promise<void>; snapshotName?: string } | undefined;
+  const captureWrites = new PlaytestCaptureWrites();
 
   const progress = (id: number, completed: number, total: number) => scope.postMessage({ id, progress: { completed, total } });
   const check = (id: number) => { if (cancelled.has(id)) throw Error('Playtest archive operation cancelled'); };
@@ -85,6 +90,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   };
   const makeName = () => '/' + crypto.randomUUID() + PLAYTEST_EXTENSION;
   function switchArchive(next: OpenArchive) {
+    if (current?.name !== next.name) captureWrites.reset();
     current?.db.close();
     current = next;
   }
@@ -299,6 +305,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       if (current?.name === name) {
         current.db.close();
         current = undefined;
+        captureWrites.reset();
       }
       if (!pool.unlink(name)) throw Error('Unable to remove local playtest archive');
       return;
@@ -425,13 +432,13 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
-    if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'checkpoint-store-history', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
+    if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'capture-frame', 'continuation-expectation', 'checkpoint-store-history', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
       'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share',
       'export-live-capture-share', 'export-snapshot', 'export-live-snapshot', 'prepare-live-assets'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
-    if (['fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op) && request.expectedArchiveId !== current.name)
-      throw Error('Playtest archive changed during recording');
+    if (['claim-capture', 'release-capture', 'fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op)
+      && request.expectedArchiveId !== current.name) throw new PlaytestCaptureChangedError('Playtest archive changed during recording');
     const { archive, db, executionVerified } = current;
     async function exportClip(timeline: string, first: number, last: number, replayPrefix: boolean | undefined,
       feedbackTarget: PlaytestClipFeedbackTarget | null, lastObservationId?: number, referenceAssets = false) {
@@ -497,23 +504,39 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return summary(current);
       }
       case 'project': return archive.project();
+      case 'claim-capture': return captureWrites.claim(request.lease);
+      case 'release-capture': return captureWrites.release(request.token);
       case 'append': {
+        captureWrites.path(request.token, request.path);
         const receipt = archive.append(request.path, request.frames, liveExport?.pinsFrames ? 0 : request.window);
         return archive.hasRollingRetention ? { ...receipt, rolling: { schemaVersion: archive.schemaVersion,
           path: archive.paths().find(path => path.id === request.path)! } } : receipt;
       }
       case 'finish': {
         if (request.window && liveExport?.pinsFrames) await liveExport.done;
-        return archive.finish(request.path, request.state, request.window);
+        check(id);
+        const owner = captureWrites.path(request.token, request.path, true);
+        const path = archive.paths().find(item => item.id === request.path);
+        if (!path || path.through !== request.through)
+          throw new PlaytestHeadChangedError('The durable playtest path changed before finalization');
+        const receipt = archive.finish(request.path, request.state, request.window);
+        owner.finished = true;
+        return receipt;
       }
       case 'fork-and-append-first': {
+        const owner = captureWrites.initial(request.token, request.path, request.parent, request.cut,
+          request.origin?.run.runId, request.origin?.captureId);
         const receipt = archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame,
           request.origin, request.frameId, request.window);
+        owner.destination = request.path;
         return { ...receipt, retainedFrom: archive.visibleStartFor(request.path) };
       }
       case 'continue-and-append-first': {
+        const owner = captureWrites.initial(request.token, request.fallback, request.head.head.id, request.step,
+          request.origin?.run.runId, request.origin?.captureId);
         const receipt = archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame,
           request.origin, request.frameId, request.window);
+        owner.destination = receipt.path;
         return { ...receipt, retainedFrom: archive.visibleStartFor(receipt.path) };
       }
       case 'timeline-digest':
@@ -523,6 +546,12 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'frames': return archive.frames(request.path, request.first, request.last, request.anchor);
       case 'replay-frames': return archive.replayFrames(request.path, request.first, request.last, request.anchor);
       case 'clip-checkpoint': return archive.clipCheckpoint(request.timeline);
+      case 'continuation-expectation': return archive.continuationExpectation(request.timeline, request.step, request.frameId);
+      case 'capture-frame': {
+        const { timeline, step, frameId, frame } = archive.frameTarget(request.timeline, request.step, request.frameId);
+        const { store, assertions } = frame;
+        return { timeline, step, frameId, store, assertions, input: 'input' in frame ? frame.input : [] } satisfies PlaytestCaptureFrame;
+      }
       case 'frame-target': return archive.frameTarget(request.timeline, request.step, request.frameId);
       case 'checkpoint-store-history': return archive.checkpointStoreHistory(request.timeline, request.step, request.frameId);
       case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step, request.frameId);
@@ -590,7 +619,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
             : copy.frameTarget(selection!.timeline, selection!.step, selection!.frameId);
           const playhead = { timeline: target.timeline, step: target.step, frameId: target.frameId };
           if (live) {
-            copy.finish(live.timeline, 'complete');
+            if (copy.paths().find(path => path.id === live.timeline)?.state === 'recording') copy.finish(live.timeline, 'complete');
             await copy.validatePortable({ ...options, assetsAlreadyVerified: executionVerified });
           }
           copy.setExportedPlayhead(playhead);
@@ -668,14 +697,23 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       else scope.postMessage(receipt);
     } catch (error) {
       scope.postMessage({ id: data.id, error: error instanceof Error ? error.message : String(error),
-        ...(error instanceof PlaytestArchiveError ? { code: error.code } : {}) });
-    } finally { pending.delete(data.id); cancelled.delete(data.id); }
+        ...(error instanceof PlaytestArchiveError || error instanceof PlaytestContinuationError || error instanceof PlaytestHeadChangedError
+          || error instanceof PlaytestCaptureChangedError || error instanceof PlaytestWriteConflictError ? { code: error.code } : {}) });
+    } finally {
+      if (pendingCaptureRead === data.id) pendingCaptureRead = undefined;
+      pending.delete(data.id);
+      cancelled.delete(data.id);
+    }
   }
 
   scope.onmessage = ({ data }: MessageEvent<Request>) => {
     if (data?.op === 'cancel') { if (pending.has(data.target)) cancelled.add(data.target); return; }
     if (!Number.isSafeInteger(data?.id) || pending.has(data.id)) return;
-    if (pending.size >= 32) { scope.postMessage({ id: data.id, error: 'Playtest archive queue is full' }); return; }
+    // Leave space for durable appends and capture controls when the history slider is busy.
+    if (pending.size >= 32 || data.op === 'capture-frame' && (pendingCaptureRead !== undefined || pending.size >= 30)) {
+      scope.postMessage({ id: data.id, code: 'busy', error: 'Playtest archive queue is full' }); return;
+    }
+    if (data.op === 'capture-frame') pendingCaptureRead = data.id;
     pending.add(data.id);
     queue = queue.then(() => {
       const pinsFrames = data.op === 'export-live-capture-share';

@@ -1077,6 +1077,105 @@ test('browser continuation chooses and commits a timeline with its first frame a
   } finally { sqlite.close(); }
 });
 
+test('a prepared replacement rejects same-length rerecording and changed suffix feedback before mutation', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    const archive = PlaytestArchive.create(db, header);
+    archive.append('original', [1, 2, 3, 4].map(step => frame(step)));
+    archive.finish('original', 'complete');
+    const origin = { run: header.recordingRun, captureId: 1 };
+    const stale = archive.continuationExpectation('original', 2);
+    const first = archive.continuationExpectation('original', 3);
+    assert.deepEqual(archive.continueAndAppendFirst(first, 'rerecord', 3, frame(4), origin), { path: 'original', through: 4 });
+    archive.finish('original', 'complete');
+    assert.deepEqual(archive.paths()[0], stale.head);
+    assert.notEqual(archive.frameTarget('original', 4).frameId, stale.headFrameId);
+    assert.throws(() => archive.continueAndAppendFirst(stale, 'stale', 2, frame(3), origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+
+    const head = archive.frameTarget('original', 4);
+    const note = archive.addFeedback('original', 4, 'before preparation', head.frameId);
+    const prepared = archive.continuationExpectation('original', 2);
+    archive.updateFeedback('original', 4, 'after preparation', note.feedbackId, head.frameId);
+    assert.throws(() => archive.continueAndAppendFirst(prepared, 'feedback-changed', 2, frame(3), origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    assert.equal(archive.feedbackById('original', note.feedbackId).text, 'after preparation');
+    assert.equal(archive.frameTarget('original', 4).frameId, head.frameId);
+
+    const ready = archive.continuationExpectation('original', 2);
+    archive.createBranch('keeps-suffix', { timeline: 'original', step: 4 });
+    assert.deepEqual(archive.continueAndAppendFirst(ready, 'preserve', 2, frame(3), origin), { path: 'preserve', through: 3 });
+    assert.equal(archive.frameTarget('original', 4).frameId, head.frameId);
+    assert.equal(archive.feedbackById('original', note.feedbackId).text, 'after preparation');
+  } finally { sqlite.close(); }
+});
+
+for (const mode of ['fork', 'replace']) test(`${mode} first-frame recovery binds the whole request across reopen without changing retention`, () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    let archive = PlaytestArchive.create(db, { ...header, contract: { ...contract, checkpointTakeover: true, checkpointRetention: true } }, 1);
+    archive.append('original', [1, 2, 3].map(step => frame(step)));
+    archive.finish('original', 'complete');
+    archive.addFeedback('original', 3, 'old suffix feedback text');
+    const expected = archive.continuationExpectation('original', 1);
+    const origin = { run: header.recordingRun, captureId: 1 };
+    const fork = { mode: 'fork', id: 'request', parent: 'original', cut: 1, frame: frame(2), origin, frameId: expected.source.frameId, window: 0 };
+    const replace = { mode: 'replace', expected, fallback: 'request', from: 1, frame: frame(2), origin, window: 0 };
+    const send = request => request.mode === 'fork'
+      ? archive.forkAndAppendFirst(request.id, request.parent, request.cut, request.frame, request.origin, request.frameId, request.window)
+      : archive.continueAndAppendFirst(request.expected, request.fallback, request.from, request.frame, request.origin, undefined, request.window);
+    const request = mode === 'fork' ? fork : replace;
+    const destination = mode === 'fork' ? fork.id : 'original';
+    assert.equal(archive.continuationReceipt(request), undefined);
+    assert.equal(send(request).through, 2);
+    const id = archive.frameTarget(destination, 2).frameId;
+    archive = PlaytestArchive.open(db);
+    assert.deepEqual(archive.continuationReceipt(request), { path: destination, through: 2, committedThrough: 2, frameId: id });
+    assert.equal(send(request).through, 2);
+    for (const changed of [{ ...request, window: 64 }, mode === 'fork' ? replace : fork,
+      { ...request, frame: frame(2, { count: 99 }) }]) {
+      assert.throws(() => archive.continuationReceipt(changed), { code: 'E_PLAYTEST_WRITE_CONFLICT' });
+      assert.throws(() => send(changed), { code: 'E_PLAYTEST_WRITE_CONFLICT' });
+    }
+    assert.equal(archive.schemaVersion, 1);
+    assert.equal(archive.frameTarget(destination, 2).frameId, id);
+    assert.equal(archive.observations(destination).some(note => note.kind === 'continuation-commit'), false);
+    assert.equal(archive.observationsAt(destination, 2, null).items.some(note => note.kind === 'continuation-commit'), false);
+    if (mode === 'replace') assert.equal(db.one("SELECT id FROM observations WHERE json LIKE '%old suffix feedback text%'"), undefined);
+  } finally { sqlite.close(); }
+});
+
+test('a strict replacement requires frame IDs without changing legacy positional forks', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    const archive = PlaytestArchive.create(db, header, 1);
+    archive.append('original', [frame(1), frame(2)]);
+    archive.finish('original', 'complete');
+    sqlite.exec('DROP TABLE frame_ids');
+    const legacy = PlaytestArchive.open(db);
+    assert.throws(() => legacy.continuationExpectation('original', 1), { code: 'unsupported' });
+    assert.equal(legacy.forkAndAppendFirst('legacy-position', 'original', 1, frame(2)).through, 2);
+    assert.equal(legacy.schemaVersion, 1);
+  } finally { sqlite.close(); }
+});
+
+test('finish confirms the actual terminal state and never prunes a replayed or conflicting finish', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const archive = PlaytestArchive.create(adapt(sqlite), { ...header, contract: { ...contract, checkpointTakeover: true, checkpointRetention: true } });
+    archive.append('original', Array.from({ length: 64 }, (_, i) => frame(i + 1)));
+    archive.append('original', Array.from({ length: 64 }, (_, i) => frame(i + 65)));
+    const frameId = archive.frameTarget('original', 128).frameId;
+    const receipt = { path: 'original', state: 'interrupted', through: 128, frameId };
+    assert.deepEqual(archive.finish('original', 'interrupted'), receipt);
+    assert.deepEqual(archive.finish('original', 'interrupted', 64), receipt);
+    assert.throws(() => archive.finish('original', 'complete', 64), { code: 'E_PLAYTEST_WRITE_CONFLICT' });
+    assert.equal(archive.visibleStartFor('original'), 0);
+    assert.equal(archive.frameTarget('original', 1).frame.step, 1);
+  } finally { sqlite.close(); }
+});
+
 test('frame identities match shared history and reject references to an identical rerecorded step', async () => {
   const sqlite = new DatabaseSync(':memory:');
   try {

@@ -73,11 +73,16 @@ for (const first of [49, turnAt, leaveAt - 1]) {
   assert.equal(restored.original.event.command, 'restore-checkpoint');
   assert.equal(restored.original.restoredFrom, first);
   assert.equal(restored.through, first);
+  assert.equal(restored.recoveryEvidence.replayed, null);
+  assert.deepEqual(restored.recoveryEvidence.targetReadback, { kind: 'checkpoint', step: first });
+  assert.equal(restored.recoveryEvidence.visual.kind, 'rendered');
+  assert.equal(restored.recoveryEvidence.takeover, 'ineligible');
   const target = first === turnAt ? turnAt + 1 : leaveAt;
   const resumed = check('verify', filename, '--step', String(target));
   assert.equal(resumed.original.restoredFrom, first);
   assert.equal(resumed.source.digestFrom, first);
   assert.equal(resumed.through, target);
+  assert.deepEqual(resumed.recoveryEvidence.replayed, { first: first + 1, last: target });
   assert.deepEqual(resumed.original.event.frame.store, at(target).store);
   assert.deepEqual(resumed.original.event.frame.native, at(target).native);
   clips.push({ first, verifiedThrough: cut.verifiedThrough, timelineSha256: cut.timelineSha256 });
@@ -111,6 +116,10 @@ assert.equal(replayed.restoredFrom, undefined);
 assert.equal(cold.sourceTimelineSha256, replayed.sourceTimelineSha256);
 assert.equal(cold.committedThrough, turnAt + 8);
 assert.equal(replayed.committedThrough, cold.committedThrough);
+assert.equal(cold.recoveryEvidence.replayed, null);
+assert.deepEqual(cold.recoveryEvidence.targetReadback, { kind: 'checkpoint', step: turnAt });
+assert.equal(cold.recoveryEvidence.takeover, 'eligible');
+assert.deepEqual(replayed.recoveryEvidence.replayed, { first: 1, last: turnAt });
 
 async function branchEvidence(filename, timeline) {
   const { archive, close } = await readPlaytestArchive(filename, { stateOnly: true });
@@ -164,6 +173,7 @@ assert.equal(check('record', refusingProject, '--site', site, '--input', input, 
 const fallbackArchive = path.join(directory, 'fallback-branch.godotrecord');
 const fallback = check('branch', refusingArchive, ...branchRange, '--out', fallbackArchive);
 assert.equal(fallback.restoredFrom, undefined);
+assert.deepEqual(fallback.recoveryEvidence.replayed, { first: 1, last: turnAt });
 const fallbackBranch = await branchEvidence(fallbackArchive, branchName);
 assert.deepEqual(fallbackBranch.frames, replayBranch.frames);
 assert(fallbackBranch.observations.some(note => note.kind === 'branch-prefix-verified'));

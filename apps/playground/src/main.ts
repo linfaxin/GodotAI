@@ -575,6 +575,7 @@ async function importDocument(document:unknown,{shared=false,convert=false}:{sha
  return demo.id;
 }
 const playtestPanel=createPlaytestPanel({
+ captureHistoryEnabled:()=>nativePreview?.captureHistoryEnabled===true,
  async newProject(document){
   const project=parseProject(document);
   if(project.engineProfile!==siteEngineProfile)throw Error(`项目需要 ${project.engineProfile}，本站使用 ${siteEngineProfile}`);
@@ -594,12 +595,16 @@ const playtestPanel=createPlaytestPanel({
     reject(Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览'));
   });
  },
- async startArchive(header,inputs,loadPack,signal){
+ async startArchive(header,inputs,loadPack,signal,beforeLaunch){
   signal.throwIfAborted();
   const preview=nativePreview;
   if(!preview)throw Error('试玩归档需要支持受控步进的 Direct 预览');
-  invalidatePlay();
-  const {run,transport,stop}=await preview.runArchive(header,inputs,loadPack,signal);
+  const {run,transport,stop}=await preview.runArchive(header,inputs,loadPack,signal,async()=>{
+   if(nativePreview!==preview)throw Error('预览环境已切换');
+   await beforeLaunch();
+   if(nativePreview!==preview)throw Error('预览环境已切换');
+   invalidatePlay();
+  });
   const identity={runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash};
   return {runId:run.runId,identity,transport,stop,
    probe:(input,signal)=>transport.gameProbe({...input,runId:run.runId},signal)};

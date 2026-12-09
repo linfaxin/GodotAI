@@ -59,11 +59,15 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 录制中可在预览下方选择最近 10、30 或 60 秒，再点「分享刚才」下载独立的 `.godotrecord`。默认取最近 30 秒，录制时长较短时会导出已有的已提交帧。分享后可继续试玩。选区缺少检查点时，可明确选择「包含前序输入并下载」。
 
+录制中可以在预览下方展开「录制中查看已提交帧」，拖动进度条检查帧 ID、Store、输入和断言。进度条上限以归档的写入回执为准。检查期间原预览继续运行，滚动裁剪后界面会提示已失效的帧。管理者可在 `preview-config.json` 中设 `"playtestCaptureHistory": false` 关闭此控件。地址参数 `?playtestCaptureHistory=0` 可以在单个工作台页面关闭它。录制的写入校验始终生效。
+
 开始新录制前，可在「录制保留」选择完整录制或仅保留最近 10、30、60 秒。默认完整录制。选择滚动保留后，窗口外的帧和观测会随录制删除。标明 `checkpointTakeover: true` 和 `checkpointRetention: true` 的项目须保证每个检查点都能独立重建玩法，原生 Store 试玩模板支持此模式。
 
 在暂停的时间线设置「续录保留」，接管分支和从这里继续都可以沿用归档默认、保留全部后续，或选择最近 10、30、60 秒。选择只作用于本次录制。扩大窗口或改为保留全部后续时，从当前最早保留步继续积累新帧。
 
 宿主可调用 `continue_playtest_from_frame({archiveId, timeline, step?, frameId?, mode, retentionSeconds?}, signal?)`，在已打开的源归档定位并接管。`step` 为原时间线步号，也可用 `frameId` 定位，两者同时传入时必须指向同一帧。`mode: 'fork'` 创建分支。`mode: 'replace'` 优先续写指定时间线，遇到其他时间线仍在引用的后缀或继承的历史时建立分支。`retentionSeconds` 省略时沿用归档默认，传 `0` 保留全部后续，也可选 `10`、`30`、`60`。
+
+替换请求在接管前锁定起点、末帧身份和受影响的反馈。首个新帧提交时会再次核对这些条件。期间有人改写了同一步的末帧或增改了后缀反馈时，此次写入中止，需要重新选择起点。旧版归档缺少稳定帧身份时，可用新分支继续。
 
 预览提示接管就绪后可输入新操作。首个新帧写入归档后，调用返回 `godotai.playtest.continuation/1` 回执，包含 `source`、`runId`、实际写入的 `timeline`、`keptBranch`、生效的 `retentionSeconds` 和首笔写入时的 `range`。`range.first` 是当时实际保留的最早步，`range.last` 是首个新帧的绝对步号。后续仍可录制，范围随写入和裁剪变化。首帧进入录制队列前可用 `AbortSignal` 取消。首帧进入队列后，调用会等待写入结果。若重开归档并重试后仍无法确认，返回 `write_unconfirmed`，可以重开归档检查已提交的帧。
 
@@ -86,6 +90,8 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 播放中可在同一调用中传入 `replayId`。它必须匹配该归档及时间线的当前宿主续播。调用先确认目标存在，再停稳续播并核验目标帧。暂停前发现目标越界、已失效或步号与帧 ID 不匹配时，该请求返回 `not_found`。如果没有其他有效定位请求，续播会继续。过期的续播 ID 返回 `not_ready`。等待停稳时取消会保留实际暂停帧。定位回执带上 `replayId`，状态订阅报告核验后的停帧。
 
 录制中请先调用 `finish_playtest_capture` 等待落盘，再用结束回执中的保留范围定位。也可以调用 `stop_playtest_replay` 结束录制并停在首帧。
+
+回放核验结果、宿主 `restore_playtest_checkpoint` 的停帧回执以及 CLI 的核验结果包含 `godotai.playtest.recovery/1`。其中 `targetReadback` 说明目标帧的读回来源，`replayed` 记录本次实际核验过的输入区间，`visual` 记录绘制或截图，`takeover` 标记新输入接管资格。精确恢复目标检查点可以有读回和绘制证据，此时 `replayed` 为空。需要证明从开局输入可达时，使用完整前缀核验。
 
 拖动进度条时，宿主可连续调用 `scrub_playtest_replay({archiveId, timeline, step}, signal?)`。`step` 使用录制时的绝对步号，四舍五入到整数，再限制在所选时间线当前保留的录制帧范围内。正在核验的目标可以完成，排队中的目标合并为最新请求。同一批次未取消的调用收到最终目标的 `godotai.playtest.replay-seek/1` 回执，可用其中的 `parked` 继续回放或单步。取消单次调用会从这一批次移除该请求。正在续播时，先停下宿主续播再定位。
 
@@ -548,7 +554,7 @@ export default {
     name: 'increment',
     project: 'game.project.json',
     steps: [{ steps: 1 }, clickPlus],
-    checks: [{ at: 'last', field: '/count', equals: 1 }],
+    checks: [{ at: 'last', field: '/store/count', equals: 1 }],
   }],
 };
 ```
