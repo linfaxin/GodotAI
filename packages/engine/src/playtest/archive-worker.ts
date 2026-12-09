@@ -437,7 +437,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       'export-live-capture-share', 'export-snapshot', 'export-live-snapshot', 'prepare-live-assets'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
-    if (['claim-capture', 'release-capture', 'fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op)
+    if (['release-capture', 'fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op)
       && request.expectedArchiveId !== current.name) throw new PlaytestCaptureChangedError('Playtest archive changed during recording');
     const { archive, db, executionVerified } = current;
     async function exportClip(timeline: string, first: number, last: number, replayPrefix: boolean | undefined,
@@ -504,10 +504,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return summary(current);
       }
       case 'project': return archive.project();
-      case 'claim-capture': return captureWrites.claim(request.lease);
-      case 'release-capture': return captureWrites.release(request.token);
+      case 'release-capture': return captureWrites.release(request.generation);
       case 'append': {
-        captureWrites.path(request.token, request.path);
+        captureWrites.path(request.lease, request.path);
         const receipt = archive.append(request.path, request.frames, liveExport?.pinsFrames ? 0 : request.window);
         return archive.hasRollingRetention ? { ...receipt, rolling: { schemaVersion: archive.schemaVersion,
           path: archive.paths().find(path => path.id === request.path)! } } : receipt;
@@ -515,7 +514,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'finish': {
         if (request.window && liveExport?.pinsFrames) await liveExport.done;
         check(id);
-        const owner = captureWrites.path(request.token, request.path, true);
+        const owner = captureWrites.path(request.lease, request.path, true);
         const path = archive.paths().find(item => item.id === request.path);
         if (!path || path.through !== request.through)
           throw new PlaytestHeadChangedError('The durable playtest path changed before finalization');
@@ -524,7 +523,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return receipt;
       }
       case 'fork-and-append-first': {
-        const owner = captureWrites.initial(request.token, request.path, request.parent, request.cut,
+        const owner = captureWrites.initial(request.lease, request.path, request.parent, request.cut,
           request.origin?.run.runId, request.origin?.captureId);
         const receipt = archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame,
           request.origin, request.frameId, request.window);
@@ -532,7 +531,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return { ...receipt, retainedFrom: archive.visibleStartFor(request.path) };
       }
       case 'continue-and-append-first': {
-        const owner = captureWrites.initial(request.token, request.fallback, request.head.head.id, request.step,
+        const owner = captureWrites.initial(request.lease, request.fallback, request.head.head.id, request.step,
           request.origin?.run.runId, request.origin?.captureId);
         const receipt = archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame,
           request.origin, request.frameId, request.window);

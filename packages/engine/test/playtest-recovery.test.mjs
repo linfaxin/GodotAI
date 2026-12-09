@@ -1,47 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createPlaytestRecoveryEvidence, planPlaytestRecovery } from '../dist/playtest/recovery.js';
+import { choosePlaytestCheckpoint, createPlaytestRecoveryEvidence, playtestParkedFrame } from '../dist/playtest/recovery.js';
 
-const inputReplay = { kind: 'input-replay', from: 0 };
-const checkpoint = from => ({ kind: 'checkpoint', from });
-const complete = { target: 80, visibleStart: 0, replayStart: 0 };
-
-test('strict verification preserves the prefix and qualification is a separate attempt', () => {
-  assert.deepEqual(planPlaytestRecovery({ ...complete, intent: 'verify', requestedCheckpoint: 80 }), {
-    primary: inputReplay, fallback: null,
-  });
-  assert.deepEqual(planPlaytestRecovery({ ...complete, intent: 'qualify', requestedCheckpoint: 20 }), {
-    primary: checkpoint(20), fallback: null,
-  });
-  assert.throws(() => planPlaytestRecovery({ ...complete, intent: 'qualify', requestedCheckpoint: 80 }), /earlier/);
-});
-
-test('visible clip coordinates do not discard a hidden input prefix', () => {
-  assert.deepEqual(planPlaytestRecovery({ ...complete, intent: 'verify', visibleStart: 20 }), {
-    primary: inputReplay, fallback: null,
-  });
-  assert.deepEqual(planPlaytestRecovery({ ...complete, intent: 'verify', visibleStart: 20, replayStart: 20 }), {
-    primary: checkpoint(20), fallback: null,
-  });
-  assert.throws(() => planPlaytestRecovery({ ...complete, intent: 'prefix', visibleStart: 20, replayStart: 20 }), /pruned/);
-  assert.throws(() => planPlaytestRecovery({ ...complete, intent: 'verify', visibleStart: 90 }), /range/);
-});
-
-test('checkpoint-based takeover falls back to the available root and never retries the same root', () => {
-  const retained = { ...complete, intent: 'takeover', visibleStart: 20, replayStart: 20 };
-  assert.deepEqual(planPlaytestRecovery({ ...retained, requestedCheckpoint: 80 }), {
-    primary: checkpoint(80), fallback: checkpoint(20),
-  });
-  assert.deepEqual(planPlaytestRecovery({ ...retained, target: 20, requestedCheckpoint: 20 }), {
-    primary: checkpoint(20), fallback: null,
-  });
-  assert.deepEqual(planPlaytestRecovery({ ...complete, intent: 'restore', requestedCheckpoint: 80 }), {
-    primary: checkpoint(80), fallback: inputReplay,
-  });
+test('a usable checkpoint falls back to the archive start only when they differ', () => {
+  assert.deepEqual(choosePlaytestCheckpoint(0), { from: 0, fallback: null });
+  assert.deepEqual(choosePlaytestCheckpoint(20), { from: 20, fallback: null });
+  assert.deepEqual(choosePlaytestCheckpoint(20, 20), { from: 20, fallback: null });
+  assert.deepEqual(choosePlaytestCheckpoint(20, 80), { from: 80, fallback: 20 });
+  assert.deepEqual(choosePlaytestCheckpoint(0, 80), { from: 80, fallback: 0 });
 });
 
 test('exact checkpoint readback attributes no input replay and does not infer native pixels', () => {
-  const sameFrame = { attempt: checkpoint(80), target: 80, checkpointReadback: 80 };
+  const sameFrame = { checkpoint: 80, target: 80, checkpointReadback: 80 };
   const native = createPlaytestRecoveryEvidence({ ...sameFrame, host: 'native', replayFrom: 79,
     terminal: { kind: 'parked', step: 80, renderSerial: 10, geometryEpoch: 0 } });
   assert.equal(native.replayed, null);
@@ -55,9 +25,22 @@ test('exact checkpoint readback attributes no input replay and does not infer na
   assert.deepEqual(browser.visual, { kind: 'rendered', renderSerial: 13, geometryEpoch: 0 });
 });
 
+test('a parked notification needs a matching returned frame to establish replay readback', () => {
+  for (const event of [{ kind: 'parked', step: 80 }, { kind: 'parked', step: 80, frame: { step: 79 } }]) {
+    const targetFrame = playtestParkedFrame(event, 80);
+    assert.equal(targetFrame, undefined);
+    const evidence = createPlaytestRecoveryEvidence({ host: 'browser', target: 80, terminal: event, targetFrame, takeover: 'eligible' });
+    assert.equal(evidence.targetReadback, null);
+    assert.equal(evidence.replayed, null);
+    assert.equal(evidence.takeover, 'unconfirmed');
+  }
+});
+
 test('evidence reports only the executed suffix and keeps partial mismatch evidence separate', () => {
-  const intent = { host: 'browser', attempt: checkpoint(20), target: 80, checkpointReadback: 20 };
-  const success = createPlaytestRecoveryEvidence({ ...intent, replayFrom: 25, terminal: { kind: 'parked', step: 80 }, takeover: 'eligible' });
+  const intent = { host: 'browser', checkpoint: 20, target: 80, checkpointReadback: 20 };
+  const parked = { kind: 'parked', step: 80, frame: { step: 80 } };
+  const success = createPlaytestRecoveryEvidence({ ...intent, replayFrom: 25, terminal: parked,
+    targetFrame: playtestParkedFrame(parked, 80), takeover: 'eligible' });
   assert.deepEqual(success.replayed, { first: 26, last: 80 });
   assert.deepEqual(success.targetReadback, { kind: 'replay', step: 80 });
   assert.equal(success.takeover, 'eligible');

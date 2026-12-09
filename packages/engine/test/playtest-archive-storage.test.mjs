@@ -993,8 +993,9 @@ test('v1 frame reads validate the requested window and portable validation check
 test('v1 frame evidence inherits and paginates observations and branch capture provenance is atomic', async () => {
   const sqlite = new DatabaseSync(':memory:');
   try {
-    const db = adapt(sqlite, (sql, [timeline]) => {
-      if (timeline === 'failed-branch' && sql.includes("'branch-origin'")) throw Error('Injected origin write failure');
+    const db = adapt(sqlite, (sql, [timeline, , kind]) => {
+      if (timeline === 'failed-branch' && sql.startsWith('INSERT INTO observations') && kind === 'branch-origin')
+        throw Error('Injected origin write failure');
     });
     const archive = PlaytestArchive.create(db, header);
     archive.append('original', [frame(1), frame(2), frame(3)]);
@@ -1126,21 +1127,23 @@ for (const mode of ['fork', 'replace']) test(`${mode} first-frame recovery binds
       : archive.continueAndAppendFirst(request.expected, request.fallback, request.from, request.frame, request.origin, undefined, request.window);
     const request = mode === 'fork' ? fork : replace;
     const destination = mode === 'fork' ? fork.id : 'original';
-    assert.equal(archive.continuationReceipt(request), undefined);
     assert.equal(send(request).through, 2);
     const id = archive.frameTarget(destination, 2).frameId;
     archive = PlaytestArchive.open(db);
-    assert.deepEqual(archive.continuationReceipt(request), { path: destination, through: 2, committedThrough: 2, frameId: id });
+    const updatedAt = archive.updatedAt;
     assert.equal(send(request).through, 2);
     for (const changed of [{ ...request, window: 64 }, mode === 'fork' ? replace : fork,
       { ...request, frame: frame(2, { count: 99 }) }]) {
-      assert.throws(() => archive.continuationReceipt(changed), { code: 'E_PLAYTEST_WRITE_CONFLICT' });
       assert.throws(() => send(changed), { code: 'E_PLAYTEST_WRITE_CONFLICT' });
     }
+    assert.equal(archive.updatedAt, updatedAt);
     assert.equal(archive.schemaVersion, 1);
     assert.equal(archive.frameTarget(destination, 2).frameId, id);
-    assert.equal(archive.observations(destination).some(note => note.kind === 'continuation-commit'), false);
-    assert.equal(archive.observationsAt(destination, 2, null).items.some(note => note.kind === 'continuation-commit'), false);
+    assert.match(expected.suffixFeedbackDigest, /^[0-9a-f]{32}$/);
+    assert(!JSON.stringify(expected).includes('old suffix feedback text'));
+    const notes = sqlite.prepare('SELECT kind,json FROM observations WHERE path=? ORDER BY id').all(destination);
+    assert.deepEqual(notes.map(note => note.kind), [mode === 'fork' ? 'branch-origin' : 'head-replace']);
+    assert.equal(JSON.parse(notes[0].json).firstFrameId, id);
     if (mode === 'replace') assert.equal(db.one("SELECT id FROM observations WHERE json LIKE '%old suffix feedback text%'"), undefined);
   } finally { sqlite.close(); }
 });

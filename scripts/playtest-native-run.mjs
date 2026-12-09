@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { MAX_PLAYTEST_FILE_BYTES } from '../packages/engine/dist/playtest/archive.js';
 import { PLAYTEST_TICK_RATE, playtestJSON } from '../packages/engine/dist/playtest/game.js';
-import { createPlaytestRecoveryEvidence, planPlaytestRecovery } from '../packages/engine/dist/playtest/recovery.js';
+import { createPlaytestRecoveryEvidence, playtestParkedFrame } from '../packages/engine/dist/playtest/recovery.js';
 import { packProject, readPckIndex } from '../packages/project-tools/dist/pck.js';
 import { buildPlaytestNativeDriver } from './playtest-browser-build.mjs';
 
@@ -158,13 +158,8 @@ export async function verifyNativePlaytest(archive, { godot, timeline: requested
   if (checkpointStep !== undefined && (retained || header.clip || header.contract.checkpointVersion !== 1
     || !Number.isSafeInteger(checkpointStep) || checkpointStep < 1 || checkpointStep >= through))
     throw Error('Native checkpoint qualification requires a full archive and a preceding frame');
-  const { primary } = planPlaytestRecovery({
-    intent: takeoverCheckpoint ? 'takeover' : checkpointStep === undefined ? 'verify' : 'qualify',
-    target: through, visibleStart: archive.visibleStartFor(timeline), replayStart,
-    requestedCheckpoint: takeoverCheckpoint ? through : checkpointStep,
-  });
-  const checkpoint = primary.kind !== 'checkpoint' ? undefined : primary.from === retained?.step ? retained
-    : primary.from === through ? expected : archive.frameTarget(timeline, primary.from).frame;
+  const checkpoint = takeoverCheckpoint ? expected
+    : checkpointStep === undefined ? retained : archive.frameTarget(timeline, checkpointStep).frame;
   const loadResource = async sha => (await archive.asset('packs/' + sha + '.pck')).bytes;
   const pack = await loadResource(header.artifactSet?.bootstrap.sha256 ?? header.packs[0]);
   return nativeDriver({ godot, pack, resources: header.artifactSet?.resources, loadResource, through, checkpoint,
@@ -179,7 +174,8 @@ export async function verifyNativePlaytest(archive, { godot, timeline: requested
       ? await consumeCapture(capturedFrames, through, native.capturedThrough, signal, frames => acceptFrames(frames, execution)) : undefined;
     const terminal = native.differences
       ? { kind: 'replay-ended', reason: 'diverged', step: native.event?.step, differences: native.differences } : native.event;
-    const recoveryEvidence = createPlaytestRecoveryEvidence({ host: 'native', attempt: primary, target: through, terminal,
+    const recoveryEvidence = createPlaytestRecoveryEvidence({ host: 'native', checkpoint: checkpoint?.step, target: through, terminal,
+      targetFrame: native.ok ? playtestParkedFrame(native.event, through) : undefined,
       checkpointReadback: native.checkpointReadback, baselineReadback: native.ok && through === 0,
       visual: image ? { kind: 'native-image' } : undefined,
       takeover: committedThrough !== undefined ? 'eligible' : header.clip ? 'ineligible' : 'unconfirmed' });

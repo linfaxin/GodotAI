@@ -4,38 +4,10 @@ export type PlaytestRecoveryAttempt = Readonly<
   { kind: 'input-replay'; from: 0 } | { kind: 'checkpoint'; from: number }
 >;
 
-export interface PlaytestRecoveryPlan {
-  primary: PlaytestRecoveryAttempt;
-  fallback: PlaytestRecoveryAttempt | null;
-}
-
-/** Plan from archive coordinates already resolved by the host. A requested checkpoint must be usable by that host. */
-export function planPlaytestRecovery({ intent, target, visibleStart, replayStart, requestedCheckpoint }: {
-  intent: 'verify' | 'prefix' | 'restore' | 'takeover' | 'qualify';
-  target: number;
-  visibleStart: number;
-  replayStart: number;
-  requestedCheckpoint?: number;
-}): PlaytestRecoveryPlan {
-  if (![target, visibleStart, replayStart].every(value => Number.isSafeInteger(value) && value >= 0)
-    || replayStart > visibleStart || visibleStart > target) throw Error('Invalid playtest recovery range');
-  if (intent === 'prefix' && replayStart) throw Error('Playtest input before step ' + replayStart + ' was pruned');
-
-  const root: PlaytestRecoveryAttempt = replayStart
-    ? { kind: 'checkpoint', from: replayStart } : { kind: 'input-replay', from: 0 };
-  if (intent === 'qualify') {
-    if (replayStart || requestedCheckpoint === undefined || !Number.isSafeInteger(requestedCheckpoint)
-      || requestedCheckpoint < 1 || requestedCheckpoint >= target)
-      throw Error('Checkpoint qualification requires a full archive and an earlier recorded step');
-    return { primary: { kind: 'checkpoint', from: requestedCheckpoint }, fallback: null };
-  }
-  if ((intent === 'restore' || intent === 'takeover') && requestedCheckpoint !== undefined) {
-    if (!Number.isSafeInteger(requestedCheckpoint) || requestedCheckpoint < 1
-      || requestedCheckpoint < replayStart || requestedCheckpoint > target) throw Error('Invalid playtest recovery checkpoint');
-    if (requestedCheckpoint !== replayStart)
-      return { primary: { kind: 'checkpoint', from: requestedCheckpoint }, fallback: root };
-  }
-  return { primary: root, fallback: null };
+/** Choose between the host's usable checkpoint and the archive's replay start (0 means input replay). */
+export function choosePlaytestCheckpoint(replayStart: number, preferred?: number) {
+  const from = preferred ?? replayStart;
+  return { from, fallback: from !== replayStart ? replayStart : null };
 }
 
 export type PlaytestRecoveryVisual = Readonly<
@@ -60,13 +32,19 @@ export interface PlaytestRecoveryEvidence {
 type Terminal = Pick<PlaytestSessionEvent, 'kind' | 'step' | 'verifiedThrough' | 'reason' | 'differences'
   | 'renderSerial' | 'geometryEpoch'>;
 
+export function playtestParkedFrame(event: Pick<PlaytestSessionEvent, 'kind' | 'step' | 'frame'> | undefined, target: number) {
+  if (event?.kind === 'parked' && event.step === target && event.frame?.step === target) return event.frame;
+}
+
 /** A checkpoint acknowledgement proves its readback, never that its frame's original input was replayed. */
-export function createPlaytestRecoveryEvidence({ host, attempt, target, terminal, checkpointReadback,
-  baselineReadback, replayFrom = attempt.from, visual, takeover = 'unconfirmed' }: {
+export function createPlaytestRecoveryEvidence({ host, target, checkpoint, checkpointReadback, targetFrame, terminal,
+  baselineReadback, replayFrom = checkpoint ?? 0, visual, takeover = 'unconfirmed' }: {
   host: PlaytestRecoveryEvidence['host'];
-  attempt: PlaytestRecoveryAttempt;
   target: number;
+  checkpoint?: number;
   terminal?: Terminal;
+  /** The host's verified replay state at the target. Restore acknowledgements are supplied separately. */
+  targetFrame?: Pick<NonNullable<PlaytestSessionEvent['frame']>, 'step'>;
   checkpointReadback?: number;
   baselineReadback?: boolean;
   /** Subset of the selected attempt executed by a resumed runtime. */
@@ -75,21 +53,22 @@ export function createPlaytestRecoveryEvidence({ host, attempt, target, terminal
   takeover?: PlaytestRecoveryTakeover;
 }): PlaytestRecoveryEvidence {
   const { step, reason, differences, renderSerial, geometryEpoch } = terminal ?? {};
-  const reached = terminal?.kind === 'parked' && step === target;
-  const checkpoint = attempt.kind === 'checkpoint' && checkpointReadback === attempt.from;
-  const from = Math.max(attempt.from, replayFrom);
+  const reached = targetFrame?.step === target;
+  const restored = checkpoint !== undefined && checkpointReadback === checkpoint;
+  const from = Math.max(checkpoint ?? 0, replayFrom);
   const through = reached ? target : terminal?.verifiedThrough;
   const mismatch = reason === 'diverged' && step !== undefined && Number.isSafeInteger(step) && step > from && step <= target
     ? { step, ...(differences?.length && { fields: [...differences] }) } : null;
-  const replayed = (attempt.kind === 'input-replay' || checkpoint) && through !== undefined && Number.isSafeInteger(through)
+  const replayed = (checkpoint === undefined || restored) && through !== undefined && Number.isSafeInteger(through)
     && through > from && through <= target && (!mismatch || through < mismatch.step) ? { first: from + 1, last: through } : null;
-  const targetReadback = checkpoint && checkpointReadback === target ? { kind: 'checkpoint' as const, step: target }
-    : reached && replayed?.last === target ? { kind: 'replay' as const, step: target }
+  const targetReadback = restored && checkpoint === target ? { kind: 'checkpoint' as const, step: target }
+    : reached && (checkpoint === undefined || restored) ? { kind: 'replay' as const, step: target }
     : target === 0 && baselineReadback ? { kind: 'baseline' as const, step: 0 } : null;
   const rendered = host === 'browser' && step === target && renderSerial !== undefined && Number.isSafeInteger(renderSerial) && renderSerial > 0
     && geometryEpoch !== undefined && Number.isSafeInteger(geometryEpoch) && geometryEpoch >= 0
     ? { kind: 'rendered' as const, renderSerial, geometryEpoch } : null;
-  return { schema: 'godotai.playtest.recovery/1', host, strategy: attempt, target, replayed, targetReadback,
+  const strategy: PlaytestRecoveryAttempt = checkpoint === undefined ? { kind: 'input-replay', from: 0 } : { kind: 'checkpoint', from: checkpoint };
+  return { schema: 'godotai.playtest.recovery/1', host, strategy, target, replayed, targetReadback,
     visual: targetReadback ? visual ?? rendered : null,
     takeover: takeover === 'eligible' && !targetReadback ? 'unconfirmed' : takeover, mismatch };
 }

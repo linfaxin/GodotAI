@@ -59,6 +59,9 @@ function archiveError(message: string, code?: ArchiveErrorCode) {
 }
 
 export class BrowserPlaytestStore {
+  private static captureGeneration = 0;
+  static nextCaptureGeneration() { return ++this.captureGeneration; }
+
   private sequence = 0;
   private pending = new Map<number, {
     finish(message: Result<unknown>): void;
@@ -232,36 +235,32 @@ export class BrowserPlaytestStore {
 
   project() { return this.request<string | null>('project'); }
 
-  claimCapture(expectedArchiveId: string, lease: PlaytestCaptureWriteLease) {
-    return this.request<void>('claim-capture', { expectedArchiveId, lease });
+  releaseCapture(expectedArchiveId: string, generation: number) {
+    return this.request<void>('release-capture', { expectedArchiveId, generation });
   }
 
-  releaseCapture(expectedArchiveId: string, token: string) {
-    return this.request<void>('release-capture', { expectedArchiveId, token });
-  }
-
-  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string, window: number | boolean, token: string) {
+  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string, window: number | boolean, lease: PlaytestCaptureWriteLease) {
     return this.request<{ through: number; rolling?: { schemaVersion: PlaytestArchiveVersion; path: PlaytestPath } }>(
-      'append', { path, frames, expectedArchiveId, window, token });
+      'append', { path, frames, expectedArchiveId, window, lease });
   }
 
-  async finish(path: string, state: string, expectedArchiveId: string, window: number | boolean, token: string, through: number) {
-    const receipt = await this.request<ReturnType<PlaytestArchive['finish']>>('finish', { path, state, expectedArchiveId, window, token, through });
+  async finish(path: string, state: string, expectedArchiveId: string, window: number | boolean, lease: PlaytestCaptureWriteLease, through: number) {
+    const receipt = await this.request<ReturnType<PlaytestArchive['finish']>>('finish', { path, state, expectedArchiveId, window, lease, through });
     if (!receipt || receipt.path !== path || typeof receipt.state !== 'string' || !Number.isSafeInteger(receipt.through))
       throw new PlaytestWriteUnconfirmedError('Unexpected playtest finalization acknowledgement');
     return receipt;
   }
 
   forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame,
-    origin: PlaytestBranchOrigin, frameId: string | undefined, window: number, token: string) {
+    origin: PlaytestBranchOrigin, frameId: string | undefined, window: number, lease: PlaytestCaptureWriteLease) {
     return this.request<{ through: number; retainedFrom: number }>('fork-and-append-first',
-      { expectedArchiveId, path, parent, cut, frame, origin, frameId, window, token });
+      { expectedArchiveId, path, parent, cut, frame, origin, frameId, window, lease });
   }
 
   continueAndAppendFirst(expectedArchiveId: string, head: PlaytestContinuationExpectation, fallback: string, step: number,
-    frame: PlaytestFrame, origin: PlaytestBranchOrigin, frameId: string | undefined, window: number, token: string) {
+    frame: PlaytestFrame, origin: PlaytestBranchOrigin, frameId: string | undefined, window: number, lease: PlaytestCaptureWriteLease) {
     return this.request<{ path: string; through: number; retainedFrom: number }>('continue-and-append-first',
-      { expectedArchiveId, head, fallback, step, frame, origin, frameId, window, token });
+      { expectedArchiveId, head, fallback, step, frame, origin, frameId, window, lease });
   }
 
   timelineDigest(path: string, through: number, range?: { from: number; expectedArchiveId: string }) {

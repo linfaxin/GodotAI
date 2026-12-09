@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '../dist/playtest/recording.js';
 import { PlaytestCaptureWrites } from '../dist/playtest/capture-writes.js';
+import { BrowserPlaytestStore } from '../dist/playtest/browser-store.js';
 
 function frame(step) {
   return {
@@ -130,21 +131,69 @@ test('a malformed write acknowledgement reopens once and waits for the same comm
 
 test('capture ownership rejects delayed first writes, appends and finalization from a prior generation', () => {
   const writes = new PlaytestCaptureWrites();
-  const lease = { token: 'old', runId: 'runtime', captureId: 1, cut: 4, parent: 'original', requestedPath: 'branch' };
-  writes.claim(lease);
-  const owner = writes.initial('old', 'branch', 'original', 4, 'runtime', 1);
+  const lease = { generation: 1, runId: 'runtime', captureId: 1, cut: 4, parent: 'original', requestedPath: 'branch' };
+  const owner = writes.initial(lease, 'branch', 'original', 4, 'runtime', 1);
   owner.destination = 'original';
-  assert.equal(writes.path('old', 'original'), owner);
+  assert.equal(writes.path(lease, 'original'), owner);
   owner.finished = true;
-  assert.throws(() => writes.path('old', 'original'), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
-  assert.equal(writes.path('old', 'original', true), owner);
-  writes.release('old');
-  writes.claim({ ...lease, token: 'new', captureId: 2, destination: 'original' });
-  writes.release('old');
-  assert.throws(() => writes.initial('old', 'branch', 'original', 4, 'runtime', 1), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
-  assert.throws(() => writes.path('old', 'original'), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
-  assert.throws(() => writes.path('old', 'original', true), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
-  assert.equal(writes.path('new', 'original').captureId, 2);
+  assert.throws(() => writes.path(lease, 'original'), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
+  assert.equal(writes.path(lease, 'original', true), owner);
+  writes.release(lease.generation);
+  assert.throws(() => writes.initial(lease, 'branch', 'original', 4, 'runtime', 1), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
+  const next = { ...lease, generation: 2, captureId: 2, destination: 'original' };
+  assert.equal(writes.path(next, 'original').captureId, 2);
+  writes.release(lease.generation);
+  assert.throws(() => writes.path(lease, 'original'), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
+  assert.throws(() => writes.path(lease, 'original', true), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
+  assert.equal(writes.path(next, 'original').captureId, 2);
+  writes.reset();
+  assert.throws(() => writes.path(next, 'original'), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
+});
+
+test('losing the first archive write response reopens and retries the same capture without a separate claim', async () => {
+  const ops = [];
+  let committed;
+  class ArchiveWorker extends EventTarget {
+    writes = new PlaytestCaptureWrites();
+    terminate() {}
+    postMessage(message) {
+      ops.push(message.op);
+      queueMicrotask(() => {
+        let value;
+        if (message.op === 'append') {
+          this.writes.path(message.lease, message.path);
+          if (!committed) {
+            committed = structuredClone(message);
+            this.dispatchEvent(new Event('messageerror'));
+            return;
+          }
+          assert.deepEqual(message.lease, committed.lease);
+          assert.deepEqual(message.frames, committed.frames);
+          value = { through: committed.frames[0].step };
+        } else if (message.op === 'finish') {
+          this.writes.path(message.lease, message.path, true);
+          value = { path: message.path, state: message.state, through: message.through };
+        }
+        this.dispatchEvent(new MessageEvent('message', { data: { id: message.id, value } }));
+      });
+    }
+  }
+  const archive = '/fixture.godotrecord';
+  const lease = { generation: BrowserPlaytestStore.nextCaptureGeneration(), runId: 'runtime', captureId: 1,
+    cut: 0, requestedPath: 'original', destination: 'original' };
+  let store = new BrowserPlaytestStore(new ArchiveWorker());
+  const recorder = new PlaytestRecording({
+    append: (path, frames) => store.append(path, frames, archive, 0, lease),
+    finish: (path, state, through) => store.finish(path, state, archive, 0, lease, through),
+    async reopen() {
+      assert.equal(store.available, false);
+      store = new BrowserPlaytestStore(new ArchiveWorker());
+      await store.reopen(archive);
+    },
+  }, 'original');
+  recorder.frame(frame(1));
+  assert.equal((await recorder.end()).committedThrough, 1);
+  assert.deepEqual(ops, ['append', 'reopen', 'append', 'finish']);
 });
 
 test('an absent first commit gets one exact retry and can finish', async () => {

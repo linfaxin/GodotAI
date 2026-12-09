@@ -5,7 +5,7 @@ import type { PlaytestArchiveVersion, PlaytestAsset, PlaytestAssetBlob, Playtest
 import { PLAYTEST_EXTENSION, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId, playtestRuntimeAssets, supportsPlaytestRetention, type PlaytestHeader, type PlaytestPath, type PlaytestRunIdentity, type PlaytestReleaseDocument, type PlaytestSiteDocument, type PlaytestExcerpt, type PlaytestFeedback, type PlaytestFeedbackLinkTarget, type PlaytestFrameSelector, type PlaytestFrameTarget, type PlaytestStoreTask } from '@godot-js/engine/playtest/archive';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, compatiblePlaytestCandidate, isPlaytestReplayRate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame, type PlaytestStepRequest } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError, type PlaytestRecordingResult } from '@godot-js/engine/playtest/recording';
-import { createPlaytestRecoveryEvidence, planPlaytestRecovery, type PlaytestRecoveryTakeover } from '@godot-js/engine/playtest/recovery';
+import { choosePlaytestCheckpoint, createPlaytestRecoveryEvidence, playtestParkedFrame } from '@godot-js/engine/playtest/recovery';
 import { PlaytestCandidateComparison, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
@@ -606,17 +606,15 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let storage = archive();
     let destination = parent?.head ? undefined : path;
     const recordingRun = active!.identity;
-    const token = crypto.randomUUID();
+    const generation = BrowserPlaytestStore.nextCaptureGeneration();
     let lease: PlaytestCaptureWriteLease | undefined;
-    let claimed: Promise<void> | undefined;
-    async function captureWriter() {
+    function captureWriter() {
       if (!lease) {
         if (recording !== current || owner !== recordingOwner || captureId === undefined)
           throw new PlaytestArchiveError('not_ready', '录制写入代次未确认');
-        lease = { token, runId: recordingRun.runId, captureId, requestedPath: path, cut,
+        lease = { generation, runId: recordingRun.runId, captureId, requestedPath: path, cut,
           ...(parent ? { parent: parent.path } : { destination: path }) };
       }
-      await (claimed ??= storage.claimCapture(archiveId, lease));
       return lease;
     }
     function markCommitted<T extends { through: number; rolling?: { schemaVersion: PlaytestArchiveVersion; path: PlaytestPath } }>(receipt: T) {
@@ -642,15 +640,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }
     const current = new PlaytestRecording({
       async append(id, frames) {
-        await captureWriter();
-        const receipt = await storage.append(destination ?? id, frames, archiveId, window, token);
+        const receipt = await storage.append(destination ?? id, frames, archiveId, window, captureWriter());
         if (!Number.isSafeInteger(receipt?.through) || receipt.through < frames.at(-1)!.step)
           throw new PlaytestWriteUnconfirmedError('归档提交回执无效');
         return markCommitted(receipt);
       },
       async finish(id, state, through) {
-        await captureWriter();
-        return storage.finish(destination ?? id, state, archiveId, window, token, through);
+        return storage.finish(destination ?? id, state, archiveId, window, captureWriter(), through);
       },
       async reopen() {
         const stillOwned = () => recording === current && recordingOwner === owner && summary?.id === archiveId;
@@ -659,19 +655,16 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           const replacement = archive();
           await replacement.reopen(archiveId);
           if (!stillOwned()) throw Error('录制已切换');
-          if (storage !== replacement) {
-            storage = replacement;
-            claimed = undefined;
-          }
+          storage = replacement;
         } catch (error) { throw new PlaytestWriteUnconfirmedError('归档重开失败，提交结果待确认', { cause: error }); }
       },
       ...(parent ? {
         async appendInitial(id, step, frame) {
-          const capture = await captureWriter();
+          const capture = captureWriter();
           const origin = { run: recordingRun, captureId: capture.captureId, restoredFrom: parent.restoredFrom };
           const receipt = parent.head
-            ? await storage.continueAndAppendFirst(archiveId, parent.head, id, step, frame, origin, parent.frameId, window, token)
-            : { path, ...await storage.forkAndAppendFirst(archiveId, id, parent.path, step, frame, origin, parent.frameId, window, token) };
+            ? await storage.continueAndAppendFirst(archiveId, parent.head, id, step, frame, origin, parent.frameId, window, capture)
+            : { path, ...await storage.forkAndAppendFirst(archiveId, id, parent.path, step, frame, origin, parent.frameId, window, capture) };
           if ((receipt?.path !== id && (!parent.head || receipt?.path !== parent.path))
             || !Number.isSafeInteger(receipt.through) || receipt.through < step + 1
             || !Number.isSafeInteger(receipt.retainedFrom) || receipt.retainedFrom > receipt.through)
@@ -699,7 +692,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     });
     const finished = current.result.then(async (result): Promise<FinishedRecording> => {
       for (const observer of captureObservers) if (observer.current === current) observer.finish();
-      if (lease && storage.available) await storage.releaseCapture(archiveId, token).catch(() => {});
+      if (lease && storage.available) await storage.releaseCapture(archiveId, generation).catch(() => {});
       if (recording !== current) return { result };
       recording = undefined;
       recordingOwner = undefined;
@@ -862,7 +855,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     first: number, anchor: FrameAnchor, phase: ReplayPhase, terminal: PlaytestSessionEvent,
     signal?: AbortSignal, checkpoint?: number) {
     const { step: target, frameId } = anchor;
-    const frame = terminal.kind === 'parked' && terminal.step === target ? terminal.frame : undefined;
+    const frame = playtestParkedFrame(terminal, target);
     if (frame && run) {
       if (frameId !== undefined) {
         try { await archive().frameTarget(source.id, { timeline: item.id, step: target, frameId }, signal); }
@@ -880,19 +873,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const retainedFrom = retainedStart(source, item.id);
     const suffixOnly = !source.header.clip && checkpoint !== undefined && checkpoint > retainedFrom ? checkpoint : undefined;
     const digestFrom = suffixOnly ?? retainedFrom;
-    let takeover: PlaytestRecoveryTakeover = source.header.clip || (checkpoint !== undefined && source.header.contract.checkpointTakeover !== true)
-      ? 'ineligible' : 'unconfirmed';
-    if (takeover === 'unconfirmed' && frame && run && active === run && session && !signal?.aborted) {
-      const owner = session;
-      const state = await owner.send('describe').catch(() => undefined);
-      if (owner === session && state?.mode === 'parked' && state.step === target) {
-        if (state.recording === 'eligible') takeover = 'eligible';
-        if (state.recording === 'unsupported') takeover = 'ineligible';
-      }
-    }
-    const recoveryEvidence = createPlaytestRecoveryEvidence({ host: 'browser', target, terminal, takeover,
-      attempt: checkpoint === undefined ? { kind: 'input-replay', from: 0 } : { kind: 'checkpoint', from: checkpoint },
-      checkpointReadback: checkpoint, baselineReadback: !!frame && target === 0, replayFrom: first - 1 });
+    const canTakeOver = !source.header.clip && (checkpoint === undefined || source.header.contract.checkpointTakeover === true);
+    const recoveryEvidence = createPlaytestRecoveryEvidence({ host: 'browser', target, terminal, targetFrame: frame,
+      takeover: canTakeOver ? 'unconfirmed' : 'ineligible', checkpoint, checkpointReadback: checkpoint,
+      baselineReadback: !!frame && target === 0, replayFrom: first - 1 });
     const evidence = {
       run: run?.identity ?? null, phase, outcome, input: { first, target, observedThrough: through }, verifiedThrough,
       ...(checkpoint === undefined ? {} : { restoredFrom: checkpoint }),
@@ -1639,12 +1623,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     control?.report({ status: 'preparing', runId: null, verifiedThrough: null });
     const retained = retainedStart(source, item.id);
     const requestedCheckpoint = !clip && target > retained ? restore?.checkpoint : undefined;
-    const plan = planPlaytestRecovery({ intent: requestedCheckpoint ? 'restore' : 'verify', target,
-      visibleStart: firstVisibleStep(source, item.id), replayStart: clip ? clip.replayPrefix ? 0 : clip.first : retained,
-      requestedCheckpoint: requestedCheckpoint?.step });
-    const checkpoint = plan.primary.kind === 'checkpoint'
-      ? plan.primary.from === requestedCheckpoint?.step ? requestedCheckpoint : await archive().clipCheckpoint(source.id, signal, item.id)
-      : undefined;
+    const replayStart = clip ? clip.replayPrefix ? 0 : clip.first : retained;
+    const { from, fallback } = choosePlaytestCheckpoint(replayStart, requestedCheckpoint?.step);
+    const checkpoint = requestedCheckpoint ?? (from ? await archive().clipCheckpoint(source.id, signal, item.id) : undefined);
     label(checkpoint ? '正在从第 ' + checkpoint.step + ' 步恢复…' : '正在从起点核验至第 ' + target + ' 步…');
     let run: PlaytestRun | undefined;
     let restoredFrom: number | undefined;
@@ -1660,7 +1641,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         archive().replayFrames(item.id, first, last, { expectedArchiveId: source.id, anchor }) : readSource(source, item.id, anchor);
       const options = { signal, progress: (step: number, end: number) => label('已核验 ' + step + ' / ' + end + ' 步') };
       if (checkpoint) {
-        attemptedRequestedCheckpoint = plan.fallback !== null;
+        attemptedRequestedCheckpoint = fallback !== null;
         // Recorded runtimes resume to their declared source end. Set that end to the requested step for a suffix seek.
         const atCheckpoint = target === checkpoint.step;
         const history = await archive().checkpointStoreHistory(source.id, {

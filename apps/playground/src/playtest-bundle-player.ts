@@ -250,37 +250,34 @@ function setupPlayer(start: HTMLButtonElement) {
         if (playerSave) return playerSave.write(storage);
         localStorage.setItem(saveKey, json);
       });
-      const token = crypto.randomUUID();
+      const generation = BrowserPlaytestStore.nextCaptureGeneration();
       let captureId: number | undefined;
-      let claimed: Promise<void> | undefined;
-      async function captureWriter() {
-        const { id } = await archiveReady;
+      function captureWriter() {
         if (captureId === undefined) throw Error('录制写入代次未确认');
-        await (claimed ??= store.claimCapture(id, { token, runId: run.runId, captureId,
-          requestedPath: 'original', destination: 'original', cut: 0 }));
-        return id;
+        return { generation, runId: run.runId, captureId, requestedPath: 'original', destination: 'original', cut: 0 };
       }
       const recording = new PlaytestRecording({
         append: async (path, frames) => {
-          const receipt = await store.append(path, frames, await captureWriter(), window, token);
+          const { id } = await archiveReady;
+          const receipt = await store.append(path, frames, id, window, captureWriter());
           const storage = frames.at(-1)?.storage;
           if (receipt?.through === frames.at(-1)?.step && contract.storage && storage) savePlayerStorage(storage);
           return receipt;
         },
-        finish: async (path, state, through) => store.finish(path, state, await captureWriter(), window, token, through),
+        finish: async (path, state, through) => {
+          const { id } = await archiveReady;
+          return store.finish(path, state, id, window, captureWriter(), through);
+        },
         async reopen() {
           try {
             const { id } = await archiveReady;
-            if (!store.available) {
-              store = openArchiveStore();
-              claimed = undefined;
-            }
+            if (!store.available) store = openArchiveStore();
             await store.reopen(id);
           } catch (error) { throw new PlaytestWriteUnconfirmedError('归档重开失败，提交结果待确认', { cause: error }); }
         },
       }, 'original', 0, () => { void endRecording().catch(() => {}); });
       void recording.result.then(async () => {
-        if (claimed && store.available) await store.releaseCapture((await archiveReady).id, token);
+        if (captureId !== undefined && store.available) await store.releaseCapture((await archiveReady).id, generation);
       }).catch(() => {});
       const unsubscribe = session.subscribe(event => {
         if (event.kind === 'ack' && event.command === 'record') captureId = event.captureId;
