@@ -257,10 +257,10 @@ export class BrowserPlaytestStore {
       { expectedArchiveId, path, parent, cut, frame, origin, frameId, window, lease });
   }
 
-  continueAndAppendFirst(expectedArchiveId: string, head: PlaytestContinuationExpectation, fallback: string, step: number,
-    frame: PlaytestFrame, origin: PlaytestBranchOrigin, frameId: string | undefined, window: number, lease: PlaytestCaptureWriteLease) {
+  continueAndAppendFirst(expectedArchiveId: string, head: PlaytestContinuationExpectation, fallback: string,
+    frame: PlaytestFrame, origin: PlaytestBranchOrigin, window: number, lease: PlaytestCaptureWriteLease) {
     return this.request<{ path: string; through: number; retainedFrom: number }>('continue-and-append-first',
-      { expectedArchiveId, head, fallback, step, frame, origin, frameId, window, lease });
+      { expectedArchiveId, head, fallback, frame, origin, window, lease });
   }
 
   timelineDigest(path: string, through: number, range?: { from: number; expectedArchiveId: string }) {

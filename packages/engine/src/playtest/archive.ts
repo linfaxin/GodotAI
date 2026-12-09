@@ -195,8 +195,8 @@ type PlaytestFirstContinuationRequest = {
   mode: 'fork'; id: string; parent: string; cut: number; frame: PlaytestFrame;
   origin?: PlaytestBranchOrigin; frameId?: string; window?: number;
 } | {
-  mode: 'replace'; expected: PlaytestPath | PlaytestContinuationExpectation; fallback: string; from: number; frame: PlaytestFrame;
-  origin: PlaytestBranchOrigin; frameId?: string; window?: number;
+  mode: 'replace'; expected: PlaytestContinuationExpectation; fallback: string; frame: PlaytestFrame;
+  origin: PlaytestBranchOrigin; window?: number;
 };
 
 type PreparedFirstContinuation = {
@@ -208,7 +208,6 @@ type PreparedFirstContinuation = {
   requestFingerprint: string;
   origin?: PlaytestBranchOrigin;
   expected?: PlaytestPath;
-  strict?: Pick<PlaytestContinuationExpectation, 'headFrameId' | 'suffixFeedbackDigest'>;
 };
 
 type StepRange = { from: number; to: number };
@@ -1078,7 +1077,7 @@ export class PlaytestArchive {
 
   forkAndAppendFirst(id: string, parent: string, cut: number, frame: PlaytestFrame, origin?: PlaytestBranchOrigin, frameId?: string, window = 0) {
     const attempt = this.prepareFirstContinuation({ mode: 'fork', id, parent, cut, frame, origin, frameId, window });
-    const { json, window: retention } = attempt;
+    const { window: retention } = attempt;
     return this.write(() => {
       const previous = this.readFirstContinuation(attempt);
       if (previous) return { through: previous.through };
@@ -1944,16 +1943,12 @@ export class PlaytestArchive {
   private prepareFirstContinuation(request: PlaytestFirstContinuationRequest): PreparedFirstContinuation {
     this.requireContinuable();
     const { mode } = request;
-    const expectation = mode === 'replace' ? request.expected : undefined;
-    const head = expectation && ('source' in expectation ? expectation.head : expectation);
+    const head = mode === 'replace' ? request.expected.head : undefined;
     const expected = head && { id: head.id, parent: head.parent, cut: head.cut, state: head.state,
       through: head.through, retainedFrom: head.retainedFrom ?? 0 };
-    const strict = expectation && 'source' in expectation ? { source: { ...expectation.source },
-      headFrameId: expectation.headFrameId, suffixFeedbackDigest: expectation.suffixFeedbackDigest } : undefined;
     const id = mode === 'fork' ? request.id : request.fallback;
-    const timeline = mode === 'fork' ? request.parent : expected!.id;
-    const step = mode === 'fork' ? request.cut : request.from;
-    const frameId = request.frameId ?? strict?.source.frameId;
+    const { timeline, step, frameId } = mode === 'fork'
+      ? { timeline: request.parent, step: request.cut, frameId: request.frameId } : request.expected.source;
     const window = this.continuationWindow(request.window ?? 0);
     if (typeof id !== 'string' || !pathPattern.test(id) || typeof timeline !== 'string' || !pathPattern.test(timeline)
       || id === 'original' || id === timeline
@@ -1961,16 +1956,17 @@ export class PlaytestArchive {
       || expected && (!Number.isSafeInteger(expected.through) || step > expected.through)
       || (mode === 'replace' || request.origin !== undefined) && !validBranchOrigin(request.origin!, step, this.header.contract))
       throw Error('Invalid playtest first continuation');
-    if (strict && (strict.source.timeline !== timeline || strict.source.step !== step || strict.source.frameId !== frameId
-      || !isPlaytestFrameId(frameId) || !isPlaytestFrameId(strict.headFrameId)
-      || !/^[a-f0-9]{32}$/.test(strict.suffixFeedbackDigest)))
-      throw Error('Invalid playtest replacement expectation');
     const source = { timeline, step, ...(frameId === undefined ? {} : { frameId }) };
     const origin = request.origin && branchOriginData(request.origin);
+    const boundary = mode === 'replace' ? {
+      headFrameId: request.expected.headFrameId, suffixFeedbackDigest: request.expected.suffixFeedbackDigest,
+    } : undefined;
+    if (boundary && (timeline !== expected!.id || !isPlaytestFrameId(frameId) || !isPlaytestFrameId(boundary.headFrameId)
+      || !/^[a-f0-9]{32}$/.test(boundary.suffixFeedbackDigest))) throw Error('Invalid playtest replacement expectation');
     const identity = canonicalIdentityJson({ mode, source, window, ...(origin && { origin }), ...(expected && { head: expected }),
-      ...(strict && { headFrameId: strict.headFrameId, suffixFeedbackDigest: strict.suffixFeedbackDigest }) });
+      ...boundary });
     const requestFingerprint = pckMd5(new TextEncoder().encode(identity));
-    return { id, source, first: step + 1, json: this.validatedFrameJSON(request.frame, step + 1), window, requestFingerprint, origin, expected, strict };
+    return { id, source, first: step + 1, json: this.validatedFrameJSON(request.frame, step + 1), window, requestFingerprint, origin, expected };
   }
 
   private readFirstContinuation({ id, source, first, json, requestFingerprint, origin, expected, window }: PreparedFirstContinuation) {
@@ -1996,15 +1992,8 @@ export class PlaytestArchive {
           && kind === (replacing ? 'head-replace' : 'head-append');
       if (saved.length !== 1 || !matches) throw conflict();
       const data = JSON.parse(String(payload));
-      if (data.requestFingerprint !== undefined) {
-        if (data.requestFingerprint !== requestFingerprint || !isPlaytestFrameId(data.firstFrameId)) throw conflict();
-        return read(String(path), data.firstFrameId);
-      }
-      // Older head records include the bounds and origin without a request fingerprint.
-      if (!expected || window || payload !== playtestObservationJSON({ ...origin, continuationId: id,
-          previousHead: expected.through, from: source.step, through: first })) throw conflict();
-      if (source.frameId !== undefined) this.resolvePosition(source);
-      return read(source.timeline);
+      if (data.requestFingerprint !== requestFingerprint || !isPlaytestFrameId(data.firstFrameId)) throw conflict();
+      return read(String(path), data.firstFrameId);
     }
     const branch = this.db.one('SELECT parent,cut FROM paths WHERE id=?', id);
     if (!branch) return;
@@ -2016,11 +2005,12 @@ export class PlaytestArchive {
   }
 
   /** Decide where to record and commit the first frame together on the browser's exclusive archive handle. */
-  continueAndAppendFirst(expectation: PlaytestPath | PlaytestContinuationExpectation, fallback: string, from: number, frame: PlaytestFrame, origin: PlaytestBranchOrigin,
-    frameId?: string, window = 0) {
-    const attempt = this.prepareFirstContinuation({ mode: 'replace', expected: expectation, fallback, from, frame, origin, frameId, window });
-    const { expected, source, first, json, strict, window: retention } = attempt;
-    const { id, through: head } = expected!;
+  continueAndAppendFirst(expectation: PlaytestContinuationExpectation, fallback: string, frame: PlaytestFrame, origin: PlaytestBranchOrigin, window = 0) {
+    const attempt = this.prepareFirstContinuation({ mode: 'replace', expected: expectation, fallback, frame, origin, window });
+    const { source, first, json, window: retention } = attempt;
+    const { head: expected, headFrameId, suffixFeedbackDigest } = expectation;
+    const { step: from } = source;
+    const { id, through: head } = expected;
     const capture = attempt.origin!;
     const replacing = from < head;
     const kind = replacing ? 'head-replace' : 'head-append';
@@ -2028,22 +2018,20 @@ export class PlaytestArchive {
     return this.write(() => {
       const saved = this.readFirstContinuation(attempt);
       if (saved) return { path: saved.path, through: saved.through };
-      if (source.frameId !== undefined) {
-        try { this.resolvePosition(source); }
-        catch (error) {
-          if (strict && error instanceof PlaytestArchiveError && error.code === 'frame_unavailable')
-            throw new PlaytestHeadChangedError('Playtest replacement anchor changed for ' + id);
-          throw error;
-        }
+      try { this.resolvePosition(source); }
+      catch (error) {
+        if (error instanceof PlaytestArchiveError && error.code === 'frame_unavailable')
+          throw new PlaytestHeadChangedError('Playtest replacement anchor changed for ' + id);
+        throw error;
       }
       const paths = this.paths();
       const current = paths.find(path => path.id === id);
-      if (!current || current.parent !== expected!.parent || current.cut !== expected!.cut
-        || (current.retainedFrom ?? 0) !== (expected!.retainedFrom ?? 0)
-        || current.state !== expected!.state || current.through !== head
-        || strict && this.frameTarget(id, head).frameId !== strict.headFrameId)
+      if (!current || current.parent !== expected.parent || current.cut !== expected.cut
+        || (current.retainedFrom ?? 0) !== (expected.retainedFrom ?? 0)
+        || current.state !== expected.state || current.through !== head
+        || this.frameTarget(id, head).frameId !== headFrameId)
         throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id);
-      if (strict && this.suffixFeedbackDigest(id, from) !== strict.suffixFeedbackDigest)
+      if (this.suffixFeedbackDigest(id, from) !== suffixFeedbackDigest)
         throw new PlaytestHeadChangedError('Playtest suffix feedback changed for ' + id);
       try { this.requireContinuationStart(current, from, paths); }
       catch (error) {

@@ -60,7 +60,7 @@ try {
     const listen = Worker.prototype.addEventListener;
     Worker.prototype.postMessage = function (message, ...rest) {
       if (message?.op === 'continue-and-append-first') {
-        globalThis.continuations.requests.push({ archive: message.expectedArchiveId, fallback: message.fallback, frameId: message.frameId });
+        globalThis.continuations.requests.push({ archive: message.expectedArchiveId, fallback: message.fallback, frameId: message.head.source.frameId });
         if (globalThis.continuations.dropNext) {
           drops.set(this, message.id);
           globalThis.continuationWorker = this;
@@ -479,6 +479,22 @@ try {
   result.hostContinuation = { cancelledBeforeInput: true, receiptRecoveredAfterAbort: true, replacedInPlace: true,
     fallback: fallback.result.timeline, fork: hostFork.result.timeline, range: hostFork.result.range };
   console.log('Verified host continuation against committed timelines', result.hostContinuation);
+
+  const legacyFile = path.join(out, 'without-frame-ids.godotrecord');
+  await copyFile(original, legacyFile);
+  const legacyDb = new DatabaseSync(legacyFile);
+  try { legacyDb.exec('DROP TABLE frame_ids'); }
+  finally { legacyDb.close(); }
+  await open(legacyFile);
+  await control('step').fill(String(cut));
+  await click('restore');
+  await status('已恢复第 ' + cut + ' 步');
+  await page.waitForFunction(() => !document.getElementById('playtest-takeover').disabled);
+  assert(await control('continue-here').isDisabled());
+  assert(await control('continue-hint').isVisible());
+  await click('takeover');
+  await status('分支已就绪');
+  await finishHostCapture();
 
   Object.assign(result, { cancelledBeforeInput: true, replacedThrough: replaced.committedThrough,
     automaticBranch: branched.timeline, branchThrough: branched.committedThrough, receiptsRecovered: traces.lost,

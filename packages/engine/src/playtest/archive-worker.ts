@@ -531,10 +531,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return { ...receipt, retainedFrom: archive.visibleStartFor(request.path) };
       }
       case 'continue-and-append-first': {
-        const owner = captureWrites.initial(request.lease, request.fallback, request.head.head.id, request.step,
+        const owner = captureWrites.initial(request.lease, request.fallback, request.head.head.id, request.head.source.step,
           request.origin?.run.runId, request.origin?.captureId);
-        const receipt = archive.continueAndAppendFirst(request.head, request.fallback, request.step, request.frame,
-          request.origin, request.frameId, request.window);
+        const receipt = archive.continueAndAppendFirst(request.head, request.fallback, request.frame, request.origin, request.window);
         owner.destination = receipt.path;
         return { ...receipt, retainedFrom: archive.visibleStartFor(receipt.path) };
       }

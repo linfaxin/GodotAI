@@ -356,9 +356,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     restore.disabled = busy || !hasCheckpoint || !frameId && !(stepControl.valueAsNumber > 0);
     const canContinue = !!parked && parked.archiveId === summary?.id && parked.path === pathControl.value
       && (frameId ? parked.frameId === frameId : parked.step === stepControl.valueAsNumber);
+    const missingFrameId = canContinue && !parked?.frameId;
     get<HTMLButtonElement>('playtest-resume').disabled = busy || !canContinue;
     get<HTMLButtonElement>('playtest-takeover').disabled = busy || !canContinue || !!clip;
-    get<HTMLButtonElement>('playtest-continue-here').disabled = busy || !canContinue || !!clip;
+    get<HTMLButtonElement>('playtest-continue-here').disabled = busy || !canContinue || !!clip || missingFrameId;
+    get('playtest-continue-hint').hidden = !missingFrameId || !!clip;
     continuationRetentionLabel.hidden = !summary || !!clip || !supportsPlaytestRetention(summary.header.contract);
     continuationRetention.disabled = busy || !canContinue;
     get<HTMLButtonElement>('playtest-compare').disabled = busy || !summary || !includesBaseline(summary, pathControl.value);
@@ -664,7 +666,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           const capture = captureWriter();
           const origin = { run: recordingRun, captureId: capture.captureId, restoredFrom: parent.restoredFrom };
           const receipt = parent.head
-            ? await storage.continueAndAppendFirst(archiveId, parent.head, id, step, frame, origin, parent.frameId, window, capture)
+            ? await storage.continueAndAppendFirst(archiveId, parent.head, id, frame, origin, window, capture)
             : { path, ...await storage.forkAndAppendFirst(archiveId, id, parent.path, step, frame, origin, parent.frameId, window, capture) };
           if ((receipt?.path !== id && (!parent.head || receipt?.path !== parent.path))
             || !Number.isSafeInteger(receipt.through) || receipt.through < step + 1

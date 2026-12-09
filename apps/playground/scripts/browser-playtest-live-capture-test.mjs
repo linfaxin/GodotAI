@@ -14,7 +14,6 @@ const rolling = process.argv.includes('--rolling');
 const captureStateTest = process.argv.includes('--capture-state');
 const pauseCapture = captureStateTest || process.argv.includes('--pause-capture');
 const stopCapture = process.argv.includes('--stop-capture');
-const inspectCapture = process.argv.includes('--capture-history');
 const disableCaptureHistory = process.argv.includes('--disable-capture-history');
 const windowSteps = 600;
 const branchWindowSteps = rolling && process.argv.includes('--override-window') ? 1800 : windowSteps;
@@ -353,36 +352,34 @@ try {
     capturePause = { ...capturePause, pauseAtFrame, resumedAtFrame };
   }
   let captureHistory;
-  if (inspectCapture || disableCaptureHistory) {
-    await waitForCommit(32);
-    const inspector = control(player, 'capture-history');
-    if (disableCaptureHistory) assert(await inspector.isHidden());
-    else {
-      const before = await readCaptureState();
-      await inspector.locator('summary').click();
-      await control(player, 'capture-history-step').evaluate(slider => {
-        for (const step of [1, 5, 12]) {
-          slider.value = String(step);
-          slider.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-      });
-      await player.waitForFunction(() => document.getElementById('playtest-capture-history-status').textContent.endsWith('第 12 帧'));
-      const data = JSON.parse(await control(player, 'capture-history-data').textContent());
-      const { result } = await player.evaluate(archiveId => globalThis.godotPlayground.read_playtest_frame({
-        archiveId, timeline: 'original', step: 12,
-      }), archiveId);
-      assert.deepEqual(data, { frameId: result.frameId, store: result.frame.store, input: result.frame.input, assertions: result.frame.assertions });
-      const upper = Number(await control(player, 'capture-history-step').getAttribute('max'));
-      const after = await readCaptureState();
-      assert(upper <= after.committedThrough);
-      await waitForCommit(after.committedThrough + 12);
-      assert.equal((await readCaptureState()).runId, before.runId);
-      assert.equal((await readCaptureState()).captureId, before.captureId);
-      assert(await previewFrame.evaluate(frame => frame === document.querySelector('#preview iframe')));
-      await inspector.locator('summary').click();
-      await player.locator('#preview iframe').contentFrame().locator('canvas').focus();
-      captureHistory = { frameId: data.frameId, stepsReadThrough: 12, advancedBeyond: after.committedThrough };
-    }
+  await waitForCommit(32);
+  const inspector = control(player, 'capture-history');
+  if (disableCaptureHistory) assert(await inspector.isHidden());
+  else {
+    const before = await readCaptureState();
+    await inspector.locator('summary').click();
+    await control(player, 'capture-history-step').evaluate(slider => {
+      for (const step of [1, 5, 12]) {
+        slider.value = String(step);
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+    await player.waitForFunction(() => document.getElementById('playtest-capture-history-status').textContent.endsWith('第 12 帧'));
+    const data = JSON.parse(await control(player, 'capture-history-data').textContent());
+    const { result } = await player.evaluate(archiveId => globalThis.godotPlayground.read_playtest_frame({
+      archiveId, timeline: 'original', step: 12,
+    }), archiveId);
+    assert.deepEqual(data, { frameId: result.frameId, store: result.frame.store, input: result.frame.input, assertions: result.frame.assertions });
+    const upper = Number(await control(player, 'capture-history-step').getAttribute('max'));
+    const after = await readCaptureState();
+    assert(upper <= after.committedThrough);
+    await waitForCommit(after.committedThrough + 12);
+    assert.equal((await readCaptureState()).runId, before.runId);
+    assert.equal((await readCaptureState()).captureId, before.captureId);
+    assert(await previewFrame.evaluate(frame => frame === document.querySelector('#preview iframe')));
+    await inspector.locator('summary').click();
+    await player.locator('#preview iframe').contentFrame().locator('canvas').focus();
+    captureHistory = { frameId: data.frameId, stepsReadThrough: 12, advancedBeyond: after.committedThrough };
   }
   const recentSteps = 12;
   const snapshot = await player.evaluate(async input => {

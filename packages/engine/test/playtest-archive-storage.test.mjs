@@ -1042,17 +1042,19 @@ test('browser continuation chooses and commits a timeline with its first frame a
     const original = head('original');
     const origin = { run: header.recordingRun, captureId: 2 };
     const newFrame = step => frame(step, { count: 200 });
-    const shared = () => archive.continueAndAppendFirst(original, 'shared-fallback', 2, newFrame(3), origin);
+    const sharedStart = archive.continuationExpectation('original', 2);
+    const shared = () => archive.continueAndAppendFirst(sharedStart, 'shared-fallback', newFrame(3), origin);
     assert.deepEqual(shared(), { path: 'shared-fallback', through: 3 });
     assert.deepEqual(shared(), { path: 'shared-fallback', through: 3 });
     assert.deepEqual(head('original'), original);
     assert.equal(archive.observations('shared-fallback').length, 1);
-    const keeper = head('keeper');
-    assert.deepEqual(archive.continueAndAppendFirst(keeper, 'inherited-fallback', 2, newFrame(3), origin),
+    const keeper = archive.continuationExpectation('keeper', 2);
+    assert.deepEqual(archive.continueAndAppendFirst(keeper, 'inherited-fallback', newFrame(3), origin),
       { path: 'inherited-fallback', through: 3 });
-    assert.deepEqual(head('keeper'), keeper);
+    assert.deepEqual(head('keeper'), keeper.head);
 
-    const replace = (source = origin) => archive.continueAndAppendFirst(original, 'replacement', 4, newFrame(5), source);
+    const replacementStart = archive.continuationExpectation('original', 4);
+    const replace = (source = origin) => archive.continueAndAppendFirst(replacementStart, 'replacement', newFrame(5), source);
     const frames = archive.frames('original', 1, 6);
     const notes = archive.observations('original');
     failFrame = true;
@@ -1064,15 +1066,15 @@ test('browser continuation chooses and commits a timeline with its first frame a
     assert.deepEqual(replace(), { path: 'original', through: 5 });
     assert.deepEqual(replace(), { path: 'original', through: 5 });
     assert.throws(() => replace({ ...origin, captureId: 3 }), /conflicts with committed data/);
-    assert.throws(() => archive.continueAndAppendFirst(original, 'stale', 4, newFrame(5), origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    assert.throws(() => archive.continueAndAppendFirst(replacementStart, 'stale', newFrame(5), origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
     assert.equal(head('original').state, 'recording');
     assert.equal(head('replacement'), undefined);
     assert.deepEqual(archive.frames('original', 1, 5), [...frames.slice(0, 4), newFrame(5)]);
     assert.deepEqual(archive.observations('original').map(note => [note.kind, note.step]), [['feedback', 4], ['head-replace', 4]]);
     archive.append('original', [newFrame(6)]);
     archive.finish('original', 'complete');
-    const newHead = head('original');
-    assert.deepEqual(archive.continueAndAppendFirst(newHead, 'head-continuation', 6, newFrame(7), origin),
+    const newHead = archive.continuationExpectation('original', 6);
+    assert.deepEqual(archive.continueAndAppendFirst(newHead, 'head-continuation', newFrame(7), origin),
       { path: 'original', through: 7 });
     assert.equal(archive.observations('original').at(-1).kind, 'head-append');
   } finally { sqlite.close(); }
@@ -1088,23 +1090,23 @@ test('a prepared replacement rejects same-length rerecording and changed suffix 
     const origin = { run: header.recordingRun, captureId: 1 };
     const stale = archive.continuationExpectation('original', 2);
     const first = archive.continuationExpectation('original', 3);
-    assert.deepEqual(archive.continueAndAppendFirst(first, 'rerecord', 3, frame(4), origin), { path: 'original', through: 4 });
+    assert.deepEqual(archive.continueAndAppendFirst(first, 'rerecord', frame(4), origin), { path: 'original', through: 4 });
     archive.finish('original', 'complete');
     assert.deepEqual(archive.paths()[0], stale.head);
     assert.notEqual(archive.frameTarget('original', 4).frameId, stale.headFrameId);
-    assert.throws(() => archive.continueAndAppendFirst(stale, 'stale', 2, frame(3), origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    assert.throws(() => archive.continueAndAppendFirst(stale, 'stale', frame(3), origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
 
     const head = archive.frameTarget('original', 4);
     const note = archive.addFeedback('original', 4, 'before preparation', head.frameId);
     const prepared = archive.continuationExpectation('original', 2);
     archive.updateFeedback('original', 4, 'after preparation', note.feedbackId, head.frameId);
-    assert.throws(() => archive.continueAndAppendFirst(prepared, 'feedback-changed', 2, frame(3), origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    assert.throws(() => archive.continueAndAppendFirst(prepared, 'feedback-changed', frame(3), origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
     assert.equal(archive.feedbackById('original', note.feedbackId).text, 'after preparation');
     assert.equal(archive.frameTarget('original', 4).frameId, head.frameId);
 
     const ready = archive.continuationExpectation('original', 2);
     archive.createBranch('keeps-suffix', { timeline: 'original', step: 4 });
-    assert.deepEqual(archive.continueAndAppendFirst(ready, 'preserve', 2, frame(3), origin), { path: 'preserve', through: 3 });
+    assert.deepEqual(archive.continueAndAppendFirst(ready, 'preserve', frame(3), origin), { path: 'preserve', through: 3 });
     assert.equal(archive.frameTarget('original', 4).frameId, head.frameId);
     assert.equal(archive.feedbackById('original', note.feedbackId).text, 'after preparation');
   } finally { sqlite.close(); }
@@ -1121,10 +1123,10 @@ for (const mode of ['fork', 'replace']) test(`${mode} first-frame recovery binds
     const expected = archive.continuationExpectation('original', 1);
     const origin = { run: header.recordingRun, captureId: 1 };
     const fork = { mode: 'fork', id: 'request', parent: 'original', cut: 1, frame: frame(2), origin, frameId: expected.source.frameId, window: 0 };
-    const replace = { mode: 'replace', expected, fallback: 'request', from: 1, frame: frame(2), origin, window: 0 };
+    const replace = { mode: 'replace', expected, fallback: 'request', frame: frame(2), origin, window: 0 };
     const send = request => request.mode === 'fork'
       ? archive.forkAndAppendFirst(request.id, request.parent, request.cut, request.frame, request.origin, request.frameId, request.window)
-      : archive.continueAndAppendFirst(request.expected, request.fallback, request.from, request.frame, request.origin, undefined, request.window);
+      : archive.continueAndAppendFirst(request.expected, request.fallback, request.frame, request.origin, request.window);
     const request = mode === 'fork' ? fork : replace;
     const destination = mode === 'fork' ? fork.id : 'original';
     assert.equal(send(request).through, 2);
@@ -1202,8 +1204,9 @@ test('frame identities match shared history and reject references to an identica
     assert.throws(() => archive.frameEvidence('original', undefined, siblingId), { code: 'frame_unavailable' });
     assert.throws(() => archive.frameEvidence('original', 4, sharedId), { code: 'frame_unavailable' });
 
-    const head = archive.paths().find(path => path.id === 'original');
-    archive.continueAndAppendFirst(head, 'unused-fallback', 3, before.frame, { run: header.recordingRun, captureId: 1 });
+    const staleStart = archive.continuationExpectation('original', 4, before.frameId);
+    const replacementStart = archive.continuationExpectation('original', 3);
+    archive.continueAndAppendFirst(replacementStart, 'unused-fallback', before.frame, { run: header.recordingRun, captureId: 1 });
     const reopened = PlaytestArchive.open(adapt(sqlite));
     const current = reopened.frameEvidence('original', 4);
     assert.deepEqual(current.frame, before.frame);
@@ -1215,9 +1218,8 @@ test('frame identities match shared history and reject references to an identica
     assert.throws(() => reopened.forkAndAppendFirst('invalid', 'original', 4, frame(5), undefined, before.frameId),
       { code: 'frame_unavailable' });
     reopened.finish('original', 'complete');
-    const currentHead = reopened.paths().find(path => path.id === 'original');
-    assert.throws(() => reopened.continueAndAppendFirst(currentHead, 'invalid', 4, frame(5),
-      { run: header.recordingRun, captureId: 2 }, before.frameId), { code: 'frame_unavailable' });
+    assert.throws(() => reopened.continueAndAppendFirst(staleStart, 'invalid', frame(5),
+      { run: header.recordingRun, captureId: 2 }), { code: 'E_PLAYTEST_HEAD_CHANGED' });
     assert.deepEqual(reopened.paths().map(path => [path.id, path.through]), [['original', 4], ['sibling', 4]]);
     assert.deepEqual(reopened.frames('original', 4, 4, { step: 4, frameId: current.frameId }), [current.frame]);
     assert.throws(() => reopened.addObservation('original', 4, 'feedback', { text: 'Stale' }, before.frameId), { code: 'frame_unavailable' });
