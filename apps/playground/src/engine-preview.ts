@@ -73,21 +73,21 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   runner=new PreviewRunner({container,previewUrl:preview.href,release,deadlines:{initializing:120_000,starting:60_000,downloading:120_000},allowLegacyArtifacts});
  }
  runner.subscribe(listener);
- let operationSequence=0,disposed=false;
+ let operationSequence=0,verificationEpoch=0,disposed=false;
  let verification: {stop():Promise<void>}|undefined;
  async function stopArchive(playback=archivedRunner){
   if(!playback)return;
   await playback.dispose();
   if(archivedRunner===playback)archivedRunner=undefined;
  }
- function assertLaunch(operation:number,signal?:AbortSignal){
-  if(signal?.aborted||disposed||operation!==operationSequence)throw new DOMException('Superseded','AbortError');
+ function assertLaunch(operation:number,signal?:AbortSignal,isolated=false){
+  if(signal?.aborted||disposed||operation!==(isolated?verificationEpoch:operationSequence))throw new DOMException('Superseded','AbortError');
  }
  async function startVerification(
   verified:VerifiedRelease&{releaseContext:ReleaseContext;playtestReleaseInputs?:PlaytestReleaseInputs},
   previewUrl:string,artifact:Parameters<WorkerPreviewRunner['run']>[0],signal:AbortSignal,operation:number,
   viewport?:{width:number;height:number}){
-  assertLaunch(operation,signal);
+  assertLaunch(operation,signal,true);
   if(verification)throw Error('E_PLAYTEST_VERIFICATION_BUSY');
   const document=container.ownerDocument;
   const surface=document.createElement('aside'), mount=document.createElement('div'), cover=document.createElement('div');
@@ -112,7 +112,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   signal.addEventListener('abort',abort,{once:true});
   try{
    const run=await transport.run(artifact,{signal,playtestPurpose:'verify'});
-   assertLaunch(operation,signal);
+   assertLaunch(operation,signal,true);
    return {run,transport,stop};
   }catch(error){await stop();throw error;}
   finally{signal.removeEventListener('abort',abort);}
@@ -175,8 +175,8 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   return runner.run({revision,buildKey,generation,packSha256,artifactId:receipt?.artifactId,pack:snapshot,manifest:{...compiled,generation}});
  },
  async runVerification(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet:ArtifactSet|undefined,signal:AbortSignal){
-  const operation=operationSequence;
-  assertLaunch(operation,signal);
+  const operation=verificationEpoch;
+  assertLaunch(operation,signal,true);
   if(!target||!supportsArchivePlaytest)throw Error('E_PLAYTEST_VERIFICATION_UNAVAILABLE');
   const compiled=structuredClone(details);
   if(!compiled||typeof compiled!=='object'||Array.isArray(compiled))throw Error('E_PLAYTEST_VERIFICATION_MANIFEST');
@@ -192,14 +192,14 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   if(disposed)throw Error('E_RUNNER_DISPOSED');
   signal.throwIfAborted();
   if(!supportsArchivePlaytest)throw Error('试玩归档需要支持受控步进的 Direct 预览');
-  const operation=isolated?operationSequence:++operationSequence;
+  const operation=isolated?verificationEpoch:++operationSequence;
   const {siteManifestBytes}=await loadReleaseInputs();
   const decode=new TextDecoder();
   const archivedRelease=JSON.parse(decode.decode(inputs.descriptorBytes)) as PlaytestReleaseDocument;
   const archivedSite=JSON.parse(decode.decode(inputs.siteManifestBytes)) as PlaytestSiteDocument;
   const sameRuntime=!!siteManifestBytes&&samePlaytestRuntime(archivedRelease,archivedSite,manifest,JSON.parse(decode.decode(siteManifestBytes)));
   const archivedRoot=sameRuntime?previewRoot:await resolveArchivedPlaytestPreview(archivePreviewBase,header,inputs,signal);
-  assertLaunch(operation,signal);
+  assertLaunch(operation,signal,isolated);
   const prepared=await prepareWorkerRelease({...inputs,previewBaseUrl:archivedRoot.href,
    presentationBackend:'direct',allowedOrigins:[archivedRoot.origin],cachePolicy:'revalidate',signal});
   const facts=prepared.facts;
@@ -210,9 +210,9 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   const verifiedManifest=artifact.manifest as Record<string,unknown>;
   const compiled={...verifiedManifest,releaseContext:{...(verifiedManifest.releaseContext as ReleaseContext),releaseRoot:archivedRoot.href}};
   assertCompiledRelease(releaseContext,compiled);
-  assertLaunch(operation,signal);
+  assertLaunch(operation,signal,isolated);
   await beforeLaunch();
-  assertLaunch(operation,signal);
+  assertLaunch(operation,signal,isolated);
   const playbackRelease={...prepared.release,releaseContext,...(sameRuntime&&{playtestReleaseInputs:inputs})};
   const playbackUrl=new URL(sameRuntime?'preview-playtest.html':'preview.html',archivedRoot).href;
   if(isolated)
@@ -246,6 +246,6 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  runtimeCall:runner instanceof WorkerPreviewRunner ? runner : undefined,
  liveStore:runner instanceof WorkerPreviewRunner ? runner : undefined,
  inputScript:runner instanceof WorkerPreviewRunner ? runner : undefined,
- async stop(){++operationSequence;const [exit]=await Promise.all([runner.stop(),stopArchive(),verification?.stop()]);return exit;},
- async dispose(){disposed=true;++operationSequence;await Promise.all([runner.dispose(),stopArchive(),verification?.stop()]);}};
+ async stop(){++operationSequence;++verificationEpoch;const [exit]=await Promise.all([runner.stop(),stopArchive(),verification?.stop()]);return exit;},
+ async dispose(){disposed=true;++operationSequence;++verificationEpoch;await Promise.all([runner.dispose(),stopArchive(),verification?.stop()]);}};
 }

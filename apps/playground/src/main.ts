@@ -260,6 +260,14 @@ function rpc(kind:string,extra:Record<string,unknown>={}):Promise<any>{
  const pinInput=kind==='compile'?{files:sources.snapshotFiles()}:undefined;
  return compiler.request(payload,pinInput?()=>storage.pinSnapshot(pinInput,'compile:'+id):undefined);
 }
+let pendingCompilation:{projectId:string;revision:number;context:ReleaseContext|undefined;result:ReturnType<typeof rpc>}|undefined;
+function compileRevision(){
+ if(pendingCompilation?.projectId===selected.id&&pendingCompilation.revision===revision&&pendingCompilation.context===sessionReleaseContext)
+  return pendingCompilation.result;
+ const result=rpc('compile').finally(()=>{if(pendingCompilation?.result===result)pendingCompilation=undefined;});
+ pendingCompilation={projectId:selected.id,revision,context:sessionReleaseContext,result};
+ return result;
+}
 async function languageQuery(kind:'completion'|'hover',path:string,offset:number){const response=await rpc(kind,{path,offset});return response.result;}
 let db:Promise<IDBDatabase|undefined>,storage:ReturnType<typeof createProjectStorage>;
 let persistenceWarningShown=false;
@@ -412,7 +420,7 @@ function compile(focusPreview=false, playtest?: { signal:AbortSignal;purpose:'ca
  async function settle(){
   let compileReceived=false,preparing=false,completedPlaytest=false;
   try{
-   const response=await rpc('compile');
+   const response=await compileRevision();
    debugRecorder.recordCompileResponse(attemptId,response);compileReceived=true;
    if(intent.signal.aborted||key!==runSerial||rev!==revision){if(preview.configuration)debugRecorder.skipPreview(attemptId);return;}
    if(response.cancelled===true){status('已取消构建');return;}
@@ -598,7 +606,7 @@ const playtestPanel=createPlaytestPanel({
    };
    let response;
    pendingBuilds++;
-   try{response=await rpc('compile');}finally{pendingBuilds--;}
+   try{response=await compileRevision();}finally{pendingBuilds--;}
    signal.throwIfAborted();
    assertCurrent();
    if(response.cancelled===true||response.diagnostics?.some((item:{category:string})=>item.category==='error'))

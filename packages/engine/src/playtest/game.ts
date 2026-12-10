@@ -1025,6 +1025,7 @@ type LiveOperation = {
   receipt: LiveStoreOperation;
   target: number;
   kind: 'pause' | 'resume' | 'step';
+  inputTimeMs?: number;
   until?: { path: string; equals: string };
 };
 
@@ -1270,6 +1271,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       if (value !== undefined && json === undefined) return liveStoreError('too_large');
       return {ok:true,result:{kind:'snapshot',owner,path,found:value !== undefined,step:this.settled,
         simulationStep:store.step,storeRevision:store.storeRevision,capabilities:this.liveCapabilities(),
+        ...(this.game.contract.inputFrames && {inputTimeMs: this.inputTimeMs}),
         ...(this.livePaused && !this.activeLiveOperation && {paused: true}),
         history:{index:store.storeHistory.getCurrentFrameIndex(),length:store.storeHistory.getHistoryLength(),
           pruneEpoch:store.storeHistory.getPruneEpoch()}, ...(json !== undefined && {json})}};
@@ -1311,6 +1313,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       if (!this.livePaused || mutation.inputOnly && !this.liveCapabilities().inputOnly)
         return liveStoreError('not_ready');
       if (mutation.input?.some(edge => !this.game.contract.actions.includes(edge.action)) ||
+        mutation.inputTimeMs !== undefined && (!this.game.contract.inputFrames || mutation.inputTimeMs < this.inputTimeMs) ||
         (mutation.input?.length ?? 0) + this.inputs.length > 48 || this.step > Number.MAX_SAFE_INTEGER - mutation.steps)
         return liveStoreError('invalid_input');
     }
@@ -1334,6 +1337,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       }
       if (this.activeLiveOperation === operation) {
         operation.target = this.settled + mutation.steps;
+        operation.inputTimeMs = mutation.inputTimeMs ?? this.inputTimeMs;
         this.queueScriptedInput(mutation.input ?? []);
         if (mutation.inputOnly) this.consumeInputFrame(this.lastClock!);
         else {
@@ -1849,7 +1853,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       if (edge.pressed) held.add(edge.action);
       else held.delete(edge.action);
     }
-    const scriptedInputTime = this.captureStep && (this.captureStep.inputTimeMs ?? this.inputTimeMs);
+    const scriptedInputTime = this.captureStep
+      ? this.captureStep.inputTimeMs ?? this.inputTimeMs : this.activeLiveOperation?.inputTimeMs;
     const inputTimeMs = this.game.contract.inputFrames
       ? source?.inputTimeMs ?? scriptedInputTime ?? Math.max(this.inputTimeMs, Date.now()) : 0;
     const deltaMs = simulationStep === this.game.store.step ? 0 : source?.deltaMs ?? this.captureStep?.deltaMs ?? defaultDeltaMs;

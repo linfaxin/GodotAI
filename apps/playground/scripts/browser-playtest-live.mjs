@@ -185,7 +185,9 @@ async function runCase(browser, editor, preview, runtime) {
     assert.equal(absent.through, already.through);
     assert.equal(absent.simulationStep, already.simulationStep);
 
-    const inputOnly = { kind: 'step', operationId: 4, steps: 1, inputOnly: true,
+    assert(Number.isSafeInteger(parked.inputTimeMs));
+    const inputTimeMs = parked.inputTimeMs + 750;
+    const inputOnly = { kind: 'step', operationId: 4, steps: 1, inputOnly: true, inputTimeMs,
       input: [{ action: 'increment', pressed: true }, { action: 'increment', pressed: false }],
       until: { path: '/count', equals: 2 } };
     const input = await operation(inputOnly);
@@ -199,6 +201,7 @@ async function runCase(browser, editor, preview, runtime) {
     await presented(2);
     const changed = unwrap(await read({ owner }));
     assert.equal(changed.value, 2);
+    assert.equal(changed.inputTimeMs, inputTimeMs);
     assert(changed.storeRevision > parked.storeRevision);
 
     const physical = await operation({ kind: 'step', operationId: 5, steps: 2, until: { path: '/count', equals: 9 } });
@@ -213,6 +216,7 @@ async function runCase(browser, editor, preview, runtime) {
     assert.equal(onePhysical.through, physical.through + 1, 'The host must stop after the first matching physical tick');
     assert.equal(onePhysical.simulationStep, physical.simulationStep + 1);
     await presented(3);
+    assert.equal(unwrap(await read({ owner })).inputTimeMs, inputTimeMs);
     checkpoints.operations = { already, absent, input, physical, onePhysical };
 
     const history = fields => call('read_live_store_history', { runId, owner, path: '/count', limit: 2, ...fields });

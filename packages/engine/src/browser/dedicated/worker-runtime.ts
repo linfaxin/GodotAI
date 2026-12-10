@@ -257,7 +257,13 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     if (!request || request.sample || request.failure || !nativeProbe) return;
     try {
       const result = nativeProbe.take(request.query);
-      if (!result) return;
+      if (!result) {
+        if (request.parked?.proof()) {
+          request.failure = gameProbeError('not_ready', 'parked_draw_unconfirmed');
+          cancelProbe('not_ready');
+        }
+        return;
+      }
       if (!result.ok) {
         request.failure = result;
         cancelProbe(result.error.code);
@@ -489,6 +495,46 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     if(requestQuit)requestNativeQuit();
     if(!module||!engine)post({type:'worker-termination-required',stage:'before-native-start'});
   }
+  function receiveGameProbe(m: Record<string, unknown>) {
+    const requestId = m.requestId;
+    if (!validInteractionId(requestId)) return;
+    try {
+      if (m.type === 'game-probe-cancel') {
+        if (probeRequest?.requestId === requestId) cancelProbe('cancelled');
+        return;
+      }
+      const sequence = readGameProbeSequence(requestId, identity.runId);
+      if (sequence === undefined || sequence <= lastProbeSequence) return;
+      lastProbeSequence = sequence;
+      const request = readGameProbeRequest(m);
+      const {minGeometryEpoch, firstParkedStep} = m;
+      const parkedStep = validParkedProbeStep(firstParkedStep) ? firstParkedStep : undefined;
+      const geometryEpoch = validInteractionSequence(minGeometryEpoch) ? minGeometryEpoch : 0;
+      const error = !request || request.query.screenshot && !geometryEpoch ||
+        firstParkedStep !== undefined && (!request.query.screenshot || parkedStep === undefined) ? 'invalid_input' :
+        !lease.active || stopping || nativeExited ? 'run_ended' :
+        !nativeStarted ? 'not_ready' : !nativeProbe || !supportsInteraction || request.query.geometryHit && !nativeProbe.geometryHit ? 'unsupported' :
+        request.deadline <= interactionNow() ? 'timeout' :
+        probeRequest || request.query.screenshot && capture.busy ? 'busy' :
+        request.query.screenshot ? interactionRejection() : undefined;
+      if (error || !request || !nativeProbe) {
+        postProbe(requestId, gameProbeError(error ?? 'unsupported'));
+        return;
+      }
+      probeRequest = {...request, minGeometryEpoch: geometryEpoch, parkedStep};
+      if (!request.query.screenshot)
+        probeRequest.stopTimer = scheduleRuntimeWriteDeadline(request.deadline, () => cancelProbe('timeout'));
+      else capture.request(requestId, request.deadline, 'probe', request.query.maxDimension);
+      if (probeRequest?.requestId !== requestId) return;
+      if (!nativeProbe.stage(request.query, request.deadline))
+        cancelProbe(interactionNow() >= request.deadline ? 'timeout' : 'not_ready');
+      else if (parkedStep !== undefined) {
+        probeRequest.parked = playtest.armParkedProbe(parkedStep);
+        if (!probeRequest.parked) cancelProbe('not_ready');
+      }
+    } catch { cancelProbe('probe_failed'); }
+  }
+
   control.onmessage = event => {
     if (!isWorkerEnvelope(event.data) || !sameWorkerRun(event.data, identity)) return;
     const m: any = event.data;
@@ -496,6 +542,8 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       beginStopping(typeof m.cause==='string'?m.cause:'session-stop');
     } else if (m.type === 'input-script-request' || m.type === 'input-script-cancel') {
       receiveInputScript(m);
+    } else if (!closed && (m.type === 'game-probe-request' || m.type === 'game-probe-cancel')) {
+      receiveGameProbe(m);
     } else if (!closed && m.type === 'project-receipt' && Number.isSafeInteger(m.projectSequence)) {
       const bytes = pendingProjects.get(m.projectSequence); if(bytes!==undefined){pendingProjects.delete(m.projectSequence);pendingProjectBytes-=bytes;}
     } else if (!closed && m.type === 'project-command' && isProjectData(m.data)) {
@@ -540,37 +588,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       return;
     }
     if (m.type === 'game-probe-request' || m.type === 'game-probe-cancel') {
-      try {
-        if (m.type === 'game-probe-cancel' && probeRequest?.requestId === m.requestId) cancelProbe('cancelled');
-        const sequence = m.type === 'game-probe-request' ? readGameProbeSequence(m.requestId, identity.runId) : undefined;
-        if (sequence !== undefined && sequence > lastProbeSequence) {
-          lastProbeSequence = sequence;
-          const request = readGameProbeRequest(m);
-          const {minGeometryEpoch, firstParkedStep: parkedStep} = m;
-          const error = !request || request.query.screenshot && !validInteractionSequence(minGeometryEpoch)
-            || parkedStep !== undefined && (!request.query.screenshot || !validParkedProbeStep(parkedStep)) ? 'invalid_input' :
-            !lease.active || stopping || nativeExited ? 'run_ended' :
-            !nativeStarted ? 'not_ready' : !nativeProbe || !supportsInteraction || request.query.geometryHit && !nativeProbe.geometryHit ? 'unsupported' :
-            request.deadline <= interactionNow() ? 'timeout' :
-            probeRequest || request.query.screenshot && capture.busy ? 'busy' :
-            request.query.screenshot ? interactionRejection() : undefined;
-          if (error) postProbe(m.requestId, gameProbeError(error));
-          else if (request && nativeProbe) {
-            probeRequest = {...request, minGeometryEpoch: minGeometryEpoch ?? 0, parkedStep};
-            if (!request.query.screenshot)
-              probeRequest.stopTimer = scheduleRuntimeWriteDeadline(request.deadline, () => cancelProbe('timeout'));
-            else capture.request(request.requestId, request.deadline, 'probe', request.query.maxDimension);
-            if (probeRequest?.requestId === request.requestId) {
-              if (!nativeProbe.stage(request.query, request.deadline))
-                cancelProbe(interactionNow() >= request.deadline ? 'timeout' : 'not_ready');
-              else if (parkedStep !== undefined) {
-                probeRequest.parked = playtest.armParkedProbe(parkedStep);
-                if (!probeRequest.parked) cancelProbe('not_ready');
-              }
-            }
-          }
-        }
-      } catch { cancelProbe('probe_failed'); }
+      receiveGameProbe(m);
       if (Number.isSafeInteger(m.dataSequence)) acknowledgeData(m.dataSequence);
       return;
     }

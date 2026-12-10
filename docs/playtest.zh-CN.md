@@ -149,6 +149,8 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 `capabilities.pause` 为真时，可在普通预览调用 `control_live_playtest({runId, owner, operationId, kind:'pause'}, signal?)`。在同一代次中按递增的正整数分配操作 ID。暂停后，`kind:'step'` 接受 `steps`、可选的 `input` 及 `until:{path,equals}`。默认推进物理步。项目支持独立输入帧时，`inputOnly:true` 和 `steps:1` 只交付输入，不推进物理时钟。谓词已满足或字段缺失时保持原步号。`kind:'resume'` 恢复正常运行。脚本按住的动作由脚本释放。实体按键的松开和预览失焦只释放当前由实体输入按住的动作。
 
+支持独立输入帧的项目可通过 `read_live_store` 读取已提交的 `inputTimeMs`。手动步进默认沿用这个时间。设置 `steps:1` 时可显式传入一个大于等于当前值的整数 `inputTimeMs`，用于控制长按等依赖输入时间的行为。
+
 物理步进可先返回 `pending`。用 `get_live_playtest_operation({runId, owner, operationId}, signal?)` 读取实际结算位置。重复同一 ID 和请求返回已有回执，变更请求内容返回 `operation_conflict`。取消等待时，已接收的输入可能仍会结算，可用同一 ID 确认。旧运行或旧绑定的 ID 不能用于新预览。
 
 Full/debug 在 `control_live_playtest` 确认暂停后可用 `probe_stable_live_store({runId, storePath, tree?, props?, geometryHit?})` 取得绘制前后权威 Store 未变化的联合观察。回执中 `presentation: 'unconfirmed'` 表示当前画面投影的 Store 版本尚未得到确认。`geometryHit: {x, y, targets, pick}` 在同一次绘制中测试最多 16 个所列根视口 Control 的几何范围，坐标归一化到视口，`pick: 'top'` 按 `targets` 的顺序选首个匹配。任意脚本命中规则与实际输入接收者用各自的试玩证据核对。

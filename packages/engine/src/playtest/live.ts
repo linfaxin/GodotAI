@@ -15,7 +15,7 @@ export type LiveStoreCommand =
   | { kind: 'history'; owner: number; path?: string; cursor?: LiveStoreHistoryCursor; limit?: number }
   | { kind: 'operation'; owner: number; operationId: number }
   | { kind: 'pause' | 'resume'; owner: number; operationId: number }
-  | { kind: 'step'; owner: number; operationId: number; steps: number; inputOnly?: true;
+  | { kind: 'step'; owner: number; operationId: number; steps: number; inputOnly?: true; inputTimeMs?: number;
       input?: { action: string; pressed: boolean }[]; until?: { path: string; equals: PlaytestValue } };
 export type LiveStoreInput<Command extends LiveStoreCommand = LiveStoreCommand> =
   Command & { runId: string; timeoutMs?: number };
@@ -24,7 +24,7 @@ export type LiveStoreErrorCode = 'invalid_input' | 'unsupported' | 'not_ready' |
 export type LiveStoreError = { ok: false; error: { code: LiveStoreErrorCode } };
 export type LiveStoreCapabilities = { interpreted: true; pause: boolean; physics: boolean; inputOnly: boolean };
 export type LiveStoreSnapshot = {
-  kind: 'snapshot'; owner: number; step: number; simulationStep: number; storeRevision: number;
+  kind: 'snapshot'; owner: number; step: number; simulationStep: number; storeRevision: number; inputTimeMs?: number;
   path: string; found: boolean; value?: PlaytestValue; capabilities: LiveStoreCapabilities; paused?: true;
   history: { index: number; length: number; pruneEpoch: number };
 };
@@ -115,15 +115,16 @@ export function readLiveStoreCommand(raw: unknown): LiveStoreCommand | undefined
     return {kind, owner, operationId};
   }
   if (kind !== 'step') return;
-  const {steps,inputOnly,input,until} = raw;
-  if (!only(raw, ['kind', 'owner', 'operationId', 'steps', 'inputOnly', 'input', 'until'])
+  const {steps,inputOnly,inputTimeMs,input,until} = raw;
+  if (!only(raw, ['kind', 'owner', 'operationId', 'steps', 'inputOnly', 'inputTimeMs', 'input', 'until'])
     || !liveStoreSequence(steps) || steps > MAX_LIVE_STORE_STEPS || inputOnly !== undefined && (inputOnly !== true || steps !== 1)
+    || inputTimeMs !== undefined && (steps !== 1 || !unsigned(inputTimeMs))
     || input !== undefined && (!Array.isArray(input) || input.length > 48 || !input.every(edge => isRecord(edge)
       && only(edge, ['action', 'pressed']) && typeof edge.action === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(edge.action)
       && typeof edge.pressed === 'boolean'))
     || until !== undefined && (!isRecord(until) || !only(until, ['path', 'equals']) || !liveStorePath(until.path)
       || !Object.hasOwn(until, 'equals') || liveStoreJSON(until.equals, 4096) === undefined)) return;
-  return {kind, owner, operationId, steps, ...(inputOnly && {inputOnly}),
+  return {kind, owner, operationId, steps, ...(inputOnly && {inputOnly}), ...(inputTimeMs !== undefined && {inputTimeMs}),
     ...(input !== undefined && {input}), ...(until !== undefined && {until:until as {path:string;equals:PlaytestValue}})};
 }
 
@@ -172,11 +173,11 @@ export function readLiveStoreReply(command: LiveStoreCommand, raw: unknown, owne
 
   if (!unsigned(result.simulationStep)) return;
   if (command.kind === 'read') {
-    const {path,found,json,capabilities,history,paused} = result;
+    const {path,found,json,capabilities,history,paused,inputTimeMs} = result;
     if (result.kind !== 'snapshot' || path !== (command.path ?? '') || typeof found !== 'boolean' ||
       !unsigned(result.step) || !unsigned(result.storeRevision) || paused !== undefined && paused !== true || !isRecord(history) ||
       !unsigned(history.index) || !liveStoreSequence(history.length) || history.index >= history.length ||
-      !unsigned(history.pruneEpoch) ||
+      !unsigned(history.pruneEpoch) || inputTimeMs !== undefined && !unsigned(inputTimeMs) ||
       !isRecord(capabilities) || capabilities.interpreted !== true || typeof capabilities.pause !== 'boolean' ||
       typeof capabilities.physics !== 'boolean' || typeof capabilities.inputOnly !== 'boolean') return;
     const data = readLiveValue(found,json);
@@ -184,7 +185,8 @@ export function readLiveStoreReply(command: LiveStoreCommand, raw: unknown, owne
     return {ok: true, result: {kind:'snapshot', owner, step:result.step, simulationStep:result.simulationStep,
       storeRevision:result.storeRevision, path, history:{index:history.index,length:history.length,pruneEpoch:history.pruneEpoch},
       capabilities:{interpreted:true, pause:capabilities.pause,
-        physics:capabilities.physics, inputOnly:capabilities.inputOnly}, ...(paused && {paused}), ...data}};
+        physics:capabilities.physics, inputOnly:capabilities.inputOnly}, ...(paused && {paused}),
+      ...(inputTimeMs !== undefined && {inputTimeMs}), ...data}};
   }
   const {operationId,from,through,paused,status,reason} = result;
   if (result.kind !== 'operation' || operationId !== command.operationId || !unsigned(from) || !unsigned(through) ||

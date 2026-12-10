@@ -340,7 +340,11 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       return;
     }
     if (m.type === 'game-probe-cancel' && probe && m.requestId === probe.requestId) {
-      try { toData({type: m.type, requestId: probe.requestId}, true); } catch { /* Original deadline remains active. */ }
+      const packet = {type: m.type, requestId: probe.requestId};
+      try {
+        if (probe.parkedStep !== undefined) toWorker(packet);
+        else toData(packet, true);
+      } catch { /* Original deadline remains active. */ }
       return;
     }
     if (m.type === 'game-probe-request') {
@@ -360,13 +364,13 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       if (request.query.screenshot && (xr?.active || document.hidden)) { failProbe('not_ready'); return; }
       if (request.query.screenshot && !refreshInteractionGeometry()) { failProbe('busy'); return; }
       const minGeometryEpoch = request.query.screenshot ? geometryEpoch : 0;
+      const packet = {type: m.type, ...request, minGeometryEpoch, firstParkedStep: parkedStep};
       try {
-        if (toData({type: m.type, ...request, minGeometryEpoch, firstParkedStep: parkedStep}, true)) {
-          probe = {...request, minGeometryEpoch, parkedStep};
-          return;
-        }
+        // Arm the first-draw probe ahead of the replay command on the same port.
+        if (parkedStep !== undefined) toWorker(packet);
+        else if (!toData(packet, true)) { failProbe('busy'); return; }
+        probe = {...request, minGeometryEpoch, parkedStep};
       } catch { failProbe('probe_failed'); return; }
-      failProbe('busy');
       return;
     }
     if (m.type === 'capture-request' && validInteractionId(m.requestId)) {

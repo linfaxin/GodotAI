@@ -21,16 +21,18 @@ function fixture({initial = {count:0}, purpose, pointers} = {}) {
   });
   binding.beginNativeEpoch('one');
   let channel;
-  const delivered = [], heldActions = [];
-  const count = (_step,input,held) => {
+  const delivered = [], heldActions = [], inputTimes = [];
+  const count = (_step,input,held,inputTimeMs) => {
     heldActions.push([...held]);
+    inputTimes.push(inputTimeMs);
     if (pointers) delivered.push({input, pointers:store.pointerEvents(), effects:store.external('hover')});
     store.update(state => { state.count += input.filter(edge => edge.pressed).length; });
   };
   const game = new PlaytestController({
     contract:{version:1,stateVersion:'live-store',tickRate:60,actions:['count'],assertions:{valid:'invariant'},inputFrames:true,...(pointers && {pointers:true})},
     store, staged:{}, pause:value=>{paused=value;}, observe:()=>({native:{},assertions:{valid:true}}),
-    advance:count, applyInput:count, publish:value=>channel.emit(value),
+    advance:(step,input,held,_delta,inputTimeMs)=>count(step,input,held,inputTimeMs),
+    applyInput:count, publish:value=>channel.emit(value),
   });
   const entry = binding.openEntry();
   function rebind(after) {
@@ -60,7 +62,7 @@ function fixture({initial = {count:0}, purpose, pointers} = {}) {
     return response && readLiveStoreReply(command,response.result,response.owner);
   }
   function clock() { return {physicsFrame:physicsFrame++,iteration:0,rendersBeforeStep:0}; }
-  return {store,game,rebind,command,resultOf,pump,projectEvents,delivered,heldActions,
+  return {store,game,rebind,command,resultOf,pump,projectEvents,delivered,heldActions,inputTimes,
     qualify: () => game.postStep(clock()),
     tick: () => { if (!paused) game.advance(1/60); game.postStep(clock()); },
     expire: () => { now += 1000; },
@@ -74,7 +76,7 @@ test('private live Store reads committed gameplay at startup, keep null and miss
   const read = path => host.command({kind:'read',path});
   const initial = read('/count').result;
   assert.deepEqual(initial, {kind:'snapshot',owner:1,path:'/count',found:true,value:0,step:0,simulationStep:0,
-    storeRevision:0,history:{index:0,length:1,pruneEpoch:0},capabilities:{interpreted:true,pause:false,physics:false,inputOnly:false}});
+    storeRevision:0,inputTimeMs:0,history:{index:0,length:1,pruneEpoch:0},capabilities:{interpreted:true,pause:false,physics:false,inputOnly:false}});
   host.store.viewSnapshot({count:99,nil:null,unrelated:''});
   assert.equal(host.store.reader.getSnapshot().count,99);
   assert.deepEqual(read('/count').result,initial);
@@ -117,6 +119,38 @@ test('normal input and physical stepping work without a recorded frame size depe
   const last = host.command({kind:'history',owner,path:'/count',cursor:page.next}).result;
   assert.deepEqual(last.entries.map(entry=>entry.value),[2]);
   assert.equal(host.command({kind:'history',owner,cursor:{pruneEpoch:99,index:0}}).error.code,'invalid_cursor');
+});
+
+test('live manual steps preserve the input clock until a single step explicitly advances it', t => {
+  const host = fixture();
+  let wallTime = 100;
+  t.mock.method(Date, 'now', () => wallTime);
+  host.qualify();
+  const read = () => host.command({kind:'read',path:'/count'}).result;
+  const {owner} = read();
+  const op = (kind,operationId,fields) => host.command({kind,owner,operationId,...fields});
+  host.game.input('count',true);
+  host.tick();
+  assert.equal(read().inputTimeMs,100);
+  assert.equal(op('pause',1).result.status,'paused');
+  wallTime = 900;
+  const input = [{action:'count',pressed:false}];
+  assert.equal(op('step',2,{steps:1,inputOnly:true,input}).result.status,'advanced');
+  assert.equal(op('step',3,{steps:2}).result.status,'pending');
+  host.tick();
+  wallTime = 1400;
+  host.tick();
+  assert.deepEqual(host.inputTimes,[100,100,100,100]);
+  assert.equal(op('step',4,{steps:2,inputTimeMs:850}).error.code,'invalid_input');
+  assert.equal(op('step',4,{steps:1,inputTimeMs:99}).error.code,'invalid_input');
+  assert.equal(op('step',4,{steps:1,inputOnly:true,inputTimeMs:850}).result.status,'advanced');
+  assert.equal(op('step',5,{steps:1,inputTimeMs:875}).result.status,'pending');
+  host.tick();
+  assert.deepEqual(host.inputTimes.slice(-2),[850,875]);
+  assert.equal(read().inputTimeMs,875);
+  assert.equal(op('resume',6).result.status,'resumed');
+  host.tick();
+  assert.equal(read().inputTimeMs,wallTime);
 });
 
 test('paused live steps ignore new human input while still releasing a held pointer', () => {

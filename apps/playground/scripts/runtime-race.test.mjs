@@ -80,11 +80,12 @@ function buildFixture(state='running'){
   rpc(){const request=deferred();requests.push(request);return request.promise;},
  };
  const compile=source.slice(source.indexOf('const buildStatus='),source.indexOf('function controls('));
+ const compilation=source.slice(source.indexOf('let pendingCompilation:'),source.indexOf('async function languageQuery('));
  const invalidate=source.slice(source.indexOf('function invalidatePlay('),source.indexOf('function initialProject('));
  const cancellationStart=source.indexOf('function cancelLaunch(');
  const cancellation=source.slice(cancellationStart,source.indexOf("window.addEventListener('pagehide'",cancellationStart));
  const toolbar=source.slice(source.indexOf("$('run').onclick="),source.indexOf("$<HTMLSelectElement>('mode').onchange="));
- const javascript=ts.transpileModule(cancellation+invalidate+compile+toolbar,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+ const javascript=ts.transpileModule(cancellation+invalidate+compilation+compile+toolbar,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
  vm.createContext(context);vm.runInContext(javascript,context);
  recorder.subscribe(()=>vm.runInContext('reconcileCancelledLaunches()',context));
  const variant='single-pack',manifest={variant,buildKey:'a'.repeat(64),artifactId:'b'.repeat(64)};
@@ -93,6 +94,25 @@ function buildFixture(state='running'){
   cancel:attemptId=>{context.cancelTarget=attemptId;vm.runInContext('cancelLaunch(cancelTarget)',context);},
   compile:()=>vm.runInContext('compile()',context),edit:()=>vm.runInContext('changed()',context)};
 }
+
+test('overlapping builds for one revision share only an in-flight compiler request',async()=>{
+ const {context,requests}=buildFixture();
+ const compileRevision=()=>vm.runInContext('compileRevision()',context);
+ const first=compileRevision();
+ assert.equal(compileRevision(),first);
+ context.revision++;
+ const next=compileRevision();
+ assert.notEqual(next,first);
+ requests[0].resolve({cancelled:true});
+ await first;
+ assert.equal(compileRevision(),next);
+ requests[1].resolve({});
+ await next;
+ const fresh=compileRevision();
+ assert.notEqual(fresh,next);
+ requests[2].resolve({});
+ await fresh;
+});
 
 test('accepting a new build aborts the old preview preparation before the new compiler reply',async()=>{
  const {compile,node,recorder,requests,preparations,compileReply}=buildFixture();
