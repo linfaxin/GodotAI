@@ -1080,7 +1080,7 @@ test('browser continuation chooses and commits a timeline with its first frame a
   } finally { sqlite.close(); }
 });
 
-test('a prepared replacement rejects same-length rerecording and changed suffix feedback before mutation', () => {
+test('a prepared replacement rejects changed head frames and protects feedback in the suffix it replaces', () => {
   const sqlite = new DatabaseSync(':memory:');
   try {
     const db = adapt(sqlite);
@@ -1106,9 +1106,11 @@ test('a prepared replacement rejects same-length rerecording and changed suffix 
 
     const ready = archive.continuationExpectation('original', 2);
     archive.createBranch('keeps-suffix', { timeline: 'original', step: 4 });
+    const added = archive.addFeedback('original', 4, 'added while preparing to continue', head.frameId);
     assert.deepEqual(archive.continueAndAppendFirst(ready, 'preserve', frame(3), origin), { path: 'preserve', through: 3 });
     assert.equal(archive.frameTarget('original', 4).frameId, head.frameId);
     assert.equal(archive.feedbackById('original', note.feedbackId).text, 'after preparation');
+    assert.equal(archive.feedbackById('original', added.feedbackId).text, 'added while preparing to continue');
   } finally { sqlite.close(); }
 });
 

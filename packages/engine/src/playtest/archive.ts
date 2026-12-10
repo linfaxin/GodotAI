@@ -2031,8 +2031,6 @@ export class PlaytestArchive {
         || current.state !== expected.state || current.through !== head
         || this.frameTarget(id, head).frameId !== headFrameId)
         throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id);
-      if (this.suffixFeedbackDigest(id, from) !== suffixFeedbackDigest)
-        throw new PlaytestHeadChangedError('Playtest suffix feedback changed for ' + id);
       try { this.requireContinuationStart(current, from, paths); }
       catch (error) {
         if (error instanceof PlaytestContinuationError
@@ -2042,6 +2040,8 @@ export class PlaytestArchive {
         }
         throw error;
       }
+      if (replacing && this.suffixFeedbackDigest(id, from) !== suffixFeedbackDigest)
+        throw new PlaytestHeadChangedError('Playtest suffix feedback changed for ' + id);
       this.frames(id, from, from);
       this.enableRetention(retention);
       const firstFrameId = crypto.randomUUID();

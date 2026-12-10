@@ -67,7 +67,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 宿主可调用 `continue_playtest_from_frame({archiveId, timeline, step?, frameId?, mode, retentionSeconds?}, signal?)`，在已打开的源归档定位并接管。`step` 为原时间线步号，也可用 `frameId` 定位，两者同时传入时必须指向同一帧。`mode: 'fork'` 创建分支。`mode: 'replace'` 优先续写指定时间线，遇到其他时间线仍在引用的后缀或继承的历史时建立分支。`retentionSeconds` 省略时沿用归档默认，传 `0` 保留全部后续，也可选 `10`、`30`、`60`。
 
-替换请求在接管前锁定起点、末帧身份和受影响的反馈。首个新帧提交时会再次核对这些条件。期间有人改写了同一步的末帧或增改了后缀反馈时，此次写入中止，需要重新选择起点。旧版归档缺少稳定帧身份时，可用新分支继续。
+替换请求在接管前记录起点、末帧身份和后缀反馈。首个新帧提交时会再次核对起点和末帧。实际替换后缀时还会核对后缀反馈，期间增改反馈会中止写入，需要重新选择起点。自动建立分支时，原后缀及其反馈会保留。旧版归档缺少稳定帧身份时，可用新分支继续。
 
 预览提示接管就绪后可输入新操作。首个新帧写入归档后，调用返回 `godotai.playtest.continuation/1` 回执，包含 `source`、`runId`、实际写入的 `timeline`、`keptBranch`、生效的 `retentionSeconds` 和首笔写入时的 `range`。`range.first` 是当时实际保留的最早步，`range.last` 是首个新帧的绝对步号。后续仍可录制，范围随写入和裁剪变化。首帧进入录制队列前可用 `AbortSignal` 取消。首帧进入队列后，调用会等待写入结果。若重开归档并重试后仍无法确认，返回 `write_unconfirmed`，可以重开归档检查已提交的帧。
 
