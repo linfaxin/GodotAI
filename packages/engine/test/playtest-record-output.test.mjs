@@ -113,8 +113,8 @@ test('CLI feedback paginates inherited frames and writes atomically to main or t
   const retired = ['--feedback-id', 'review:retired'];
   await feedback('add', main, '--frame-id', retiredId, ...retired, '--text', 'retired frame');
   await writePlaytestArchive(main, archive => {
-    const head = archive.paths().find(path => path.id === 'original');
-    archive.continueAndAppendFirst(head, 'unused', 2, frames[2], { run: data.header.recordingRun, captureId: 1 });
+    const expected = archive.continuationExpectation('original', 2);
+    archive.continueAndAppendFirst(expected, 'unused', frames[2], { run: data.header.recordingRun, captureId: 1 });
     archive.finish('original', 'complete');
   });
   const unchanged = await readFile(main);

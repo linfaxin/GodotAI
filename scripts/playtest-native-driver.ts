@@ -99,10 +99,14 @@ export default class NativePlaytestDriver extends G.Node {
     });
     const checkpoint = config.checkpoint as PlaytestFrame | undefined;
     let event: PlaytestSessionEvent | undefined;
+    let checkpointReadback: number | undefined;
     if (config.target === 0) {
       if (!config.advances) throw Error('Native verification needs a recorded frame');
     } else if (checkpoint) {
-      try { await session.restoreState(checkpoint, config.target, readFrames, { history: config.history }); }
+      try {
+        const receipt = await session.restoreState(checkpoint, config.target, readFrames, { history: config.history });
+        checkpointReadback = receipt.step;
+      }
       catch (error) { this.finish({ ok: false, checkpointFailed: true, reason: String(error) }); return; }
       if (checkpoint.step === config.target) event = { channel: PLAYTEST_CHANNEL, kind: 'parked', step: checkpoint.step, frame: checkpoint };
       else { await session.send('resume'); event = await terminal; }
@@ -112,15 +116,16 @@ export default class NativePlaytestDriver extends G.Node {
     }
     if (config.target !== 0) {
       if (event?.kind !== 'parked' || event.step !== config.target || !event.frame) {
-        this.finish({ ok: false, event, checkpointFailed: !!checkpoint, reason: event?.reason ?? 'Native replay did not reach the requested frame' });
+        this.finish({ ok: false, event, checkpointReadback, checkpointFailed: !!checkpoint,
+          reason: event?.reason ?? 'Native replay did not reach the requested frame' });
         return;
       }
       const differences = playtestDifferences(config.expected, event.frame);
-      if (differences.length) { this.finish({ ok: false, event, differences, reason: 'Native replay differs' }); return; }
+      if (differences.length) { this.finish({ ok: false, event, checkpointReadback, differences, reason: 'Native replay differs' }); return; }
     }
     if (config.advances) {
       const capture = await this.capture(session, config.advances);
-      this.finish({ ok: true, event, restoredFrom: checkpoint?.step, ...capture,
+      this.finish({ ok: true, event, restoredFrom: checkpoint?.step, checkpointReadback, ...capture,
         contract: declaration.contract, initial: declaration.initial, storeHistoryDurationMs: declaration.storeHistoryDurationMs,
         displayDriver: G.DisplayServer.get_name() });
       return;
@@ -149,7 +154,8 @@ export default class NativePlaytestDriver extends G.Node {
       if (!hit) throw Error('Native viewport hit query returned an invalid viewport or target');
     }
     const { storeHistoryLength } = await session.send('describe');
-    this.finish({ ok: true, event, restoredFrom: checkpoint?.step, storeHistoryLength, hit, displayDriver: G.DisplayServer.get_name() });
+    this.finish({ ok: true, event, restoredFrom: checkpoint?.step, checkpointReadback, storeHistoryLength, hit,
+      displayDriver: G.DisplayServer.get_name() });
   }
 
   private async capture(session: PlaytestSession, advances: PlaytestStepRequest[]) {

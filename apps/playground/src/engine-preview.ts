@@ -19,10 +19,13 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  const manifest=await loadEngineRelease(),context=Object.freeze({...await loadReleaseContext()});
  let configured:string|undefined;
  let archivePreviewBase:unknown;
+ let captureHistoryEnabled=true;
  const config=await fetch('./preview-config.json',{cache:'no-cache'});
- if(config.ok){const value=await config.json();configured=value.previewOrigin;archivePreviewBase=value.playtestArchivePreviewBase;}
- const override=new URL(location.href).searchParams.get('previewOrigin');
+ if(config.ok){const value=await config.json();configured=value.previewOrigin;archivePreviewBase=value.playtestArchivePreviewBase;captureHistoryEnabled=value.playtestCaptureHistory!==false;}
+ const search=new URL(location.href).searchParams;
+ const override=search.get('previewOrigin');
  if(override)configured=override;
+ captureHistoryEnabled &&= search.get('playtestCaptureHistory')!=='0';
  if(!configured&&['localhost','127.0.0.1','[::1]'].includes(location.hostname)){
   const local=new URL(context.releaseRoot);local.hostname=location.hostname==='localhost'?'127.0.0.1':'localhost';configured=local.href;
  }
@@ -85,7 +88,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  const supportsScriptDiagnostics=release.runtimeAbi?.scriptDiagnostics===1&&configuration?.presentationBackend==='direct';
  const supportsInputExample=release.runtimeAbi?.gameProbe===1&&supportsInputScript(release,configuration?.presentationBackend,globalThis.navigator?.userAgent??'');
  const supportsArchivePlaytest=supportsInputExample||release.runtimeAbi?.playtest===1&&configuration?.presentationBackend==='direct';
- return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsArchivePlaytest,supportsScriptDiagnostics,
+ return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsArchivePlaytest,supportsScriptDiagnostics,captureHistoryEnabled,
  get state(){return archivedRunner?.state??runner.state;},
  async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal,playtestPurpose?:'capture'|'verify'){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
@@ -136,7 +139,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   return runner.run({revision,buildKey,generation,packSha256,artifactId:receipt?.artifactId,pack:snapshot,manifest:{...compiled,generation}});
  },
  async runArchive(header:PlaytestHeader,inputs:PlaytestReleaseInputs,
-  loadPack:(sha256:string)=>Promise<Uint8Array>,signal:AbortSignal){
+  loadPack:(sha256:string)=>Promise<Uint8Array>,signal:AbortSignal,beforeLaunch:()=>Promise<void>){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
   signal.throwIfAborted();
   if(!supportsArchivePlaytest)throw Error('试玩归档需要支持受控步进的 Direct 预览');
@@ -158,6 +161,8 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   const verifiedManifest=artifact.manifest as Record<string,unknown>;
   const compiled={...verifiedManifest,releaseContext:{...(verifiedManifest.releaseContext as ReleaseContext),releaseRoot:archivedRoot.href}};
   assertCompiledRelease(releaseContext,compiled);
+  assertLaunch(operation,signal);
+  await beforeLaunch();
   assertLaunch(operation,signal);
   await Promise.all([runner.stop(),stopArchive()]);
   assertLaunch(operation,signal);

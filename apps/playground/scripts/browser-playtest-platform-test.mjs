@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { adaptPlaytestDatabase } from '../../../scripts/playtest-sqlite.mjs';
 import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 
@@ -73,11 +74,16 @@ for (const first of [49, turnAt, leaveAt - 1]) {
   assert.equal(restored.original.event.command, 'restore-checkpoint');
   assert.equal(restored.original.restoredFrom, first);
   assert.equal(restored.through, first);
+  assert.equal(restored.recoveryEvidence.replayed, null);
+  assert.deepEqual(restored.recoveryEvidence.targetReadback, { kind: 'checkpoint', step: first });
+  assert.equal(restored.recoveryEvidence.visual.kind, 'rendered');
+  assert.equal(restored.recoveryEvidence.takeover, 'ineligible');
   const target = first === turnAt ? turnAt + 1 : leaveAt;
   const resumed = check('verify', filename, '--step', String(target));
   assert.equal(resumed.original.restoredFrom, first);
   assert.equal(resumed.source.digestFrom, first);
   assert.equal(resumed.through, target);
+  assert.deepEqual(resumed.recoveryEvidence.replayed, { first: first + 1, last: target });
   assert.deepEqual(resumed.original.event.frame.store, at(target).store);
   assert.deepEqual(resumed.original.event.frame.native, at(target).native);
   clips.push({ first, verifiedThrough: cut.verifiedThrough, timelineSha256: cut.timelineSha256 });
@@ -94,7 +100,9 @@ try {
 } finally { database.close(); }
 const failure = run('extract', damaged, '--from', String(leaveAt - 1), '--to', String(last), '--out', unpublished);
 assert.equal(failure.status, 1, failure.error?.message ?? failure.stdout);
-assert.match(JSON.parse(failure.stderr).error, /checkpoint-failed/);
+const extractionError = JSON.parse(failure.stderr);
+assert.match(extractionError.error, /checkpoint-failed/);
+assert.equal(extractionError.diagnostics.recoveryEvidence.targetReadback, null);
 await assert.rejects(stat(unpublished), { code: 'ENOENT' });
 console.log('CLI cold restore and rejected contact mismatch', { clips, inheritedVx: rider(leaveAt).vx });
 
@@ -111,6 +119,10 @@ assert.equal(replayed.restoredFrom, undefined);
 assert.equal(cold.sourceTimelineSha256, replayed.sourceTimelineSha256);
 assert.equal(cold.committedThrough, turnAt + 8);
 assert.equal(replayed.committedThrough, cold.committedThrough);
+assert.equal(cold.recoveryEvidence.replayed, null);
+assert.deepEqual(cold.recoveryEvidence.targetReadback, { kind: 'checkpoint', step: turnAt });
+assert.equal(cold.recoveryEvidence.takeover, 'eligible');
+assert.deepEqual(replayed.recoveryEvidence.replayed, { first: 1, last: turnAt });
 
 async function branchEvidence(filename, timeline) {
   const { archive, close } = await readPlaytestArchive(filename, { stateOnly: true });
@@ -161,9 +173,20 @@ await writeFile(refusingProject, JSON.stringify(template));
 const refusingArchive = path.join(directory, 'refusing.godotrecord');
 assert.equal(check('record', refusingProject, '--site', site, '--input', input, '--out', refusingArchive,
   '--store-delta').committedThrough, last);
+const refusedThrough = turnAt + 8;
+const qualification = run('verify', refusingArchive, '--step', String(refusedThrough), '--restore-from', String(turnAt));
+assert.equal(qualification.status, 1, qualification.error?.message ?? qualification.stderr);
+const qualificationReport = JSON.parse(qualification.stdout);
+assert.equal(qualificationReport.checkpoint.matched, false);
+assert.equal(qualificationReport.checkpoint.reason, 'checkpoint-unavailable');
+assert.deepEqual(qualificationReport.recoveryEvidence.replayed, { first: 1, last: refusedThrough });
+assert.deepEqual(qualificationReport.checkpoint.recoveryEvidence.strategy, { kind: 'checkpoint', from: turnAt });
+assert.equal(qualificationReport.checkpoint.recoveryEvidence.targetReadback, null);
+assert.equal(qualificationReport.checkpoint.recoveryEvidence.replayed, null);
 const fallbackArchive = path.join(directory, 'fallback-branch.godotrecord');
 const fallback = check('branch', refusingArchive, ...branchRange, '--out', fallbackArchive);
 assert.equal(fallback.restoredFrom, undefined);
+assert.deepEqual(fallback.recoveryEvidence.replayed, { first: 1, last: turnAt });
 const fallbackBranch = await branchEvidence(fallbackArchive, branchName);
 assert.deepEqual(fallbackBranch.frames, replayBranch.frames);
 assert(fallbackBranch.observations.some(note => note.kind === 'branch-prefix-verified'));
@@ -256,6 +279,31 @@ try {
     workbench = { browser: browser.version(), restoredFrom: grounded.step, originalJump: airborne.step, branchJump: step,
       inheritedVx: newFrame.native.rider.vx, resumed };
   } finally { closeExported(); }
+
+  // A clip made during capture can carry a checkpoint that the game later refuses to restore.
+  const refusingClip = path.join(directory, 'refusing-clip.godotrecord');
+  const { archive: refusing, close: closeRefusing } = await readPlaytestArchive(refusingArchive);
+  const clipDb = new DatabaseSync(refusingClip);
+  try { await refusing.extractClip(adaptPlaytestDatabase(clipDb), 'original', turnAt, refusedThrough); }
+  finally { clipDb.close(); closeRefusing(); }
+
+  const clipVerification = run('verify', refusingClip, '--step', String(refusedThrough));
+  assert.equal(clipVerification.status, 1, clipVerification.error?.message ?? clipVerification.stderr);
+  const clipReport = JSON.parse(clipVerification.stdout);
+  assert.equal(clipReport.original.event.reason, 'checkpoint-unavailable');
+  assert.deepEqual(clipReport.recoveryEvidence, { ...qualificationReport.checkpoint.recoveryEvidence, takeover: 'ineligible' });
+
+  await control('file').setInputFiles(refusingClip);
+  const refused = await page.evaluate(step => globalThis.godotPlayground.open_playtest_capture_clip({
+    file: document.getElementById('playtest-file').files[0], startAt: { step },
+  }), turnAt);
+  assert.equal(refused.ok, true, JSON.stringify(refused));
+  assert.equal(refused.result.parked, null);
+  const verification = refused.result.verification;
+  assert.equal(verification.reason, 'checkpoint-unavailable');
+  assert.deepEqual(verification.recoveryEvidence.strategy, { kind: 'checkpoint', from: turnAt });
+  assert.equal(verification.recoveryEvidence.targetReadback, null);
+  assert.equal(verification.recoveryEvidence.replayed, null);
 } finally {
   await browser?.close();
   await Promise.all([editor, preview].map(server => new Promise(resolve => server.close(resolve))));

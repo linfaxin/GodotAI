@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createStaticServer } from '../apps/playground/scripts/serve.mjs';
 import { PlaytestArchive, PlaytestHeadChangedError, playtestDigest, playtestObservationJSON, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS, playtestDifferences, playtestJSON, validPlaytestCheckpoint, validPlaytestStorage } from '../packages/engine/dist/playtest/game.js';
+import { choosePlaytestCheckpoint, createPlaytestRecoveryEvidence, playtestParkedFrame } from '../packages/engine/dist/playtest/recovery.js';
 import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
@@ -404,6 +405,8 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
   const retained = archive.clipCheckpoint(parent.id);
   if (replayPrefix && retained) throw Error('Playtest input before step ' + retained.step + ' was pruned');
   const [anchor] = cut && header.contract.checkpointTakeover && !replayPrefix ? archive.frames(parent.id, cut, cut) : [];
+  const requested = anchor && validPlaytestCheckpoint(anchor, header.contract) ? anchor : undefined;
+  const { from, fallback } = choosePlaytestCheckpoint(retained?.step ?? 0, requested?.step);
   if (godot) {
     if (script.kind !== 'manual' || script.steps.some(item => item.click !== undefined))
       throw Error('Native continuation requires a controlled steps script');
@@ -423,16 +426,15 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
         if (frames.length) archive.append(timeline, frames, prune ? window : 0);
       },
     });
-    const direct = anchor && validPlaytestCheckpoint(anchor, header.contract);
-    let native = direct ? await captureFrom(true) : undefined;
-    if (!native || native.original.checkpointFailed && retained?.step !== cut) native = await captureFrom(false);
+    let native = await captureFrom(requested !== undefined);
+    if (fallback !== null && native.original.checkpointFailed) native = await captureFrom(false);
     if (!native.ok) throw Error(native.original.reason ?? 'Native continuation failed');
     const { committedThrough, captureReason, execution, sourceTimelineSha256 } = native;
     const restoredFrom = native.original.restoredFrom;
     archive.finish(timeline, captureReason, prune ? window : 0);
     const timelineSha256 = await archive.timelineDigest(timeline, committedThrough, check);
     return { ...continuationResult(captureReason, committedThrough), sourceTimelineSha256, timelineSha256,
-      run: { ...run, runConfigurationHash: execution.binarySha256 }, captureId, execution,
+      run: { ...run, runConfigurationHash: execution.binarySha256 }, captureId, execution, recoveryEvidence: native.recoveryEvidence,
       ...(restoredFrom !== undefined && { restoredFrom }) };
   }
 
@@ -452,6 +454,7 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
         if (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial))
           throw Error('Initial state or contract differs from the playtest archive');
       }
+      let sourceReplay;
       if (checkpoint) {
         try {
           const history = archive.checkpointStoreHistory(parent.id, checkpoint.step);
@@ -460,9 +463,10 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
           { header, steps: parent.through, cut, timeout, checkpoint, history }), signal);
           const parked = checkpoint.step === cut
             ? restored.event.kind === 'ack' && restored.event.command === 'restore-checkpoint'
-            : restored.event.kind === 'parked';
+            : !!playtestParkedFrame(restored.event, cut);
           if (restored.restoredFrom !== checkpoint.step || restored.event.step !== cut || !parked)
             return { retryFromStart: true };
+          sourceReplay = restored;
         } catch {
           check();
           // The restore may have partly changed the runtime. Retry on a fresh preview.
@@ -472,8 +476,9 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
         const replay = await interruptible(page.evaluate(({ header, steps, cut, timeout }) =>
           globalThis.godotPlaytestCLI.replay(header, steps, cut, { timeout }),
         { header, steps: parent.through, cut, timeout }), signal);
-        if (replay.event.kind !== 'parked' || replay.event.step !== cut)
+        if (!playtestParkedFrame(replay.event, cut))
           throw Error('Parent timeline could not be verified to step ' + cut + ': ' + (replay.event.reason ?? replay.event.kind));
+        sourceReplay = replay;
       }
       const restoredFrom = checkpoint?.step;
       let captureId;
@@ -504,21 +509,19 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
         throw Error('Playtest continuation has an incomplete frame sequence');
       archive.finish(timeline, termination, prune ? window : 0);
       const timelineSha256 = await archive.timelineDigest(timeline, committedThrough, check);
+      const recoveryEvidence = createPlaytestRecoveryEvidence({ host: 'browser', checkpoint: checkpoint?.step, target: cut,
+        terminal: sourceReplay?.event, targetFrame: playtestParkedFrame(sourceReplay?.event, cut),
+        checkpointReadback: sourceReplay?.restoredFrom, baselineReadback: cut === 0, takeover: 'eligible' });
       return { ...continuationResult(termination, committedThrough), sourceTimelineSha256, timelineSha256,
-        run: run.identity, captureId, ...(restoredFrom === undefined ? {} : { restoredFrom }) };
+        run: run.identity, captureId, recoveryEvidence, ...(restoredFrom === undefined ? {} : { restoredFrom }) };
     }, undefined, signal);
-    if (anchor && validPlaytestCheckpoint(anchor, header.contract)) {
-      const attempt = await captureFrom(anchor);
-      if (!attempt.retryFromStart) return attempt;
+    const result = await captureFrom(requested?.step === from ? requested : retained);
+    if (!result.retryFromStart) return result;
+    if (fallback !== null) {
+      const recovered = await captureFrom(retained);
+      if (!recovered.retryFromStart) return recovered;
     }
-    if (retained) {
-      if (retained.step !== anchor?.step) {
-        const attempt = await captureFrom(retained);
-        if (!attempt.retryFromStart) return attempt;
-      }
-      throw Error('Retained playtest checkpoint could not reconstruct the selected step');
-    }
-    return await captureFrom();
+    throw Error('Retained playtest checkpoint could not reconstruct the selected step');
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
@@ -630,17 +633,19 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     throw Error('Candidate verification requires the full source timeline, a declared target assertion and a valid preserved prefix');
   if (candidateMode !== 'regression' && candidateMode !== 'repair') throw Error('Candidate mode must be regression or repair');
   const retainedCheckpoint = archive.clipCheckpoint(timeline);
-  let requestedCheckpoint;
+  let qualification;
   if (restoreFrom !== undefined) {
     if (candidate || retainedCheckpoint || header.clip || header.contract.checkpointVersion !== 1
       || !Number.isSafeInteger(restoreFrom) || restoreFrom < 1 || restoreFrom >= through)
       throw Error('Checkpoint qualification requires a full archive and an earlier recorded step');
-    requestedCheckpoint = archive.frameTarget(timeline, restoreFrom).frame;
-    if (!validPlaytestCheckpoint(requestedCheckpoint, header.contract)) throw Error('Invalid qualification checkpoint');
+    qualification = archive.frameTarget(timeline, restoreFrom).frame;
+    if (!validPlaytestCheckpoint(qualification, header.contract)) throw Error('Invalid qualification checkpoint');
   }
+  const reachedTarget = ({ event, restoredFrom }) => !!playtestParkedFrame(event, through)
+    || (event.kind === 'ack' && event.command === 'restore-checkpoint' && event.step === through && restoredFrom === through);
   const readFrames = (first, last) => archive.replayFrames(timeline, first, last);
   const execute = (root, input, options) => withPreview(root, { ...input, readFrames }, async (page, run) => {
-    const checkpoint = options?.checkpoint ?? retainedCheckpoint;
+    const checkpoint = options?.checkpoint;
     if ((checkpoint || hit) && (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial)))
       throw Error('Initial state differs from the playtest archive');
     const candidate = options?.candidate && { ...options.candidate, initial: run.initial };
@@ -654,10 +659,8 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     };
     if (!options?.output) {
       const result = await replay(false);
-      if (!screenshot && !hit) return result;
-      const { event } = result;
-      if (event.step !== through || !(event.kind === 'parked' || result.restoredFrom === through && event.command === 'restore-checkpoint'))
-        throw Error('Frame observation requires a verified replay boundary');
+      if (result.event.kind === 'rejected' || !screenshot && !hit) return result;
+      if (!reachedTarget(result)) throw Error('Frame observation requires a verified replay boundary');
       if (hit) {
         const sample = await page.evaluate(({ runId, step, point }) => globalThis.godotPlaytestCLI.hit(runId, step, point),
           { runId: run.identity.runId, step: through, point: hit });
@@ -687,9 +690,8 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     return result;
   }, browser);
   const archived = { header, archived: true, loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')) };
-  const original = await execute(preview, archived);
-  const verified = original.event.step === through && (original.event.kind === 'parked'
-    || (original.event.kind === 'ack' && original.event.command === 'restore-checkpoint' && original.restoredFrom === through));
+  const original = await execute(preview, archived, { checkpoint: retainedCheckpoint });
+  const verified = reachedTarget(original);
   const digestThrough = header.clip || replayStart
     ? (verified ? through : Math.max(replayStart, Math.min(through, original.event.verifiedThrough ?? 0)))
     : Math.min(through, original.event.step ?? original.event.verifiedThrough ?? 0);
@@ -697,15 +699,22 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
   const source = { schemaVersion: archive.schemaVersion, path: timeline, digestThrough, sha256: sourceTimelineSha256,
     buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, recordingRun: header.recordingRun,
     ...((header.clip || replayStart) && { digestFrom: replayStart }), ...(header.clip && { clip: header.clip }) };
+  const evidence = (checkpoint, result) => createPlaytestRecoveryEvidence({ host: 'browser', checkpoint, target: through,
+    terminal: result.event, targetFrame: playtestParkedFrame(result.event, through),
+    checkpointReadback: result.restoredFrom, takeover: header.clip ? 'ineligible' : 'unconfirmed',
+    visual: result.image ? { kind: 'browser-image', renderSerial: result.image.renderSerial } : undefined });
   const report = { ok: verified, sourceTimelineSha256, timeline, through, source, original,
+    recoveryEvidence: evidence(retainedCheckpoint?.step, original),
     ...(hit ? { frameId: archive.frameTarget(timeline, through, frameId).frameId } : frameId === undefined ? {} : { frameId }) };
   if (!verified) return report;
-  if (requestedCheckpoint) {
+  if (qualification) {
     try {
-      const replay = await execute(preview, archived, { checkpoint: requestedCheckpoint });
-      const matched = replay.event.kind === 'parked' && replay.event.step === through && !!replay.event.frame && !!original.event.frame
-        && playtestDifferences(original.event.frame, replay.event.frame).length === 0;
-      return { ...report, ok: matched, checkpoint: { from: restoreFrom, matched, replay } };
+      const replay = await execute(preview, archived, { checkpoint: qualification });
+      const sourceFrame = playtestParkedFrame(original.event, through);
+      const frame = playtestParkedFrame(replay.event, through);
+      const matched = !!sourceFrame && !!frame && playtestDifferences(sourceFrame, frame).length === 0;
+      return { ...report, ok: matched, checkpoint: { from: restoreFrom, matched, replay,
+        recoveryEvidence: evidence(qualification.step, replay), ...(!matched && replay.event.reason && { reason: replay.event.reason }) } };
     } catch (error) {
       return { ...report, ok: false, checkpoint: { from: restoreFrom, matched: false, reason: String(error) } };
     }

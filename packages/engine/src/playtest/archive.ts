@@ -1,6 +1,7 @@
 import { createArtifactSetIdentity, type ArtifactSetManifest } from '../artifact-set.js';
 import { MAX_PROJECT_DOCUMENT_BYTES } from '../browser/protocol.js';
 import { canonicalIdentityJson } from '../identities.js';
+import { pckMd5 } from '../pck-index.js';
 import { decodePlaytestStore, encodePlaytestStore, MAX_PLAYTEST_STORE_DELTA_CHAIN, validateParsedPlaytestData } from './archive-store-codec.js';
 import { diffStoreValues, isPlaytestFrameId, type PlaytestFramePosition, type PlaytestFrameSelector } from './frame-selection.js';
 import { selectStoreValue } from './store.js';
@@ -183,6 +184,32 @@ export interface PlaytestPath {
   retainedFrom?: number;
 }
 
+export interface PlaytestContinuationExpectation {
+  head: PlaytestPath;
+  source: PlaytestFramePosition & { frameId: string };
+  headFrameId: string;
+  suffixFeedbackDigest: string;
+}
+
+type PlaytestFirstContinuationRequest = {
+  mode: 'fork'; id: string; parent: string; cut: number; frame: PlaytestFrame;
+  origin?: PlaytestBranchOrigin; frameId?: string; window?: number;
+} | {
+  mode: 'replace'; expected: PlaytestContinuationExpectation; fallback: string; frame: PlaytestFrame;
+  origin: PlaytestBranchOrigin; window?: number;
+};
+
+type PreparedFirstContinuation = {
+  id: string;
+  source: PlaytestFramePosition;
+  first: number;
+  json: string;
+  window: number;
+  requestFingerprint: string;
+  origin?: PlaytestBranchOrigin;
+  expected?: PlaytestPath;
+};
+
 type StepRange = { from: number; to: number };
 
 function* unreferencedSteps({ from, to }: StepRange, references: readonly StepRange[]) {
@@ -312,7 +339,11 @@ export class PlaytestHeadChangedError extends Error {
   readonly code = 'E_PLAYTEST_HEAD_CHANGED';
 }
 
-class PlaytestContinuationError extends Error {
+export class PlaytestWriteConflictError extends Error {
+  readonly code = 'E_PLAYTEST_WRITE_CONFLICT';
+}
+
+export class PlaytestContinuationError extends Error {
   constructor(readonly code: 'E_PLAYTEST_HEAD_BUSY' | 'E_PLAYTEST_STEP_RANGE' | 'E_PLAYTEST_SUFFIX_OCCUPIED', message: string) {
     super(message);
   }
@@ -472,8 +503,8 @@ function writeArchiveUpdatedAt(db: PlaytestDatabase) {
   return updatedAt;
 }
 
-function transaction<T>(db: PlaytestDatabase, operation: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
+function transaction<T>(db: PlaytestDatabase, operation: () => T, begin = 'BEGIN IMMEDIATE'): T {
+  db.exec(begin);
   try {
     const result = operation();
     db.exec('COMMIT');
@@ -1045,45 +1076,29 @@ export class PlaytestArchive {
   }
 
   forkAndAppendFirst(id: string, parent: string, cut: number, frame: PlaytestFrame, origin?: PlaytestBranchOrigin, frameId?: string, window = 0) {
-    this.requireContinuable();
-    const retention = this.continuationWindow(window);
-    if (typeof id !== 'string' || !pathPattern.test(id) || id === 'original'
-      || typeof parent !== 'string' || !pathPattern.test(parent) || id === parent
-      || !Number.isSafeInteger(cut) || cut < 1 || cut >= (retention ? Number.MAX_SAFE_INTEGER : this.stepLimit)) throw Error('Invalid playtest branch');
-    const first = cut + 1;
-    const json = this.validatedFrameJSON(frame, first);
-    if (origin !== undefined && !validBranchOrigin(origin, cut, this.header.contract))
-      throw Error('Invalid playtest branch capture identity');
+    const attempt = this.prepareFirstContinuation({ mode: 'fork', id, parent, cut, frame, origin, frameId, window });
+    const { window: retention } = attempt;
     return this.write(() => {
+      const previous = this.readFirstContinuation(attempt);
+      if (previous) return { through: previous.through };
+      if (frameId !== undefined) this.resolvePosition({ timeline: parent, step: cut, frameId });
       this.enableRetention(retention);
-      if (frameId !== undefined) {
-        const existing = this.db.one('SELECT parent,cut FROM paths WHERE id=?', id);
-        this.resolvePosition({ timeline: existing?.parent === parent && existing.cut === cut ? id : parent, step: cut, frameId });
-      }
-      return this.writeFirstBranchFrame(id, parent, cut, json, origin && playtestJSON(branchOriginData(origin)));
+      return this.writeFirstBranchFrame(parent, cut, attempt);
     });
   }
 
-  private writeFirstBranchFrame(id: string, parent: string, cut: number, json: string, originJSON?: string) {
-    const first = cut + 1;
-    const entry = this.db.one('SELECT parent,cut,through FROM paths WHERE id=?', id);
-    if (entry) {
-      if (entry.parent !== parent || entry.cut !== cut || typeof entry.through !== 'number' || entry.through < first
-        || playtestJSON(this.readOwnFrames(id, first, first)[0]) !== json)
-        throw Error('Playtest branch first frame conflicts with committed data');
-      if (originJSON) {
-        const captured = this.db.all("SELECT json FROM observations WHERE path=? AND step=? AND kind='branch-origin' LIMIT 2", id, first);
-        if (captured.length !== 1 || captured[0].json !== originJSON) throw Error('Playtest branch capture identity conflicts with committed data');
-      }
-      return { through: entry.through };
-    }
+  private writeFirstBranchFrame(parent: string, cut: number,
+    { id, first, json, origin, source, window, requestFingerprint }: PreparedFirstContinuation) {
     const [previous] = this.frames(parent, cut, cut);
     if (this.header.contract.inputFrames) this.validateInputClock(JSON.parse(json) as PlaytestFrame, previous);
     if (this.paths().length >= 128) throw Error('Branch exceeds capacity');
     this.db.exec("INSERT INTO paths VALUES (?,?,?,'recording',?)", id, parent, cut, first);
     this.inheritRetention(id, parent);
-    this.insertFrame(id, first, json);
-    if (originJSON) this.db.exec("INSERT INTO observations(path,step,kind,json) VALUES (?,?,'branch-origin',?)", id, first, originJSON);
+    const firstFrameId = crypto.randomUUID();
+    this.insertFrame(id, first, json, undefined, firstFrameId);
+    // A plain positional fork has no capture provenance. Its retry checks the branch and stored frame.
+    if (origin || source.frameId !== undefined || window)
+      this.insertObservation(id, first, 'branch-origin', { ...origin, continuationId: id, firstFrameId, requestFingerprint });
     return { through: first };
   }
 
@@ -1897,59 +1912,148 @@ export class PlaytestArchive {
     });
   }
 
-  /** Decide where to record and commit the first frame together on the browser's exclusive archive handle. */
-  continueAndAppendFirst(expected: PlaytestPath, fallback: string, from: number, frame: PlaytestFrame, origin: PlaytestBranchOrigin,
-    frameId?: string, window = 0) {
+  private suffixFeedbackDigest(path: string, from: number) {
+    // Hash the feedback in the archive writer, including edits that keep the same row ID.
+    const rows = this.db.all(`SELECT id,step,CASE WHEN total<=? THEN json END AS json FROM (
+      SELECT id,step,json,bytes,sum(bytes) OVER (ORDER BY id) AS total FROM (
+        SELECT id,step,json,2*length(CAST(json AS BLOB))+64 AS bytes
+        FROM observations WHERE path=? AND step>? AND kind='feedback'
+      )
+    ) WHERE total-bytes<=? ORDER BY id`, MAX_PLAYTEST_EXCERPT_BYTES, path, from, MAX_PLAYTEST_EXCERPT_BYTES);
+    if (rows.some(row => typeof row.json !== 'string'))
+      throw new PlaytestArchiveError('unsupported', 'Too much suffix feedback to verify replacement. Fork from the frame instead.');
+    return pckMd5(new TextEncoder().encode(JSON.stringify(rows)));
+  }
+
+  continuationExpectation(timeline: string, step: number | undefined, frameId?: string): PlaytestContinuationExpectation {
     this.requireContinuable();
-    const retention = this.continuationWindow(window);
+    return transaction(this.db, () => {
+      const paths = this.paths();
+      const chain = this.chain(timeline, paths);
+      const head = chain.at(-1)!;
+      const source = this.frameTarget(timeline, step ?? (frameId === undefined ? head.through : undefined), frameId);
+      const headFrameId = this.frameTarget(timeline, head.through).frameId;
+      if (!source.frameId || !headFrameId)
+        throw new PlaytestArchiveError('unsupported', 'Replacement requires stable frame IDs. Fork from the frame instead.');
+      return { head, source: { timeline, step: source.step, frameId: source.frameId }, headFrameId,
+        suffixFeedbackDigest: this.suffixFeedbackDigest(timeline, source.step) };
+    }, 'BEGIN');
+  }
+
+  private prepareFirstContinuation(request: PlaytestFirstContinuationRequest): PreparedFirstContinuation {
+    this.requireContinuable();
+    const { mode } = request;
+    const head = mode === 'replace' ? request.expected.head : undefined;
+    const expected = head && { id: head.id, parent: head.parent, cut: head.cut, state: head.state,
+      through: head.through, retainedFrom: head.retainedFrom ?? 0 };
+    const id = mode === 'fork' ? request.id : request.fallback;
+    const { timeline, step, frameId } = mode === 'fork'
+      ? { timeline: request.parent, step: request.cut, frameId: request.frameId } : request.expected.source;
+    const window = this.continuationWindow(request.window ?? 0);
+    if (typeof id !== 'string' || !pathPattern.test(id) || typeof timeline !== 'string' || !pathPattern.test(timeline)
+      || id === 'original' || id === timeline
+      || !Number.isSafeInteger(step) || step < 1 || step >= (window ? Number.MAX_SAFE_INTEGER : this.stepLimit)
+      || expected && (!Number.isSafeInteger(expected.through) || step > expected.through)
+      || (mode === 'replace' || request.origin !== undefined) && !validBranchOrigin(request.origin!, step, this.header.contract))
+      throw Error('Invalid playtest first continuation');
+    const source = { timeline, step, ...(frameId === undefined ? {} : { frameId }) };
+    const origin = request.origin && branchOriginData(request.origin);
+    const boundary = mode === 'replace' ? {
+      headFrameId: request.expected.headFrameId, suffixFeedbackDigest: request.expected.suffixFeedbackDigest,
+    } : undefined;
+    if (boundary && (timeline !== expected!.id || !isPlaytestFrameId(frameId) || !isPlaytestFrameId(boundary.headFrameId)
+      || !/^[a-f0-9]{32}$/.test(boundary.suffixFeedbackDigest))) throw Error('Invalid playtest replacement expectation');
+    const identity = canonicalIdentityJson({ mode, source, window, ...(origin && { origin }), ...(expected && { head: expected }),
+      ...boundary });
+    const requestFingerprint = pckMd5(new TextEncoder().encode(identity));
+    return { id, source, first: step + 1, json: this.validatedFrameJSON(request.frame, step + 1), window, requestFingerprint, origin, expected };
+  }
+
+  private readFirstContinuation({ id, source, first, json, requestFingerprint, origin, expected, window }: PreparedFirstContinuation) {
+    const conflict = () => new PlaytestWriteConflictError('Playtest continuation conflicts with committed data');
+    const read = (path: string, frameId?: string) => {
+      const current = this.paths().find(item => item.id === path);
+      if (!current || current.through < first || frameId !== undefined && frameId !== this.idAt(path, first)) throw conflict();
+      let recorded: PlaytestFrame;
+      try { [recorded] = this.readOwnFrames(path, first, first); }
+      catch (error) { if (error instanceof InvalidPlaytestFrame) throw conflict(); else throw error; }
+      if (playtestJSON(recorded) !== json) throw conflict();
+      return { path, through: current.through };
+    };
+    // A deleted branch's origin can survive as history on its promoted child.
+    const saved = this.db.all(`SELECT path,step,kind,json FROM observations
+      WHERE (kind IN ('head-replace','head-append') OR (kind='branch-origin' AND path=?))
+        AND json_extract(json,'$.continuationId')=? LIMIT 2`, id, id);
+    if (saved.length) {
+      const { path, step, kind, json: payload } = saved[0];
+      const replacing = expected && source.step < expected.through;
+      const matches = kind === 'branch-origin' ? path === id && step === first
+        : expected && path === source.timeline && step === (replacing ? source.step : first)
+          && kind === (replacing ? 'head-replace' : 'head-append');
+      if (saved.length !== 1 || !matches) throw conflict();
+      const data = JSON.parse(String(payload));
+      if (data.requestFingerprint !== requestFingerprint || !isPlaytestFrameId(data.firstFrameId)) throw conflict();
+      return read(String(path), data.firstFrameId);
+    }
+    const branch = this.db.one('SELECT parent,cut FROM paths WHERE id=?', id);
+    if (!branch) return;
+    if (window || branch.parent !== source.timeline || branch.cut !== source.step) throw conflict();
+    const origins = this.db.all("SELECT json FROM observations WHERE path=? AND step=? AND kind='branch-origin' LIMIT 2", id, first);
+    if (origin ? origins.length !== 1 || origins[0].json !== playtestJSON(origin) : origins.length) throw conflict();
+    if (source.frameId !== undefined) this.resolvePosition({ ...source, timeline: id });
+    return read(id);
+  }
+
+  /** Decide where to record and commit the first frame together on the browser's exclusive archive handle. */
+  continueAndAppendFirst(expectation: PlaytestContinuationExpectation, fallback: string, frame: PlaytestFrame, origin: PlaytestBranchOrigin, window = 0) {
+    const attempt = this.prepareFirstContinuation({ mode: 'replace', expected: expectation, fallback, frame, origin, window });
+    const { source, first, json, window: retention } = attempt;
+    const { head: expected, headFrameId, suffixFeedbackDigest } = expectation;
+    const { step: from } = source;
     const { id, through: head } = expected;
-    if (typeof id !== 'string' || !pathPattern.test(id) || typeof fallback !== 'string' || !pathPattern.test(fallback)
-      || fallback === id || fallback === 'original' || !Number.isSafeInteger(from) || from < 1
-      || from >= (retention ? Number.MAX_SAFE_INTEGER : this.stepLimit)
-      || !Number.isSafeInteger(head) || from > head || !validBranchOrigin(origin, from, this.header.contract))
-      throw Error('Invalid playtest continuation');
-    const first = from + 1;
-    const json = this.validatedFrameJSON(frame, first);
-    const capture = branchOriginData(origin);
+    const capture = attempt.origin!;
     const replacing = from < head;
     const kind = replacing ? 'head-replace' : 'head-append';
     const receiptStep = replacing ? from : first;
-    const receipt = { ...capture, continuationId: fallback, previousHead: head, from, through: first };
-    const receiptJSON = playtestObservationJSON(receipt);
     return this.write(() => {
-      this.enableRetention(retention);
-      if (frameId !== undefined) this.resolvePosition({ timeline: id, step: from, frameId });
+      const saved = this.readFirstContinuation(attempt);
+      if (saved) return { path: saved.path, through: saved.through };
+      try { this.resolvePosition(source); }
+      catch (error) {
+        if (error instanceof PlaytestArchiveError && error.code === 'frame_unavailable')
+          throw new PlaytestHeadChangedError('Playtest replacement anchor changed for ' + id);
+        throw error;
+      }
       const paths = this.paths();
       const current = paths.find(path => path.id === id);
-      const saved = this.db.one(`SELECT json FROM observations WHERE path=? AND step=? AND kind=?
-        AND json_extract(json,'$.continuationId')=?`, id, receiptStep, kind, fallback);
-      if (saved) {
-        if (saved.json !== receiptJSON || !current || current.through < first
-          || playtestJSON(this.readOwnFrames(id, first, first)[0]) !== json)
-          throw Error('Playtest continuation conflicts with committed data');
-        return { path: id, through: current.through };
-      }
-      if (paths.some(path => path.id === fallback))
-        return { path: fallback, ...this.writeFirstBranchFrame(fallback, id, from, json, playtestJSON(capture)) };
       if (!current || current.parent !== expected.parent || current.cut !== expected.cut
         || (current.retainedFrom ?? 0) !== (expected.retainedFrom ?? 0)
-        || current.state !== expected.state || current.through !== head)
+        || current.state !== expected.state || current.through !== head
+        || this.frameTarget(id, head).frameId !== headFrameId)
         throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id);
       try { this.requireContinuationStart(current, from, paths); }
       catch (error) {
         if (error instanceof PlaytestContinuationError
-          && (error.code === 'E_PLAYTEST_SUFFIX_OCCUPIED' || error.code === 'E_PLAYTEST_STEP_RANGE' && from < current.cut))
-          return { path: fallback, ...this.writeFirstBranchFrame(fallback, id, from, json, playtestJSON(capture)) };
+          && (error.code === 'E_PLAYTEST_SUFFIX_OCCUPIED' || error.code === 'E_PLAYTEST_STEP_RANGE' && from < current.cut)) {
+          this.enableRetention(retention);
+          return { path: fallback, ...this.writeFirstBranchFrame(id, from, attempt) };
+        }
         throw error;
       }
+      if (replacing && this.suffixFeedbackDigest(id, from) !== suffixFeedbackDigest)
+        throw new PlaytestHeadChangedError('Playtest suffix feedback changed for ' + id);
       this.frames(id, from, from);
+      this.enableRetention(retention);
+      const firstFrameId = crypto.randomUUID();
+      const receipt = { ...capture, continuationId: fallback, previousHead: head, from, through: first,
+        firstFrameId, requestFingerprint: attempt.requestFingerprint };
       if (replacing) {
         // Write the receipt at the retained step before pruning observation IDs.
         this.recordObservation(id, receiptStep, kind, receipt);
         this.trimSuffix(id, from);
       }
       this.db.exec("UPDATE paths SET state='recording' WHERE id=?", id);
-      this.appendFrames(id, [frame]);
+      this.appendFrames(id, [JSON.parse(json) as PlaytestFrame], false, [firstFrameId]);
       if (!replacing) this.recordObservation(id, receiptStep, kind, receipt);
       return { path: id, through: first };
     });
@@ -2064,11 +2168,17 @@ export class PlaytestArchive {
 
   finish(path: string, state: string, window: number | boolean = false) {
     if (!/^[a-z-]{1,40}$/.test(state) || state === 'recording') throw Error('Invalid playtest terminal state');
-    this.chain(path);
     const retention = this.continuationWindow(typeof window === 'number' ? window : window ? undefined : 0);
-    this.write(() => {
-      if (retention && this.hasRollingRetention) this.pruneWindow(path, retention);
-      this.db.exec("UPDATE paths SET state=? WHERE id=? AND state='recording'", state, path);
+    return this.write(() => {
+      const chain = this.chain(path);
+      const { state: current, through } = chain.at(-1)!;
+      if (current !== 'recording' && current !== state)
+        throw new PlaytestWriteConflictError('Playtest timeline already ended as ' + current);
+      if (current === 'recording') {
+        if (retention && this.hasRollingRetention) this.pruneWindow(path, retention);
+        this.db.exec("UPDATE paths SET state=? WHERE id=? AND state='recording'", state, path);
+      }
+      return { path, state, through };
     });
   }
 
@@ -2177,13 +2287,22 @@ export class PlaytestArchive {
 
   observations(path: string, after = 0, step: number | null = null) {
     const first = this.hasRollingRetention ? this.visibleStartFor(path) : 0;
-    return this.db.all('SELECT id,step,kind,json FROM observations WHERE path=? AND id>? AND step>=? AND (? IS NULL OR step=?) ORDER BY id LIMIT 64',
+    return this.db.all('SELECT id,path,step,kind,json FROM observations WHERE path=? AND id>? AND step>=? AND (? IS NULL OR step=?) ORDER BY id LIMIT 64',
       path, after, first, step, step)
-      .map(row => ({ id: Number(row.id), step: Number(row.step), kind: String(row.kind), data: JSON.parse(String(row.json)) as unknown }));
+      .map(row => {
+        const { ownerPath: _ownerPath, ...observation } = this.readObservation(row);
+        return observation;
+      });
   }
 
   private readObservation(row: Record<string, unknown>): PlaytestObservation {
-    return { id: Number(row.id), ownerPath: String(row.path), step: Number(row.step), kind: String(row.kind),
-      data: JSON.parse(String(row.json)) as unknown };
+    const kind = String(row.kind);
+    const data = JSON.parse(String(row.json));
+    if ((kind === 'branch-origin' || kind === 'head-replace' || kind === 'head-append') && typeof data?.requestFingerprint === 'string') {
+      delete data.requestFingerprint;
+      delete data.firstFrameId;
+      if (kind === 'branch-origin') delete data.continuationId;
+    }
+    return { id: Number(row.id), ownerPath: String(row.path), step: Number(row.step), kind, data };
   }
 }

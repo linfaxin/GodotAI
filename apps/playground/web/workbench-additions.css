@@ -159,6 +159,7 @@ body:has(#playtest-dialog[open].playtest-show-frame) #preview iframe { width: 10
 .playtest-controls input[type=number] { width: 7ch; }
 .playtest-controls input[type=file] { max-width: 17rem; }
 #playtest-live-share-bar {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -172,6 +173,19 @@ body:has(#playtest-dialog[open].playtest-show-frame) #preview iframe { width: 10
 #playtest-live-windows button[aria-pressed=true] { border-color: #5488b0; background: #1c364b; }
 #playtest-live-share-status { color: #b6b6b6; overflow-wrap: anywhere; }
 #playtest-live-share-status:empty { display: none; }
+#playtest-capture-history summary { cursor: pointer; }
+#playtest-capture-history-panel {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 100%;
+  z-index: 3;
+  padding: .7rem;
+  background: #20262f;
+  border: 1px solid #475361;
+}
+#playtest-capture-history input[type=range] { width: min(75%, 30rem); }
+#playtest-capture-history-data { margin: 0; padding: .7rem; max-height: 26vh; overflow: auto; background: #171b23; }
+#playtest-capture-history-data:empty { display: none; }
 #playtest-evidence { margin: 0; padding: .7rem; max-height: 32vh; overflow: auto; background: #171b23; }
 #playtest-evidence:empty { display: none; }
 #playtest-replay { margin-bottom: .7rem; }

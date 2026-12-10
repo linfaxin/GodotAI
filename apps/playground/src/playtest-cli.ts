@@ -152,12 +152,14 @@ const playtestCLI = {
     const operation = new AbortController();
     const signal = AbortSignal.any([operation.signal, AbortSignal.timeout(options.timeout)]);
     let dispose = () => {};
+    let checkpointRejection: PlaytestSessionEvent | undefined;
     const settled = new Promise<PlaytestSessionEvent>(resolve => {
       const unsubscribe = session.subscribe(event => {
         if (event.kind === 'frame' && event.frame) {
           comparison?.receive(event.frame);
           if (options.save) frames.push(event.frame);
         }
+        if (event.kind === 'rejected' && event.command === 'restore-checkpoint') checkpointRejection = event;
         if (['parked', 'replay-ended', 'run-exited'].includes(event.kind)) resolve(event);
       });
       const abort = () => resolve({ channel: 'godotai.playtest/1', kind: 'replay-ended', reason: 'timeout' });
@@ -186,6 +188,9 @@ const playtestCLI = {
       if (result?.passed) await flush();
       return { event, ...(restoredFrom === undefined ? {} : { restoredFrom }),
         ...(result && { comparison: result }) };
+    } catch (error) {
+      if (checkpointRejection) return { event: checkpointRejection };
+      throw error;
     } finally {
       dispose();
       operation.abort();

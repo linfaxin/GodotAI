@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { bundlePlaytestReplay, readPlaytestArchive, verifyPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
@@ -34,7 +35,7 @@ editor.on('request', (request, response) => {
 let browser, feedbackServer;
 const projectMode = values['project-versions'];
 
-async function submitFeedback({ url, endpoint, artifactId, message, slot, retry = false, settle = 350 }) {
+async function submitFeedback({ url, endpoint, artifactId, message, slot, retry = false, settle = 0 }) {
   const page = await browser.newPage();
   try {
     page.on('pageerror', error => console.error(error));
@@ -47,8 +48,15 @@ async function submitFeedback({ url, endpoint, artifactId, message, slot, retry 
     const box = await page.frameLocator('#viewport iframe').locator('canvas').first().boundingBox();
     assert(box);
     await page.mouse.click(box.x + box.width / 4, box.y + box.height / 2, { delay: 150 });
-    await page.waitForTimeout(settle);
-    assert.deepEqual(await readPlaytestPlayerSave(page, artifactId), { slot });
+    if (settle) await page.waitForTimeout(settle);
+    const saveDeadline = Date.now() + 30_000;
+    let saved;
+    do {
+      saved = await readPlaytestPlayerSave(page, artifactId);
+      if (saved?.slot === slot) break;
+      await delay(100);
+    } while (Date.now() < saveDeadline);
+    assert.deepEqual(saved, { slot });
     await page.locator('#player-message').fill(message);
     if (retry) {
       await page.route(endpoint + '/*', route => route.fulfill({ status: 503 }), { times: 1 });
@@ -121,7 +129,7 @@ try {
   browser = await launchBrowser({ headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
   const message = '左侧点一次后，存档目标仍未满足';
   const receipt = await submitFeedback({ url: firstPlayer, endpoint, artifactId: originalBuild.artifactId, message, slot: 2,
-    retry: true, settle: values['long-prefix'] ? 12_000 : 350 });
+    retry: true, settle: values['long-prefix'] ? 12_000 : 0 });
 
   const db = new DatabaseSync(path.join(inboxDir, 'feedback.sqlite'), { readOnly: true });
   let stored;

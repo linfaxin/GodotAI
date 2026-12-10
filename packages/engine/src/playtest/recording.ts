@@ -1,5 +1,5 @@
 import { playtestBytes, playtestJSON, type PlaytestFrame } from './game.js';
-import { MAX_PLAYTEST_APPEND_FRAMES } from './archive.js';
+import { MAX_PLAYTEST_APPEND_FRAMES, PlaytestHeadChangedError } from './archive.js';
 
 export interface PlaytestRecordingResult {
   reason: string;
@@ -18,7 +18,7 @@ export class PlaytestWriteUnconfirmedError extends Error {
 
 export interface PlaytestFrameWriter {
   append(path: string, frames: readonly PlaytestFrame[]): Promise<{ through: number }>;
-  finish(path: string, state: string): Promise<void>;
+  finish(path: string, state: string, through: number): Promise<void | { state: string; through: number }>;
   /** Commit the first capture frame and any timeline changes in one transaction. */
   appendInitial?(path: string, cut: number, frame: PlaytestFrame): Promise<{ through: number }>;
   /** Reopen the same archive so a write with an unknown outcome can be retried once. */
@@ -112,9 +112,12 @@ export class PlaytestRecording {
       ? () => this.writer.appendInitial!(this.path, this.cut, frames()[0])
       : () => this.writer.append(this.path, frames());
     try {
-      const receipt = await this.commit(append);
-      if (!Number.isSafeInteger(receipt?.through) || receipt.through < through)
-        throw new PlaytestWriteUnconfirmedError('Unexpected playtest commit acknowledgement');
+      const receipt = await this.commit(async () => {
+        const receipt = await append();
+        if (!Number.isSafeInteger(receipt?.through) || receipt.through < through)
+          throw new PlaytestWriteUnconfirmedError('Unexpected playtest commit acknowledgement');
+        return receipt;
+      });
       this.committedThrough = receipt.through;
       if (receipt.through > through) throw Error('The durable playtest path advanced past the captured batch');
       for (const waiter of this.writeWaiters) {
@@ -123,7 +126,7 @@ export class PlaytestRecording {
         waiter.resolve(true);
       }
     } catch (error) {
-      const reason = this.committedThrough > through ? 'write-conflict'
+      const reason = this.committedThrough > through || writeConflict(error) ? 'write-conflict'
         : error instanceof PlaytestWriteUnconfirmedError ? 'write-unconfirmed' : 'write-failed';
       this.failWrite(reason, error);
     } finally {
@@ -159,7 +162,14 @@ export class PlaytestRecording {
       const emptyInitial = this.writer.appendInitial && this.committedThrough === this.cut;
       // An unconfirmed write can still be pending, and a conflict may belong to another writer.
       if (!emptyInitial && terminal.reason !== 'write-unconfirmed' && terminal.reason !== 'write-conflict')
-        await this.commit(() => this.writer.finish(this.path, terminal.reason));
+        await this.commit(async () => {
+          const receipt = await this.writer.finish(this.path, terminal.reason, this.committedThrough);
+          if (receipt === undefined) return; // Legacy in-process writers confirm by completing their call.
+          if (!Number.isSafeInteger(receipt.through) || typeof receipt.state !== 'string')
+            throw new PlaytestWriteUnconfirmedError('Unexpected playtest finalization acknowledgement');
+          if (receipt.state !== terminal.reason || receipt.through !== this.committedThrough)
+            throw new PlaytestHeadChangedError('The durable playtest path changed before finalization');
+        });
     } catch (error) {
       const failure = terminal.reason === 'complete'
         ? { ...terminal, reason: 'finalize-failed', error: String(error) }
@@ -170,4 +180,10 @@ export class PlaytestRecording {
     }
     this.settle({ ...terminal, acceptedThrough: this.acceptedThrough, committedThrough: this.committedThrough });
   }
+}
+
+function writeConflict(error: unknown) {
+  if (!(error instanceof Error) || !('code' in error)) return false;
+  return error.code === 'E_PLAYTEST_HEAD_CHANGED' || error.code === 'E_PLAYTEST_WRITE_CONFLICT'
+    || error.code === 'E_PLAYTEST_CAPTURE_CHANGED';
 }
