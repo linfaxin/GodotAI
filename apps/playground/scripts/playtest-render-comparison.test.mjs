@@ -33,3 +33,17 @@ test('comparison requires independent runs with matching viewport and complete s
   right.tree.truncated = true;
   assert.deepEqual(comparePlaytestRender(left, right), { status: 'unavailable', reason: 'tree-coverage' });
 });
+
+test('missing property evidence blocks a match but preserves observed differences', () => {
+  const left = evidence('left'), right = evidence('right');
+  const velocity = { path: '/root/Panel', property: 'linear_velocity', status: 'unavailable', reason: 'unsupported_property' };
+  left.properties.push(velocity);
+  right.properties.push(velocity);
+  assert.deepEqual(comparePlaytestRender(left, right), { status: 'unavailable', reason: 'property-coverage' });
+  right.properties.pop();
+  assert.deepEqual(comparePlaytestRender(left, right), { status: 'unavailable', reason: 'property-coverage' });
+  right.properties[0].value.x = 4;
+  assert.deepEqual(comparePlaytestRender(left, right), { status: 'mismatch', differenceCount: 1, differences: [
+    { kind: 'property', path: '/root/Panel:position' },
+  ] });
+});

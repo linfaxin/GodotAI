@@ -24,19 +24,26 @@ export function comparePlaytestRender(before: SceneSample, after: SceneSample) {
       return [path, { name, type, parentPath, sibling }];
     }));
   };
-  const properties = (sample: SceneSample) => new Map(sample.properties.map(property => [
-    property.path + ':' + property.property, property.status === 'value' ? property.value : { unavailable: property.reason },
-  ]));
+  const properties = (sample: SceneSample) => new Map(sample.properties.map(property => [property.path + ':' + property.property, property]));
   const differences: { kind: 'node' | 'property'; path: string }[] = [];
   let differenceCount = 0;
-  function compare(kind: 'node' | 'property', left: ReadonlyMap<string, unknown>, right: ReadonlyMap<string, unknown>) {
-    for (const path of new Set([...left.keys(), ...right.keys()])) {
-      if (left.has(path) && right.has(path) && playtestJSON(left.get(path)) === playtestJSON(right.get(path))) continue;
-      differenceCount++;
-      if (differences.length < 32) differences.push({ kind, path });
-    }
+  function recordDifference(kind: 'node' | 'property', path: string) {
+    differenceCount++;
+    if (differences.length < 32) differences.push({ kind, path });
   }
-  compare('node', scene(before.tree), scene(after.tree));
-  compare('property', properties(before), properties(after));
-  return { status: differenceCount ? 'mismatch' as const : 'match' as const, differenceCount, differences };
+  const beforeNodes = scene(before.tree), afterNodes = scene(after.tree);
+  for (const path of new Set([...beforeNodes.keys(), ...afterNodes.keys()])) {
+    if (playtestJSON(beforeNodes.get(path) ?? null) !== playtestJSON(afterNodes.get(path) ?? null))
+      recordDifference('node', path);
+  }
+  const beforeProperties = properties(before), afterProperties = properties(after);
+  let missingProperty = false;
+  for (const path of new Set([...beforeProperties.keys(), ...afterProperties.keys()])) {
+    const left = beforeProperties.get(path), right = afterProperties.get(path);
+    if (left?.status !== 'value' || right?.status !== 'value') missingProperty = true;
+    else if (playtestJSON(left.value) !== playtestJSON(right.value)) recordDifference('property', path);
+  }
+  if (differenceCount) return { status: 'mismatch' as const, differenceCount, differences };
+  if (missingProperty) return { status: 'unavailable' as const, reason: 'property-coverage' as const };
+  return { status: 'match' as const, differenceCount, differences };
 }

@@ -20,6 +20,16 @@ const recorded = JSON.parse(execFileSync(process.execPath, [cli, 'record', path.
   '--site', site, '--input', inputFile, '--out', source, '--feedback', 'Render evidence fixture'],
   {encoding: 'utf8', timeout: 120_000}));
 assert.equal(recorded.committedThrough, 42);
+const checkpointSource = path.join(out, 'checkpoint-source.godotrecord');
+const checkpointClip = path.join(out, 'checkpoint-clip.godotrecord');
+const checkpointInput = path.join(out, 'checkpoint-input.json');
+await writeFile(checkpointInput, JSON.stringify({steps: [
+  {steps: 1, input: [{action: 'increment', pressed: true}]},
+  {steps: 1, input: [{action: 'increment', pressed: false}]}, {steps: 10},
+]}));
+execFileSync(process.execPath, [cli, 'record', path.join(site, 'playtest/native-template.json'),
+  '--site', site, '--input', checkpointInput, '--out', checkpointSource], {timeout: 120_000});
+execFileSync(process.execPath, [cli, 'extract', checkpointSource, '--from', '4', '--to', '10', '--out', checkpointClip], {timeout: 120_000});
 
 const editor = createStaticServer(site), preview = createStaticServer(site);
 const origin = server => 'http://127.0.0.1:' + server.address().port;
@@ -38,6 +48,15 @@ try {
         return;
       }
       return post.call(this, message, ...transfer);
+    };
+    const postPort = MessagePort.prototype.postMessage;
+    MessagePort.prototype.postMessage = function (message, ...transfer) {
+      // Keep the first-draw slot occupied long enough to expose a second probe.
+      if (message?.type === 'game-probe-result' && message.firstParkedDraw?.step === 8 && location.pathname.startsWith('/preview')) {
+        setTimeout(() => postPort.call(this, message, ...transfer), 1200);
+        return;
+      }
+      return postPort.call(this, message, ...transfer);
     };
   });
   const control = name => page.locator('#playtest-' + name);
@@ -99,8 +118,15 @@ try {
   assert.equal(comparison.frameId, frameId);
   assert.equal(comparison.runId, runId);
   assert.notEqual(comparison.remountedRunId, runId);
-  assert.equal(comparison.status, 'match', JSON.stringify(comparison));
+  assert.equal(comparison.status, 'unavailable', JSON.stringify(comparison));
+  assert.equal(comparison.reason, 'property-coverage');
   assert.equal(comparison.treeDepth, 4);
+  const {results: [recordedEvidence]} = unwrap(await call('read_playtest_store_plan', {archiveId, tasks: [
+    {op: 'evidence', at: {timeline: address.timeline, frameId}},
+  ]}));
+  const observation = recordedEvidence.observations.find(note => note.kind === 'native-probe' && note.data.runId === runId);
+  assert.equal(observation?.data.sample.status, 'observed', JSON.stringify(observation));
+  assert.equal(observation.data.sample.receipt.requestId, rendered.data.requestId);
   assert.equal((await call('read_playtest_render_evidence', {...input, runId: 'stale'})).error.code, 'not_ready');
   assert.equal((await call('read_playtest_render_evidence', {...input, step: 9})).error.code, 'not_ready');
   assert.equal((await call('read_playtest_render_evidence', {...input, archiveId: 'other'})).error.code, 'not_found');
@@ -133,7 +159,16 @@ try {
   await control('replay-attach').click();
   await status('已附带当前核验步的画面');
   assert(await control('replay-download').isVisible());
-  await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale, comparison}, null, 2) + '\n');
+
+  await control('file').setInputFiles(checkpointClip);
+  const checkpoint = unwrap(await control('file').evaluate(file => globalThis.godotPlayground.open_playtest_capture_clip({file: file.files[0]})));
+  const checkpointAddress = {archiveId: checkpoint.archiveId, timeline: checkpoint.timeline};
+  const suffix = unwrap(await call('seek_playtest_frame', {...checkpointAddress, step: 6}));
+  assert.equal(suffix.verification.outcome, 'suffix-verified');
+  const checkpointComparison = unwrap(await call('compare_playtest_render_evidence', {...checkpointAddress, ...suffix.parked}));
+  assert.equal(checkpointComparison.status, 'match', JSON.stringify(checkpointComparison));
+  assert.notEqual(checkpointComparison.runId, checkpointComparison.remountedRunId);
+  await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale, comparison, checkpointComparison}, null, 2) + '\n');
   console.log(JSON.stringify({frame: first.parked.step, target: current.step, png: rendered.decoded, nodes: rendered.data.tree.nodes.length,
     stale: stale.error.code, feedbackImage: true}));
 } finally {

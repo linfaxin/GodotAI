@@ -1143,7 +1143,18 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
 
   input(action: string, pressed: boolean, repeated = false) {
     if (!this.admitsInput(!pressed) || repeated || !this.game.contract.actions.includes(action)) return;
-    if (!pressed && !this.physicalHeld.has(action)) return;
+    if (!this.physicalHeld.has(action)) {
+      if (!pressed) return;
+      // A scripted hold owns the action until release. Takeover clears inherited replay holds.
+      let held = !this.transfer && this.mode !== 'takeover' && this.held.has(action);
+      for (let index = this.inputs.length - 1; index >= 0; index--) {
+        const edge = this.inputs[index];
+        if (edge.action !== action) continue;
+        held = edge.pressed;
+        break;
+      }
+      if (held) return;
+    }
     const consumed = this.pendingStep?.consumedInput ?? 0;
     if (this.inputs.length - consumed >= 48) {
       // Keep previously admitted input intact while the recording is paused.

@@ -180,7 +180,7 @@ test('paused live steps ignore new human input while still releasing a held poin
   assert.equal(host.game.pointer(down),true);
 });
 
-test('paused live steps keep script-owned holds when physical input is released', () => {
+test('live steps keep script-owned holds through physical input and resume', () => {
   const host = fixture();
   host.qualify();
   const {owner} = host.command({kind:'read',path:'/count'}).result;
@@ -208,8 +208,21 @@ test('paused live steps keep script-owned holds when physical input is released'
   host.tick();
   assert.deepEqual(host.heldActions.at(-1),['count']);
   assert.equal(op('operation',6).status,'advanced');
-  assert.equal(op('step',7,{steps:1,inputOnly:true,input:[{action:'count',pressed:false}]}).status,'advanced');
+  const count = host.store.value.count;
+  assert.equal(op('resume',7).status,'resumed');
+  host.game.input('count',true);
+  host.tick();
+  assert.equal(host.store.value.count,count);
+  host.game.input('count',false);
+  host.tick();
+  assert.deepEqual(host.heldActions.at(-1),['count']);
+  assert.equal(op('pause',8).status,'paused');
+  assert.equal(op('step',9,{steps:1,inputOnly:true,input:[{action:'count',pressed:false}]}).status,'advanced');
   assert.deepEqual(host.heldActions.at(-1),[]);
+  assert.equal(op('resume',10).status,'resumed');
+  host.game.input('count',true);
+  host.tick();
+  assert.equal(host.store.value.count,count+1);
 });
 
 test('live queued requests cannot execute after timeout, cancellation, or rebinding in the same run', () => {

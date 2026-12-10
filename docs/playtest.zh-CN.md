@@ -157,7 +157,7 @@ Full/debug 在 `control_live_playtest` 确认暂停后可用 `probe_stable_live_
 
 归档停帧可用 `read_playtest_render_evidence({archiveId, timeline, frameId, runId})` 取得当前画面。需要首次停帧画面时，先调用 `seek_playtest_frame({archiveId, timeline, frameId, captureFirstDraw: true})`，再用该次停帧的 `runId` 和 `source: 'first-parked'` 读取。探针采到目标停帧的第一次绘制才会留存，缺少证据时返回 `not_ready`。归档 Store 标为 `recorded-frame`。
 
-`compare_playtest_render_evidence({archiveId, timeline, frameId, runId})` 用隔离 Worker 重演同一帧，并与当前停帧的节点路径、类型、同级顺序及已声明的属性对照。回执的 `treeDepth` 给出场景树的比较深度，根节点深度为 0。比较结果覆盖该深度内的节点以及项目声明的属性。视口不同或所请求范围内的采样被截断时返回 `unavailable`。差异回执包含路径和种类，两次采样的运行 ID 可用于核对。
+`compare_playtest_render_evidence({archiveId, timeline, frameId, runId})` 用隔离 Worker 重演同一帧，并与当前停帧的节点路径、类型、同级顺序及已声明的属性对照。回执的 `treeDepth` 给出场景树的比较深度，根节点深度为 0。确认差异时返回 `mismatch`，并给出差异路径和种类。视口不同、场景树采样被截断或缺少验证一致性所需的属性值时返回 `unavailable`。两次采样的运行 ID 可用于核对。
 
 ## 项目接入
 
