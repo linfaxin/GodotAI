@@ -151,9 +151,9 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 物理步进可先返回 `pending`。用 `get_live_playtest_operation({runId, owner, operationId}, signal?)` 读取实际结算位置。重复同一 ID 和请求返回已有回执，变更请求内容返回 `operation_conflict`。取消等待时，已接收的输入可能仍会结算，可用同一 ID 确认。旧运行或旧绑定的 ID 不能用于新预览。
 
-Full/debug 可用 `probe_stable_live_store({runId, storePath, tree?, props?, geometryHit?})` 取得绘制前后权威 Store 未变化的联合观察。回执中 `presentation: 'unconfirmed'` 表示当前画面投影的 Store 版本尚未得到确认。`geometryHit: {x, y, targets, pick}` 在同一次绘制中测试最多 16 个所列根视口 Control 的几何范围，坐标归一化到视口，`pick: 'top'` 按 `targets` 的顺序选首个匹配。任意脚本命中规则与实际输入接收者用各自的试玩证据核对。
+Full/debug 在 `control_live_playtest` 确认暂停后可用 `probe_stable_live_store({runId, storePath, tree?, props?, geometryHit?})` 取得绘制前后权威 Store 未变化的联合观察。回执中 `presentation: 'unconfirmed'` 表示当前画面投影的 Store 版本尚未得到确认。`geometryHit: {x, y, targets, pick}` 在同一次绘制中测试最多 16 个所列根视口 Control 的几何范围，坐标归一化到视口，`pick: 'top'` 按 `targets` 的顺序选首个匹配。任意脚本命中规则与实际输入接收者用各自的试玩证据核对。
 
-归档停帧可用 `read_playtest_render_evidence({archiveId, timeline, frameId, runId, source: 'first-parked'})` 读取与该次真实停帧绘制一起留存的证据。省略 `source` 取得当前停帧的现场绘制；归档 Store 仍分别标为 `recorded-frame`。
+归档停帧可用 `read_playtest_render_evidence({archiveId, timeline, frameId, runId})` 取得当前画面。需要首次停帧画面时，先调用 `seek_playtest_frame({archiveId, timeline, frameId, captureFirstDraw: true})`，再用该次停帧的 `runId` 和 `source: 'first-parked'` 读取。探针采到目标停帧的第一次绘制才会留存，缺少证据时返回 `not_ready`。归档 Store 标为 `recorded-frame`。
 
 `compare_playtest_render_evidence({archiveId, timeline, frameId, runId})` 用隔离 Worker 重演同一帧，并与当前停帧的节点路径、类型、同级顺序及已声明的属性对照。视口或树覆盖不足时返回 `unavailable`。差异回执包含路径和种类，两次采样的运行 ID 可用于核对。
 
@@ -169,7 +169,7 @@ Playground 的「新建 React 项目」从受控 Store 计数示例起步。预�
 
 在试玩捕获或回放之外，可使用 `onSeek`、`travelToIndex`、`restoreFromDump` 和 `mergeFrom` 操作本地 Store。定位后的新写入会替换本地历史后缀。`mergeFrom` 将兼容的初始字段变更带入已有历史，提交过的字段保留记录值。试玩中的完整运行恢复通过宿主检查点接口执行。
 
-新记录的提交可带 `operations`，区分字段写入、删除、显式替换和数组结构编辑。归档预算不足时保留结算快照和可用的提交历史。跨构建验收可用 `mergeFrom(source, { requireOperations: true })`，当有效历史写入缺少操作或数组位置无法校验时返回 `false`。数组内容有差异时，元素路径迁移要求同序且唯一的 `id`，结构编辑要求旧数组内容与目标基线一致。
+Store 默认保留提交快照。采集用于跨构建迁移的操作时，在 `ControlledPlaytestStore` 选项中设 `recordOperations: true`，提交可带 `operations`，区分字段写入、删除、显式替换和数组结构编辑。归档预算不足时保留结算快照和可用的提交历史。`mergeFrom(source)` 兼容仅含快照的旧历史。`mergeFrom(source, { requireOperations: true })` 要求变更有操作记录，数组位置无法校验时返回 `false`。带操作记录的数组元素迁移要求同序且唯一的 `id`，结构编辑要求旧数组内容与目标基线一致。
 
 在组件或玩法系统初始化时调用 `store.createScope(selector)`，同一个作用域可以跨物理步复用，也可以继续嵌套 `scope.createScope(selector)`。选择器应是纯函数，返回当前快照中已有的对象或数组，例如按 ID 查找实体。目标缺失时返回 `undefined`，这时对该作用域调用 `update()` 会拒绝并使本步写入失败。作用域的 `read()` 能看到本步已暂存的变更，`reader` 只跟随已发布快照，也可在 React 中传给 `useGameStore`。原有 `store.scope(path)` 适用于单步的临时路径作用域。
 
@@ -455,7 +455,7 @@ node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/ev
 node scripts/playtest-archive.mjs suite suite.json --site /path/to/full-debug-site --out regression-run
 ```
 
-每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选归档来自通过核验的同一次运行，独立重跑通过后才会写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode})`，核验所选归档和编辑器中的当前候选。
+每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选归档来自通过核验的同一次运行，独立重跑通过后才发布归档并写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode})`，核验所选归档和编辑器中的当前候选。
 
 验证通过后，调用 `adopt_playtest_candidate({archiveId, artifactId, runId})`，分别传入原归档 ID 与验证回执中的候选产物 ID、运行 ID。采纳会重新比对原时间线的末步与摘要，并返回可打开的候选归档 ID。调用 `rollback_playtest_candidate({archiveId, rollbackArchiveId})` 时，`archiveId` 是采纳回执中的候选归档 ID。若验证来源是在线反馈片段，需要先用 `open_playtest_archive({file})` 导入同一构建的完整原档并取得 `rollbackArchiveId`。先导入完整原档，再打开反馈和采纳候选，能在同一工作台完成回退。
 
@@ -717,6 +717,6 @@ godotai-playtest verify run.godotrecord --step 40 --restore-from 12
 
 ### 旧归档的版本化预览
 
-在编辑器部署的 `preview-config.json` 增加 `playtestArchivePreviewBase`，指向受信任的独立 HTTPS 预览源。将每个历史预览发行版放到 `<descriptorHash>/<candidateId>/` 下，提供该版本的 `preview.html`、发行描述、站点清单和运行资源。可将 `bundle-player --include-runtime` 生成的 `preview/` 发布到该目录。
+在编辑器部署的 `preview-config.json` 增加 `playtestArchivePreviewBase`，指向受信任的独立 HTTPS 预览源。将每个历史预览发行版放到 `<descriptorHash>/<candidateId>/` 下，提供该版本的 `preview.html`、发行描述、站点清单和运行资源。可将 `bundle-player --include-runtime` 生成的 `preview/` 发布到该目录。候选验证会通过该发行版重放旧归档，再单独运行候选。验证预览沿用部署页面的内容安全策略（CSP），由预览源设置允许的网络来源。
 
 当前运行资产与归档不匹配时，工作台用归档哈希定位历史发行版，逐字节核对描述和清单后再启动。找不到或校验失败时，状态和反馈仍然可读，执行回执会给出原因。

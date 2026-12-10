@@ -64,8 +64,11 @@ try {
   const address = {archiveId, timeline: 'original'};
   const first = unwrap(await call('seek_playtest_frame', {...address, step: 8}));
   assert.equal(first.verification.outcome, 'verified');
-  const {frameId, runId} = first.parked;
-  assert(frameId);
+  const withoutCapture = await call('read_playtest_render_evidence', {...address, ...first.parked, source:'first-parked'});
+  assert.equal(withoutCapture.error?.code, 'not_ready');
+  const captured = unwrap(await call('seek_playtest_frame', {...address, step: 8, captureFirstDraw: true}));
+  const {frameId, runId} = captured.parked;
+  assert.equal(frameId, first.parked.frameId);
   const input = {...address, frameId, runId};
   const rendered = await page.evaluate(async input => {
     const reply = await globalThis.godotPlayground.read_playtest_render_evidence(input);
@@ -74,7 +77,9 @@ try {
     const bitmap = await createImageBitmap(new Blob([bytes], {type: image.mimeType}));
     try { return {data, image, decoded: {width: bitmap.width, height: bitmap.height}, byteLength: bytes.byteLength}; }
     finally { bitmap.close(); }
-  }, input);
+  }, {...input, source:'first-parked'});
+  assert.equal(rendered.data.provenance.render, 'first-parked-draw');
+  assert.equal(rendered.data.frame.renderSerial, rendered.data.provenance.presentation.renderSerial);
   assert.equal(rendered.data.schema, 'godotai.playtest.render-evidence/1');
   assert.equal(rendered.data.step, 8);
   assert.equal(rendered.data.frameId, frameId);

@@ -107,7 +107,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
   }
   function postProbe(requestId: string, result: NonNullable<ReturnType<typeof readGameProbeWireResult>>, parkedDraw?: ParkedDrawProof) {
     const image = result.ok ? result.result.image : null;
-    sendInteractionResult({type: 'game-probe-result', requestId, result, ...(parkedDraw && {parkedDraw})},
+    sendInteractionResult({type: 'game-probe-result', requestId, result, ...(parkedDraw && {firstParkedDraw: parkedDraw})},
       {result: result.ok ? gameProbeError('probe_failed', 'dispatch_failed') : result}, image ? [image.bytes] : []);
   }
   const toWorker = (fields: object) => control?.postMessage({ ...identity, protocolVersion: WORKER_PROTOCOL, ...fields });
@@ -348,7 +348,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       if (sequence === undefined || sequence <= lastProbeSequence) return;
       lastProbeSequence = sequence;
       const request = readGameProbeRequest(m);
-      const parkedStep = m.parkedStep;
+      const parkedStep = m.firstParkedStep;
       const failProbe = (code: Parameters<typeof gameProbeError>[0]) =>
         postProbe(m.requestId, gameProbeError(code));
       if (!request || parkedStep !== undefined && (!request.query.screenshot || !validParkedProbeStep(parkedStep))) { failProbe('invalid_input'); return; }
@@ -361,7 +361,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       if (request.query.screenshot && !refreshInteractionGeometry()) { failProbe('busy'); return; }
       const minGeometryEpoch = request.query.screenshot ? geometryEpoch : 0;
       try {
-        if (toData({type: m.type, ...request, minGeometryEpoch, parkedStep}, true)) {
+        if (toData({type: m.type, ...request, minGeometryEpoch, firstParkedStep: parkedStep}, true)) {
           probe = {...request, minGeometryEpoch, parkedStep};
           return;
         }
@@ -440,10 +440,9 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       const worklet = await fetchVerifiedAsset(release.runtimeAudioWorklet, { signal: loaderAbort.signal, maxBytes: release.maxAssetBytes, cachePolicy: release.cachePolicy }); lease.assertActive();
       workletUrl = URL.createObjectURL(new Blob([worklet.slice().buffer], { type: 'text/javascript' }));
       const verification = configuration.playtestPurpose === 'verify';
-      const verificationAssets = verification ? [release.engineJs, release.engineWasm, ...release.worklets ?? [], release.runtimeAudioWorklet] : undefined;
       runtime = await lease.retain(loadVerifiedRuntimeWorker(release.runtimeWorker, { signal: loaderAbort.signal,
-        maxBytes: release.maxAssetBytes, allowedOrigins: release.allowedOrigins, cachePolicy: release.cachePolicy,
-        verificationAssets }), resource => resource.dispose()); lease.assertActive();
+        maxBytes: release.maxAssetBytes, allowedOrigins: release.allowedOrigins, cachePolicy: release.cachePolicy }),
+        resource => resource.dispose()); lease.assertActive();
       workerState = 'created';
       const channels = Array.from({ length: 6 }, () => new MessageChannel());
       for (const channel of channels) { ownedPorts.add(channel.port1); ownedPorts.add(channel.port2); }
@@ -505,7 +504,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
               readGameProbeWireResult(current.query, m.result, current.minGeometryEpoch)) ??
             gameProbeError('probe_failed', 'invalid_result');
           const proof = result.ok && current.parkedStep !== undefined
-            ? readParkedDrawProof(m.parkedDraw, current.parkedStep, result.result) : undefined;
+            ? readParkedDrawProof(m.firstParkedDraw, current.parkedStep, result.result) : undefined;
           postProbe(current.requestId, result.ok && current.parkedStep !== undefined && !proof
             ? gameProbeError('not_ready', 'parked_draw_unconfirmed') : result, proof);
           return;

@@ -220,7 +220,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
   function postProbe(requestId: string, result: {ok: true; result: GameProbeData} | ReturnType<typeof gameProbeError>,
     parkedDraw?: ParkedDrawProof) {
     const image = result.ok ? result.result.image : null;
-    sendInteractionResult({type: 'game-probe-result', requestId, result, ...(parkedDraw && {parkedDraw})},
+    sendInteractionResult({type: 'game-probe-result', requestId, result, ...(parkedDraw && {firstParkedDraw: parkedDraw})},
       {result: result.ok ? gameProbeError('probe_failed', 'dispatch_failed') : result}, image ? [image.bytes] : []);
   }
 
@@ -542,7 +542,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         if (sequence !== undefined && sequence > lastProbeSequence) {
           lastProbeSequence = sequence;
           const request = readGameProbeRequest(m);
-          const {minGeometryEpoch, parkedStep} = m;
+          const {minGeometryEpoch, firstParkedStep: parkedStep} = m;
           const error = !request || request.query.screenshot && !validInteractionSequence(minGeometryEpoch)
             || parkedStep !== undefined && (!request.query.screenshot || !validParkedProbeStep(parkedStep)) ? 'invalid_input' :
             !lease.active || stopping || nativeExited ? 'run_ended' :
@@ -560,8 +560,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
               if (!nativeProbe.stage(request.query, request.deadline))
                 cancelProbe(interactionNow() >= request.deadline ? 'timeout' : 'not_ready');
               else if (parkedStep !== undefined) {
-                probeRequest.parked = playtest.armParkedProbe(parkedStep, (owner, packet, admit) =>
-                  !!owner && !!packet && binding?.receivePlaytestCommand(packet, owner, () => {}, admit) === true);
+                probeRequest.parked = playtest.armParkedProbe(parkedStep);
                 if (!probeRequest.parked) cancelProbe('not_ready');
               }
             }

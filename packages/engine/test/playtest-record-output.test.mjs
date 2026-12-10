@@ -172,7 +172,7 @@ test('suite refuses feedback or candidate comparison after a content-identical r
   finally { reader.close(); }
 });
 
-test('suite accepts the published candidate only after replaying the staged archive', async t => {
+async function checkSuitePublication(t, replayPasses) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-suite-publish-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const config = path.join(directory, 'suite.json');
@@ -194,7 +194,9 @@ test('suite accepts the published candidate only after replaying the staged arch
       await assert.rejects(stat(published), { code: 'ENOENT' });
       const reader = await readPlaytestArchive(filename, { stateOnly: true });
       try {
-        assert.equal(reader.archive.frameTarget('original', 3).frameId, replayCount++ ? candidateHead : originalHead);
+        const candidate = replayCount++ > 0;
+        assert.equal(reader.archive.frameTarget('original', 3).frameId, candidate ? candidateHead : originalHead);
+        if (candidate && !replayPasses) return { ok: false, reason: 'diverged' };
         const { buildKey, artifactId } = reader.archive.header;
         return { ok: true, through: 3, timeline: 'original', sourceTimelineSha256: await reader.archive.timelineDigest('original', 3),
           source: { buildKey, artifactId } };
@@ -218,14 +220,22 @@ test('suite accepts the published candidate only after replaying the staged arch
       } finally { reader.close(); }
     },
   });
-  assert.equal(result.ok, true);
+  assert.equal(result.ok, replayPasses);
   assert.equal(replayCount, 2);
+  if (!replayPasses) {
+    assert.equal(result.accepted.frameId, originalHead);
+    await assert.rejects(stat(published), {code:'ENOENT'});
+    return;
+  }
   assert.equal(result.accepted.frameId, candidateHead);
   assert.equal(result.accepted.archive, published);
   const reader = await readPlaytestArchive(published, { stateOnly: true });
   try { assert.equal(reader.archive.frameTarget('original', 3).frameId, candidateHead); }
   finally { reader.close(); }
-});
+}
+
+test('suite publishes a replayed candidate', t => checkSuitePublication(t, true));
+test('suite keeps a failed candidate unpublished', t => checkSuitePublication(t, false));
 
 test('CLI mixed frame plans isolate an unavailable runtime and keep offline results in order', async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-mixed-plan-'));

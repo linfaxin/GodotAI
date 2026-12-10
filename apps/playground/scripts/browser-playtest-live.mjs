@@ -163,12 +163,14 @@ async function runCase(browser, editor, preview, runtime) {
     assert.equal(afterKeyboard.value, 1);
     assert(afterKeyboard.storeRevision > initial.storeRevision);
 
+    rejected(await call('probe_stable_live_store', { runId, storePath: '/count' }), 'not_ready');
     const paused = await operation({ kind: 'pause', operationId: 1 });
     assert.equal(paused.status, 'paused');
     assert.equal(paused.paused, true);
     const parked = unwrap(await read({ owner }));
     assert.equal(parked.step, paused.through);
     assert.equal(parked.simulationStep, paused.simulationStep);
+    assert.equal(parked.paused, true);
     checkpoints.paused = paused;
     await canvas.focus();
     await page.keyboard.press('Space', { delay: 45 });
@@ -220,7 +222,7 @@ async function runCase(browser, editor, preview, runtime) {
     assert.equal(first.next.index, 2);
     const second = unwrap(await history({ cursor: first.next }));
     assert.deepEqual(second.entries.map(entry => entry.value), [2, 3]);
-    assert(second.entries.every(entry => entry.operationsAvailable));
+    assert(second.entries.every(entry => !entry.operationsAvailable));
     assert.equal(second.next.index, second.length);
     rejected(await history({ cursor: { ...second.next, pruneEpoch: second.next.pruneEpoch + 1 } }), 'invalid_cursor');
     checkpoints.history = [first, second];

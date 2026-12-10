@@ -7,6 +7,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
+import { samePlaytestRuntime } from '@godot-js/engine/playtest/archive';
 import { bundlePlaytestReplay, readPlaytestArchive, verifyPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { createPlaytestFeedbackServer } from '../../../scripts/playtest-feedback-server.mjs';
 import { recordPlaytest } from '../../../scripts/playtest-run.mjs';
@@ -14,9 +15,11 @@ import { defaultTestDirectory, launchBrowser, readPlaytestPlayerSave } from './b
 import { createStaticServer } from './serve.mjs';
 
 const { values } = parseArgs({ options: { archive: { type: 'string' }, site: { type: 'string' },
-  candidate: { type: 'string' }, out: { type: 'string' }, 'long-prefix': { type: 'boolean' }, 'project-versions': { type: 'boolean' } } });
+  candidate: { type: 'string' }, out: { type: 'string' }, 'long-prefix': { type: 'boolean' },
+  'project-versions': { type: 'boolean' }, 'historical-site': { type: 'string' }, 'legacy-first-draw': { type: 'boolean' } } });
 if (Boolean(values.archive) !== Boolean(values.candidate)) throw Error('Pass both --archive and --candidate, or use the built-in fixture');
 const site = path.resolve(values.site ?? defaultTestDirectory());
+const sourceSite = path.resolve(values['historical-site'] ?? site);
 const output = path.resolve(values.out ?? '.artifacts/playtest-online');
 await mkdir(output, { recursive: true });
 const scratch = await mkdtemp(path.join(tmpdir(), 'playtest-online-'));
@@ -26,11 +29,13 @@ const close = server => new Promise(resolve => server.close(resolve));
 const origin = server => 'http://127.0.0.1:' + server.address().port;
 const token = randomUUID() + randomUUID();
 const editor = createStaticServer(site), preview = createStaticServer(site), player = createServer();
+let historical, historicalPrefix;
 const serveEditor = editor.listeners('request')[0];
 editor.removeAllListeners('request');
 editor.on('request', (request, response) => {
   if (request.url !== '/preview-config.json') return serveEditor(request, response);
-  response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(preview) }));
+  response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(preview),
+    ...(historical && {playtestArchivePreviewBase: origin(historical) + '/releases/'}) }));
 });
 let browser, feedbackServer;
 const projectMode = values['project-versions'];
@@ -77,7 +82,7 @@ async function submitFeedback({ url, endpoint, artifactId, message, slot, retry 
 try {
   let sourceFile = values.archive, candidateFile = values.candidate;
   if (!sourceFile) {
-    const project = JSON.parse(await readFile(path.join(site, 'playtest/pointer-template.json'), 'utf8'));
+    const project = JSON.parse(await readFile(path.join(sourceSite, 'playtest/pointer-template.json'), 'utf8'));
     const original = path.join(scratch, 'original.json');
     const input = path.join(scratch, 'input.json');
     sourceFile = path.join(scratch, 'original.godotrecord');
@@ -91,24 +96,32 @@ try {
       { steps: 1, pointers: [{ device: 'mouse', id: 0, phase: 'up', x: 0.25, y: 0.5 }] },
       { steps: 1 },
     ] }));
-    const recording = await recordPlaytest(original, { site, input, out: sourceFile });
+    const recording = await recordPlaytest(original, { site: sourceSite, input, out: sourceFile });
     assert.equal(recording.ok, true, JSON.stringify(recording));
   }
   await Promise.all([listen(editor), listen(preview), listen(player)]);
   const { archive, close: closeArchive } = await readPlaytestArchive(sourceFile, { stateOnly: true });
   const originalBuild = archive.header;
+  if (values['historical-site']) {
+    const documents = directory => Promise.all(['engine-release.json', 'manifest.json'].map(async name =>
+      JSON.parse(await readFile(path.join(directory, name), 'utf8'))));
+    assert.equal(samePlaytestRuntime(...await documents(sourceSite), ...await documents(site)), false);
+    historicalPrefix = '/releases/' + originalBuild.descriptorHash + '/' + originalBuild.candidateId + '/';
+    historical = createStaticServer(sourceSite, {urlPrefix: historicalPrefix});
+    await listen(historical);
+  }
   const originalFiles = JSON.parse(archive.project()).files;
   const originalScript = originalFiles[pointerScript] ?? originalFiles['res:/' + pointerScript];
   const candidateScript = JSON.parse(await readFile(candidateFile, 'utf8')).files[pointerScript];
   assert(originalScript && candidateScript && originalScript !== candidateScript);
   let bundle;
   try {
-    bundle = await bundlePlaytestReplay(archive, { out: path.join(scratch, 'bundle'), previewBase: origin(preview),
+    bundle = await bundlePlaytestReplay(archive, { out: path.join(scratch, 'bundle'), previewBase: historical ? origin(historical) + historicalPrefix : origin(preview),
       playerCapture: true, onlineFeedback: true });
   } finally { closeArchive(); }
   const inboxDir = path.join(scratch, 'private');
   const project = path.join(scratch, 'project.json');
-  const releases = [{ id: 'r1', player: bundle.player, preview: site, archive: path.resolve(sourceFile) }];
+  const releases = [{ id: 'r1', player: bundle.player, preview: sourceSite, archive: path.resolve(sourceFile) }];
   const config = { inboxDir, publicOrigin: origin(player), editorOrigin: origin(editor), authorToken: token };
   const configureProject = async () => {
     await writeFile(project, JSON.stringify({ version: 1, releases }));
@@ -117,7 +130,7 @@ try {
     feedbackServer = server;
   };
   if (projectMode) await configureProject();
-  else feedbackServer = await createPlaytestFeedbackServer({ ...config, playerDir: bundle.player, previewDir: site });
+  else feedbackServer = await createPlaytestFeedbackServer({ ...config, playerDir: bundle.player, previewDir: sourceSite });
   player.on('request', (request, response) => feedbackServer.listeners('request')[0](request, response));
   const inboxUrl = origin(player) + '/api/feedback';
   const firstPlayer = origin(player) + (projectMode ? '/versions/r1/' : '/');
@@ -196,6 +209,14 @@ try {
     { ...source, frameId: receipt.frameId });
   assert.equal(archived.result.frame.storage.slot, 2);
   assert.equal(archived.result.frame.assertions.saved, false);
+  if (historical && values['legacy-first-draw']) {
+    const seek = await author.evaluate(input => globalThis.godotPlayground.seek_playtest_frame(input),
+      { ...source, frameId: receipt.frameId, captureFirstDraw: true });
+    assert.equal(seek.result?.parked?.frameId, receipt.frameId, JSON.stringify(seek));
+    const firstDraw = await author.evaluate(input => globalThis.godotPlayground.read_playtest_render_evidence(input),
+      { ...source, ...seek.result.parked, source: 'first-parked' });
+    assert.equal(firstDraw.error?.code, 'not_ready');
+  }
   const currentScript = () => author.evaluate(file => globalThis.__playgroundWorkbench.inspect().project.files[file], pointerScript);
   assert.equal(await currentScript(), candidateScript);
   const verification = await author.evaluate(input => globalThis.godotPlayground.verify_playtest_candidate(input),
@@ -203,6 +224,10 @@ try {
   assert.equal(verification.ok, true, JSON.stringify(verification));
   const report = verification.result;
   assert.equal(report.outcome, 'verified', JSON.stringify(report));
+  if (historical) {
+    assert.equal(report.source.releaseId, originalBuild.releaseId);
+    assert.notEqual(report.releaseId, report.source.releaseId);
+  }
   const adoptInput = { archiveId: source.archiveId, artifactId: report.artifactId, runId: report.runId };
   const rejected = await author.evaluate(input => globalThis.godotPlayground.adopt_playtest_candidate(input),
     { ...adoptInput, runId: randomUUID() });
@@ -297,7 +322,7 @@ try {
   }, null, 2) + '\n');
 } finally {
   await browser?.close();
-  await Promise.all([close(player), close(editor), close(preview)]);
+  await Promise.all([close(player), close(editor), close(preview), ...(historical ? [close(historical)] : [])]);
   if (feedbackServer) feedbackServer.emit('close');
   await rm(scratch, { recursive: true, force: true });
 }

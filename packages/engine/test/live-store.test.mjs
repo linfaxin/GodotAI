@@ -5,7 +5,7 @@ import {createRuntimeBinding} from '../dist/runtime-host.js';
 import {ControlledPlaytestStore, PlaytestController} from '../dist/playtest/game.js';
 import {LIVE_STORE_CHANNEL, readLiveStoreReply} from '../dist/playtest/live.js';
 
-function fixture({initial = {count:0}, purpose} = {}) {
+function fixture({initial = {count:0}, purpose, pointers} = {}) {
   const store = new ControlledPlaytestStore('live-store', initial);
   const queue = [], replies = [], projectEvents = [];
   let now = 0, request = 0, physicsFrame = 0, paused = false;
@@ -21,9 +21,13 @@ function fixture({initial = {count:0}, purpose} = {}) {
   });
   binding.beginNativeEpoch('one');
   let channel;
-  const count = (_step,input) => store.update(state => { state.count += input.filter(edge => edge.pressed).length; });
+  const delivered = [];
+  const count = (_step,input) => {
+    if (pointers) delivered.push({input, pointers:store.pointerEvents(), effects:store.external('hover')});
+    store.update(state => { state.count += input.filter(edge => edge.pressed).length; });
+  };
   const game = new PlaytestController({
-    contract:{version:1,stateVersion:'live-store',tickRate:60,actions:['count'],assertions:{valid:'invariant'},inputFrames:true},
+    contract:{version:1,stateVersion:'live-store',tickRate:60,actions:['count'],assertions:{valid:'invariant'},inputFrames:true,...(pointers && {pointers:true})},
     store, staged:{}, pause:value=>{paused=value;}, observe:()=>({native:{},assertions:{valid:true}}),
     advance:count, applyInput:count, publish:value=>channel.emit(value),
   });
@@ -55,7 +59,7 @@ function fixture({initial = {count:0}, purpose} = {}) {
     return response && readLiveStoreReply(command,response.result,response.owner);
   }
   function clock() { return {physicsFrame:physicsFrame++,iteration:0,rendersBeforeStep:0}; }
-  return {store,game,rebind,command,resultOf,pump,projectEvents,
+  return {store,game,rebind,command,resultOf,pump,projectEvents,delivered,
     qualify: () => game.postStep(clock()),
     tick: () => { if (!paused) game.advance(1/60); game.postStep(clock()); },
     expire: () => { now += 1000; },
@@ -112,6 +116,33 @@ test('normal input and physical stepping work without a recorded frame size depe
   const last = host.command({kind:'history',owner,path:'/count',cursor:page.next}).result;
   assert.deepEqual(last.entries.map(entry=>entry.value),[2]);
   assert.equal(host.command({kind:'history',owner,cursor:{pruneEpoch:99,index:0}}).error.code,'invalid_cursor');
+});
+
+test('paused live steps ignore new human input while still releasing a held pointer', () => {
+  const host = fixture({pointers:true});
+  host.qualify();
+  const {owner} = host.command({kind:'read',path:'/count'}).result;
+  const op = (kind,operationId,fields) => host.command({kind,owner,operationId,...fields}).result;
+  const down = {phase:'down',device:'mouse',id:0,x:.5,y:.5};
+  assert.equal(host.game.pointer(down),true);
+  host.tick();
+  assert.deepEqual(host.delivered.at(-1).pointers,[down]);
+  assert.equal(op('pause',1).status,'paused');
+  assert.equal(host.command({kind:'read',path:'/count'}).result.paused,true);
+  host.game.input('count',true);
+  assert.equal(host.game.pointer({...down,phase:'move'}),false);
+  assert.equal(host.game.pointer({...down,device:'touch',id:1}),false);
+  assert.equal(host.game.inputEffect('hover',42),false);
+  const release = {...down,phase:'up'};
+  assert.equal(host.game.pointer(release),true);
+  assert.equal(op('step',2,{steps:1,inputOnly:true}).status,'advanced');
+  assert.deepEqual(host.delivered.at(-1),{input:[],pointers:[release],effects:[]});
+  assert.equal(op('step',3,{steps:1}).status,'pending');
+  assert.equal(host.command({kind:'read',path:'/count'}).result.paused,undefined);
+  host.tick();
+  assert.deepEqual(host.delivered.at(-1),{input:[],pointers:[],effects:[]});
+  assert.equal(op('resume',4).status,'resumed');
+  assert.equal(host.game.pointer(down),true);
 });
 
 test('live queued requests cannot execute after timeout, cancellation, or rebinding in the same run', () => {

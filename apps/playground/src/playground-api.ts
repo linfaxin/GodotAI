@@ -709,8 +709,8 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
         : archivedEvidence(() => actions.playtestArchive?.()?.storePlan(input, signal), signal)),
     seek_playtest_frame: tool('seek_playtest_frame', async (input: PlaytestSeekReplayInput, signal?: AbortSignal) => {
       if (!validRecordedPosition(input) || (input.capture === undefined
-        ? input.replayId !== undefined && !isId(input.replayId)
-        : input.replayId !== undefined || !validCaptureIdentity(input.capture)))
+        ? input.replayId !== undefined && !isId(input.replayId) || input.captureFirstDraw !== undefined && input.captureFirstDraw !== true
+        : input.captureFirstDraw !== undefined || input.replayId !== undefined || !validCaptureIdentity(input.capture)))
         return fail('invalid_input', '需要归档、时间线及录制帧地址。续播 ID 和录制身份只能选用一个');
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.seekFrame(input, signal), input.capture ? undefined : signal);

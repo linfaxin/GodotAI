@@ -454,16 +454,18 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     | 'getInitialState' | 'getHistoryLength' | 'getPruneEpoch' | 'getHistoryDuration' | 'getFrameInfoAt' | 'dump'
     | 'dumpRange' | 'onSeek' | 'travelToIndex' | 'restoreFromDump' | 'mergeFrom' | 'retentionMs'>;
   #history: StoreHistory<State>;
+  #recordOperations: boolean;
   #lastCommits: StoreCommit<State>[] | undefined = [];
   #canSeekLocally?: () => boolean;
 
   constructor(stateVersion: string, initial: State, seed?: number,
-    options?: { storage?: PlaytestObject; scopedStorage?: true; storageBinding?: PlaytestStorageBinding; maxHistoryDuration?: number }) {
+    options?: { storage?: PlaytestObject; scopedStorage?: true; storageBinding?: PlaytestStorageBinding; maxHistoryDuration?: number; recordOperations?: boolean }) {
     if (!idPattern.test(stateVersion) || seed !== undefined && !validRandomState(seed))
       throw Error('Invalid controlled store identity');
     const binding = options?.storageBinding;
     if (binding && options?.storage !== undefined) throw Error('Playtest storage already has a host binding');
     this.scopedStorage = options?.scopedStorage === true;
+    this.#recordOperations = options?.recordOperations === true;
     const storage = binding ? binding.snapshot() : options?.storage ?? (this.scopedStorage ? {} : undefined);
     if ((binding || storage !== undefined) && !this.validStorage(storage)) throw Error('Invalid playtest storage');
     this.#storageBinding = binding;
@@ -806,24 +808,24 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     const draft = this.#draft;
     if (!draft || draft.prepared || draft.written || draft.preparing) throw Error('Controlled store requires one commit per step');
     const next = snapshotStore(value, this.#value);
-    this.trackCommit(next, reason, [{ kind: 'set', path: [], value: next }]);
+    this.trackCommit(next, reason, this.#recordOperations ? [{ kind: 'set', path: [], value: next }] : undefined);
     draft.value = next;
     draft.replacement = draft.written = true;
   }
 
   /** Stage another synchronous write; uncommitted snapshots never reach subscribers. */
   update(recipe: StoreRecipe<State>) {
-    this.edit(value => applyStoreRecipe(value, recipe));
+    this.edit(value => applyStoreRecipe(value, recipe, this.#recordOperations));
   }
 
   commitChange(reason: string, recipe: StoreRecipe<State>) {
-    this.edit(value => applyStoreRecipe(value, recipe), false, reason);
+    this.edit(value => applyStoreRecipe(value, recipe, this.#recordOperations), false, reason);
   }
 
   /** Keep a slice across steps and resolve each write in the current root transaction. */
   createScope<Slice extends object>(select: StoreSelector<State, Slice>): GameStoreScope<Slice> {
     return createGameStoreScope<State, Slice>(this.reader, () => this.read(), (change, reason) => this.edit(change, false, reason),
-      stage => this.writeback(stage), select);
+      stage => this.writeback(stage), select, this.#recordOperations);
   }
 
   scope<U extends object = StoreObject>(path: StorePath): StoreScope<U> {
@@ -835,7 +837,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     };
     const update = (recipe: StoreRecipe<U>, reason?: string) => {
       assertOwner();
-      this.edit(value => updateStoreScope(value, keys, recipe), false, reason);
+      this.edit(value => updateStoreScope(value, keys, recipe, this.#recordOperations), false, reason);
     };
     return Object.freeze({
       read: () => { assertOwner(); return readStoreScope<U>(owner.value, keys); },
@@ -858,7 +860,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
       draft.commits = undefined;
       return;
     }
-    const operations = explicit ?? storeRecipeOperations(draft.value, next);
+    const operations = this.#recordOperations ? explicit ?? storeRecipeOperations(draft.value, next) : undefined;
     draft.commits.push({ reason, state: next, timestamp: Date.now(), ...(operations && { operations }) });
   }
 
@@ -1144,9 +1146,13 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     this.game.publish({ channel: LIVE_STORE_CHANNEL, kind: 'ready' });
   }
 
+  private admitsInput(releasing = false) {
+    return !!this.initial && !this.manualCapture && ['idle', 'live', 'record', 'takeover', 'branch'].includes(this.mode)
+      && (releasing || !this.livePaused && this.activeLiveOperation?.kind !== 'pause');
+  }
+
   input(action: string, pressed: boolean, repeated = false) {
-    if (!this.initial || this.manualCapture || this.livePaused && pressed || repeated || !this.game.contract.actions.includes(action)) return;
-    if (!['idle', 'live', 'record', 'takeover', 'branch'].includes(this.mode)) return;
+    if (!this.admitsInput(!pressed) || repeated || !this.game.contract.actions.includes(action)) return;
     // A release from before takeover must not start the new input session.
     if (this.mode === 'takeover' && !pressed && !this.inputs.length) return;
     if (this.inputs.length >= 48) {
@@ -1164,8 +1170,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
 
   /** Admit the latest resolved intent for this name. Replay supplies the recorded value. */
   inputEffect(name: string, value: PlaytestValue): boolean {
-    if (!this.initial || this.manualCapture || this.settling
-        || !['idle', 'live', 'record', 'takeover', 'branch'].includes(this.mode)) return false;
+    if (!this.admitsInput() || this.settling) return false;
     if (!idPattern.test(name) || name === pointerEffect || this.game.contract.scopedStorage && name === storageEffect)
       throw Error('Invalid controlled input effect name');
     if (this.inputEffects.size >= 64 && !this.inputEffects.has(name)) return false;
@@ -1181,9 +1186,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   pointer(input: PlaytestPointer) {
-    if (!this.initial || this.manualCapture || !['idle', 'live', 'record', 'takeover', 'branch'].includes(this.mode))
-      return false;
-    return this.game.store.queuePointers([input], input.phase === 'up' || input.phase === 'cancel');
+    const releasing = input.phase === 'up' || input.phase === 'cancel';
+    return this.admitsInput(releasing) && this.game.store.queuePointers([input], releasing);
   }
 
   private hasInput() {
@@ -1267,6 +1271,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       if (value !== undefined && json === undefined) return liveStoreError('too_large');
       return {ok:true,result:{kind:'snapshot',owner,path,found:value !== undefined,step:this.settled,
         simulationStep:store.step,storeRevision:store.storeRevision,capabilities:this.liveCapabilities(),
+        ...(this.livePaused && !this.activeLiveOperation && {paused: true}),
         history:{index:store.storeHistory.getCurrentFrameIndex(),length:store.storeHistory.getHistoryLength(),
           pruneEpoch:store.storeHistory.getPruneEpoch()}, ...(json !== undefined && {json})}};
     }

@@ -4,7 +4,7 @@ import {probeStableLiveStore} from '../dist/browser/dedicated/worker-live-probe.
 
 const runId = 'run-live-probe';
 const snapshot = overrides => ({ok: true, result: {kind:'snapshot', owner:2, step:7, simulationStep:4,
-  storeRevision:5, path:'/count', found:true, value:10, history:{index:2,length:3,pruneEpoch:0}, ...overrides}});
+  storeRevision:5, paused:true, path:'/count', found:true, value:10, history:{index:2,length:3,pruneEpoch:0}, ...overrides}});
 const draw = receiptRunId => ({ok: true, result: {mode:'rendered', run:{runId:receiptRunId}, requestId:'probe-1',
   frame:{iteration:14,renderSerial:12}, image:{bytes:new ArrayBuffer(8)}}});
 
@@ -31,8 +31,7 @@ test('native draw reports bounded authoritative Store stability without a projec
 });
 
 test('changed authority, no-op step and retired run cannot yield a joined receipt', async () => {
-  for (const different of [{owner:3},{step:8},{simulationStep:5},{storeRevision:6},{value:11},
-    {history:{index:1,length:3,pruneEpoch:0}},{history:{index:2,length:3,pruneEpoch:1}}]) {
+  for (const different of [{owner:3},{step:8},{storeRevision:6},{paused:undefined}]) {
     const host = runner(snapshot(),snapshot(different));
     const result = await probeStableLiveStore(host,{runId,storePath:'/count'});
     assert.equal(result.error.code,'unstable_store');
@@ -43,6 +42,14 @@ test('changed authority, no-op step and retired run cannot yield a joined receip
   const wrongRun = runner(snapshot(),snapshot(),draw('different-run'));
   assert.equal((await probeStableLiveStore(wrongRun,{runId,storePath:'/count'})).error.code,'probe_failed');
   assert.equal(wrongRun.calls.length,2);
+});
+
+test('the joined draw requires a settled pause before dispatching a screenshot', async () => {
+  const host = runner(snapshot({paused:undefined}),snapshot());
+  const result = await probeStableLiveStore(host,{runId,storePath:'/count'});
+  assert.equal(result.error.code,'not_ready');
+  assert.equal(result.error.reason,'pause_required');
+  assert.deepEqual(host.calls.map(([name])=>name),['store']);
 });
 
 test('the joined draw rejects hit requests before dispatch', async () => {

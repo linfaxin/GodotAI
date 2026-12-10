@@ -5,7 +5,7 @@ import { comparePlaytestRender } from '../src/workbench/playtest-render-comparis
 function evidence(runId) {
   return {
     releaseId: 'release', run: { runId, buildKey: 'build' },
-    image: { geometry: { width: 300, height: 200, dpr: 1 }, sourceWidth: 300, sourceHeight: 200 },
+    viewport: { width: 300, height: 200, dpr: 1 },
     tree: { status: 'sampled', truncated: false, nodes: [
       { path: '/root', name: 'root', type: 'Window', parentPath: null, instanceId: runId + ':1' },
       { path: '/root/Panel', name: 'Panel', type: 'Control', parentPath: '/root', instanceId: runId + ':2' },
@@ -27,9 +27,9 @@ test('render comparison ignores remount IDs and detects structural and property 
 test('comparison requires independent runs with matching viewport and complete sampled trees', () => {
   const left = evidence('left'), right = evidence('right');
   assert.deepEqual(comparePlaytestRender(left, left), { status: 'unavailable', reason: 'run-identity' });
-  right.image.geometry.dpr = 2;
+  right.viewport.dpr = 2;
   assert.deepEqual(comparePlaytestRender(left, right), { status: 'unavailable', reason: 'viewport' });
-  right.image.geometry.dpr = 1;
+  right.viewport.dpr = 1;
   right.tree.truncated = true;
   assert.deepEqual(comparePlaytestRender(left, right), { status: 'unavailable', reason: 'tree-coverage' });
 });

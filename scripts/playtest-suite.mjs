@@ -81,9 +81,9 @@ export async function runPlaytestSuite(filename, { site, out, execute, verify, w
         await save(round.id + '-verify', verification);
         if (!verification.ok) break;
         const version = await verifyVersion(round.id, candidateOutput, run.candidate, round.id + '-replay');
-        await link(candidateOutput, output(round.id));
         if (!version || version.buildKey !== verification.candidate.buildKey
           || version.artifactId !== verification.candidate.artifactId || version.through !== verification.through) break;
+        await link(candidateOutput, version.archive);
         run.ok = true;
         accepted = version;
         versions.push(accepted);

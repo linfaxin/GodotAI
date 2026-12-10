@@ -437,6 +437,7 @@ function compile(focusPreview=false, playtest?: { signal:AbortSignal;purpose:'ca
      releaseRoot:preview.context.releaseRoot,context:{releaseId:preview.context.engineReleaseId,descriptorHash:preview.context.descriptorHash,candidateId:preview.context.candidateId},
      identity:{runId:result.runId,workerId:result.workerId,runConfigurationHash:result.runConfigurationHash},
      probe:(input,signal,parkedStep)=>preview.interaction!.gameProbe({...input,runId:result.runId},signal,parkedStep),
+     viewport:()=>preview.interaction!.previewViewport(result.runId),
      sourceRevision:rev,compiled:response.manifest,project:playtestSource!,manifest:response.artifactSet?.manifest,packs});
    }
    if(key===runSerial&&!intent.signal.aborted){
@@ -612,6 +613,7 @@ const playtestPanel=createPlaytestPanel({
     const packs=response.artifactSet?.packs??new Map([[String(manifest.packSha256),response.pack]]);
     return {runId:run.runId,identity:{runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash},
      transport,stop,probe:(input,signal,parkedStep)=>transport.gameProbe({...input,runId:run.runId},signal,parkedStep),
+     viewport:()=>transport.previewViewport(run.runId),
      releaseRoot:preview.context.releaseRoot,context:{releaseId:preview.context.engineReleaseId,descriptorHash:preview.context.descriptorHash,candidateId:preview.context.candidateId},
      sourceRevision:previousRevision,compiled:manifest,project,manifest:response.artifactSet?.manifest,packs,assertCurrent};
    }catch(error){await stop();throw error;}
@@ -637,7 +639,8 @@ const playtestPanel=createPlaytestPanel({
   },isolated,viewport);
   const identity={runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash};
   return {runId:run.runId,identity,transport,stop,
-   probe:(input,signal,parkedStep)=>transport.gameProbe({...input,runId:run.runId},signal,parkedStep)};
+   probe:(input,signal,parkedStep)=>transport.gameProbe({...input,runId:run.runId},signal,parkedStep),
+   viewport:()=>transport.previewViewport(run.runId)};
  },
 
 });

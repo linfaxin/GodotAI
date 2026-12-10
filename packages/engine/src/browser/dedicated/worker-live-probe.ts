@@ -1,6 +1,5 @@
 import { liveStorePath, liveStoreSequence, type LiveStoreInput, type LiveStoreResult,
   type LiveStoreSnapshot } from '../../playtest/live.js';
-import { playtestJSON } from '../../playtest/playtest-data.js';
 import { propertyRecord, snapshotRuntimePropertyData } from './worker-runtime-properties.js';
 import { interactionNow } from './worker-interaction.js';
 import { gameProbeError, prepareGameProbe, type GameProbeInput, type GameProbeResult } from './worker-game-probe.js';
@@ -38,7 +37,7 @@ export async function probeStableLiveStore(runner: LiveGameProbeRunner, input: L
   const deadline = interactionNow() + timeoutMs;
   const before = await runner.readLiveStore({runId, owner, path: storePath, timeoutMs}, signal);
   if (!before.ok) return {ok: false, error: {...before.error, message: before.error.code}};
-  if (before.result.kind !== 'snapshot') return gameProbeError('not_ready');
+  if (before.result.kind !== 'snapshot' || !before.result.paused) return gameProbeError('not_ready', 'pause_required');
   let remaining = Math.floor(deadline - interactionNow());
   if (remaining <= 0) return gameProbeError('timeout');
   const sample = await runner.gameProbe({runId, ...query, timeoutMs: remaining}, signal);
@@ -50,13 +49,9 @@ export async function probeStableLiveStore(runner: LiveGameProbeRunner, input: L
   const after = await runner.readLiveStore({runId, owner: first.owner, path: storePath, timeoutMs: remaining}, signal);
   if (!after.ok) return {ok: false, error: {...after.error, message: after.error.code}};
   const last = after.result;
-  if (last.kind !== 'snapshot' || first.owner !== last.owner || first.step !== last.step
-    || first.simulationStep !== last.simulationStep || first.storeRevision !== last.storeRevision
-    || first.history.index !== last.history.index || first.history.pruneEpoch !== last.history.pruneEpoch
-    || first.history.length !== last.history.length
-    || first.path !== last.path || first.found !== last.found
-    || first.found && playtestJSON(first.value) !== playtestJSON(last.value))
-    return {ok: false, error: {code: 'unstable_store', message: 'The authoritative Store changed during the draw'}};
+  if (last.kind !== 'snapshot' || !last.paused || first.owner !== last.owner || first.step !== last.step
+    || first.storeRevision !== last.storeRevision)
+    return {ok: false, error: {code: 'unstable_store', message: 'The paused Store changed during the draw'}};
   return {ok: true, result: {...sample.result, store: {
     association: 'stable-authoritative-during-draw', presentation: 'unconfirmed', snapshot: last,
   }}};

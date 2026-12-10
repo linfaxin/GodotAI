@@ -8,8 +8,7 @@ type Packet=Record<string,unknown>;
 type CaptureCommand='record'|'takeover';
 type DrawCommand='view-frame'|'restore-checkpoint'|'present-parked';
 type Operation={command:CaptureCommand|DrawCommand;request:number;owner:object|undefined};
-const parkedProbeRequest=Number.MAX_SAFE_INTEGER;
-type ParkedProbe={step:number;owner:object;proof?:ParkedDrawProof};
+type ParkedProbe={step:number;owner:object;after?:number;proof?:ParkedDrawProof};
 const captureCommand=(value:unknown):value is CaptureCommand=>value==='record'||value==='takeover';
 const captureSessionCommand=(value:unknown)=>value==='capture-state'||value==='pause-capture'||value==='resume-capture'||value==='capture-input-frame'||value==='capture-storage';
 const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||value==='restore-checkpoint'||value==='present-parked';
@@ -75,31 +74,23 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     return failLive(request, current.generation, 'busy');
   }
   return {
-    armParkedProbe(step:number,deliver:Deliver) {
+    // A probe observes the next verified park and has one draw to take its sample.
+    armParkedProbe(step:number) {
       const status=options.status();
-      if(!status?.ready||draw||capture||parkedProbe)return;
+      if(!status?.ready||parkedProbe)return;
       const probe:ParkedProbe={step,owner:status.identity};
       parkedProbe=probe;
-      const cancel=()=>{
-        if(parkedProbe!==probe)return;
-        parkedProbe=undefined;
-        if(draw?.request===parkedProbeRequest){draw=undefined;painted=undefined;}
-      };
-      if(!this.command({channel:PLAYTEST_CHANNEL,command:'present-parked',request:parkedProbeRequest,step},deliver,probe)){
-        cancel();return;
-      }
       return {
-        ready:()=>parkedProbe===probe&&draw?.request===parkedProbeRequest&&!!painted&&isCurrent(probe.owner),
+        ready:()=>parkedProbe===probe&&probe.after===renderSerial&&isCurrent(probe.owner),
         proof:()=>parkedProbe===probe&&isCurrent(probe.owner)?probe.proof:undefined,
-        cancel,
+        cancel:()=>{if(parkedProbe===probe)parkedProbe=undefined;},
       };
     },
-    command(value:Packet, deliver:Deliver, probe?:ParkedProbe) {
+    command(value:Packet, deliver:Deliver) {
       if (value.channel === LIVE_STORE_CHANNEL) return deliverLive(value, deliver);
       if(value.channel!==PLAYTEST_CHANNEL)return deliver(undefined);
       const command=value.command,request=value.request;
       if(typeof request!=='number'||!Number.isSafeInteger(request)||request<1)return false;
-      if(request===parkedProbeRequest&&(!probe||probe!==parkedProbe))return false;
       const status=options.status(),owner=status?.identity;
       if(command==='describe'&&purpose==='capture'&&!status&&options.startupComplete())
         return options.post({channel:PLAYTEST_CHANNEL,kind:'ack',command,request,recording:'unsupported'});
@@ -127,7 +118,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
           value.frame&&typeof value.frame==='object'&&'step' in value.frame?value.frame.step:undefined;
         if(typeof step!=='number'||!Number.isSafeInteger(step)||step<0){reject(command,request,'invalid-presentation-target');return false;}
         draw={command,request,owner,step};
-        if(!probe)presentationUnconfirmed=true;
+        presentationUnconfirmed=true;
       }
       if(deliver(owner,value))return true;
       if(capture?.request===request)capture=undefined;
@@ -152,6 +143,8 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       }
       if(value.channel!==PLAYTEST_CHANNEL)return owner===undefined&&options.post(value,serialized);
       if(!isCurrent(owner))return false;
+      if(value.kind==='parked'&&parkedProbe&&parkedProbe.owner===owner&&parkedProbe.step===value.step)
+        parkedProbe.after??=renderSerial;
       const response=value.kind==='ack'||value.kind==='rejected';
       if(response&&captureCommand(value.command)){
         if(!owner||!matches(capture,value,owner))return false;
@@ -165,13 +158,15 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       if(response&&drawCommand(value.command)){
         const operation=draw;
         if(!operation||!matches(operation,value,owner)||painted)return false;
-        if(value.kind==='rejected'){draw=undefined;return operation.request===parkedProbeRequest||options.post(value,serialized);}
+        if(value.kind==='rejected'){draw=undefined;return options.post(value,serialized);}
         if(value.afterDraw!==true||value.step!==operation.step){
           draw=undefined;
-          if(operation.request!==parkedProbeRequest)reject(value.command,value.request,'presentation-unconfirmed');
+          reject(value.command,value.request,'presentation-unconfirmed');
           return false;
         }
         painted={value,after:renderSerial,step:operation.step};
+        if(operation.command==='restore-checkpoint'&&parkedProbe&&parkedProbe.owner===owner&&parkedProbe.step===operation.step)
+          parkedProbe.after??=renderSerial;
         return true;
       }
       if(value.kind==='capture-ended'&&activeCapture?.owner===owner&&activeCapture){
@@ -196,12 +191,11 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     beginIteration(value:number) { iteration=value; },
     rendered(serial:number,atIteration:number,geometryEpoch:number) {
       if(!Number.isSafeInteger(serial)||serial<=renderSerial)return;
+      if(parkedProbe?.after===renderSerial&&isCurrent(parkedProbe.owner))
+        parkedProbe.proof={step:parkedProbe.step,iteration:atIteration,renderSerial:serial,geometryEpoch};
       renderSerial=serial;
       if(!draw||!painted||serial<=painted.after||!isCurrent(draw.owner))return;
-      if(draw.request===parkedProbeRequest){
-        if(!parkedProbe||parkedProbe.owner!==draw.owner)return;
-        parkedProbe.proof={step:painted.step,iteration:atIteration,renderSerial:serial,geometryEpoch};
-      }else if(!options.post({...painted.value,step:painted.step,iteration:atIteration,renderSerial:serial,geometryEpoch}))return;
+      if(!options.post({...painted.value,step:painted.step,iteration:atIteration,renderSerial:serial,geometryEpoch}))return;
       draw=undefined;painted=undefined;presentationUnconfirmed=false;
     },
     acceptsInput(generation:unknown) {
@@ -211,6 +205,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     acceptsScriptedInput() { return !draw&&!capture&&!activeCapture&&inputGeneration!==0; },
     withdraw(owner:object) {
       if (liveBinding?.owner === owner) liveBinding = undefined;
+      if (parkedProbe?.owner === owner) parkedProbe = undefined;
       for (const [request, pending] of livePending)
         if (pending.owner === owner) failLive(request, pending.generation, 'owner_changed');
       if(capture?.owner===owner){reject(capture.command,capture.request,'playtest-binding-closed');capture=undefined;}

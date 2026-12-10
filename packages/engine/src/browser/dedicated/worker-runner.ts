@@ -375,7 +375,7 @@ export class WorkerPreviewRunner {
         if (interactionNow() >= current.deadline) { current.finish(gameProbeError('timeout', undefined, current.receipt)); return; }
         const response = readGameProbeWireResult(current.query, m.result) ?? gameProbeError('probe_failed', 'invalid_result');
         const result = attachGameProbeReceipt(response.ok && current.parkedStep !== undefined
-          && !readParkedDrawProof(m.parkedDraw, current.parkedStep, response.result)
+          && !readParkedDrawProof(m.firstParkedDraw, current.parkedStep, response.result)
           ? gameProbeError('not_ready', 'parked_draw_unconfirmed') : response, current.receipt);
         current.finish(interactionNow() >= current.deadline ? gameProbeError('timeout', undefined, current.receipt) : result);
         return;
@@ -861,6 +861,13 @@ export class WorkerPreviewRunner {
       ...(supported ? {version: GAME_PROBE_VERSION} : {})};
   }
 
+  previewViewport(runId: string) {
+    const session = this.active;
+    if (session?.identity.runId !== runId || session.state !== 'running') return;
+    const {clientWidth: width, clientHeight: height} = session.frame;
+    if (width > 0 && height > 0) return {width, height, dpr: globalThis.devicePixelRatio};
+  }
+
   gameProbe(input: GameProbeInput, signal?: AbortSignal, parkedStep?: number): Promise<GameProbeResult> {
     const prepared = prepareGameProbe(input, signal);
     if (!prepared.ok) return Promise.resolve(prepared);
@@ -898,7 +905,7 @@ export class WorkerPreviewRunner {
       if (signal) EventTarget.prototype.addEventListener.call(signal, 'abort', abort, {once: true});
       if (signal && readAborted.call(signal)) { finish(gameProbeError('cancelled')); return; }
       session.probe = {id, query, deadline, receipt, finish, parkedStep};
-      try { session.port.postMessage({...envelope, type: 'game-probe-request', query, deadline, parkedStep}); }
+      try { session.port.postMessage({...envelope, type: 'game-probe-request', query, deadline, firstParkedStep: parkedStep}); }
       catch { session.probe = undefined; finish(gameProbeError('probe_failed', 'dispatch_failed')); }
     });
   }

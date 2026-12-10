@@ -25,7 +25,7 @@ export type LiveStoreError = { ok: false; error: { code: LiveStoreErrorCode } };
 export type LiveStoreCapabilities = { interpreted: true; pause: boolean; physics: boolean; inputOnly: boolean };
 export type LiveStoreSnapshot = {
   kind: 'snapshot'; owner: number; step: number; simulationStep: number; storeRevision: number;
-  path: string; found: boolean; value?: PlaytestValue; capabilities: LiveStoreCapabilities;
+  path: string; found: boolean; value?: PlaytestValue; capabilities: LiveStoreCapabilities; paused?: true;
   history: { index: number; length: number; pruneEpoch: number };
 };
 export type LiveStoreOperation = {
@@ -172,9 +172,9 @@ export function readLiveStoreReply(command: LiveStoreCommand, raw: unknown, owne
 
   if (!unsigned(result.simulationStep)) return;
   if (command.kind === 'read') {
-    const {path,found,json,capabilities,history} = result;
+    const {path,found,json,capabilities,history,paused} = result;
     if (result.kind !== 'snapshot' || path !== (command.path ?? '') || typeof found !== 'boolean' ||
-      !unsigned(result.step) || !unsigned(result.storeRevision) || !isRecord(history) ||
+      !unsigned(result.step) || !unsigned(result.storeRevision) || paused !== undefined && paused !== true || !isRecord(history) ||
       !unsigned(history.index) || !liveStoreSequence(history.length) || history.index >= history.length ||
       !unsigned(history.pruneEpoch) ||
       !isRecord(capabilities) || capabilities.interpreted !== true || typeof capabilities.pause !== 'boolean' ||
@@ -184,7 +184,7 @@ export function readLiveStoreReply(command: LiveStoreCommand, raw: unknown, owne
     return {ok: true, result: {kind:'snapshot', owner, step:result.step, simulationStep:result.simulationStep,
       storeRevision:result.storeRevision, path, history:{index:history.index,length:history.length,pruneEpoch:history.pruneEpoch},
       capabilities:{interpreted:true, pause:capabilities.pause,
-        physics:capabilities.physics, inputOnly:capabilities.inputOnly}, ...data}};
+        physics:capabilities.physics, inputOnly:capabilities.inputOnly}, ...(paused && {paused}), ...data}};
   }
   const {operationId,from,through,paused,status,reason} = result;
   if (result.kind !== 'operation' || operationId !== command.operationId || !unsigned(from) || !unsigned(through) ||

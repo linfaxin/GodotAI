@@ -26,6 +26,7 @@ test('settled Store history retains two writes in one step without publishing th
   assert.equal(history.getPruneEpoch(), epoch + 1);
   assert.equal(history.getFrameInfoAt(2).reason, 'recover');
   const dump = history.dump();
+  assert(dump.frames.every(frame => frame.operations === undefined));
   assert.throws(() => history.restoreFromDump({ ...dump, currentFrameIndex: -1 }), /Invalid Store history/);
   assert.equal(store.value.count, 5);
 
@@ -60,7 +61,7 @@ test('history migration replays a recorded reset and preserves newly added neste
 
 test('Store operations distinguish an element update from replacement and reject reordered migration', () => {
   const initial = { players: [{ id: 'hero', hp: 2 }, { id: 'boss', hp: 4 }] };
-  const original = new ControlledPlaytestStore('v1', initial);
+  const original = new ControlledPlaytestStore('v1', initial, undefined, {recordOperations:true});
   original.begin(1);
   original.commitChange('damage', draft => { draft.players[0].hp = 1; });
   original.commitChange('recover', draft => { draft.players[0].hp = 2; });
@@ -86,13 +87,13 @@ test('Store operations distinguish an element update from replacement and reject
   assert.deepEqual(original.storeHistory.getFrameInfoAt(3).operations, [
     { kind: 'set', path: ['players'], value: [{ hp: 1, id: 'hero' }] },
   ]);
-  assert.equal(updated.storeHistory.mergeFrom(original.storeHistory), true);
+  assert.equal(updated.storeHistory.mergeFrom(original.storeHistory, {requireOperations:true}), true);
   assert.deepEqual(updated.value.players, [{ hp: 1, id: 'hero' }]);
 });
 
 test('moved draft entries reconstruct every commit and cannot overwrite incompatible arrays', () => {
   const initial = { players: [{ id: 'hero', hp: 2 }, { id: 'boss', hp: 4 }], overlay: { visible: true, detail: true } };
-  const original = new ControlledPlaytestStore('v1', initial);
+  const original = new ControlledPlaytestStore('v1', initial, undefined, {recordOperations:true});
   original.begin(1);
   original.update(draft => {
     const moved = draft.players[0];
@@ -116,6 +117,19 @@ test('moved draft entries reconstruct every commit and cannot overwrite incompat
   assert.deepEqual(frame, [{ reason: 'update', timestamp: history.frames[1].timestamp }]);
   history.frames[1].operations[0].path = ['overlay', 'visible'];
   assert.throws(() => restored.storeHistory.restoreFromDump(history), /do not reconstruct/);
+});
+
+test('legacy array commits merge by default and strict migration requires operation evidence', () => {
+  const original = new ControlledPlaytestStore('v1', {rooms:['intro']});
+  original.begin(1);
+  original.update(draft => { draft.rooms.push('boss'); });
+  original.finish();
+  const updated = new ControlledPlaytestStore('v2', {rooms:['intro-v2'], additionalDefault:true});
+  const dump = original.storeHistory.dump();
+  assert.equal(updated.storeHistory.mergeFrom(dump, {requireOperations:true}), false);
+  assert.deepEqual(updated.value.rooms,['intro-v2']);
+  assert.equal(updated.storeHistory.mergeFrom(dump), true);
+  assert.deepEqual(updated.value,{rooms:['intro','boss'], additionalDefault:true});
 });
 
 test('history migration preserves writes already present in the first retained state', () => {

@@ -215,10 +215,8 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   assertLaunch(operation,signal);
   const playbackRelease={...prepared.release,releaseContext,...(sameRuntime&&{playtestReleaseInputs:inputs})};
   const playbackUrl=new URL(sameRuntime?'preview-playtest.html':'preview.html',archivedRoot).href;
-  if(isolated){
-   if(!sameRuntime)throw Error('E_PLAYTEST_VERIFICATION_RUNTIME_UNAVAILABLE');
+  if(isolated)
    return startVerification(playbackRelease,playbackUrl,{...artifact,manifest:compiled},signal,operation,viewport);
-  }
   await Promise.all([runner.stop(),stopArchive()]);
   assertLaunch(operation,signal);
   // An exact versioned deployment already carries the archive's release identity.

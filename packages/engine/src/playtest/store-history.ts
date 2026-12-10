@@ -203,11 +203,9 @@ function applyChanges(before: StoreObject, after: StoreObject, base: StoreObject
   for (const [key, value] of Object.entries(after)) {
     const prior = Object.hasOwn(before, key) ? before[key] : undefined;
     if (prior === value || Array.isArray(prior) && Array.isArray(value) && JSON.stringify(prior) === JSON.stringify(value)) continue;
-    const target = Object.hasOwn(base, key) ? base[key] : undefined;
-    if (Array.isArray(prior) && target !== prior && JSON.stringify(target) !== JSON.stringify(prior))
-      throw Error('Incompatible Store history array');
     let next = value;
     if (isRecord(prior) && isRecord(value)) {
+      const target = Object.hasOwn(base, key) ? base[key] : undefined;
       if (!isRecord(target)) {
         if (JSON.stringify(prior) === JSON.stringify(value)) continue;
         throw Error('Incompatible Store history field');

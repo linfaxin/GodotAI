@@ -1,22 +1,22 @@
 import { playtestJSON } from '@godot-js/engine/playtest/game';
 import type { GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
 
-type RenderedSample = Extract<Extract<GameProbeResult, { ok: true }>['result'], { mode: 'rendered' }>;
+type Probe = Extract<GameProbeResult, { ok: true }>['result'];
+type SceneSample = Pick<Probe, 'run' | 'releaseId' | 'tree' | 'properties'> & {
+  viewport: { width: number; height: number; dpr: number };
+};
 
 /** Compare the observed scene, independently of transient node instance IDs. */
-export function comparePlaytestRender(before: RenderedSample, after: RenderedSample) {
-  const viewport = (sample: RenderedSample) => {
-    const { geometry: { width, height, dpr }, sourceWidth, sourceHeight } = sample.image;
-    return [width, height, dpr, sourceWidth, sourceHeight];
-  };
+export function comparePlaytestRender(before: SceneSample, after: SceneSample) {
   if (before.releaseId !== after.releaseId || before.run.buildKey !== after.run.buildKey || before.run.runId === after.run.runId)
     return { status: 'unavailable' as const, reason: 'run-identity' as const };
-  if (JSON.stringify(viewport(before)) !== JSON.stringify(viewport(after)))
+  if (before.viewport.width !== after.viewport.width || before.viewport.height !== after.viewport.height
+    || before.viewport.dpr !== after.viewport.dpr)
     return { status: 'unavailable' as const, reason: 'viewport' as const };
   if (before.tree.status !== 'sampled' || after.tree.status !== 'sampled' || before.tree.truncated || after.tree.truncated)
     return { status: 'unavailable' as const, reason: 'tree-coverage' as const };
 
-  const scene = (tree: Extract<RenderedSample['tree'], { status: 'sampled' }>) => {
+  const scene = (tree: Extract<SceneSample['tree'], { status: 'sampled' }>) => {
     const siblingCount = new Map<string | null, number>();
     return new Map(tree.nodes.map(({ path, name, type, parentPath }) => {
       const sibling = siblingCount.get(parentPath) ?? 0;
@@ -24,7 +24,7 @@ export function comparePlaytestRender(before: RenderedSample, after: RenderedSam
       return [path, { name, type, parentPath, sibling }];
     }));
   };
-  const properties = (sample: RenderedSample) => new Map(sample.properties.map(property => [
+  const properties = (sample: SceneSample) => new Map(sample.properties.map(property => [
     property.path + ':' + property.property, property.status === 'value' ? property.value : { unavailable: property.reason },
   ]));
   const differences: { kind: 'node' | 'property'; path: string }[] = [];

@@ -5,36 +5,31 @@ import {readParkedDrawProof} from '../dist/browser/dedicated/worker-parked-probe
 
 const channel = 'godotai.playtest/1';
 
-test('a parked probe is armed only after its matching owner acknowledges', () => {
+test('only a probe armed before parking can sample the first parked draw', () => {
   const owner = {};
-  let current = owner;
-  const publicEvents = [];
   const worker = createWorkerPlaytest(undefined, {
-    status: () => ({identity:current,ready:true}), startupComplete: () => true,
-    post: value => { publicEvents.push(value); return true; },
+    status: () => ({identity:owner,ready:true}), startupComplete: () => true, post: () => true,
   });
-  let request;
-  const pair = worker.armParkedProbe(5,(binding,packet) => {
-    assert.equal(binding,owner);
-    request = packet;
-    return true;
-  });
-  assert.equal(request.command,'present-parked');
-  const ack = {...request,kind:'ack',afterDraw:true};
+  const parked = {channel,kind:'parked',step:5};
+  const pair = worker.armParkedProbe(5);
   assert.equal(pair.ready(),false);
   worker.rendered(1,8,2);
-  assert.equal(pair.proof(),undefined);
-  assert.equal(worker.event(ack,JSON.stringify(ack),{}),false);
-  assert.equal(worker.event(ack,JSON.stringify(ack),owner),true);
+  assert.equal(worker.event(parked,JSON.stringify(parked),{}),false);
+  assert.equal(pair.ready(),false);
+  assert.equal(worker.event(parked,JSON.stringify(parked),owner),true);
   assert.equal(pair.ready(),true);
-  worker.rendered(1,8,2);
-  assert.equal(pair.proof(),undefined);
   worker.rendered(2,9,3);
+  assert.equal(pair.ready(),false);
+  worker.rendered(3,10,3);
   assert.deepEqual(pair.proof(),{step:5,iteration:9,renderSerial:2,geometryEpoch:3});
-  assert.deepEqual(publicEvents,[]);
-  current = {};
-  assert.equal(pair.proof(),undefined);
   pair.cancel();
+
+  const late = worker.armParkedProbe(5);
+  worker.rendered(4,11,3);
+  assert.equal(late.ready(),false);
+  assert.equal(late.proof(),undefined);
+  worker.withdraw(owner);
+  assert.equal(late.ready(),false);
 });
 
 test('a draw receipt is usable only with the same step, native iteration, serial, and geometry', () => {
