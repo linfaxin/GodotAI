@@ -13,9 +13,6 @@ export function comparePlaytestRender(before: SceneSample, after: SceneSample) {
   if (before.viewport.width !== after.viewport.width || before.viewport.height !== after.viewport.height
     || before.viewport.dpr !== after.viewport.dpr)
     return { status: 'unavailable' as const, reason: 'viewport' as const };
-  if (before.tree.status !== 'sampled' || after.tree.status !== 'sampled' || before.tree.truncated || after.tree.truncated)
-    return { status: 'unavailable' as const, reason: 'tree-coverage' as const };
-
   const scene = (tree: Extract<SceneSample['tree'], { status: 'sampled' }>) => {
     const siblingCount = new Map<string | null, number>();
     return new Map(tree.nodes.map(({ path, name, type, parentPath }) => {
@@ -31,10 +28,14 @@ export function comparePlaytestRender(before: SceneSample, after: SceneSample) {
     differenceCount++;
     if (differences.length < 32) differences.push({ kind, path });
   }
-  const beforeNodes = scene(before.tree), afterNodes = scene(after.tree);
-  for (const path of new Set([...beforeNodes.keys(), ...afterNodes.keys()])) {
-    if (playtestJSON(beforeNodes.get(path) ?? null) !== playtestJSON(afterNodes.get(path) ?? null))
-      recordDifference('node', path);
+  const beforeTree = before.tree, afterTree = after.tree;
+  const completeTree = beforeTree.status === 'sampled' && afterTree.status === 'sampled' && !beforeTree.truncated && !afterTree.truncated;
+  if (completeTree) {
+    const beforeNodes = scene(beforeTree), afterNodes = scene(afterTree);
+    for (const path of new Set([...beforeNodes.keys(), ...afterNodes.keys()])) {
+      if (playtestJSON(beforeNodes.get(path) ?? null) !== playtestJSON(afterNodes.get(path) ?? null))
+        recordDifference('node', path);
+    }
   }
   const beforeProperties = properties(before), afterProperties = properties(after);
   let missingProperty = false;
@@ -44,6 +45,7 @@ export function comparePlaytestRender(before: SceneSample, after: SceneSample) {
     else if (playtestJSON(left.value) !== playtestJSON(right.value)) recordDifference('property', path);
   }
   if (differenceCount) return { status: 'mismatch' as const, differenceCount, differences };
+  if (!completeTree) return { status: 'unavailable' as const, reason: 'tree-coverage' as const };
   if (missingProperty) return { status: 'unavailable' as const, reason: 'property-coverage' as const };
   return { status: 'match' as const, differenceCount, differences };
 }

@@ -151,13 +151,13 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 支持独立输入帧的项目可通过 `read_live_store` 读取已提交的 `inputTimeMs`。手动步进默认沿用这个时间。设置 `steps:1` 时可显式传入一个大于等于当前值的整数 `inputTimeMs`，用于控制长按等依赖输入时间的行为。
 
-物理步进可先返回 `pending`。用 `get_live_playtest_operation({runId, owner, operationId}, signal?)` 读取实际结算位置。重复同一 ID 和请求返回已有回执，变更请求内容返回 `operation_conflict`。取消等待时，已接收的输入可能仍会结算，可用同一 ID 确认。旧运行或旧绑定的 ID 不能用于新预览。
+物理步进可先返回 `pending`。用 `get_live_playtest_operation({runId, owner, operationId}, signal?)` 读取实际结算位置。单步输入队列满时，随后到达的实体松键保留到下一步。重复同一 ID 和请求返回已有回执，变更请求内容返回 `operation_conflict`。取消等待时，已接收的输入可能仍会结算，可用同一 ID 确认。旧运行或旧绑定的 ID 不能用于新预览。
 
 Full/debug 在 `control_live_playtest` 确认暂停后可用 `probe_stable_live_store({runId, storePath, tree?, props?, geometryHit?})` 取得绘制前后权威 Store 未变化的联合观察。回执中 `presentation: 'unconfirmed'` 表示当前画面投影的 Store 版本尚未得到确认。`geometryHit: {x, y, targets, pick}` 在同一次绘制中测试最多 16 个所列根视口 Control 的几何范围，坐标归一化到视口，`pick: 'top'` 按 `targets` 的顺序选首个匹配。任意脚本命中规则与实际输入接收者用各自的试玩证据核对。
 
 归档停帧可用 `read_playtest_render_evidence({archiveId, timeline, frameId, runId})` 取得当前画面。需要首次停帧画面时，先调用 `seek_playtest_frame({archiveId, timeline, frameId, captureFirstDraw: true})`，再用该次停帧的 `runId` 和 `source: 'first-parked'` 读取。探针采到目标停帧的第一次绘制才会留存，缺少证据时返回 `not_ready`。归档 Store 标为 `recorded-frame`。
 
-`compare_playtest_render_evidence({archiveId, timeline, frameId, runId})` 用隔离 Worker 重演同一帧，并与当前停帧的节点路径、类型、同级顺序及已声明的属性对照。回执的 `treeDepth` 给出场景树的比较深度，根节点深度为 0。确认差异时返回 `mismatch`，并给出差异路径和种类。视口不同、场景树采样被截断或缺少验证一致性所需的属性值时返回 `unavailable`。两次采样的运行 ID 可用于核对。
+`compare_playtest_render_evidence({archiveId, timeline, frameId, runId})` 用隔离 Worker 重演同一帧，并与当前停帧的节点路径、类型、同级顺序及已声明的属性对照。回执的 `treeDepth` 给出场景树的比较深度，根节点深度为 0。确认差异时返回 `mismatch`，并给出差异路径和种类。场景树采样截断后，双方已采到的属性仍可用于确认差异。视口不同或采样不足以判定一致时返回 `unavailable`。两次采样的运行 ID 可用于核对。
 
 ## 项目接入
 
@@ -457,7 +457,7 @@ node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/ev
 node scripts/playtest-archive.mjs suite suite.json --site /path/to/full-debug-site --out regression-run
 ```
 
-每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选归档来自通过核验的同一次运行，独立重跑通过后才发布归档并写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode})`，核验所选归档和编辑器中的当前候选。
+每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选归档来自通过核验的同一次运行，独立重跑通过后才发布归档并写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode})`，核验所选归档和调用时的编辑器修订。核验期间修改候选后，需要重新发起核验。
 
 验证通过后，调用 `adopt_playtest_candidate({archiveId, artifactId, runId})`，分别传入原归档 ID 与验证回执中的候选产物 ID、运行 ID。采纳会重新比对原时间线的末步与摘要，并返回可打开的候选归档 ID。调用 `rollback_playtest_candidate({archiveId, rollbackArchiveId})` 时，`archiveId` 是采纳回执中的候选归档 ID。若验证来源是在线反馈片段，需要先用 `open_playtest_archive({file})` 导入同一构建的完整原档并取得 `rollbackArchiveId`。先导入完整原档，再打开反馈和采纳候选，能在同一工作台完成回退。
 

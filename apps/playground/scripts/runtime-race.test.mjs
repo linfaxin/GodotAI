@@ -81,11 +81,13 @@ function buildFixture(state='running'){
  };
  const compile=source.slice(source.indexOf('const buildStatus='),source.indexOf('function controls('));
  const compilation=source.slice(source.indexOf('let pendingCompilation:'),source.indexOf('async function languageQuery('));
+ const candidate=source.slice(source.indexOf(' prepareCandidate(){'),source.indexOf(' async startCapture('));
  const invalidate=source.slice(source.indexOf('function invalidatePlay('),source.indexOf('function initialProject('));
  const cancellationStart=source.indexOf('function cancelLaunch(');
  const cancellation=source.slice(cancellationStart,source.indexOf("window.addEventListener('pagehide'",cancellationStart));
  const toolbar=source.slice(source.indexOf("$('run').onclick="),source.indexOf("$<HTMLSelectElement>('mode').onchange="));
- const javascript=ts.transpileModule(cancellation+invalidate+compilation+compile+toolbar,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+ const javascript=ts.transpileModule(cancellation+invalidate+compilation+compile+toolbar+
+  `const prepareCandidate=({${candidate}}).prepareCandidate;`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
  vm.createContext(context);vm.runInContext(javascript,context);
  recorder.subscribe(()=>vm.runInContext('reconcileCancelledLaunches()',context));
  const variant='single-pack',manifest={variant,buildKey:'a'.repeat(64),artifactId:'b'.repeat(64)};
@@ -112,6 +114,15 @@ test('overlapping builds for one revision share only an in-flight compiler reque
  assert.notEqual(fresh,next);
  requests[2].resolve({});
  await fresh;
+});
+
+test('candidate preparation rejects a revision edited before compilation',async()=>{
+ const f=buildFixture();
+ f.context.nativePreview.supportsArchivePlaytest=true;
+ const start=vm.runInContext('prepareCandidate()',f.context);
+ f.edit();
+ await assert.rejects(start(new AbortController().signal),/项目已变化，请重新验证候选/);
+ assert.equal(f.requests.length,0);
 });
 
 test('accepting a new build aborts the old preview preparation before the new compiler reply',async()=>{

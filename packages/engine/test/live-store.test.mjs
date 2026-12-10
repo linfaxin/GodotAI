@@ -5,7 +5,7 @@ import {createRuntimeBinding} from '../dist/runtime-host.js';
 import {ControlledPlaytestStore, PlaytestController} from '../dist/playtest/game.js';
 import {LIVE_STORE_CHANNEL, readLiveStoreReply} from '../dist/playtest/live.js';
 
-function fixture({initial = {count:0}, purpose, pointers} = {}) {
+function fixture({initial = {count:0}, purpose, pointers, actions = ['count']} = {}) {
   const store = new ControlledPlaytestStore('live-store', initial);
   const queue = [], replies = [], projectEvents = [];
   let now = 0, request = 0, physicsFrame = 0, paused = false;
@@ -29,7 +29,7 @@ function fixture({initial = {count:0}, purpose, pointers} = {}) {
     store.update(state => { state.count += input.filter(edge => edge.pressed).length; });
   };
   const game = new PlaytestController({
-    contract:{version:1,stateVersion:'live-store',tickRate:60,actions:['count'],assertions:{valid:'invariant'},inputFrames:true,...(pointers && {pointers:true})},
+    contract:{version:1,stateVersion:'live-store',tickRate:60,actions,assertions:{valid:'invariant'},inputFrames:true,...(pointers && {pointers:true})},
     store, staged:{}, pause:value=>{paused=value;}, observe:()=>({native:{},assertions:{valid:true}}),
     advance:(step,input,held,_delta,inputTimeMs)=>count(step,input,held,inputTimeMs),
     applyInput:count, publish:value=>channel.emit(value),
@@ -223,6 +223,28 @@ test('live steps keep script-owned holds through physical input and resume', () 
   host.game.input('count',true);
   host.tick();
   assert.equal(host.store.value.count,count+1);
+});
+
+test('a full live step executes its admitted script and defers a physical release', () => {
+  const host = fixture({actions:['count','hold']});
+  host.qualify();
+  const {owner} = host.command({kind:'read',path:'/count'}).result;
+  const op = (kind,operationId,fields) => host.command({kind,owner,operationId,...fields}).result;
+  host.game.input('hold',true);
+  host.tick();
+  assert.equal(op('pause',1).status,'paused');
+
+  const input = Array.from({length:48},(_,index) => ({action:'count',pressed:index%2===0}));
+  assert.equal(op('step',2,{steps:1,input}).status,'pending');
+  host.game.input('hold',false);
+  host.tick();
+  assert.equal(op('operation',2).status,'advanced');
+  assert.equal(host.store.value.count,25);
+  assert.deepEqual(host.heldActions.at(-1),['hold']);
+
+  assert.equal(op('step',3,{steps:1,inputOnly:true}).status,'advanced');
+  assert.deepEqual(host.heldActions.at(-1),[]);
+  assert.equal(host.store.value.count,25);
 });
 
 test('live queued requests cannot execute after timeout, cancellation, or rebinding in the same run', () => {

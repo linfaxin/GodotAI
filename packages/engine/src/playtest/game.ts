@@ -16,6 +16,7 @@ export const PLAYTEST_CHANNEL = 'godotai.playtest/1';
 export const PLAYTEST_GROUP = '__godotai_playtest_v1';
 export const PLAYTEST_TICK_RATE = 60;
 const defaultDeltaMs = 1000 / PLAYTEST_TICK_RATE;
+const MAX_PENDING_INPUTS = 48;
 export const MAX_PLAYTEST_DELTA_MS = 1000;
 const validPlaytestDelta = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
   && value > 0 && value <= MAX_PLAYTEST_DELTA_MS;
@@ -96,7 +97,7 @@ export interface PlaytestStepRequest {
 
 export function validPlaytestStep(value: unknown): value is PlaytestStepRequest {
   if (!isObject(value) || !Number.isSafeInteger(value.steps) || Number(value.steps) < 1 || Number(value.steps) > MAX_CAPTURE_STEP_BATCH
-    || value.input !== undefined && (!Array.isArray(value.input) || value.input.length > 48 || !value.input.every(edge =>
+    || value.input !== undefined && (!Array.isArray(value.input) || value.input.length > MAX_PENDING_INPUTS || !value.input.every(edge =>
       isObject(edge) && typeof edge.action === 'string' && idPattern.test(edge.action) && typeof edge.pressed === 'boolean'
       && Object.keys(edge).length === 2))
     || value.pointers !== undefined && (!Array.isArray(value.pointers) || value.pointers.length > 24
@@ -1156,7 +1157,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       if (held) return;
     }
     const consumed = this.pendingStep?.consumedInput ?? 0;
-    if (this.inputs.length - consumed >= 48) {
+    // While paused only releases can arrive. They queue behind any admitted step inputs.
+    if (!this.livePaused && this.inputs.length - consumed >= MAX_PENDING_INPUTS) {
       // Keep previously admitted input intact while the recording is paused.
       if (this.capturePaused || this.capturePauseRequest) return;
       if ((this.mode === 'record' || this.mode === 'branch') && !this.streamFailed) {
@@ -1325,7 +1327,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         return liveStoreError('not_ready');
       if (mutation.input?.some(edge => !this.game.contract.actions.includes(edge.action)) ||
         mutation.inputTimeMs !== undefined && (!this.game.contract.inputFrames || mutation.inputTimeMs < this.inputTimeMs) ||
-        (mutation.input?.length ?? 0) + this.inputs.length > 48 || this.step > Number.MAX_SAFE_INTEGER - mutation.steps)
+        mutation.input?.length && mutation.input.length + this.inputs.length > MAX_PENDING_INPUTS ||
+        this.step > Number.MAX_SAFE_INTEGER - mutation.steps)
         return liveStoreError('invalid_input');
     }
     const operation: LiveOperation = { intent, kind:mutation.kind, target: this.pendingStep?.step ?? this.settled, receipt: {kind:'operation',owner,operationId,
@@ -1569,7 +1572,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
           || advance.steps > this.captureLimit - this.step || advance.input?.some(edge => !this.game.contract.actions.includes(edge.action))
           || advance.storage?.length && !this.game.contract.scopedStorage
           || advance.deltaMs !== undefined && !this.game.contract.variableDelta
-          || live && (!advance.inputOnly || this.inputs.length + (advance.input?.length ?? 0) > 48)) {
+          || live && (!advance.inputOnly || this.inputs.length + (advance.input?.length ?? 0) > MAX_PENDING_INPUTS)) {
           reject('invalid-capture-step'); break;
         }
         if (advance.inputOnly && (!this.game.contract.inputFrames || !this.lastClock)) { reject('input-frame-unavailable'); break; }
@@ -1857,7 +1860,9 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   private prepareInput(simulationStep: number, source?: PlaytestFrame): PendingStep {
-    const input = (source?.input ?? this.inputs).slice();
+    const inputLimit = this.activeLiveOperation?.kind === 'step' ? MAX_PENDING_INPUTS : this.inputs.length;
+    const input = source ? source.input.slice() : this.inputs.slice(0, inputLimit);
+    const consumedInput = source ? 0 : input.length;
     if (this.transfer) input.unshift(...Array.from(this.held, action => ({ action, pressed: false, cause: 'takeover' as const })));
     const held = new Set(this.held);
     for (const edge of input) {
@@ -1869,7 +1874,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     const inputTimeMs = this.game.contract.inputFrames
       ? source?.inputTimeMs ?? scriptedInputTime ?? Math.max(this.inputTimeMs, Date.now()) : 0;
     const deltaMs = simulationStep === this.game.store.step ? 0 : source?.deltaMs ?? this.captureStep?.deltaMs ?? defaultDeltaMs;
-    return { step: this.step + 1, simulationStep, deltaMs, inputTimeMs, input, held, consumedInput: source ? 0 : this.inputs.length };
+    return { step: this.step + 1, simulationStep, deltaMs, inputTimeMs, input, held, consumedInput };
   }
 
   private frameTiming(kind: 'tick' | 'input-only', simulationStep: number, inputTimeMs: number, deltaMs: number, settled = false) {

@@ -38,7 +38,8 @@ export interface PlaytestBuildRun extends PlaytestRun {
 interface PlaytestBindings {
   captureHistoryEnabled(): boolean;
   newProject(project: unknown): Promise<unknown>;
-  startCurrent(signal: AbortSignal, purpose: 'capture' | 'verify'): Promise<PlaytestBuildRun>;
+  startCapture(signal: AbortSignal): Promise<PlaytestBuildRun>;
+  prepareCandidate(): (signal: AbortSignal) => Promise<PlaytestBuildRun>;
   startArchive(header: PlaytestHeader, inputs: PlaytestReleaseInputs,
     loadPack: (sha256: string) => Promise<Uint8Array>, signal: AbortSignal, beforeLaunch: () => Promise<void>,
     isolated?: boolean, viewport?: { width: number; height: number }): Promise<PlaytestRun>;
@@ -1082,7 +1083,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let capture: PlaytestRecording | undefined;
     const previousId = summary?.id;
     try {
-      const run = await bindings.startCurrent(signal, 'capture');
+      const run = await bindings.startCapture(signal);
       const next = listen(run);
       label('正在确认玩法 Store 和第 0 步…');
       const declaration = await readPlaytestBaseline(next, signal, true);
@@ -2000,12 +2001,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let reason: string | undefined;
     let unbind = () => {};
     try {
+      const startCandidate = bindings.prepareCandidate();
       const originalFrame = anchor = await readTarget(source, { timeline: item.id, step: item.through }, operationSignal);
       originalDigest = await storage.timelineDigest(item.id, item.through);
       label('正在独立核验原构建…');
       verifiedSource = await withIsolatedSource(source, item, originalFrame, operationSignal, run => run.identity);
       label('正在构建和验证候选…');
-      candidate = await bindings.startCurrent(operationSignal, 'verify');
+      candidate = await startCandidate(operationSignal);
       const owner = candidateOwner = new PlaytestSession(candidate.transport, candidate.runId);
       unbind = owner.subscribe(event => {
         if (event.kind === 'frame' && event.frame) comparison.receive(event.frame);

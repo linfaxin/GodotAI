@@ -32,6 +32,11 @@ test('comparison requires independent runs with matching viewport and complete s
   right.viewport.dpr = 1;
   right.tree.truncated = true;
   assert.deepEqual(comparePlaytestRender(left, right), { status: 'unavailable', reason: 'tree-coverage' });
+  right.tree.nodes.pop();
+  right.properties[0].value.x = 4;
+  assert.deepEqual(comparePlaytestRender(left, right), { status: 'mismatch', differenceCount: 1, differences: [
+    { kind: 'property', path: '/root/Panel:position' },
+  ] });
 });
 
 test('missing property evidence blocks a match but preserves observed differences', () => {

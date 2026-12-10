@@ -394,7 +394,7 @@ function restorePreviewStatus(state:RunnerState){
  showPreviewState(state);
  workbench.setPreviewCanStop(state!=='idle'&&state!=='exited');
 }
-function compile(focusPreview=false, playtest?: { signal:AbortSignal;purpose:'capture'|'verify';resolve(run: PlaytestBuildRun): void; reject(error: unknown): void }){
+function compile(focusPreview=false, playtest?: { signal:AbortSignal;resolve(run: PlaytestBuildRun): void; reject(error: unknown): void }){
  if(!ready||!current||!nativePreview)return;if(current.engineProfile!==siteEngineProfile){toast('项目与当前引擎配置不匹配，原文已保留');return;}
  if(pendingBuilds>=MAX_PENDING_OPERATIONS||cancelledLaunches.size>=MAX_PENDING_OPERATIONS)return;
  const playtestSource=playtest?JSON.stringify(exportProject(current)):undefined;
@@ -435,7 +435,7 @@ function compile(focusPreview=false, playtest?: { signal:AbortSignal;purpose:'ca
    assertCompiledRelease(sessionReleaseContext,response.manifest);
    if(applyCompiledImportReceipts(current,response.manifest)){storage.stage(selected.id,current);void save();}
    const result=await preview.run(response.pack,rev,response.manifest,response.artifactSet,configuration?generation=>
-    debugRecorder.registerPreview(attemptId,{generation,release:debugRelease(preview.context,preview.manifest),configuration}):undefined,intent.signal,playtest?.purpose);
+    debugRecorder.registerPreview(attemptId,{generation,release:debugRelease(preview.context,preview.manifest),configuration}):undefined,intent.signal,playtest?'capture':undefined);
    if(playtest&&key===runSerial&&!intent.signal.aborted){
     if(!preview.interaction||!preview.context.candidateId||!('runId' in result)||!result.runId||!('workerId' in result)||typeof result.workerId!=='string'
      ||!('runConfigurationHash' in result)||typeof result.runConfigurationHash!=='string')throw Error('试玩录制需要 Full/debug Worker');
@@ -591,19 +591,21 @@ const playtestPanel=createPlaytestPanel({
   if(project.engineProfile!==siteEngineProfile)throw Error(`项目需要 ${project.engineProfile}，本站使用 ${siteEngineProfile}`);
   await select(registerImportedProject(project),false);
  },
- async startCurrent(signal,purpose){
-  signal.throwIfAborted();
+ prepareCandidate(){
   const preview=nativePreview;
   if(!preview?.supportsArchivePlaytest)throw Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览');
+  if(!ready||!current)throw Error('编译器未准备好');
+  const projectId=selected.id;
   const previousRevision=revision;
-  if(purpose==='verify'){
-   if(!ready||!current||pendingBuilds>=MAX_PENDING_OPERATIONS)throw Error('编译器未准备好');
-   const projectId=selected.id;
+  const assertCurrent=()=>{
+   if(preview!==nativePreview||revision!==previousRevision||selected.id!==projectId)throw Error('项目已变化，请重新验证候选');
+  };
+  return async signal=>{
+   signal.throwIfAborted();
+   assertCurrent();
+   if(!ready||pendingBuilds>=MAX_PENDING_OPERATIONS)throw Error('编译器未准备好');
    const project=JSON.stringify(exportProject(current));
    if(playtestBytes(project)>MAX_PROJECT_DOCUMENT_BYTES)throw Error('项目文档不能超过 128 MB');
-   const assertCurrent=()=>{
-    if(preview!==nativePreview||revision!==previousRevision||selected.id!==projectId)throw Error('项目已变化，请重新验证候选');
-   };
    let response;
    pendingBuilds++;
    try{response=await compileRevision();}finally{pendingBuilds--;}
@@ -625,13 +627,19 @@ const playtestPanel=createPlaytestPanel({
      releaseRoot:preview.context.releaseRoot,context:{releaseId:preview.context.engineReleaseId,descriptorHash:preview.context.descriptorHash,candidateId:preview.context.candidateId},
      sourceRevision:previousRevision,compiled:manifest,project,manifest:response.artifactSet?.manifest,packs,assertCurrent};
    }catch(error){await stop();throw error;}
-  }
+  };
+ },
+ async startCapture(signal){
+  signal.throwIfAborted();
+  const preview=nativePreview;
+  if(!preview?.supportsArchivePlaytest)throw Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览');
+  const previousRevision=revision;
   invalidatePlay();
   await preview.stop();
   signal.throwIfAborted();
   if(preview!==nativePreview||revision!==previousRevision)throw Error('项目已变化，请重新开始试玩操作');
   return new Promise((resolve,reject)=>{
-   if(!compile(false,{signal,purpose,resolve,reject}))
+   if(!compile(false,{signal,resolve,reject}))
     reject(Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览'));
   });
  },
