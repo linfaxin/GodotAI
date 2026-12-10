@@ -90,6 +90,11 @@ try {
   const property = playerPosition(rendered.data);
   assert.equal(property.instanceId, player.instanceId);
   assert.equal(property.status, 'value');
+  const comparison = unwrap(await call('compare_playtest_render_evidence', input));
+  assert.equal(comparison.frameId, frameId);
+  assert.equal(comparison.runId, runId);
+  assert.notEqual(comparison.remountedRunId, runId);
+  assert.equal(comparison.status, 'match', JSON.stringify(comparison));
   assert.equal((await call('read_playtest_render_evidence', {...input, runId: 'stale'})).error.code, 'not_ready');
   assert.equal((await call('read_playtest_render_evidence', {...input, step: 9})).error.code, 'not_ready');
   assert.equal((await call('read_playtest_render_evidence', {...input, archiveId: 'other'})).error.code, 'not_found');

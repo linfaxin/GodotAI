@@ -1,10 +1,12 @@
-import { snapshotStore, type StoreObject, type StoreSnapshot } from './store.js';
+import { applyStoreOperations, readStoreOperations, snapshotStore, type StoreObject, type StoreOperation, type StoreSnapshot } from './store.js';
 
 export interface StoreHistoryFrame<State> {
   readonly state: StoreSnapshot<State>;
   readonly reason: string;
   readonly tickedTimeMs: number;
   readonly timestamp: number;
+  /** Effective operations relative to the preceding commit, if recorded. */
+  readonly operations?: readonly StoreOperation[];
 }
 
 export interface StoreHistoryDump<State> {
@@ -20,7 +22,7 @@ export type StoreHistorySlice<State> = Omit<StoreHistoryDump<State>, 'initialSta
   readonly pruneEpoch: number;
 };
 
-export type StoreCommit<State> = Pick<StoreHistoryFrame<State>, 'state' | 'reason' | 'timestamp'>;
+export type StoreCommit<State> = Omit<StoreHistoryFrame<State>, 'tickedTimeMs'>;
 
 export const MAX_STORE_COMMITS_PER_STEP = 64;
 export const MAX_STORE_HISTORY_FRAMES = 8192;
@@ -54,6 +56,11 @@ export class StoreHistory<State extends StoreObject> {
   getFrameInfoAt(index: number) {
     const frame = this.frames[index];
     return frame && copy(frame);
+  }
+
+  /** @internal Only trusted projections may read the owned frame without copying it. */
+  peekFrame(index: number): Readonly<StoreHistoryFrame<State>> | undefined {
+    return this.frames[index];
   }
 
   dump(): StoreHistoryDump<State> {
@@ -109,8 +116,12 @@ export class StoreHistory<State extends StoreObject> {
         || !Number.isFinite(frame.timestamp) || frame.timestamp < 0
         || !Number.isFinite(frame.tickedTimeMs) || frame.tickedTimeMs < (previous?.tickedTimeMs ?? 0))
         throw Error('Invalid Store history frame');
-      frames.push({ state: snapshotStore(frame.state as State, previous?.state), reason: frame.reason,
-        timestamp: frame.timestamp, tickedTimeMs: frame.tickedTimeMs });
+      const state = snapshotStore(frame.state as State, previous?.state);
+      const operations = previous && frame.operations !== undefined ? readStoreOperations(frame.operations) : undefined;
+      if (previous && operations && JSON.stringify(applyStoreOperations(previous.state, previous.state, operations)) !== JSON.stringify(state))
+        throw Error('Store operations do not reconstruct their commit');
+      frames.push({ state, reason: frame.reason, timestamp: frame.timestamp, tickedTimeMs: frame.tickedTimeMs,
+        ...(operations && { operations }) });
     }
     return { initial, frames, cursor: dump.currentFrameIndex, time: tickedTimeMs };
   }
@@ -125,21 +136,21 @@ export class StoreHistory<State extends StoreObject> {
   }
 
   /** Apply compatible initial-state changes while retaining changes already made by historical commits. */
-  mergeFrom(source: StoreHistoryDump<State> | StoreHistory<State>): boolean {
+  mergeFrom(source: StoreHistoryDump<State> | StoreHistory<State>, options?: { requireOperations?: boolean }): boolean {
     this.assertWritable();
-    const dump = source instanceof StoreHistory ? source.dump() : source;
-    const oldInitial = snapshotStore(dump.initialState as State) as StoreObject;
-    const newInitial = this.initial as StoreObject;
     try {
-      const first = dump.frames[0].state as StoreObject;
-      let previous = first;
+      const dump = source instanceof StoreHistory ? source.dump() : source;
+      const original = this.prepareRestore(dump);
+      let previous = original.initial;
       // The first retained entry may already include writes made before pruning.
-      let migrated = applyChanges(oldInitial, first, newInitial);
-      const frames = dump.frames.map(frame => {
-        const recorded = frame.state as StoreObject;
-        migrated = applyChanges(previous, recorded, migrated);
-        previous = recorded;
-        return { ...frame, state: migrated as StoreSnapshot<State> };
+      let migrated = this.initial;
+      const frames = original.frames.map(frame => {
+        if (options?.requireOperations && !frame.operations && JSON.stringify(previous) !== JSON.stringify(frame.state))
+          throw Error('Store operation history is incomplete');
+        migrated = frame.operations ? applyStoreOperations(previous, migrated, frame.operations)
+          : snapshotStore(applyChanges(previous, frame.state, migrated) as State, migrated);
+        previous = frame.state;
+        return { ...frame, state: migrated };
       });
       this.restoreFromDump({ ...dump, frames, initialState: this.initial });
       return true;
@@ -163,6 +174,8 @@ export class StoreHistory<State extends StoreObject> {
     while (remove < this.cursor && this.frames[remove + 1].tickedTimeMs <= cutoff) remove++;
     if (remove) {
       this.frames.splice(0, remove);
+      const { operations: _past, ...first } = this.frames[0];
+      this.frames[0] = first;
       this.cursor -= remove;
       this.epoch++;
     }
@@ -190,9 +203,11 @@ function applyChanges(before: StoreObject, after: StoreObject, base: StoreObject
   for (const [key, value] of Object.entries(after)) {
     const prior = Object.hasOwn(before, key) ? before[key] : undefined;
     if (prior === value || Array.isArray(prior) && Array.isArray(value) && JSON.stringify(prior) === JSON.stringify(value)) continue;
+    const target = Object.hasOwn(base, key) ? base[key] : undefined;
+    if (Array.isArray(prior) && target !== prior && JSON.stringify(target) !== JSON.stringify(prior))
+      throw Error('Incompatible Store history array');
     let next = value;
     if (isRecord(prior) && isRecord(value)) {
-      const target = Object.hasOwn(base, key) ? base[key] : undefined;
       if (!isRecord(target)) {
         if (JSON.stringify(prior) === JSON.stringify(value)) continue;
         throw Error('Incompatible Store history field');

@@ -11,6 +11,12 @@ import { isWorkerEngineOutcome, isWorkerHostCleanupOutcome,
   type WorkerEngineOutcome, type WorkerHostCleanupOutcome } from './worker-session.js';
 import { WorkerProjectCommandCredits,workerProjectCommandBytes } from './worker-project-channel.js';
 import { WorkerLogBudget } from './worker-log.js';
+import {LIVE_STORE_CHANNEL, MAX_LIVE_STORE_TIMEOUT_MS, liveStoreError, liveStoreSequence, readLiveStoreCommand, readLiveStoreReply,
+  type LiveStoreCommand, type LiveStoreInput, type LiveStoreResult} from '../../playtest/live.js';
+export type {LiveStoreCommand, LiveStoreInput, LiveStoreResult} from '../../playtest/live.js';
+import {probeStableLiveStore as readStableLiveStoreProbe, type LiveGameProbeInput} from './worker-live-probe.js';
+import {readParkedDrawProof, validParkedProbeStep} from './worker-parked-probe.js';
+export type {LiveGameProbeInput, LiveGameProbeResult} from './worker-live-probe.js';
 import {captureBrowserArtifact,browserArtifactTransfers} from '../artifact-input.js';
 import {
   INPUT_RECEIPT_MS, INPUT_START_MS, INTERACTION_VERSION, inputStatus, interactionError, interactionNow,
@@ -27,7 +33,7 @@ import {prepareRuntimeSet, readRuntimeWriteResult, RUNTIME_WRITE_VERSION, runtim
   supportsWorkerRuntimeWrite, type RuntimeSetInput, type RuntimeSetResult, type RuntimeWriteResult,
   type RuntimeWriteState, type RuntimeWriteUnconfirmed} from './worker-runtime-write.js';
 import {readRuntimeWriteId, sameRuntimeWrite, scheduleRuntimeWriteDeadline, type RuntimeWriteId} from './worker-runtime-write-transport.js';
-import {prepareRuntimeProperties, readNativePropertyResult, runtimePropertiesError, runtimePropertiesUnconfirmed,
+import {snapshotRuntimePropertyData, prepareRuntimeProperties, readNativePropertyResult, runtimePropertiesError, runtimePropertiesUnconfirmed,
   supportsWorkerRuntimeProperties, RUNTIME_PROPERTIES_VERSION, type DescribeInput, type ReadInput, type WriteInput,
   type PropertyKind, type PropertyCommand, type PropertyResult, type ResultByKind, type NativeResult,
   type RuntimePropertiesState, type AccessReason, type Correlation} from './worker-runtime-properties.js';
@@ -132,10 +138,12 @@ interface Session {
   beatSequence: number; resumeEpoch: number; logs: WorkerLogBudget;
   projectQueue: Array<{ data: Record<string, unknown>; projectSequence?: number }>; projectBytes: number;
   commands:WorkerProjectCommandCredits;commandSequence:number;
+  liveStoreVersion?: number; liveStoreSequence: number;
+  liveStore?: {id:number;command:LiveStoreCommand;deadline:number;finish(result:LiveStoreResult):void};
   interactionVersion?: number;
   capture?: CaptureRequest;
   probeSequence: number;
-  probe?: {id: string; query: GameProbeQuery; deadline: number; receipt: GameProbeReceipt; finish(result: GameProbeResult): void};
+  probe?: {id: string; query: GameProbeQuery; deadline: number; receipt: GameProbeReceipt; parkedStep?:number; finish(result: GameProbeResult): void};
   observation?: ObservationRequest;
   observationSampleSeq: number;
   runtimeWrite?: PendingRuntimeWrite;
@@ -224,6 +232,7 @@ export class WorkerPreviewRunner {
       report.reason === 'forced-frame-disposal' || report.reason === 'crashed' ? 'transport_lost' : 'run_ended',
       s.inputScript.receipt, 'outcome_unknown'));
     s.observation?.finish(observationError('run_ended'));
+    s.liveStore?.finish(liveStoreError('run_ended'));
     s.runtimeWrite?.retire(report.reason === 'forced-frame-disposal' || report.reason === 'crashed' ? 'transport_lost' : 'run_ended');
     s.runtimeProperties?.retire(report.reason === 'forced-frame-disposal' || report.reason === 'crashed' ? 'transport_lost' : 'run_ended');
     s.runtimeMethod?.retire(report.reason === 'forced-frame-disposal' || report.reason === 'crashed' ? 'transport_lost' : 'run_ended');
@@ -261,7 +270,9 @@ export class WorkerPreviewRunner {
     frame.title = 'Godot Worker preview';
     // The host bridges still enforce user activation and resource budgets.
     // Delegate their browser permissions across the separate preview origin.
-    frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-pointer-lock allow-downloads allow-popups');
+    const verification = playtestPurpose === 'verify';
+    frame.setAttribute('sandbox', verification ? 'allow-scripts allow-same-origin' : 'allow-scripts allow-same-origin allow-pointer-lock allow-downloads allow-popups');
+    if (verification) frame.tabIndex = -1;
     const features = ['autoplay', 'fullscreen', 'microphone', 'midi', 'xr-spatial-tracking', 'clipboard-read', 'clipboard-write'];
     const policy = (frame as HTMLIFrameElement & { featurePolicy?: { features?(): string[] } }).featurePolicy;
     const recognized = policy?.features?.();
@@ -270,7 +281,8 @@ export class WorkerPreviewRunner {
     // with console warnings. Omitting ignored tokens preserves its API behavior.
     const delegated = recognized ? features.filter(feature => recognized.includes(feature))
       : /\bFirefox\/\d/.test(userAgent) ? ['fullscreen', 'microphone'] : features;
-    frame.setAttribute('allow', delegated.join('; ')); frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.setAttribute('allow', (verification ? delegated.map(feature => feature + " 'none'") : delegated).join('; '));
+    frame.setAttribute('referrerpolicy', 'no-referrer');
     const url = new URL(this.previewUrl); url.searchParams.set('editorOrigin', this.editorOrigin); frame.src = url.href;
     const channel = new MessageChannel();
     let resolveRun!: Session['resolveRun'], rejectRun!: Session['rejectRun'], resolveExit!: Session['resolveExit'];
@@ -279,7 +291,7 @@ export class WorkerPreviewRunner {
     const s: Session = { identity, frame, port: channel.port1, peer: channel.port2, state: 'loading-frame', epoch: 0, settled: false,
       lastWorkerBeat: now(), beatSequence: -1, resumeEpoch: 0, logs: new WorkerLogBudget(frozen.configuration.budgets), projectQueue: [], projectBytes: 0,
       commands:new WorkerProjectCommandCredits(frozen.configuration.budgets.maxProjectEvents!,frozen.configuration.budgets.maxProjectBytes!),commandSequence:0,
-      inputSequence: 0, inputScriptSequence: 0, observationSampleSeq: 0, accessSequence: 0, probeSequence: 0, resolveRun, rejectRun, exit, resolveExit };
+      liveStoreSequence: 0, inputSequence: 0, inputScriptSequence: 0, observationSampleSeq: 0, accessSequence: 0, probeSequence: 0, resolveRun, rejectRun, exit, resolveExit };
     this.active = s;
     this.interactionVersions.set(identity.runId, null);
     if (this.interactionVersions.size > MAX_RECEIPTS) this.interactionVersions.delete(this.interactionVersions.keys().next().value!);
@@ -333,6 +345,14 @@ export class WorkerPreviewRunner {
           current.reply(m.result);
         return;
       }
+      if (m.type === 'live-store-result') {
+        const current = s.liveStore;
+        if (!current || m.request !== current.id) return;
+        if (s.state !== 'running') current.finish(liveStoreError('run_ended'));
+        else if (interactionNow() >= current.deadline) current.finish(liveStoreError('timeout'));
+        else current.finish(readLiveStoreReply(current.command, m.result, m.owner) ?? liveStoreError('not_ready'));
+        return;
+      }
       if (m.type === 'runtime-observation-result') {
         const current = s.observation;
         if (!current || m.requestId !== current.id) return;
@@ -354,7 +374,9 @@ export class WorkerPreviewRunner {
         if (s.state !== 'running') { current.finish(gameProbeError('run_ended', undefined, current.receipt)); return; }
         if (interactionNow() >= current.deadline) { current.finish(gameProbeError('timeout', undefined, current.receipt)); return; }
         const response = readGameProbeWireResult(current.query, m.result) ?? gameProbeError('probe_failed', 'invalid_result');
-        const result = attachGameProbeReceipt(response, current.receipt);
+        const result = attachGameProbeReceipt(response.ok && current.parkedStep !== undefined
+          && !readParkedDrawProof(m.parkedDraw, current.parkedStep, response.result)
+          ? gameProbeError('not_ready', 'parked_draw_unconfirmed') : response, current.receipt);
         current.finish(interactionNow() >= current.deadline ? gameProbeError('timeout', undefined, current.receipt) : result);
         return;
       }
@@ -404,6 +426,7 @@ export class WorkerPreviewRunner {
       } else if (m.type === 'phase' && RUN_PHASES.includes(s.state as typeof RUN_PHASES[number])) {
         if (RUN_PHASES.indexOf(m.phase) !== RUN_PHASES.indexOf(s.state as typeof RUN_PHASES[number]) + 1) return;
         if (m.phase === 'running') {
+          if (m.liveStoreVersion === 1) s.liveStoreVersion = 1;
           const observationVersion = supportsWorkerObservation(this.release) ? RUNTIME_OBSERVATION_VERSION : undefined;
           if (m.observationVersion !== observationVersion) {
             this.beginStop(s, 'runtime-failed', 'Runtime observation ABI does not match the release');
@@ -521,6 +544,7 @@ export class WorkerPreviewRunner {
     if(cause!=='stopped')s.failure=previewDiagnostic(detail??cause);
     const before = s.state;
     s.observation?.finish(observationError('run_ended'));
+    s.liveStore?.finish(liveStoreError('run_ended'));
     s.runtimeWrite?.retire(cause === 'unresponsive' ? 'transport_lost' : 'run_ended');
     s.runtimeProperties?.retire(cause === 'unresponsive' ? 'transport_lost' : 'run_ended');
     s.runtimeMethod?.retire(cause === 'unresponsive' ? 'transport_lost' : 'run_ended');
@@ -837,10 +861,12 @@ export class WorkerPreviewRunner {
       ...(supported ? {version: GAME_PROBE_VERSION} : {})};
   }
 
-  gameProbe(input: GameProbeInput, signal?: AbortSignal): Promise<GameProbeResult> {
+  gameProbe(input: GameProbeInput, signal?: AbortSignal, parkedStep?: number): Promise<GameProbeResult> {
     const prepared = prepareGameProbe(input, signal);
     if (!prepared.ok) return Promise.resolve(prepared);
     const {runId, query, timeoutMs} = prepared.result;
+    if (parkedStep !== undefined && (!query.screenshot || !validParkedProbeStep(parkedStep)))
+      return Promise.resolve(gameProbeError('invalid_input'));
     const session = this.active;
     if (session?.identity.runId !== runId)
       return Promise.resolve(gameProbeError(this.gameProbeVersions.has(runId) ? 'run_ended' : 'not_found'));
@@ -871,8 +897,8 @@ export class WorkerPreviewRunner {
       const stopTimer = scheduleRuntimeWriteDeadline(deadline, () => cancel('timeout'));
       if (signal) EventTarget.prototype.addEventListener.call(signal, 'abort', abort, {once: true});
       if (signal && readAborted.call(signal)) { finish(gameProbeError('cancelled')); return; }
-      session.probe = {id, query, deadline, receipt, finish};
-      try { session.port.postMessage({...envelope, type: 'game-probe-request', query, deadline}); }
+      session.probe = {id, query, deadline, receipt, finish, parkedStep};
+      try { session.port.postMessage({...envelope, type: 'game-probe-request', query, deadline, parkedStep}); }
       catch { session.probe = undefined; finish(gameProbeError('probe_failed', 'dispatch_failed')); }
     });
   }
@@ -1046,8 +1072,78 @@ export class WorkerPreviewRunner {
       this.inputRecords.delete(oldest);
     }
   }
+  probeStableLiveStore(input:LiveGameProbeInput,signal?:AbortSignal) {
+    return readStableLiveStoreProbe(this,input,signal);
+  }
+
+  readLiveStore(input: Omit<LiveStoreInput<Extract<LiveStoreCommand,{kind:'read'}>>,'kind'>, signal?:AbortSignal) {
+    return this.requestLiveStore(input, signal, 'read');
+  }
+
+  readLiveStoreHistory(input: Omit<LiveStoreInput<Extract<LiveStoreCommand,{kind:'history'}>>,'kind'>,signal?:AbortSignal) {
+    return this.requestLiveStore(input, signal, 'history');
+  }
+
+  controlLivePlaytest(input: LiveStoreInput<Exclude<LiveStoreCommand,{kind:'read'|'history'|'operation'}>>, signal?:AbortSignal) {
+    return this.requestLiveStore(input, signal);
+  }
+
+  getLivePlaytestOperation(input: {runId:string;owner:number;operationId:number;timeoutMs?:number}, signal?:AbortSignal) {
+    return this.requestLiveStore(input, signal, 'operation');
+  }
+
+  private requestLiveStore(input:unknown, signal?:AbortSignal, kind?:'read'|'history'|'operation'):Promise<LiveStoreResult> {
+    let runId:unknown, timeoutMs:unknown, command:LiveStoreCommand|undefined;
+    try {
+      const sanitized = snapshotRuntimePropertyData(input);
+      if (!sanitized || typeof sanitized !== 'object' || Array.isArray(sanitized)) return Promise.resolve(liveStoreError('invalid_input'));
+      const {runId:target, timeoutMs:timeout=5000, ...request} = sanitized as Record<string,unknown>;
+      runId = target;
+      timeoutMs = timeout;
+      if (kind && Object.hasOwn(request,'kind')) return Promise.resolve(liveStoreError('invalid_input'));
+      command = readLiveStoreCommand(kind ? {...request,kind} : request);
+      if (!command || kind === undefined && (command.kind === 'read' || command.kind === 'history' || command.kind === 'operation') ||
+        !validInteractionId(runId) || !liveStoreSequence(timeoutMs) || timeoutMs > MAX_LIVE_STORE_TIMEOUT_MS)
+        return Promise.resolve(liveStoreError('invalid_input'));
+      if (signal && readAborted.call(signal)) return Promise.resolve(liveStoreError('cancelled'));
+    } catch { return Promise.resolve(liveStoreError('invalid_input')); }
+
+    const target = this.active;
+    if (target?.identity.runId !== runId) return Promise.resolve(liveStoreError('not_found'));
+    if (target.state === 'stopping' || target.settled) return Promise.resolve(liveStoreError('run_ended'));
+    if (target.state !== 'running') return Promise.resolve(liveStoreError('not_ready'));
+    if (target.liveStoreVersion !== 1) return Promise.resolve(liveStoreError('unsupported'));
+    if (target.liveStore || target.liveStoreSequence >= Number.MAX_SAFE_INTEGER) return Promise.resolve(liveStoreError('busy'));
+
+    const id = ++target.liveStoreSequence, deadline = interactionNow() + timeoutMs;
+    const request = command;
+    return new Promise(resolve => {
+      const finish = (result:LiveStoreResult) => {
+        if (target.liveStore?.id !== id) return;
+        target.liveStore = undefined;
+        clearTimeout(timer);
+        if (signal) EventTarget.prototype.removeEventListener.call(signal,'abort',abort);
+        resolve(result);
+      };
+      const abort = () => {
+        finish(liveStoreError('cancelled'));
+        this.sendProjectCommand(target,{channel:LIVE_STORE_CHANNEL,kind:'cancel',request:id});
+      };
+      const timer = setTimeout(() => finish(liveStoreError('timeout')), timeoutMs);
+      target.liveStore = {id,command:request,deadline,finish};
+      if (signal) EventTarget.prototype.addEventListener.call(signal,'abort',abort,{once:true});
+      if (signal && readAborted.call(signal)) { abort(); return; }
+      if (!this.sendProjectCommand(target,{channel:LIVE_STORE_CHANNEL,request:id,deadline,command:request}))
+        finish(liveStoreError('busy'));
+    });
+  }
+
   command(data: Record<string, unknown>): boolean {
-    const s = this.active; if (!s || !this.live(s) || s.state !== 'running' || !isProjectData(data)) return false;
+    return this.active ? this.sendProjectCommand(this.active,data) : false;
+  }
+
+  private sendProjectCommand(s:Session,data:Record<string,unknown>):boolean {
+    if (!this.live(s) || s.state !== 'running' || !isProjectData(data)) return false;
     let snapshot:Record<string,unknown>,bytes:number;
     try{snapshot=structuredClone(data);bytes=workerProjectCommandBytes(snapshot);}catch{return false;}
     const commandSequence=s.commandSequence+1;if(!s.commands.reserve(commandSequence,bytes))return false;

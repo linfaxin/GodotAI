@@ -11,13 +11,13 @@ import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_ST
   type PlaytestArchive, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
   type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
 import {MAX_PLAYTEST_STEPS, isPlaytestReplayRate, validPlaytestStep, type PlaytestStepRequest} from '@godot-js/engine/playtest/game';
-import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestCaptureObserver, PlaytestContinuationInput, PlaytestReplayInput, PlaytestReplayObserver, PlaytestResumeReplayInput, PlaytestScrubInput, PlaytestSeekReplayInput, PlaytestStepReplayInput, PlaytestStopReplayInput} from './workbench/playtest-panel';
+import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestCaptureObserver, PlaytestContinuationInput, PlaytestRenderEvidenceInput, PlaytestReplayInput, PlaytestReplayObserver, PlaytestResumeReplayInput, PlaytestScrubInput, PlaytestSeekReplayInput, PlaytestStepReplayInput, PlaytestStopReplayInput} from './workbench/playtest-panel';
 import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
 import {snapshotRuntimePropertyData, prepareRuntimeProperties, runtimePropertiesError, type DescribeInput, type ReadInput, type WriteInput, type PropertyKind, type PropertyResult, prepareRuntimeObservation, prepareRuntimeSet, runtimeWriteError, type GameInput, type GameScreenshot, type InteractionResult,
   type ObservationResult, type PreparedRuntimeObservation, type RuntimeNodeInput, type RuntimeTreeInput, type ScreenshotInput,
   type RuntimeSetInput, type RuntimeSetResult, type WaitForInput, type WorkerPreviewRunner,
   gameProbeError, prepareGameProbe, type GameProbeInput, type GameProbeResult, runtimeMethodError, type DescribeMethodsInput, type CallMethodInput,
-  inputScriptFailure, type InputScriptInput, type RuntimeScriptDiagnostics} from '@godot-js/engine/browser/dedicated/worker-runner';
+  inputScriptFailure, type InputScriptInput, type RuntimeScriptDiagnostics, type LiveStoreResult, type LiveGameProbeInput, type LiveGameProbeResult} from '@godot-js/engine/browser/dedicated/worker-runner';
 
 type Recorder = ReturnType<typeof createDebugRecorder>;
 type ErrorCode = 'invalid_input' | 'not_found' | 'invalid_cursor' | 'revision_conflict' |
@@ -93,8 +93,9 @@ interface Actions {
   scriptDiagnostics?(): Pick<WorkerPreviewRunner, 'readScriptDiagnostics'> | undefined;
   runtimeWrite?(): Pick<WorkerPreviewRunner, 'runtimeWriteState' | 'setRuntimeProperty'> | undefined;
   runtimeProperties?(): Pick<WorkerPreviewRunner, 'runtimePropertiesState' | 'describeRuntimeProperties' | 'readRuntimeProperties' | 'writeRuntimeProperty'> | undefined;
-  gameProbe?(): Pick<WorkerPreviewRunner, 'gameProbe' | 'gameProbeState'> | undefined;
+  gameProbe?(): Pick<WorkerPreviewRunner, 'gameProbe' | 'gameProbeState' | 'probeStableLiveStore'> | undefined;
   inputScript?(): Pick<WorkerPreviewRunner, 'runGameInputScript' | 'inputScriptState'> | undefined;
+  liveStore?(): Pick<WorkerPreviewRunner, 'readLiveStore' | 'readLiveStoreHistory' | 'controlLivePlaytest' | 'getLivePlaytestOperation'> | undefined;
   playtestArchive?(): ReturnType<typeof createPlaytestPanel> | undefined;
   runtimeCall?(): Pick<WorkerPreviewRunner, 'runtimeCallState' | 'describeRuntimeMethods' | 'callRuntimeMethod' | 'getRuntimeTree'> | undefined;
   summerCall?(input: unknown, signal?: AbortSignal, selected?: SelectedRuntimeMethod): Promise<FacadeReply>;
@@ -597,8 +598,38 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     return archivedEvidence(() => actions.playtestArchive?.()?.controlCapture(input, paused, signal));
   }
 
+  const summarizeLiveStore = (reply:LiveStoreResult) => {
+    if (!reply.ok || reply.result.kind === 'operation') return reply;
+    if (reply.result.kind === 'history') return ok({kind:reply.result.kind,owner:reply.result.owner,next:reply.result.next,
+      length:reply.result.length,entries:reply.result.entries.length});
+    return ok({kind:reply.result.kind,owner:reply.result.owner,step:reply.result.step,
+      storeRevision:reply.result.storeRevision,found:reply.result.found});
+  };
+  const summarizeLiveInput = (input:unknown) => {
+    if (!input || typeof input !== 'object') return {};
+    const runId = Object.getOwnPropertyDescriptor(input,'runId')?.value;
+    const kind = Object.getOwnPropertyDescriptor(input,'kind')?.value;
+    const operationId = Object.getOwnPropertyDescriptor(input,'operationId')?.value;
+    return {...(isId(runId) && {runId}), ...(['pause','resume','step'].includes(kind) && {kind}),
+      ...(isRevision(operationId) && {operationId})};
+  };
+  const unsupportedLiveStore = ():Promise<LiveStoreResult> => Promise.resolve({ok:false,error:{code:'unsupported'}});
+
   const api = Object.freeze({
     schemaVersion: 1 as const,
+    read_live_store: tool('read_live_store', (input:Parameters<WorkerPreviewRunner['readLiveStore']>[0], signal?:AbortSignal) =>
+      actions.liveStore?.()?.readLiveStore(input,signal) ?? unsupportedLiveStore(), summarizeLiveStore, summarizeLiveInput),
+    read_live_store_history: tool('read_live_store_history', (input:Parameters<WorkerPreviewRunner['readLiveStoreHistory']>[0], signal?:AbortSignal) =>
+      actions.liveStore?.()?.readLiveStoreHistory(input,signal) ?? unsupportedLiveStore(), summarizeLiveStore, summarizeLiveInput),
+    control_live_playtest: tool('control_live_playtest', (input:Parameters<WorkerPreviewRunner['controlLivePlaytest']>[0], signal?:AbortSignal) =>
+      actions.liveStore?.()?.controlLivePlaytest(input,signal) ?? unsupportedLiveStore(), summarizeLiveStore, summarizeLiveInput),
+    get_live_playtest_operation: tool('get_live_playtest_operation', (input:Parameters<WorkerPreviewRunner['getLivePlaytestOperation']>[0], signal?:AbortSignal) =>
+      actions.liveStore?.()?.getLivePlaytestOperation(input,signal) ?? unsupportedLiveStore(), summarizeLiveStore, summarizeLiveInput),
+    probe_stable_live_store: tool('probe_stable_live_store', (input:LiveGameProbeInput,signal?:AbortSignal):Promise<LiveGameProbeResult> =>
+      actions.gameProbe?.()?.probeStableLiveStore?.(input,signal) ?? Promise.resolve(gameProbeError('unsupported')),
+      result => result.ok ? ok({requestId:result.result.requestId, frame:result.result.frame, image:summarizeImage(result.result.image),
+        store:{association:result.result.store.association, presentation:result.result.store.presentation,
+          snapshot:summarizeLiveStore({ok:true,result:result.result.store.snapshot})}}) : result, summarizeLiveInput),
     describe_runtime_methods: tool('describe_runtime_methods', (input: DescribeMethodsInput, signal?: AbortSignal) =>
       actions.runtimeCall?.()?.describeRuntimeMethods(input, signal) ?? Promise.resolve(runtimeMethodError('unsupported'))),
     call_runtime_method: tool('call_runtime_method', (input: CallMethodInput, signal?: AbortSignal) =>
@@ -654,10 +685,19 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     read_playtest_frame: tool('read_playtest_frame', async (input: {archiveId: string} & PlaytestFrameSelector, signal?: AbortSignal) =>
       !validPosition(input) || !isId(input?.archiveId) ? fail('invalid_input', '需要归档、时间线及步号或帧 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.frame(input, signal), signal)),
-    read_playtest_render_evidence: tool('read_playtest_render_evidence', async (input: PlaytestReplayInput & {runId: string}, signal?: AbortSignal) =>
-      !validRecordedPosition(input) || !isId(input.runId) ? fail('invalid_input', '需要归档、时间线、录制帧及停帧运行 ID')
-        : archivedEvidence(() => actions.playtestArchive?.()?.readRenderEvidence(input, signal), signal), result =>
-      result.ok ? ok({...result.result, image: summarizeImage(result.result.image)}) : result),
+    read_playtest_render_evidence: tool('read_playtest_render_evidence', async (input: PlaytestRenderEvidenceInput, signal?: AbortSignal) =>
+      !validRecordedPosition(input) || !isId(input.runId) || input.source !== undefined && !['current','first-parked'].includes(input.source)
+        || input.geometryHit !== undefined && (input.source === 'first-parked'
+          || !prepareGameProbe({runId: input.runId, geometryHit: input.geometryHit}).ok)
+        ? fail('invalid_input', '需要归档、时间线、录制帧及停帧运行 ID。几何查询仅适用于当前停帧画面')
+        : archivedEvidence(() => actions.playtestArchive?.()?.readRenderEvidence(input, signal), signal), result => {
+      if (!result.ok) return result;
+      const {recordedStore: _store, image, ...data} = result.result;
+      return ok({...data, image: summarizeImage(image)});
+    }),
+    compare_playtest_render_evidence: tool('compare_playtest_render_evidence', async (input: PlaytestReplayInput & {runId: string;source?:'current'|'first-parked'}, signal?: AbortSignal) =>
+      !validRecordedPosition(input) || !isId(input.runId) || input.source !== undefined && !['current','first-parked'].includes(input.source) ? fail('invalid_input', '需要归档、时间线、录制帧及停帧运行 ID')
+        : archivedEvidence(() => actions.playtestArchive?.()?.compareRenderEvidence(input, signal), signal)),
     diff_playtest_frames: tool('diff_playtest_frames', async (input: {archiveId: string; from: PlaytestFrameSelector; to: PlaytestFrameSelector; field?: string}, signal?: AbortSignal) =>
       !isId(input?.archiveId) || !validPosition(input.from) || !validPosition(input.to)
         || input.field !== undefined && (typeof input.field !== 'string' || input.field.length > 512)
@@ -714,6 +754,7 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     continue_playtest_from_frame: tool('continue_playtest_from_frame', async (input: PlaytestContinuationInput, signal?: AbortSignal) => {
       if (!validRecordedPosition(input)
         || input.mode !== 'fork' && input.mode !== 'replace'
+        || input.checkpointPolicy !== undefined && input.checkpointPolicy !== 'declared' && input.checkpointPolicy !== 'replay-required'
         || input.retentionSeconds !== undefined && ![0, 10, 30, 60].includes(input.retentionSeconds))
         return fail('invalid_input', '需要归档 ID、录制帧、接管方式及有效的保留时长');
       if (signal?.aborted) return fail('cancelled', '操作已取消');

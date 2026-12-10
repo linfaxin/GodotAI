@@ -83,6 +83,7 @@ const playground=createPlaygroundApi(debugRecorder,{
  runtimeCall:()=>nativePreview?.runtimeCall,
  gameProbe:()=>nativePreview?.runtimeCall,
  inputScript:()=>nativePreview?.inputScript,
+ liveStore:()=>nativePreview?.liveStore,
  playtestArchive:()=>playtestPanel,
  summerCall:(input,signal,selected)=>summerDispatcher(input,signal,selected),
 });
@@ -435,7 +436,7 @@ function compile(focusPreview=false, playtest?: { signal:AbortSignal;purpose:'ca
     playtest.resolve({runId:result.runId,transport:preview.interaction,stop:async()=>preview.interaction!.stopRun(result.runId),
      releaseRoot:preview.context.releaseRoot,context:{releaseId:preview.context.engineReleaseId,descriptorHash:preview.context.descriptorHash,candidateId:preview.context.candidateId},
      identity:{runId:result.runId,workerId:result.workerId,runConfigurationHash:result.runConfigurationHash},
-     probe:(input,signal)=>preview.interaction!.gameProbe({...input,runId:result.runId},signal),
+     probe:(input,signal,parkedStep)=>preview.interaction!.gameProbe({...input,runId:result.runId},signal,parkedStep),
      sourceRevision:rev,compiled:response.manifest,project:playtestSource!,manifest:response.artifactSet?.manifest,packs});
    }
    if(key===runSerial&&!intent.signal.aborted){
@@ -586,6 +587,35 @@ const playtestPanel=createPlaytestPanel({
   const preview=nativePreview;
   if(!preview?.supportsArchivePlaytest)throw Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览');
   const previousRevision=revision;
+  if(purpose==='verify'){
+   if(!ready||!current||pendingBuilds>=MAX_PENDING_OPERATIONS)throw Error('编译器未准备好');
+   const projectId=selected.id;
+   const project=JSON.stringify(exportProject(current));
+   if(playtestBytes(project)>MAX_PROJECT_DOCUMENT_BYTES)throw Error('项目文档不能超过 128 MB');
+   const assertCurrent=()=>{
+    if(preview!==nativePreview||revision!==previousRevision||selected.id!==projectId)throw Error('项目已变化，请重新验证候选');
+   };
+   let response;
+   pendingBuilds++;
+   try{response=await rpc('compile');}finally{pendingBuilds--;}
+   signal.throwIfAborted();
+   assertCurrent();
+   if(response.cancelled===true||response.diagnostics?.some((item:{category:string})=>item.category==='error'))
+    throw Error('候选 TypeScript 编译未通过');
+   if(!(response.pack instanceof Uint8Array)&&!response.artifactSet)throw Error('候选编译未产生运行包');
+   const {run,transport,stop}=await preview.runVerification(response.pack,previousRevision,response.manifest,response.artifactSet,signal);
+   try{
+    signal.throwIfAborted();
+    assertCurrent();
+    if(!preview.context.candidateId)throw Error('候选验证需要已固定的 Worker 构建');
+    const manifest=response.manifest;
+    const packs=response.artifactSet?.packs??new Map([[String(manifest.packSha256),response.pack]]);
+    return {runId:run.runId,identity:{runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash},
+     transport,stop,probe:(input,signal,parkedStep)=>transport.gameProbe({...input,runId:run.runId},signal,parkedStep),
+     releaseRoot:preview.context.releaseRoot,context:{releaseId:preview.context.engineReleaseId,descriptorHash:preview.context.descriptorHash,candidateId:preview.context.candidateId},
+     sourceRevision:previousRevision,compiled:manifest,project,manifest:response.artifactSet?.manifest,packs,assertCurrent};
+   }catch(error){await stop();throw error;}
+  }
   invalidatePlay();
   await preview.stop();
   signal.throwIfAborted();
@@ -595,7 +625,7 @@ const playtestPanel=createPlaytestPanel({
     reject(Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览'));
   });
  },
- async startArchive(header,inputs,loadPack,signal,beforeLaunch){
+ async startArchive(header,inputs,loadPack,signal,beforeLaunch,isolated,viewport){
   signal.throwIfAborted();
   const preview=nativePreview;
   if(!preview)throw Error('试玩归档需要支持受控步进的 Direct 预览');
@@ -603,11 +633,11 @@ const playtestPanel=createPlaytestPanel({
    if(nativePreview!==preview)throw Error('预览环境已切换');
    await beforeLaunch();
    if(nativePreview!==preview)throw Error('预览环境已切换');
-   invalidatePlay();
-  });
+   if(!isolated)invalidatePlay();
+  },isolated,viewport);
   const identity={runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash};
   return {runId:run.runId,identity,transport,stop,
-   probe:(input,signal)=>transport.gameProbe({...input,runId:run.runId},signal)};
+   probe:(input,signal,parkedStep)=>transport.gameProbe({...input,runId:run.runId},signal,parkedStep)};
  },
 
 });

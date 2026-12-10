@@ -251,10 +251,11 @@ async function recordWithGodot(build, site, { godot, script, initialStorage, out
       const committedThrough = await capture(frames => archive.append('original', frames));
       const { reason } = run;
       const ok = reason === 'complete';
+      const { frameId } = archive.frameTarget('original', committedThrough);
       archive.finish('original', reason);
       if (feedbackNote) archive.addObservation('original', committedThrough, 'feedback', feedbackNote);
       report = { ok, out: output, schemaVersion: archive.schemaVersion, standalone: true, execution: run.execution,
-        buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, run: identity, committedThrough,
+        buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, run: identity, committedThrough, frameId,
         acceptedThrough: committedThrough, reason, firstMissing: ok ? null : committedThrough + 1 };
       if (!ok) archive.addObservation('original', committedThrough, 'recording-result', report);
       report.sourceTimelineSha256 = await archive.timelineDigest('original', committedThrough, () => signal.throwIfAborted());
@@ -340,6 +341,8 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
       ...((capture?.error || failure || interrupted) && { error: capture?.error ?? String(failure ?? signal.reason) }),
     };
     try {
+      // Capture the owned head while the timeline is still recording.
+      report.frameId = archive.frameTarget('original', committedThrough).frameId;
       archive.finish('original', reason);
       if (feedbackNote && committedThrough) archive.addObservation('original', committedThrough, 'feedback', feedbackNote);
       if (!report.ok) archive.addObservation('original', committedThrough, 'recording-result', report);

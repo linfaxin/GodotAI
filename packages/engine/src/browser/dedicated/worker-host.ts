@@ -1,5 +1,6 @@
 import { factsFromRuntimeSummary, isRuntimeSummary, sessionExitReason, type RuntimeSummary } from '../../session-facts.js';
 import {PLAYTEST_CHANNEL} from '../../playtest/game.js';
+import {readParkedDrawProof, validParkedProbeStep, type ParkedDrawProof} from './worker-parked-probe.js';
 import {isScriptDiagnosticWatermark, readScriptDiagnostic, SCRIPT_DIAGNOSTICS_VERSION, type ScriptDiagnosticWatermark} from './worker-script-diagnostics.js';
 import { isPreviewDiagnostic, isProjectData, previewDiagnostic, type PreviewDiagnostic,type BrowserArtifact } from '../protocol.js';
 import { WORKER_PROTOCOL, isWorkerEnvelope, prepareWorkerRunConfiguration, sameWorkerRun, type WorkerRunIdentity, type WorkerRunConfiguration } from './worker-protocol.js';
@@ -57,7 +58,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
   let inputScript: InputScriptRequest | undefined;
   let inputScriptCancelled = false;
   let lastProbeSequence = 0;
-  let probe: (NonNullable<ReturnType<typeof readGameProbeRequest>> & {minGeometryEpoch: number}) | undefined;
+  let probe: (NonNullable<ReturnType<typeof readGameProbeRequest>> & {minGeometryEpoch: number; parkedStep?:number}) | undefined;
   let captureRequest: string | undefined, inputOperation: string | undefined;
   let configuration: Readonly<WorkerRunConfiguration> | undefined;
   let playtestInputGeneration:number|undefined;
@@ -104,9 +105,9 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
     sendInteractionResult({type: 'capture-result', requestId, frame, error},
       {error: error ?? 'capture_failed'}, frame ? [frame.bytes] : []);
   }
-  function postProbe(requestId: string, result: NonNullable<ReturnType<typeof readGameProbeWireResult>>) {
+  function postProbe(requestId: string, result: NonNullable<ReturnType<typeof readGameProbeWireResult>>, parkedDraw?: ParkedDrawProof) {
     const image = result.ok ? result.result.image : null;
-    sendInteractionResult({type: 'game-probe-result', requestId, result},
+    sendInteractionResult({type: 'game-probe-result', requestId, result, ...(parkedDraw && {parkedDraw})},
       {result: result.ok ? gameProbeError('probe_failed', 'dispatch_failed') : result}, image ? [image.bytes] : []);
   }
   const toWorker = (fields: object) => control?.postMessage({ ...identity, protocolVersion: WORKER_PROTOCOL, ...fields });
@@ -347,9 +348,10 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       if (sequence === undefined || sequence <= lastProbeSequence) return;
       lastProbeSequence = sequence;
       const request = readGameProbeRequest(m);
+      const parkedStep = m.parkedStep;
       const failProbe = (code: Parameters<typeof gameProbeError>[0]) =>
         postProbe(m.requestId, gameProbeError(code));
-      if (!request) { failProbe('invalid_input'); return; }
+      if (!request || parkedStep !== undefined && (!request.query.screenshot || !validParkedProbeStep(parkedStep))) { failProbe('invalid_input'); return; }
       if (!lease.active) { failProbe('run_ended'); return; }
       if (!running) { failProbe('not_ready'); return; }
       if (!gameProbeReady) { failProbe('unsupported'); return; }
@@ -359,8 +361,8 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       if (request.query.screenshot && !refreshInteractionGeometry()) { failProbe('busy'); return; }
       const minGeometryEpoch = request.query.screenshot ? geometryEpoch : 0;
       try {
-        if (toData({type: m.type, ...request, minGeometryEpoch}, true)) {
-          probe = {...request, minGeometryEpoch};
+        if (toData({type: m.type, ...request, minGeometryEpoch, parkedStep}, true)) {
+          probe = {...request, minGeometryEpoch, parkedStep};
           return;
         }
       } catch { failProbe('probe_failed'); return; }
@@ -437,7 +439,11 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       if (options.verifyRelease) { await options.verifyRelease(release, message.artifact.manifest, loaderAbort.signal,message.artifact); lease.assertActive(); }
       const worklet = await fetchVerifiedAsset(release.runtimeAudioWorklet, { signal: loaderAbort.signal, maxBytes: release.maxAssetBytes, cachePolicy: release.cachePolicy }); lease.assertActive();
       workletUrl = URL.createObjectURL(new Blob([worklet.slice().buffer], { type: 'text/javascript' }));
-      runtime = await lease.retain(loadVerifiedRuntimeWorker(release.runtimeWorker, { signal: loaderAbort.signal, maxBytes: release.maxAssetBytes, allowedOrigins: release.allowedOrigins, cachePolicy: release.cachePolicy }), resource => resource.dispose()); lease.assertActive();
+      const verification = configuration.playtestPurpose === 'verify';
+      const verificationAssets = verification ? [release.engineJs, release.engineWasm, ...release.worklets ?? [], release.runtimeAudioWorklet] : undefined;
+      runtime = await lease.retain(loadVerifiedRuntimeWorker(release.runtimeWorker, { signal: loaderAbort.signal,
+        maxBytes: release.maxAssetBytes, allowedOrigins: release.allowedOrigins, cachePolicy: release.cachePolicy,
+        verificationAssets }), resource => resource.dispose()); lease.assertActive();
       workerState = 'created';
       const channels = Array.from({ length: 6 }, () => new MessageChannel());
       for (const channel of channels) { ownedPorts.add(channel.port1); ownedPorts.add(channel.port2); }
@@ -447,16 +453,16 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       presentation = createPresentationHost({ runId: identity.runId, canvas: options.canvas, geometry: initial, mode: configuration.presentationBackend,
         limits: { maxDimension: configuration.budgets.maxCanvasDimension, maxPixels: configuration.budgets.maxCanvasPixels, maxAggregateBytes: configuration.budgets.maxPresentationBytes },
         sendAck: ack => toData(ack), onFatal: fail,benchmarkTimings:configuration.budgets.benchmarkTimingSamples>0 });
-      audio = new WorkerAudioHost(channels[2].port1, channels[3].port1, { runId: identity.runId, audioEpoch: 1, workletUrl,
+      audio = new WorkerAudioHost(channels[2].port1, channels[3].port1, { runId: identity.runId, audioEpoch: 1, workletUrl, silent: verification,
         limits: { sampleBytes: configuration.budgets.audioSampleBytes, pcmBytes: configuration.budgets.audioPcmBytes }, timeoutMs: configuration.budgets.hostSetupTimeoutMs, onError: fail });
-      browser = createWorkerBrowserHost({ port: channels[4].port1, onError: fail });
-      xr = createWorkerXRHost(channels[5].port1, { identity, buttonRoot: options.canvas.parentElement ?? undefined,
+      browser = createWorkerBrowserHost({ port: channels[4].port1, allowConnections: !verification, onError: fail });
+      xr = createWorkerXRHost(channels[5].port1, { identity, allowSessions: !verification, buttonRoot: options.canvas.parentElement ?? undefined,
         limits: { maxPixels: configuration.budgets.maxCanvasPixels, maxDimension: configuration.budgets.maxCanvasDimension,
           maxBytes: configuration.budgets.maxPresentationBytes, setupTimeoutMs: configuration.budgets.hostSetupTimeoutMs },
         onGesture: () => { if(lease.active)void audio?.resumeFromGesture().catch(fail); },
         onActiveChange: active => { if (!lease.active) return; if (!active) resize(); publish(); }, onError: fail });
       if(configuration.playtestPurpose)playtestInputGeneration=0;
-      input = createInputHost({ canvas: options.canvas, geometry: initial, sendInput: packet => {
+      if (!verification) input = createInputHost({ canvas: options.canvas, geometry: initial, sendInput: packet => {
         if(playtestInputGeneration===0)return;
         toData({ type: 'input', packet,...(playtestInputGeneration===undefined?{}:{playtestInputGeneration}) });
       },
@@ -498,7 +504,10 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
             interactionNow() >= current.deadline ? gameProbeError('timeout') :
               readGameProbeWireResult(current.query, m.result, current.minGeometryEpoch)) ??
             gameProbeError('probe_failed', 'invalid_result');
-          postProbe(current.requestId, result);
+          const proof = result.ok && current.parkedStep !== undefined
+            ? readParkedDrawProof(m.parkedDraw, current.parkedStep, result.result) : undefined;
+          postProbe(current.requestId, result.ok && current.parkedStep !== undefined && !proof
+            ? gameProbeError('not_ready', 'parked_draw_unconfirmed') : result, proof);
           return;
         }
         if (m.type === 'capture-result' && captureRequest && m.requestId === captureRequest) {
@@ -506,6 +515,10 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
           const frame = lease.active && isCapturedFrame(m.frame) ? m.frame : undefined;
           postCapture(m.requestId, frame, frame ? undefined : !lease.active ? 'run_ended' :
             ['timeout', 'cancelled', 'busy', 'not_ready', 'run_ended'].includes(m.error) ? m.error : 'capture_failed');
+          return;
+        }
+        if (m.type === 'live-store-result') {
+          if (lease.active && running && Number.isSafeInteger(m.request) && m.request > 0) post(m);
           return;
         }
         if(m.type==='project-command-receipt'&&Number.isSafeInteger(m.commandSequence)){
@@ -548,7 +561,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
           post(m); return;
         }
         if(m.type==='project'){
-          if(lease.active&&isProjectData(m.data)){
+          if(lease.active&&isProjectData(m.data)&&(!verification||m.data.channel===PLAYTEST_CHANNEL)){
             const message=m.data;
             if(message.channel===PLAYTEST_CHANNEL&&message.kind==='ack'&&(message.command==='record'||message.command==='takeover')&&
               typeof message.captureId==='number'&&Number.isSafeInteger(message.captureId)&&message.captureId>(playtestInputGeneration??0)){
@@ -605,6 +618,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
             inputScriptReady = inputVersion !== undefined;
           }
           post({type: 'phase', phase: m.phase, ...(interactionReady ? {interactionVersion: INTERACTION_VERSION} : {}),
+            ...(m.phase === 'running' && m.liveStoreVersion === 1 ? {liveStoreVersion: 1} : {}),
             ...(scriptDiagnosticsReady ? {scriptDiagnosticsVersion: SCRIPT_DIAGNOSTICS_VERSION} : {}),
             ...(observationReady ? {observationVersion: RUNTIME_OBSERVATION_VERSION} : {}),
             ...(runtimeWriteReady ? {runtimeWriteVersion: RUNTIME_WRITE_VERSION} : {}),

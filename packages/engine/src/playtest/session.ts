@@ -35,6 +35,7 @@ export interface PlaytestSessionEvent {
   playbackRate?: number;
   recording?: 'pending' | 'eligible' | 'unsupported';
   through?: number;
+  iteration?: number;
   renderSerial?: number;
   geometryEpoch?: number;
   manual?: boolean;

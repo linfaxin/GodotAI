@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {createWorkerPlaytest} from '../dist/browser/dedicated/worker-playtest.js';
+import {createRuntimeBinding} from '../dist/runtime-host.js';
+import {ControlledPlaytestStore, PlaytestController} from '../dist/playtest/game.js';
+import {LIVE_STORE_CHANNEL, readLiveStoreReply} from '../dist/playtest/live.js';
+
+function fixture({initial = {count:0}, purpose} = {}) {
+  const store = new ControlledPlaytestStore('live-store', initial);
+  const queue = [], replies = [], projectEvents = [];
+  let now = 0, request = 0, physicsFrame = 0, paused = false;
+  const worker = createWorkerPlaytest(purpose,{
+    status: () => binding.playtestStatus(), startupComplete: () => true, now: () => now,
+    post: value => { projectEvents.push(value); return true; },
+    postLive: (request, owner, result) => { replies.push({request,owner,result}); return true; },
+  });
+  const binding = createRuntimeBinding({sessionId:'ordinary',role:'engine',
+    schedule: task => queue.push(task),
+    onPlaytest: (value,text,owner) => worker.event(value,text,owner),
+    onPlaytestClosed: owner => worker.withdraw(owner),
+  });
+  binding.beginNativeEpoch('one');
+  let channel;
+  const count = (_step,input) => store.update(state => { state.count += input.filter(edge => edge.pressed).length; });
+  const game = new PlaytestController({
+    contract:{version:1,stateVersion:'live-store',tickRate:60,actions:['count'],assertions:{valid:'invariant'},inputFrames:true},
+    store, staged:{}, pause:value=>{paused=value;}, observe:()=>({native:{},assertions:{valid:true}}),
+    advance:count, applyInput:count, publish:value=>channel.emit(value),
+  });
+  const entry = binding.openEntry();
+  function rebind(after) {
+    channel?.dispose();
+    channel = entry.capability.bindPlaytest(data => game.command(data));
+    if (after) {
+      channel.emit({channel:LIVE_STORE_CHANNEL,kind:'ready'});
+      channel.ready();
+    }
+  }
+  rebind(false);
+  game.ready({pause:false});
+  channel.ready();
+  entry.ready();
+
+  function command(command, {enqueue = false} = {}) {
+    const id = ++request;
+    const value = {channel:LIVE_STORE_CHANNEL,request:id,deadline: now + 1000,command};
+    worker.command(value, (owner,packet,admit) => binding.receivePlaytestCommand(packet,owner,undefined,admit));
+    if (enqueue) return id;
+    pump();
+    return resultOf(id,command);
+  }
+  function pump() { while (queue.length) queue.shift()(); }
+  function resultOf(id,command) {
+    const response = replies.find(item => item.request === id);
+    return response && readLiveStoreReply(command,response.result,response.owner);
+  }
+  function clock() { return {physicsFrame:physicsFrame++,iteration:0,rendersBeforeStep:0}; }
+  return {store,game,rebind,command,resultOf,pump,projectEvents,
+    qualify: () => game.postStep(clock()),
+    tick: () => { if (!paused) game.advance(1/60); game.postStep(clock()); },
+    expire: () => { now += 1000; },
+    cancel: id => worker.command({channel:LIVE_STORE_CHANNEL,kind:'cancel',request:id},() => assert.fail('Expected control cancellation')),
+    get paused(){return paused;},
+  };
+}
+
+test('private live Store reads committed gameplay at startup, keep null and missing distinct, and bound snapshots', () => {
+  const host = fixture({initial:{count:0, nil:null, unrelated:'z'.repeat(40_000)}});
+  const read = path => host.command({kind:'read',path});
+  const initial = read('/count').result;
+  assert.deepEqual(initial, {kind:'snapshot',owner:1,path:'/count',found:true,value:0,step:0,simulationStep:0,
+    storeRevision:0,history:{index:0,length:1,pruneEpoch:0},capabilities:{interpreted:true,pause:false,physics:false,inputOnly:false}});
+  host.store.viewSnapshot({count:99,nil:null,unrelated:''});
+  assert.equal(host.store.reader.getSnapshot().count,99);
+  assert.deepEqual(read('/count').result,initial);
+  assert.equal(read('/nil').result.value,null);
+  assert.equal(read('/missing').result.found,false);
+  assert.equal(read('').error.code,'too_large');
+  assert.equal(read('/invalid~2path').error.code,'invalid_input');
+  assert.equal(host.projectEvents.some(value=>value.channel===LIVE_STORE_CHANNEL),false);
+});
+
+test('normal input and physical stepping work without a recorded frame size dependency', () => {
+  const host = fixture({initial:{count:0,unrelated:'z'.repeat(40_000)}});
+  host.qualify();
+  const owner = host.command({kind:'read',path:'/count'}).result.owner;
+  const op = (kind,operationId,fields) => host.command({kind,owner,operationId,...fields});
+  const inputOnly = {steps:1,inputOnly:true,input:[{action:'count',pressed:true}],until:{path:'/count',equals:1}};
+  assert.equal(op('pause',1).result.status,'paused');
+  const first = op('step',2,inputOnly).result;
+  assert.deepEqual(first,{kind:'operation',owner,operationId:2,from:0,through:1,simulationStep:0,paused:true,status:'matched'});
+  assert.deepEqual(op('operation',2).result,first);
+  assert.deepEqual(op('step',2,inputOnly).result,first);
+  assert.equal(op('step',2,{...inputOnly,until:{path:'/count',equals:9}}).error.code,'operation_conflict');
+  assert.equal(op('step',3,inputOnly).result.through,1);
+  assert.equal(op('step',4,{...inputOnly,until:{path:'/missing',equals:null}}).result.status,'path_missing');
+  assert.equal(host.store.storeHistory.getHistoryLength(),2);
+  const physical = op('step',5,{steps:2,input:[{action:'count',pressed:true}],until:{path:'/count',equals:2}}).result;
+  assert.equal(physical.status,'pending');
+  assert.equal(host.game.budget(),1);
+  host.tick();
+  assert.equal(host.paused,true);
+  assert.deepEqual(op('operation',5).result,{kind:'operation',owner,operationId:5,from:1,through:2,simulationStep:1,paused:true,status:'matched'});
+  assert.equal(op('resume',6).result.status,'resumed');
+  assert.equal(host.paused,false);
+  assert.equal(host.command({kind:'read',path:'/count'}).result.value,2);
+  const rootHistory = host.command({kind:'history',owner});
+  assert.equal(rootHistory.error.code,'too_large');
+  const page = host.command({kind:'history',owner,path:'/count',limit:2}).result;
+  assert.deepEqual(page.entries.map(entry=>entry.value),[0,1]);
+  assert.deepEqual(page.next,{pruneEpoch:0,index:2});
+  const last = host.command({kind:'history',owner,path:'/count',cursor:page.next}).result;
+  assert.deepEqual(last.entries.map(entry=>entry.value),[2]);
+  assert.equal(host.command({kind:'history',owner,cursor:{pruneEpoch:99,index:0}}).error.code,'invalid_cursor');
+});
+
+test('live queued requests cannot execute after timeout, cancellation, or rebinding in the same run', () => {
+  const host = fixture();
+  host.qualify();
+  const old = host.command({kind:'read',path:'/count'}).result.owner;
+  const pause = {kind:'pause',owner:old,operationId:1};
+  const timed = host.command(pause,{enqueue:true});
+  host.expire();
+  host.pump();
+  assert.equal(host.resultOf(timed,pause).error.code,'timeout');
+  const canceled = host.command(pause,{enqueue:true});
+  host.cancel(canceled);
+  host.pump();
+  assert.equal(host.resultOf(canceled,pause),undefined);
+  const stale = host.command(pause,{enqueue:true});
+  host.rebind(true);
+  host.pump();
+  assert.equal(host.resultOf(stale,pause).error.code,'owner_changed');
+  assert.equal(host.command(pause).error.code,'owner_changed');
+  const current = host.command({kind:'read',path:'/count'}).result.owner;
+  assert(current > old);
+  assert.equal(host.paused,false);
+  assert.equal(host.command({kind:'pause',owner:current,operationId:1}).result.paused,true);
+});
+
+test('archive capture purpose cannot issue ordinary control commands', () => {
+  const host = fixture({purpose:'capture'});
+  host.qualify();
+  const owner = host.command({kind:'read',path:'/count'}).result.owner;
+  assert.equal(host.command({kind:'pause',owner,operationId:1}).error.code,'unsupported');
+  assert.equal(host.paused,false);
+});

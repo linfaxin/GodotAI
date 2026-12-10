@@ -14,8 +14,9 @@ import {launchBrowser} from './browser-harness.mjs';
 import {inputModes, verifyInputScriptCase} from './verify-input-script-g0.mjs';
 
 const inputOnly = process.argv[2] === '--input-script';
-const [reportFile, out] = process.argv.slice(inputOnly ? 3 : 2);
-if (!reportFile || !out) throw Error('Usage: browser-game-probe-g0.mjs [--input-script] <engine-report.json> <report-directory>');
+const geometryOnly = process.argv[2] === '--geometry-hit';
+const [reportFile, out] = process.argv.slice(inputOnly || geometryOnly ? 3 : 2);
+if (!reportFile || !out) throw Error('Usage: browser-game-probe-g0.mjs [--input-script | --geometry-hit] <engine-report.json> <report-directory>');
 const root = fileURLToPath(new URL('../', import.meta.url));
 const encoder = new TextEncoder();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -59,7 +60,53 @@ async function bundle(contents) {
 
 const fixture = (mode) => {
   if (mode.startsWith('input-')) return inputScriptFixture(mode);
-  const script = `
+  const script = mode === 'passive-geometry' ? `
+extends Node2D
+
+class SideEffectControl extends Control:
+    var marker: Node2D
+    func _has_point(_point: Vector2) -> bool:
+        marker.position.x += 17.0
+        return true
+
+func _ready():
+    var player: Node2D = $Player
+    player.position = Vector2(48, 120)
+    var scope := Control.new()
+    scope.name = "Scope"
+    scope.position = Vector2(96, 72)
+    scope.size = Vector2(80, 80)
+    scope.clip_contents = true
+    scope.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    add_child(scope)
+    var inner := Control.new()
+    inner.name = "Inner"
+    inner.position = Vector2(32, 16)
+    inner.size = Vector2(120, 80)
+    inner.rotation = PI / 8.0
+    inner.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    scope.add_child(inner)
+    var mask := Node2D.new()
+    mask.name = "Mask"
+    mask.clip_children = CanvasItem.CLIP_CHILDREN_ONLY
+    add_child(mask)
+    var masked := Control.new()
+    masked.name = "Masked"
+    masked.size = Vector2(320, 240)
+    masked.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    mask.add_child(masked)
+    var hidden := Control.new()
+    hidden.name = "Hidden"
+    hidden.size = Vector2(320, 240)
+    hidden.hide()
+    add_child(hidden)
+    var control := SideEffectControl.new()
+    control.name = "SideEffectControl"
+    control.marker = player
+    control.size = Vector2(320, 240)
+    add_child(control)
+    get_tree().paused = true
+` : `
 extends Node2D
 var frames := 0
 var nesting := false
@@ -116,6 +163,57 @@ func _input(event):
     'res://.godot/global_script_class_cache.cfg': 'list=Array[Dictionary]([])\n',
   }).map(([name, text]) => [name, encoder.encode(text)]));
 };
+
+async function verifyPassiveGeometry(page, evidence) {
+  const run = await page.evaluate(() => window.startProbeFixture('passive-geometry'));
+  evidence.engineExecuted = true;
+  const observation = await page.evaluate(async ({runId}) => {
+    const runner = window.probeRunner;
+    const query = {runId, props: [{path: '/root/Main/Player', property: 'position'}]};
+    const center = {x: 0.5, y: 0.5};
+    const targets = ['/root/Main/Scope/Inner', '/root/Main/SideEffectControl', '/root/Main/Hidden'];
+    async function sample(options) {
+      const reply = await runner.gameProbe({...query, ...options});
+      if (!reply.ok || !reply.result.image) return reply;
+      const {image: {bytes, ...image}, ...result} = reply.result;
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      return {ok: true, result: {...result, image, sha256: Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')}};
+    }
+    const before = await sample({});
+    const all = await sample({geometryHit: {...center, targets}});
+    const top = await sample({geometryHit: {...center, targets, pick: 'top'}});
+    const clipped = await sample({geometryHit: {x: 0.6, y: center.y, targets}});
+    const masked = await sample({geometryHit: {...center, targets: [targets[1], '/root/Main/Mask/Masked'], pick: 'top'}});
+    const missing = await sample({geometryHit: {...center, targets: ['/root/Main/Missing']}});
+    const state = await sample({screenshot: false});
+    const legacy = await sample({screenshot: false, hit: center});
+    const after = await sample({});
+    return {before, all, top, clipped, masked, missing, state, legacy, after};
+  }, run);
+  const exit = await page.evaluate(() => window.probeRunner.stop());
+  evidence.cases.push({name: 'passive-geometry-and-legacy-hit', run, observation, exit});
+  const {before, all, top, clipped, masked, missing, state, legacy, after} = observation;
+  for (const entry of [before, all, top, clipped, state, legacy, after]) assert.equal(entry.ok, true, JSON.stringify(entry));
+  const inner = '/root/Main/Scope/Inner', control = '/root/Main/SideEffectControl';
+  const paths = entry => entry.result.geometryHit.matches.map(item => item.path);
+  assert.deepEqual(paths(all), [inner, control]);
+  assert.deepEqual(paths(top), [inner]);
+  assert.deepEqual(paths(clipped), [control]);
+  assert.equal(masked.error?.code, 'unsupported', JSON.stringify(masked));
+  assert.equal(masked.error.reason, 'geometry_mask');
+  assert.equal(missing.error?.code, 'not_ready', JSON.stringify(missing));
+  assert.equal(missing.error.reason, 'geometry_target_missing');
+  for (const entry of [all, top, clipped]) {
+    assert.equal(entry.result.sha256, before.result.sha256);
+    assert.equal(entry.result.frame.renderSerial, entry.result.image.renderSerial);
+    assert.equal(entry.result.image.geometry.epoch, before.result.image.geometry.epoch);
+  }
+  const marker = entry => entry.result.properties[0].value.x;
+  assert.deepEqual([before, all, top, clipped, state, legacy, after].map(marker), [48, 48, 48, 48, 48, 48, 65]);
+  assert.equal(legacy.result.hit.target.path, control);
+  assert.notEqual(after.result.sha256, before.result.sha256);
+  assert.equal(exit.engineOutcome?.code, 0, JSON.stringify(exit));
+}
 
 const keyPauseMode = 'input-key-pause-resume';
 const keyCancelMode = 'input-key-cancel-no-raf';
@@ -325,7 +423,7 @@ try {
     host: [release.runtimeWorker.sha256, release.runtimeAudioWorklet.sha256], abi: release.runtimeAbi}));
   evidence.releaseId = release.releaseId;
   const artifacts = {};
-  const modes = inputOnly ? inputFixtureModes :
+  const modes = inputOnly ? inputFixtureModes : geometryOnly ? ['passive-geometry'] :
     ['live', 'paused-render', 'manual', 'pre-force', 'post-force', 'non-root', 'direct-to-screen', 'quit'];
   for (const mode of modes) {
     const files = fixture(mode), pack = packProject(files).pack;
@@ -385,6 +483,7 @@ try {
   page.on('console', msg => { if (msg.type() === 'error') browserErrors.push(msg.text()); });
   await page.goto(editor.origin);
   if (inputOnly) await verifyInputScripts(page, evidence);
+  else if (geometryOnly) await verifyPassiveGeometry(page, evidence);
   else {
   const live = await page.evaluate(() => window.startProbeFixture('live'));
   evidence.engineExecuted = true;
@@ -483,5 +582,6 @@ try {
   if (page) evidence.logs = await page.evaluate(() => window.probeLogs).catch(() => []);
   await browser?.close();
   for (const {server} of [preview, editor]) {server.close(); server.closeAllConnections();}
-  await writeFile(path.join(out, inputOnly ? 'input-script-g0.json' : 'game-probe-g0.json'), JSON.stringify(evidence, null, 2) + '\n');
+  const filename = inputOnly ? 'input-script-g0.json' : geometryOnly ? 'geometry-hit-g0.json' : 'game-probe-g0.json';
+  await writeFile(path.join(out, filename), JSON.stringify(evidence, null, 2) + '\n');
 }

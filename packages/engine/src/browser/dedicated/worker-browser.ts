@@ -61,8 +61,8 @@ const peerSnapshot=(peer:RTCPeerConnection)=>({connectionState:peer.connectionSt
 const channelSnapshot=(channel:RTCDataChannel)=>({readyState:channel.readyState,bufferedAmount:channel.bufferedAmount,id:channel.id,label:channel.label,protocol:channel.protocol,ordered:channel.ordered,negotiated:channel.negotiated,maxPacketLifeTime:channel.maxPacketLifeTime,maxRetransmits:channel.maxRetransmits});
 
 /** The iframe owns real native connections and closes every one on disposal. */
-export function createWorkerBrowserHost(options:WorkerBrowserOptions&{RTCPeerConnection?:typeof RTCPeerConnection}) {
-  const budget=limits(options),port=options.port,Constructor=options.RTCPeerConnection??globalThis.RTCPeerConnection;
+export function createWorkerBrowserHost(options:WorkerBrowserOptions&{RTCPeerConnection?:typeof RTCPeerConnection; allowConnections?:boolean}) {
+  const budget=limits(options),port=options.port,Constructor=options.allowConnections===false?undefined:options.RTCPeerConnection??globalThis.RTCPeerConnection;
   const peers=new Map<string,RTCPeerConnection>(),channels=new Map<string,RTCDataChannel>(),channelPeers=new Map<string,string>();
   const eventSizes=new Map<number,number>();let eventSerial=0,remoteChannels=0,eventBytes=0,pending=0,pendingTeardown=0,closed=false,draining=false;
   const report=(error:unknown)=>{try{options.onError?.(new Error(errorText(error)));}catch{/* diagnostics cannot prevent cleanup */}};

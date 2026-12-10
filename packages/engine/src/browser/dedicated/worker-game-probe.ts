@@ -8,11 +8,17 @@ import type {VerifiedRelease} from '../verified-loader.js';
 export const GAME_PROBE_VERSION = 1;
 export type GameProbeState = {supported: boolean | null; ready: boolean; version?: 1};
 export type GameProbeProperty = {path: string; property: string};
+export type GameProbeGeometryHitInput = PlaytestHitPoint & {targets: readonly string[]; pick?: 'all' | 'top'};
+type GameProbeGeometryHitQuery = PlaytestHitPoint & {targets: string[]; pick: 'all' | 'top'};
+type GameProbeGeometryHit = {
+  point: PlaytestHitPoint; viewport: PlaytestHitPoint; matches: {path: string; instanceId: string}[];
+};
 export interface GameProbeInput {
   runId: string;
   props?: readonly GameProbeProperty[];
   tree?: {path?: string; depth?: number; limit?: number};
   hit?: PlaytestHitPoint;
+  geometryHit?: GameProbeGeometryHitInput;
   screenshot?: boolean;
   maxDimension?: number;
   timeoutMs?: number;
@@ -21,6 +27,7 @@ export type GameProbeQuery = {
   props: GameProbeProperty[];
   tree?: {path?: string; depth: number; limit: number};
   hit?: PlaytestHitPoint;
+  geometryHit?: GameProbeGeometryHitQuery;
   screenshot: boolean;
   maxDimension: number;
 };
@@ -31,8 +38,8 @@ type PropertySample = GameProbeProperty & (
 );
 type TreeSample = {status: 'not_requested'} | {status: 'root_missing'; path: string} |
   {status: 'sampled'; nodes: RuntimeObservedNode[]; truncated: boolean; truncationReason?: string};
-type GameProbeSample = {iteration: number; renderSerial?: number; properties: PropertySample[]; tree: TreeSample; hit?: PlaytestFrameHit};
-export type GameProbeData = Pick<GameProbeSample, 'properties' | 'tree' | 'hit'> & (
+type GameProbeSample = {iteration: number; renderSerial?: number; properties: PropertySample[]; tree: TreeSample; hit?: PlaytestFrameHit; geometryHit?: GameProbeGeometryHit};
+export type GameProbeData = Pick<GameProbeSample, 'properties' | 'tree' | 'hit' | 'geometryHit'> & (
   {mode: 'state'; frame: {iteration: number}; image: null} |
   {mode: 'rendered'; frame: {iteration: number; renderSerial: number}; image: CapturedFrame}
 );
@@ -61,8 +68,17 @@ export function supportsGameProbe(release: Pick<VerifiedRelease, 'runtimeAbi' | 
     release.execution.wasmThreads === false && presenter === 'direct';
 }
 
+export function readGameProbeGeometryHit(raw: unknown): GameProbeGeometryHitQuery | undefined {
+  if (!propertyRecord(raw) || !only(raw, ['x', 'y', 'targets', 'pick'])) return;
+  const point = readPlaytestHitPoint(raw);
+  const {targets, pick = 'all'} = raw;
+  if (!point || (pick !== 'all' && pick !== 'top') || !Array.isArray(targets) || targets.length < 1 || targets.length > 16 ||
+    !targets.every(pathIsCanonical) || new Set(targets).size !== targets.length) return;
+  return {...point, targets: [...targets], pick};
+}
+
 export function readGameProbeQuery(raw: unknown): GameProbeQuery | undefined {
-  if (!propertyRecord(raw) || !only(raw, ['props', 'tree', 'screenshot', 'maxDimension', 'hit'])) return;
+  if (!propertyRecord(raw) || !only(raw, ['props', 'tree', 'screenshot', 'maxDimension', 'hit', 'geometryHit'])) return;
   const {props = [], screenshot = true, maxDimension = MAX_CAPTURE_DIMENSION} = raw;
   if (!Array.isArray(props) || props.length > 16 || typeof screenshot !== 'boolean' ||
       !integer(maxDimension, 16, MAX_CAPTURE_DIMENSION)) return;
@@ -86,7 +102,9 @@ export function readGameProbeQuery(raw: unknown): GameProbeQuery | undefined {
   }
   const hit = readPlaytestHitPoint(raw.hit);
   if (Object.hasOwn(raw, 'hit') && (!hit || screenshot || !propertyRecord(raw.hit) || !only(raw.hit, ['x', 'y']))) return;
-  const query = {props: properties, screenshot, maxDimension, ...(tree ? {tree} : {}), ...(hit && {hit})};
+  const geometryHit = readGameProbeGeometryHit(raw.geometryHit);
+  if (Object.hasOwn(raw, 'geometryHit') && (!geometryHit || !screenshot)) return;
+  const query = {props: properties, screenshot, maxDimension, ...(tree && {tree}), ...(hit && {hit}), ...(geometryHit && {geometryHit})};
   if (encoder.encode(JSON.stringify(query)).byteLength <= MAX_RUNTIME_REQUEST_BYTES) return query;
 }
 
@@ -125,6 +143,23 @@ function readFailure(raw: Record<string, unknown>): ProbeFailure | undefined {
   return gameProbeError(error.code as GameProbeError, typeof reason === 'string' && reason.length <= 128 ? reason : undefined);
 }
 
+function readGeometryHitResult(query: GameProbeGeometryHitQuery, raw: unknown): GameProbeGeometryHit | undefined {
+  if (!propertyRecord(raw) || !only(raw, ['point', 'viewport', 'matches']) || !Array.isArray(raw.matches) ||
+    raw.matches.length > (query.pick === 'top' ? 1 : query.targets.length)) return;
+  const withNoTarget = readPlaytestFrameHit({point: raw.point, viewport: raw.viewport, target: null});
+  if (!withNoTarget) return;
+  const matches: GameProbeGeometryHit['matches'] = [];
+  let position = -1;
+  for (const match of raw.matches) {
+    if (!propertyRecord(match) || !only(match, ['path', 'instanceId']) || typeof match.path !== 'string' || !instance(match.instanceId)) return;
+    const index = query.targets.indexOf(match.path);
+    if (index <= position) return;
+    position = index;
+    matches.push({path: match.path, instanceId: match.instanceId});
+  }
+  return {point: withNoTarget.point, viewport: withNoTarget.viewport, matches};
+}
+
 function readSample(query: GameProbeQuery, raw: unknown): GameProbeSample | undefined {
   if (!propertyRecord(raw) || !validInteractionSequence(raw.iteration) ||
       (query.screenshot ? !validInteractionSequence(raw.renderSerial) : raw.renderSerial !== undefined) ||
@@ -153,8 +188,10 @@ function readSample(query: GameProbeQuery, raw: unknown): GameProbeSample | unde
   } else return;
   const hit = readPlaytestFrameHit(raw.hit);
   if (query.hit ? !hit : raw.hit !== undefined) return;
+  const geometryHit = query.geometryHit && readGeometryHitResult(query.geometryHit, raw.geometryHit);
+  if (query.geometryHit ? !geometryHit : raw.geometryHit !== undefined) return;
   return {iteration: raw.iteration, ...(typeof raw.renderSerial === 'number' ? {renderSerial: raw.renderSerial} : {}), properties, tree,
-    ...(hit && {hit})};
+    ...(hit && {hit}), ...(geometryHit && {geometryHit})};
 }
 
 function instance(value: unknown): value is string {
@@ -200,9 +237,9 @@ export function readGameProbeWireResult(query: GameProbeQuery, value: unknown, m
   if (value.ok === false) return readFailure(value);
   const raw = value.result;
   if (value.ok !== true || !propertyRecord(raw) || !propertyRecord(raw.frame) || !only(raw.frame, ['iteration', 'renderSerial'])) return;
-  const sample = readSample(query, {...raw.frame, properties: raw.properties, tree: raw.tree, hit: raw.hit});
+  const sample = readSample(query, {...raw.frame, properties: raw.properties, tree: raw.tree, hit: raw.hit, geometryHit: raw.geometryHit});
   if (!sample) return;
-  const {properties, tree, iteration, renderSerial, hit} = sample;
+  const {properties, tree, iteration, renderSerial, hit, geometryHit} = sample;
   if (!query.screenshot && raw.mode === 'state' && raw.image === null)
     return {ok: true, result: {mode: 'state', frame: {iteration}, image: null, properties, tree, ...(hit && {hit})}};
   if (query.screenshot && typeof renderSerial === 'number' && raw.mode === 'rendered' && isCapturedFrame(raw.image) &&
@@ -213,7 +250,7 @@ export function readGameProbeWireResult(query: GameProbeQuery, value: unknown, m
         image.sourceHeight !== Math.floor(height * dpr) || image.width !== Math.max(1, Math.round(image.sourceWidth * scale)) ||
         image.height !== Math.max(1, Math.round(image.sourceHeight * scale))) return;
     if (!completeCapturePng(image)) return;
-    return {ok: true, result: {mode: 'rendered', frame: {iteration, renderSerial}, image, properties, tree}};
+    return {ok: true, result: {mode: 'rendered', frame: {iteration, renderSerial}, image, properties, tree, ...(geometryHit && {geometryHit})}};
   }
 }
 
@@ -236,6 +273,7 @@ interface GameProbeModule extends NativeObservationModule {
   _godotjs_game_probe_stage?: (length: number, remainingUs: number) => number;
   _godotjs_game_probe_take?: () => number;
   _godotjs_game_probe_clear?: () => void;
+  _godotjs_game_probe_geometry_hit_abi?: () => number;
 }
 
 export function createNativeGameProbe(module: GameProbeModule) {
@@ -248,8 +286,11 @@ export function createNativeGameProbe(module: GameProbeModule) {
     if (!heap || !integer(start, 1, heap.byteLength - length)) throw Error('E_GAME_PROBE_BUFFER');
     return heap.subarray(start, start + length);
   };
+  const geometryHit = module._godotjs_game_probe_geometry_hit_abi?.() === 1;
   return {
+    geometryHit,
     stage(query: GameProbeQuery, deadline: number) {
+      if (query.geometryHit && !geometryHit) return false;
       const input = encoder.encode(JSON.stringify(query));
       memory(input.length).set(input);
       const remainingUs = Math.min(30_000_000, Math.floor((deadline - interactionNow()) * 1000));

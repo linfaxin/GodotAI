@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 function readSuite(value) {
@@ -20,7 +20,7 @@ function readSuite(value) {
   return value;
 }
 
-export async function runPlaytestSuite(filename, { site, out, execute, verify, addFeedback }) {
+export async function runPlaytestSuite(filename, { site, out, execute, verify, withSnapshot, addFeedback }) {
   const root = path.dirname(path.resolve(filename));
   const suite = readSuite(JSON.parse(await readFile(filename, 'utf8')));
   const directory = path.resolve(out);
@@ -39,36 +39,55 @@ export async function runPlaytestSuite(filename, { site, out, execute, verify, a
     await save(id + '-record', result);
     return result;
   }
+  async function verifyVersion(id, filename, project, report, capture) {
+    return withSnapshot(filename, async (snapshot, archive) => {
+      const replay = await execute('verify', snapshot, []);
+      await save(report, replay);
+      if (!replay.ok) return;
+      const { timeline, through, sourceTimelineSha256 } = replay;
+      const { frameId } = archive.frameTarget(timeline, through);
+      if (!frameId) throw Error('Verified suite version requires a stable frame ID');
+      return { id, archive: output(id), project, timeline, through, frameId, sourceTimelineSha256,
+        buildKey: replay.source.buildKey, artifactId: replay.source.artifactId };
+    }, { capture });
+  }
   try {
     const baseline = await record('baseline', suite.project, suite.entry);
     if (!baseline.ok) throw Error('Baseline recording failed');
-    const original = await execute('verify', output('baseline'), []);
-    await save('baseline-verify', original);
-    if (!original.ok) throw Error('Baseline replay failed');
-    accepted = { id: 'baseline', archive: output('baseline'), project: project(suite.project), through: original.through,
-      buildKey: original.source.buildKey, artifactId: original.source.artifactId };
+    accepted = await verifyVersion('baseline', output('baseline'), project(suite.project), 'baseline-verify', baseline) ?? null;
+    if (!accepted) throw Error('Baseline replay failed');
     versions.push(accepted);
     for (const round of suite.rounds) {
       const entry = round.entry ?? suite.entry;
       const run = { id: round.id, from: accepted.id, feedback: round.feedback, assertion: round.assertion,
         previous: accepted.archive, candidate: project(round.candidate), report: path.join(directory, round.id + '-verify.json'), ok: false };
       rounds.push(run);
-      const note = await addFeedback(accepted.archive, accepted.through, round.feedback);
-      run.feedbackId = note.feedback.feedbackId;
-      run.frameId = note.feedback.frameId;
-      const verification = await verify(run.previous, { site, entry, candidate: run.candidate,
-        assertion: round.assertion, candidateMode: round.mode ?? 'repair',
-        preserveThrough: round.preserveThrough ?? 0, candidateOutput: output(round.id) });
-      await save(round.id + '-verify', verification);
-      if (!verification.ok) break;
-      const replay = await execute('verify', output(round.id), []);
-      await save(round.id + '-replay', replay);
-      if (!replay.ok || replay.source.buildKey !== verification.candidate.buildKey
-        || replay.source.artifactId !== verification.candidate.artifactId || replay.through !== verification.through) break;
-      run.ok = true;
-      accepted = { id: round.id, archive: output(round.id), project: run.candidate, through: replay.through,
-        buildKey: replay.source.buildKey, artifactId: replay.source.artifactId };
-      versions.push(accepted);
+      const staging = await mkdtemp(path.join(directory, '.candidate-'));
+      try {
+        const candidateOutput = path.join(staging, 'candidate.godotrecord');
+        const verification = await withSnapshot(accepted.archive, async (snapshot, archive) => {
+          const { timeline, through: step, frameId, sourceTimelineSha256 } = accepted;
+          const head = archive.paths().find(branch => branch.id === timeline);
+          if (head?.through !== step || archive.frameTarget(timeline, step).frameId !== frameId
+            || await archive.timelineDigest(timeline, step) !== sourceTimelineSha256)
+            throw Error('Accepted suite version changed after verification');
+          const { feedback } = await addFeedback(accepted.archive, { timeline, step, frameId }, round.feedback);
+          run.feedbackId = feedback.feedbackId;
+          run.frameId = feedback.frameId;
+          return verify(snapshot, { site, entry, timeline, step, frameId, candidate: run.candidate,
+            assertion: round.assertion, candidateMode: round.mode ?? 'repair',
+            preserveThrough: round.preserveThrough ?? 0, candidateOutput });
+        });
+        await save(round.id + '-verify', verification);
+        if (!verification.ok) break;
+        const version = await verifyVersion(round.id, candidateOutput, run.candidate, round.id + '-replay');
+        await link(candidateOutput, output(round.id));
+        if (!version || version.buildKey !== verification.candidate.buildKey
+          || version.artifactId !== verification.candidate.artifactId || version.through !== verification.through) break;
+        run.ok = true;
+        accepted = version;
+        versions.push(accepted);
+      } finally { await rm(staging, { recursive: true, force: true }); }
     }
   } catch (error) {
     failure = String(error);

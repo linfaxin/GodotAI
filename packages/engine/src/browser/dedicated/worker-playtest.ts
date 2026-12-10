@@ -1,10 +1,15 @@
 import {PLAYTEST_CHANNEL} from '../../playtest/game.js';
+import {LIVE_STORE_CHANNEL, MAX_LIVE_STORE_TIMEOUT_MS, liveStoreError, liveStoreSequence, readLiveStoreCommand,
+  type LiveStoreErrorCode} from '../../playtest/live.js';
 import type {RuntimePlaytestStatus} from '../../runtime-host.js';
+import type {ParkedDrawProof} from './worker-parked-probe.js';
 
 type Packet=Record<string,unknown>;
 type CaptureCommand='record'|'takeover';
 type DrawCommand='view-frame'|'restore-checkpoint'|'present-parked';
 type Operation={command:CaptureCommand|DrawCommand;request:number;owner:object|undefined};
+const parkedProbeRequest=Number.MAX_SAFE_INTEGER;
+type ParkedProbe={step:number;owner:object;proof?:ParkedDrawProof};
 const captureCommand=(value:unknown):value is CaptureCommand=>value==='record'||value==='takeover';
 const captureSessionCommand=(value:unknown)=>value==='capture-state'||value==='pause-capture'||value==='resume-capture'||value==='capture-input-frame'||value==='capture-storage';
 const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||value==='restore-checkpoint'||value==='present-parked';
@@ -13,6 +18,8 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
   status():RuntimePlaytestStatus|undefined;
   startupComplete():boolean;
   post(data:Packet,serialized?:string):boolean;
+  postLive?(request:number, owner:number, result:unknown):boolean;
+  now?():number;
 }) {
   let capture:Operation|undefined,draw:(Operation&{step:number})|undefined;
   let activeCapture:{id:number;owner:object;manual:boolean}|undefined;
@@ -20,6 +27,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
   let renderSerial=0,iteration=0;
   let presentationUnconfirmed=false;
   let painted:{value:Packet;after:number;step:number}|undefined;
+  let parkedProbe:ParkedProbe|undefined;
   function matches(pending:Operation|undefined,value:Packet,owner:object|undefined) {
     return !!pending&&value.request===pending.request&&value.command===pending.command&&owner===pending.owner;
   }
@@ -27,11 +35,71 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     options.post({channel:PLAYTEST_CHANNEL,kind:'rejected',command,request,reason});
   }
   function isCurrent(owner:object|undefined) { return options.status()?.identity===owner; }
+  let liveBinding: {owner:object; generation:number}|undefined;
+  let liveGeneration=0, liveRequest=0;
+  const livePending = new Map<number, {owner:object; generation:number; deadline:number}>();
+  const now = options.now ?? Date.now;
+  function failLive(request:number, generation:number, code:LiveStoreErrorCode) {
+    livePending.delete(request);
+    options.postLive?.(request, generation, liveStoreError(code));
+    return false;
+  }
+  type Deliver = (owner:object|undefined, packet?:Packet, admit?:()=>boolean)=>boolean;
+  function deliverLive(value:Packet, deliver:Deliver) {
+    const {request,deadline} = value;
+    if (!liveStoreSequence(request) || !options.postLive) return false;
+    if (value.kind === 'cancel') { livePending.delete(request); return false; }
+    if (request <= liveRequest) return false;
+    liveRequest = request;
+    const command = readLiveStoreCommand(value.command);
+    const time = now();
+    if (!command || typeof deadline !== 'number' || !Number.isFinite(deadline) ||
+      deadline > time + MAX_LIVE_STORE_TIMEOUT_MS + 1000) return failLive(request, 0, 'invalid_input');
+    if (deadline <= time) return failLive(request, 0, 'timeout');
+    if (purpose !== undefined && command.kind !== 'read' && command.kind !== 'history') return failLive(request, 0, 'unsupported');
+    for (const [id, pending] of livePending)
+      if (time >= pending.deadline) failLive(id, pending.generation, 'timeout');
+    const status = options.status(), current = liveBinding;
+    if (!current || status?.identity !== current.owner)
+      return failLive(request, 0, options.startupComplete() && (status?.ready || !status) ? 'unsupported' : 'not_ready');
+    if (!status.ready) return failLive(request, current.generation, 'not_ready');
+    if (command.owner !== undefined && command.owner !== current.generation)
+      return failLive(request, current.generation, 'owner_changed');
+    if (livePending.size >= 8) return failLive(request, current.generation, 'busy');
+    livePending.set(request, {...current, deadline});
+    const admit = () => livePending.has(request) &&
+      (now() >= deadline ? failLive(request, current.generation, 'timeout') :
+        liveBinding !== current || !isCurrent(current.owner) ? failLive(request, current.generation, 'owner_changed') : true);
+    if (deliver(current.owner, {channel: LIVE_STORE_CHANNEL, request,
+      command: {...command, owner:current.generation}}, admit)) return true;
+    return failLive(request, current.generation, 'busy');
+  }
   return {
-    command(value:Packet,deliver:(owner:object|undefined)=>boolean) {
+    armParkedProbe(step:number,deliver:Deliver) {
+      const status=options.status();
+      if(!status?.ready||draw||capture||parkedProbe)return;
+      const probe:ParkedProbe={step,owner:status.identity};
+      parkedProbe=probe;
+      const cancel=()=>{
+        if(parkedProbe!==probe)return;
+        parkedProbe=undefined;
+        if(draw?.request===parkedProbeRequest){draw=undefined;painted=undefined;}
+      };
+      if(!this.command({channel:PLAYTEST_CHANNEL,command:'present-parked',request:parkedProbeRequest,step},deliver,probe)){
+        cancel();return;
+      }
+      return {
+        ready:()=>parkedProbe===probe&&draw?.request===parkedProbeRequest&&!!painted&&isCurrent(probe.owner),
+        proof:()=>parkedProbe===probe&&isCurrent(probe.owner)?probe.proof:undefined,
+        cancel,
+      };
+    },
+    command(value:Packet, deliver:Deliver, probe?:ParkedProbe) {
+      if (value.channel === LIVE_STORE_CHANNEL) return deliverLive(value, deliver);
       if(value.channel!==PLAYTEST_CHANNEL)return deliver(undefined);
       const command=value.command,request=value.request;
       if(typeof request!=='number'||!Number.isSafeInteger(request)||request<1)return false;
+      if(request===parkedProbeRequest&&(!probe||probe!==parkedProbe))return false;
       const status=options.status(),owner=status?.identity;
       if(command==='describe'&&purpose==='capture'&&!status&&options.startupComplete())
         return options.post({channel:PLAYTEST_CHANNEL,kind:'ack',command,request,recording:'unsupported'});
@@ -59,15 +127,29 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
           value.frame&&typeof value.frame==='object'&&'step' in value.frame?value.frame.step:undefined;
         if(typeof step!=='number'||!Number.isSafeInteger(step)||step<0){reject(command,request,'invalid-presentation-target');return false;}
         draw={command,request,owner,step};
-        presentationUnconfirmed=true;
+        if(!probe)presentationUnconfirmed=true;
       }
-      if(deliver(owner))return true;
+      if(deliver(owner,value))return true;
       if(capture?.request===request)capture=undefined;
       if(draw?.request===request){draw=undefined;painted=undefined;}
       reject(command,request,'playtest-command-unavailable');
       return false;
     },
     event(value:Packet,serialized:string,owner?:object) {
+      if (value.channel === LIVE_STORE_CHANNEL) {
+        if (!owner || !isCurrent(owner) || !options.postLive) return false;
+        if (value.kind === 'ready') {
+          if (liveBinding?.owner !== owner) liveBinding = {owner,generation:++liveGeneration};
+          return true;
+        }
+        const {request} = value;
+        if (value.kind !== 'reply' || !liveStoreSequence(request)) return false;
+        const pending = livePending.get(request);
+        if (!pending || pending.owner !== owner || pending.generation !== liveBinding?.generation) return false;
+        if (now() >= pending.deadline) return failLive(request, pending.generation, 'timeout');
+        livePending.delete(request);
+        return options.postLive(request,pending.generation,value.result);
+      }
       if(value.channel!==PLAYTEST_CHANNEL)return owner===undefined&&options.post(value,serialized);
       if(!isCurrent(owner))return false;
       const response=value.kind==='ack'||value.kind==='rejected';
@@ -83,9 +165,11 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       if(response&&drawCommand(value.command)){
         const operation=draw;
         if(!operation||!matches(operation,value,owner)||painted)return false;
-        if(value.kind==='rejected'){draw=undefined;return options.post(value,serialized);}
+        if(value.kind==='rejected'){draw=undefined;return operation.request===parkedProbeRequest||options.post(value,serialized);}
         if(value.afterDraw!==true||value.step!==operation.step){
-          draw=undefined;reject(value.command,value.request,'presentation-unconfirmed');return false;
+          draw=undefined;
+          if(operation.request!==parkedProbeRequest)reject(value.command,value.request,'presentation-unconfirmed');
+          return false;
         }
         painted={value,after:renderSerial,step:operation.step};
         return true;
@@ -114,7 +198,10 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       if(!Number.isSafeInteger(serial)||serial<=renderSerial)return;
       renderSerial=serial;
       if(!draw||!painted||serial<=painted.after||!isCurrent(draw.owner))return;
-      if(!options.post({...painted.value,step:painted.step,iteration:atIteration,renderSerial:serial,geometryEpoch}))return;
+      if(draw.request===parkedProbeRequest){
+        if(!parkedProbe||parkedProbe.owner!==draw.owner)return;
+        parkedProbe.proof={step:painted.step,iteration:atIteration,renderSerial:serial,geometryEpoch};
+      }else if(!options.post({...painted.value,step:painted.step,iteration:atIteration,renderSerial:serial,geometryEpoch}))return;
       draw=undefined;painted=undefined;presentationUnconfirmed=false;
     },
     acceptsInput(generation:unknown) {
@@ -123,6 +210,9 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     },
     acceptsScriptedInput() { return !draw&&!capture&&!activeCapture&&inputGeneration!==0; },
     withdraw(owner:object) {
+      if (liveBinding?.owner === owner) liveBinding = undefined;
+      for (const [request, pending] of livePending)
+        if (pending.owner === owner) failLive(request, pending.generation, 'owner_changed');
       if(capture?.owner===owner){reject(capture.command,capture.request,'playtest-binding-closed');capture=undefined;}
       if(draw?.owner===owner){reject(draw.command,draw.request,'playtest-binding-closed');draw=undefined;painted=undefined;}
       if(activeCapture?.owner===owner){

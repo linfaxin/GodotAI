@@ -67,6 +67,8 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 宿主可调用 `continue_playtest_from_frame({archiveId, timeline, step?, frameId?, mode, retentionSeconds?}, signal?)`，在已打开的源归档定位并接管。`step` 为原时间线步号，也可用 `frameId` 定位，两者同时传入时必须指向同一帧。`mode: 'fork'` 创建分支。`mode: 'replace'` 优先续写指定时间线，遇到其他时间线仍在引用的后缀或继承的历史时建立分支。`retentionSeconds` 省略时沿用归档默认，传 `0` 保留全部后续，也可选 `10`、`30`、`60`。
 
+传 `checkpointPolicy: 'replay-required'` 要求从起点重放并核验到接管帧。输入前缀不完整或重放不匹配时，操作返回错误，未写入新分支。成功回执的 `recovery.basis` 说明使用了完整输入重放还是项目声明的检查点。候选核验会使用隔离预览；当前活局的输入和画面继续归原运行所有。
+
 替换请求在接管前记录起点、末帧身份和后缀反馈。首个新帧提交时会再次核对起点和末帧。实际替换后缀时还会核对后缀反馈，期间增改反馈会中止写入，需要重新选择起点。自动建立分支时，原后缀及其反馈会保留。旧版归档缺少稳定帧身份时，可用新分支继续。
 
 预览提示接管就绪后可输入新操作。首个新帧写入归档后，调用返回 `godotai.playtest.continuation/1` 回执，包含 `source`、`runId`、实际写入的 `timeline`、`keptBranch`、生效的 `retentionSeconds` 和首笔写入时的 `range`。`range.first` 是当时实际保留的最早步，`range.last` 是首个新帧的绝对步号。后续仍可录制，范围随写入和裁剪变化。首帧进入录制队列前可用 `AbortSignal` 取消。首帧进入队列后，调用会等待写入结果。若重开归档并重试后仍无法确认，返回 `write_unconfirmed`，可以重开归档检查已提交的帧。
@@ -139,6 +141,22 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 出参沿用 `godotai.playtest.capture-share/1`，接收方可继续用 `open_playtest_capture_clip` 打开。默认使用选区首帧的检查点。对于依赖完整输入历史的项目，可传入 `replayPrefix: true` 将重放需要的前缀一起存入文件。
 
+## 实时 Store 和运行控制
+
+普通预览可用 `window.godotPlayground.read_live_store({runId, path?}, signal?)` 读取项目绑定的已提交玩法 Store。运行 ID 从 `get_project_context().result.activeRunId` 获取。路径为 JSON Pointer，空路径返回根状态。`found` 区分缺失字段和 `null`，`storeRevision` 随已提交玩法快照变化，并与逻辑步 `step`、物理步 `simulationStep` 分开。响应包含绑定代次 `owner`。用于读历史和控制时应传回此代次。过大的投影返回 `too_large`，可缩小路径。调用无需打开或创建归档。
+
+`read_live_store_history({runId, owner, path?, cursor?, limit?}, signal?)` 分页读取当前 Store 的保留历史。首次调用可省略游标，后续传入上一页的 `next`。默认最多返回八条，每页最多十六条。每条记录给出提交信息、所选字段和原始操作是否可用。快照中的 `history.index` 是当前选择的位置，和用于下一页的 `next.index` 各自独立。历史裁剪、恢复或分支截断后，旧的 `pruneEpoch` 返回 `invalid_cursor`，可重新从当前保留窗口读取。
+
+`capabilities.pause` 为真时，可在普通预览调用 `control_live_playtest({runId, owner, operationId, kind:'pause'}, signal?)`。在同一代次中按递增的正整数分配操作 ID。暂停后，`kind:'step'` 接受 `steps`、可选的 `input` 及 `until:{path,equals}`。默认推进物理步。项目支持独立输入帧时，`inputOnly:true` 和 `steps:1` 只交付输入，不推进物理时钟。谓词已满足或字段缺失时保持原步号。`kind:'resume'` 恢复正常运行。
+
+物理步进可先返回 `pending`。用 `get_live_playtest_operation({runId, owner, operationId}, signal?)` 读取实际结算位置。重复同一 ID 和请求返回已有回执，变更请求内容返回 `operation_conflict`。取消等待时，已接收的输入可能仍会结算，可用同一 ID 确认。旧运行或旧绑定的 ID 不能用于新预览。
+
+Full/debug 可用 `probe_stable_live_store({runId, storePath, tree?, props?, geometryHit?})` 取得绘制前后权威 Store 未变化的联合观察。回执中 `presentation: 'unconfirmed'` 表示当前画面投影的 Store 版本尚未得到确认。`geometryHit: {x, y, targets, pick}` 在同一次绘制中测试最多 16 个所列根视口 Control 的几何范围，坐标归一化到视口，`pick: 'top'` 按 `targets` 的顺序选首个匹配。任意脚本命中规则与实际输入接收者用各自的试玩证据核对。
+
+归档停帧可用 `read_playtest_render_evidence({archiveId, timeline, frameId, runId, source: 'first-parked'})` 读取与该次真实停帧绘制一起留存的证据。省略 `source` 取得当前停帧的现场绘制；归档 Store 仍分别标为 `recorded-frame`。
+
+`compare_playtest_render_evidence({archiveId, timeline, frameId, runId})` 用隔离 Worker 重演同一帧，并与当前停帧的节点路径、类型、同级顺序及已声明的属性对照。视口或树覆盖不足时返回 `unavailable`。差异回执包含路径和种类，两次采样的运行 ID 可用于核对。
+
 ## 项目接入
 
 Playground 的「新建 React 项目」从受控 Store 计数示例起步。预览中按空格增加计数。修改 `src/Counter.ts` 可改变状态、输入和断言。React 订阅 Store 的场景投影，支持录制的发行构建可浏览和恢复计数检查点。
@@ -150,6 +168,8 @@ Playground 的「新建 React 项目」从受控 Store 计数示例起步。预�
 可用 `store.commitChange(reason, recipe)` 给一次写入命名。结算成功后，`store.storeHistory` 保留同一步内各次有效写入的原因、中间状态、逻辑时间和诊断墙钟。读者每步仍收到一次最终快照。`getFrameInfoAt` 按提交下标查询，`dump` 导出整个窗口，`dumpRange` 按下标读取增量切片。若 `pruneEpoch` 变化，消费端需要重新取完整窗口。窗口时长可用 `maxHistoryDuration` 配置，默认 10 秒。本地历史每步最多保留 64 次写入。超额时，该步使用最终状态作为本地历史基线。帧内空间不足或中间状态无法归档时，仍保存正常结算帧，此时 `frame history` 的 `available` 为 `false`。
 
 在试玩捕获或回放之外，可使用 `onSeek`、`travelToIndex`、`restoreFromDump` 和 `mergeFrom` 操作本地 Store。定位后的新写入会替换本地历史后缀。`mergeFrom` 将兼容的初始字段变更带入已有历史，提交过的字段保留记录值。试玩中的完整运行恢复通过宿主检查点接口执行。
+
+新记录的提交可带 `operations`，区分字段写入、删除、显式替换和数组结构编辑。归档预算不足时保留结算快照和可用的提交历史。跨构建验收可用 `mergeFrom(source, { requireOperations: true })`，当有效历史写入缺少操作或数组位置无法校验时返回 `false`。数组内容有差异时，元素路径迁移要求同序且唯一的 `id`，结构编辑要求旧数组内容与目标基线一致。
 
 在组件或玩法系统初始化时调用 `store.createScope(selector)`，同一个作用域可以跨物理步复用，也可以继续嵌套 `scope.createScope(selector)`。选择器应是纯函数，返回当前快照中已有的对象或数组，例如按 ID 查找实体。目标缺失时返回 `undefined`，这时对该作用域调用 `update()` 会拒绝并使本步写入失败。作用域的 `read()` 能看到本步已暂存的变更，`reader` 只跟随已发布快照，也可在 React 中传给 `useGameStore`。原有 `store.scope(path)` 适用于单步的临时路径作用域。
 
@@ -228,7 +248,7 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 `verify`、`branch` 和 `step` 也接受 `--frame-id` 来定位验证末步、分叉点或续录起点。可同时提供 `--step`（`verify`、`branch`）或 `--from`（`step`）核对步号。成功回执带有所选的 `frameId`。使用 `step` 时仍可用 `--expect-head` 独立核对当前末步。提交事务会再次检查起点 ID，防止并发重录在同一步号放入新帧后继续写入。
 
-`frame plan` 在同一次读取中执行 1–32 项 Store 查询或比较，按输入顺序返回 `results`。每项回执有自己的 `ok`，字段、位置或帧有问题时返回该项错误，并继续处理其余任务。CLI 的退出状态表示计划能否执行，检查单项是否成功时读取对应的 `ok`。Playground Agent 可将同一数组作为 `read_playtest_store_plan({ archiveId, tasks })` 的 `tasks`，归档 ID 从 `get_playtest_archive` 获取。只读计划可以查询 v1 完整帧和 v2 增量归档，无需启动游戏。
+`frame plan` 在同一冻结归档视图上执行 1–32 项任务，按输入顺序返回 `results`。Store 查询、比较、历史及 `evidence`、`events` 无需启动游戏，支持 v1 完整帧与 v2 增量归档。CLI 另外支持 `render` 和带归一化坐标 `point` 的 `hit`，由匹配的归档运行时独立复验。缺少运行资产时，只有对应的运行时任务会失败。CLI 的退出状态表示计划能否执行，每项成功与否读取自己的 `ok`。Playground Agent 可用 `read_playtest_store_plan({ archiveId, tasks })` 执行其中的离线任务，归档 ID 从 `get_playtest_archive` 获取。
 
 批量计划和 Playground API 的帧选择接受 `{ timeline, step }` 或 `{ timeline, frameId }`，也可同时提供步号和 ID 来校验位置。新保存的反馈携带对应的帧 ID。打开或导出回放时会核对反馈是否仍指向原帧。
 
@@ -541,6 +561,25 @@ pnpm exec godotai-playtest test playtest.json --site /path/to/full-debug-site --
 ```
 
 路径相对于测试清单。每个测试单独录制、重跑和检查目标帧。测试失败时返回非零退出码，`result.json` 保留实际值、运行回执和失败帧 ID。已有帧上的失败断言也会写成可回放的归档反馈。安装包同时提供录制、归档查询、多轮回归和玩家页打包。
+
+### 本地交付验证
+
+先按仓库工具版本构建工作区包，并用匹配的源码认证报告组装站点。每次使用新的输出子目录。四组验证都将站点身份、退出状态和测试日志写到输出目录。
+
+```sh
+mkdir -p /tmp/godotai-store-checks
+pnpm test:store-parity full --site /path/to/full-debug-site --out /tmp/godotai-store-checks/full
+pnpm test:store-parity packed --site /path/to/full-debug-site --full-results /tmp/godotai-store-checks/full --out /tmp/godotai-store-checks/packed
+pnpm test:store-parity 2d --site /path/to/default-2d-release-site --out /tmp/godotai-store-checks/2d
+pnpm test:store-parity 2d-playtest --site /path/to/opt-in-2d-release-site --out /tmp/godotai-store-checks/2d-playtest
+```
+
+- `full` 用 Chromium Direct 验证 Native 和 React 的实时 Store、试玩归档、分支接管和同帧画面。
+- `packed` 使用 `full` 产出的归档，在独立目录实际安装引擎、项目工具和试玩包。试玩包独立重放两份归档，提取可编辑工程并从提取的源码重新构建、运行和断言。
+- `2d` 验证默认 2D release 的真实运行，检查站点未启用试玩发布 ABI 或试玩预览宿主。
+- `2d-playtest` 验证显式采用 `--playtest` 的 2D release，覆盖固定版本试玩、反馈、原帧复现、候选核验和跨会话回退。默认与显式启用的 2D 候选使用不同的引擎报告和站点目录。
+
+这些回执记录本地 Chromium 覆盖。正式浏览器和设备支持按发布目标采集证据。外部接入方使用自己的工程、宿主配置和存储，并与另一接入方交换可编辑工程，在匹配发行产物上重建并试玩。 [接入验收标准](engine-next-stage.zh-CN.md#阶段完成标准)
 
 ### 按稳定控件 ID 测试点击
 

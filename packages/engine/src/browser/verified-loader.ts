@@ -85,6 +85,7 @@ export interface RuntimeWorkerLoadOptions {
   workerOptions?: WorkerOptions;
   Worker?: new (scriptURL: string | URL, options?: WorkerOptions) => Worker;
   fetch?: typeof fetch;
+  verificationAssets?: readonly VerifiedAsset[];
 }
 
 function abort(signal?: AbortSignal): void { if (signal?.aborted) throw signal.reason ?? new DOMException('Cancelled', 'AbortError'); }
@@ -215,6 +216,44 @@ function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+// Serialized into the same classic script as the verified Worker. Keep all
+// capabilities it needs in this function's closure.
+function limitVerificationWorker(assetUrls: readonly string[]) {
+  const scope = globalThis;
+  const fetch = scope.fetch.bind(scope);
+  const importScripts = (scope as unknown as VerifiedWorkerScope).importScripts.bind(scope);
+  const Request = scope.Request, URL = scope.URL;
+  const available = new Set(assetUrls);
+  const guardedFetch: typeof fetch = (input, init) => {
+    try {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (request.method === 'GET' && url.protocol === 'blob:') return fetch(url.href, { signal: request.signal });
+      if (request.method !== 'GET' || !available.delete(url.href)) throw Error('E_VERIFICATION_FETCH_DENIED');
+      return fetch(url.href, { signal: request.signal, credentials: 'same-origin', redirect: 'error',
+        cache: request.cache === 'force-cache' ? 'force-cache' : 'no-cache' });
+    } catch (error) { return Promise.reject(error); }
+  };
+  const guardedImports = (...urls: string[]) => {
+    if (urls.some(value => new URL(value).protocol !== 'blob:')) throw Error('E_VERIFICATION_IMPORT_DENIED');
+    importScripts(...urls);
+  };
+  const mask = (owner: object, key: string, value: unknown) => {
+    for (let object: object | null = owner; object; object = Object.getPrototypeOf(object)) {
+      if (Object.hasOwn(object, key)) Object.defineProperty(object, key, { value, configurable: false, writable: false });
+    }
+  };
+  // The verified WASM loader and the in-memory project asset bridge wrap the
+  // own property. Inherited fetch remains guarded if the wrapper is removed.
+  const parent = Object.getPrototypeOf(scope) as object;
+  mask(parent, 'fetch', guardedFetch);
+  Object.defineProperty(scope, 'fetch', { value: guardedFetch, writable: true, configurable: true });
+  mask(scope, 'importScripts', guardedImports);
+  for (const name of ['WebSocket', 'WebTransport', 'EventSource', 'XMLHttpRequest', 'Worker', 'SharedWorker',
+    'indexedDB', 'caches', 'BroadcastChannel', 'RTCPeerConnection']) mask(scope, name, undefined);
+  for (const name of ['storage', 'locks', 'serviceWorker', 'mediaDevices', 'clipboard']) mask(scope.navigator, name, undefined);
+}
+
 /** Downloads a bundled, self-contained classic worker and executes those exact
  * verified bytes. Creation does not imply application readiness; the caller's
  * protocol owns handshake and startup deadlines. Never imports an unverified URL. */
@@ -238,7 +277,14 @@ export async function loadVerifiedRuntimeWorker(asset: VerifiedAsset, options: R
   try {
     options.signal?.addEventListener('abort', dispose, { once: true });
     abort(options.signal);
-    blobUrl = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: 'text/javascript' }));
+    const verificationUrls = options.verificationAssets?.map(asset => {
+      const assetUrl = new URL(asset.url, url);
+      if (!['http:', 'https:'].includes(assetUrl.protocol) || assetUrl.username || assetUrl.password
+        || options.allowedOrigins && !options.allowedOrigins.includes(assetUrl.origin)) throw Error('E_RELEASE_ORIGIN');
+      return assetUrl.href;
+    });
+    const bootstrap = verificationUrls === undefined ? '' : `(${limitVerificationWorker.toString()})(${JSON.stringify(verificationUrls)});\n`;
+    blobUrl = URL.createObjectURL(new Blob([bootstrap, bytes.slice().buffer], { type: 'text/javascript' }));
     const Constructor = options.Worker ?? globalThis.Worker;
     if (typeof Constructor !== 'function') throw new Error('E_RUNTIME_WORKER_UNAVAILABLE');
     worker = new Constructor(blobUrl, { ...options.workerOptions, type: 'classic' });
