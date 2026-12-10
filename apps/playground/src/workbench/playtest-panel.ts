@@ -74,6 +74,7 @@ export type PlaytestRenderEvidenceInput = PlaytestReplayInput & Pick<GameProbeIn
   runId: string; source?: 'current' | 'first-parked';
 };
 type RenderedProbe = Extract<Extract<GameProbeResult, { ok: true }>['result'], { mode: 'rendered' }>;
+const playtestSceneTree = { depth: 4 };
 type ReplayTimeline = Pick<PlaytestReplayInput, 'archiveId' | 'timeline'>;
 type CurrentReplayPosition = ReplayTimeline & { runId?: never; step?: never; frameId?: never };
 export type PlaytestResumeReplayInput = ((PlaytestReplayInput & { runId: string }) | CurrentReplayPosition) & { rate?: number };
@@ -1544,7 +1545,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     };
     checkCurrent();
     const { includeTree, geometryHit } = options;
-    const query = { props: source.header.contract.probes, ...(includeTree && { tree: { depth: 4 } }),
+    const query = { props: source.header.contract.probes, ...(includeTree && { tree: playtestSceneTree }),
       ...(geometryHit && { geometryHit }), screenshot: true, maxDimension: 960, timeoutMs: 6000 };
     let capture = await run.probe(query, signal);
     // The preview may still be retiring a just-cancelled screenshot.
@@ -1657,7 +1658,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let firstDraw: Promise<GameProbeResult | undefined> | undefined;
     const armFirstDraw = () => {
       if (!captureLifetime || !run) return;
-      firstDraw = run.probe({ props: source.header.contract.probes, tree: { depth: 4 }, screenshot: true,
+      firstDraw = run.probe({ props: source.header.contract.probes, tree: playtestSceneTree, screenshot: true,
         maxDimension: 960, timeoutMs: 30_000 }, AbortSignal.any([signal, captureLifetime.signal]), target).catch(() => undefined);
     };
     let result: PlaytestSessionEvent;
@@ -2356,18 +2357,20 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (!item) throw new PlaytestArchiveError('frame_unavailable', '指定帧不在所选时间线');
 
       async function sampleScene(run: PlaytestRun, owner: PlaytestSession, signal: AbortSignal) {
-        const viewport = run.viewport();
-        const probe = await run.probe({ screenshot: false, tree: { depth: 4 }, props: source.header.contract.probes }, signal);
+        const fallbackViewport = run.viewport();
+        const probe = await run.probe({ screenshot: false, tree: playtestSceneTree, props: source.header.contract.probes }, signal);
         const state = await owner.send('describe');
-        if (!viewport || !probe.ok || probe.result.mode !== 'state' || probe.result.run.runId !== run.runId
+        if (!probe.ok || probe.result.mode !== 'state' || probe.result.run.runId !== run.runId
           || probe.result.run.workerId !== run.identity.workerId || probe.result.releaseId !== source.header.releaseId
           || state.mode !== 'parked' || state.step !== step)
           throw new PlaytestArchiveError('not_ready', '无法读取指定停帧的场景');
+        if (probe.result.viewport) return { ...probe.result, viewport: probe.result.viewport };
+        // Historical preview workers returned scene samples without geometry.
         const currentViewport = run.viewport();
-        if (!currentViewport || viewport.width !== currentViewport.width || viewport.height !== currentViewport.height
-          || viewport.dpr !== currentViewport.dpr)
+        if (!fallbackViewport || !currentViewport || fallbackViewport.width !== currentViewport.width
+          || fallbackViewport.height !== currentViewport.height || fallbackViewport.dpr !== currentViewport.dpr)
           throw new PlaytestArchiveError('not_ready', '采样期间的视口已改变');
-        return { ...probe.result, viewport };
+        return { ...probe.result, viewport: fallbackViewport };
       }
 
       const mounted = frozen ? { ...frozen, viewport: frozen.image.geometry } : await sampleScene(mountedRun, mountedOwner, operationSignal);
@@ -2379,7 +2382,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const { buildKey, artifactId, releaseId } = source.header;
       return { schema: 'godotai.playtest.render-comparison/1' as const, archiveId: source.id, timeline,
         step, frameId, build: { buildKey, artifactId, releaseId }, runId: mounted.run.runId,
-        remountedRunId: remounted.run.runId, ...comparePlaytestRender(mounted, remounted) };
+        remountedRunId: remounted.run.runId, treeDepth: playtestSceneTree.depth, ...comparePlaytestRender(mounted, remounted) };
     }, signal);
   }
 

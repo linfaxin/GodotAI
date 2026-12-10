@@ -26,6 +26,9 @@ test('state probes bind a viewport hit or miss to the requested query', () => {
   const sample = {point: {x: 320, y: 90}, viewport: {x: 640, y: 360}, target: {path: '/root/Game/Button', type: 'Button'}};
   const result = {mode: 'state', frame: {iteration: 4}, image: null, properties: [], tree: {status: 'not_requested'}, hit: sample};
   assert.deepEqual(readGameProbeWireResult(query, {ok: true, result})?.result.hit, sample);
+  const viewport = {width: 640, height: 360, dpr: 4};
+  assert.deepEqual(readGameProbeWireResult(query, {ok: true, result: {...result, viewport}})?.result.viewport, viewport);
+  assert.equal(readGameProbeWireResult(query, {ok: true, result: {...result, viewport: {...viewport, dpr: 0}}}), undefined);
   result.hit = {...sample, target: null};
   assert.equal(readGameProbeWireResult(query, {ok: true, result})?.result.hit.target, null);
   result.hit = {...sample, target: {path: 'Button', type: 'Button'}};

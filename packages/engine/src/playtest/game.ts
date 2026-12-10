@@ -503,18 +503,6 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
       if (size > budget) return;
       encoded.push(commit);
     }
-    // Operation evidence shares the frame budget, but does not displace the
-    // already accepted history snapshots or prevent the gameplay commit.
-    commits.forEach(({ operations }, index) => {
-      if (!operations) return;
-      try {
-        const extra = playtestBytes(playtestJSON({ storeCommits: [{ operations }] }))
-          - '{"storeCommits":[{}]}'.length + 1; // The operation field follows the existing commit fields.
-        if (size + extra > budget) return;
-        encoded[index].operations = operations;
-        size += extra;
-      } catch { /* A deep Store replacement can still be represented by its snapshot. */ }
-    });
     return encoded;
   }
 
@@ -1065,6 +1053,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private target = 0;
   private settled = 0;
   private held = new Set<string>();
+  private readonly physicalHeld = new Set<string>();
   private inputs: PlaytestInput[] = [];
   private inputEffects = new Map<string, PlaytestEffect>();
   private applied: PlaytestInput[] = [];
@@ -1153,17 +1142,24 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
 
   input(action: string, pressed: boolean, repeated = false) {
     if (!this.admitsInput(!pressed) || repeated || !this.game.contract.actions.includes(action)) return;
-    // A release from before takeover must not start the new input session.
-    if (this.mode === 'takeover' && !pressed && !this.inputs.length) return;
-    if (this.inputs.length >= 48) {
+    if (!pressed && !this.physicalHeld.has(action)) return;
+    const consumed = this.pendingStep?.consumedInput ?? 0;
+    if (this.inputs.length - consumed >= 48) {
       // Keep previously admitted input intact while the recording is paused.
       if (this.capturePaused || this.capturePauseRequest) return;
       if ((this.mode === 'record' || this.mode === 'branch') && !this.streamFailed) {
         this.emit('capture-ended', { through: this.settled, reason: 'input-capacity' });
         this.streamFailed = true;
       }
-      this.inputs = Array.from(this.held, held => ({ action: held, pressed: false }));
+      const releases = new Set(this.physicalHeld);
+      for (const edge of this.inputs.slice(consumed))
+        if (!edge.pressed) releases.add(edge.action);
+      this.inputs.splice(consumed, this.inputs.length - consumed,
+        ...Array.from(releases, action => ({ action, pressed: false })));
+      this.physicalHeld.clear();
     }
+    if (pressed) this.physicalHeld.add(action);
+    else this.physicalHeld.delete(action);
     this.inputs.push({ action, pressed });
     this.notifyCaptureState();
   }
@@ -1190,6 +1186,13 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     return this.admitsInput(releasing) && this.game.store.queuePointers([input], releasing);
   }
 
+  private queueScriptedInput(input: readonly PlaytestInput[]) {
+    for (const edge of input) {
+      this.physicalHeld.delete(edge.action);
+      this.inputs.push({ ...edge });
+    }
+  }
+
   private hasInput() {
     return this.inputEffects.size > 0 || this.inputs.some(input => input.pressed) || this.game.store.hasPendingPointerPress;
   }
@@ -1197,19 +1200,15 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   releaseInput() {
     if (this.manualCapture || !['idle', 'live', 'record', 'branch', 'takeover'].includes(this.mode)) return;
     this.game.store.releasePointers();
-    const held = new Set(this.held);
-    for (const edge of this.inputs) {
-      if (edge.pressed) held.add(edge.action);
-      else held.delete(edge.action);
-    }
+    const hadPhysicalInput = this.physicalHeld.size > 0;
     if (this.mode === 'takeover' && !this.capturePaused && !this.capturePauseRequest) {
       this.inputs = [];
       this.inputEffects.clear();
-      this.notifyCaptureState();
-      return;
+    } else {
+      for (const action of this.physicalHeld) this.inputs.push({ action, pressed: false, cause: 'focus-lost' });
     }
-    for (const action of held) this.inputs.push({ action, pressed: false, cause: 'focus-lost' });
-    if (held.size) this.notifyCaptureState();
+    this.physicalHeld.clear();
+    if (hadPhysicalInput || this.mode === 'takeover') this.notifyCaptureState();
   }
 
   private observe(value = this.game.store.value, attach = true): PlaytestState {
@@ -1335,7 +1334,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       }
       if (this.activeLiveOperation === operation) {
         operation.target = this.settled + mutation.steps;
-        this.inputs.push(...(mutation.input ?? []).map(edge => ({...edge})));
+        this.queueScriptedInput(mutation.input ?? []);
         if (mutation.inputOnly) this.consumeInputFrame(this.lastClock!);
         else {
           try {
@@ -1512,6 +1511,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         this.waitingForFirstInput = !this.manualCapture;
         if (this.manualCapture) {
           this.inputs = [];
+          this.physicalHeld.clear();
           this.inputEffects.clear();
         }
         this.game.pause(true);
@@ -1564,8 +1564,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         if (advance.pointers?.length && !this.game.store.queuePointers(advance.pointers)) {
           reject('invalid-pointer-sequence'); break;
         }
-        const requested = (advance.input ?? []).map(edge => ({ action: edge.action, pressed: edge.pressed }));
-        this.inputs = live ? [...this.inputs, ...requested] : requested;
+        if (!live) this.inputs = [];
+        this.queueScriptedInput(advance.input ?? []);
         if (live && this.waitingForFirstInput && this.hasInput()) this.waitingForFirstInput = false;
         this.storageChanges = (advance.storage ?? []).map(change => ({ kind: 'external', name: storageEffect, value: change }));
         this.captureStep = { request, command, end: this.step + advance.steps, inputTimeMs: advance.inputTimeMs, deltaMs: advance.deltaMs,
@@ -1630,6 +1630,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         }
         if (this.mode === 'takeover') {
           this.inputs = [];
+          this.physicalHeld.clear();
           this.inputEffects.clear();
           this.mode = 'parked';
         }
@@ -1650,6 +1651,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
           || message.steps < 1 || message.steps > MAX_PLAYTEST_STEPS) { reject('source-range'); break; }
         this.sourceEnd = message.steps;
         this.inputs = [];
+        this.physicalHeld.clear();
         this.inputEffects.clear();
         this.mode = 'preparing';
         this.game.pause(true);
@@ -1735,6 +1737,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         if (this.step >= limit) { reject('step-capacity'); break; }
         this.captureLimit = limit;
         this.inputs = [];
+        this.physicalHeld.clear();
         this.game.store.releasePointers(true);
         if (message.manual === true) {
           this.manualCapture = true;

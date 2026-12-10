@@ -147,7 +147,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 `read_live_store_history({runId, owner, path?, cursor?, limit?}, signal?)` 分页读取当前 Store 的保留历史。首次调用可省略游标，后续传入上一页的 `next`。默认最多返回八条，每页最多十六条。每条记录给出提交信息、所选字段和原始操作是否可用。快照中的 `history.index` 是当前选择的位置，和用于下一页的 `next.index` 各自独立。历史裁剪、恢复或分支截断后，旧的 `pruneEpoch` 返回 `invalid_cursor`，可重新从当前保留窗口读取。
 
-`capabilities.pause` 为真时，可在普通预览调用 `control_live_playtest({runId, owner, operationId, kind:'pause'}, signal?)`。在同一代次中按递增的正整数分配操作 ID。暂停后，`kind:'step'` 接受 `steps`、可选的 `input` 及 `until:{path,equals}`。默认推进物理步。项目支持独立输入帧时，`inputOnly:true` 和 `steps:1` 只交付输入，不推进物理时钟。谓词已满足或字段缺失时保持原步号。`kind:'resume'` 恢复正常运行。
+`capabilities.pause` 为真时，可在普通预览调用 `control_live_playtest({runId, owner, operationId, kind:'pause'}, signal?)`。在同一代次中按递增的正整数分配操作 ID。暂停后，`kind:'step'` 接受 `steps`、可选的 `input` 及 `until:{path,equals}`。默认推进物理步。项目支持独立输入帧时，`inputOnly:true` 和 `steps:1` 只交付输入，不推进物理时钟。谓词已满足或字段缺失时保持原步号。`kind:'resume'` 恢复正常运行。脚本按住的动作由脚本释放。实体按键的松开和预览失焦只释放当前由实体输入按住的动作。
 
 物理步进可先返回 `pending`。用 `get_live_playtest_operation({runId, owner, operationId}, signal?)` 读取实际结算位置。重复同一 ID 和请求返回已有回执，变更请求内容返回 `operation_conflict`。取消等待时，已接收的输入可能仍会结算，可用同一 ID 确认。旧运行或旧绑定的 ID 不能用于新预览。
 
@@ -155,7 +155,7 @@ Full/debug 在 `control_live_playtest` 确认暂停后可用 `probe_stable_live_
 
 归档停帧可用 `read_playtest_render_evidence({archiveId, timeline, frameId, runId})` 取得当前画面。需要首次停帧画面时，先调用 `seek_playtest_frame({archiveId, timeline, frameId, captureFirstDraw: true})`，再用该次停帧的 `runId` 和 `source: 'first-parked'` 读取。探针采到目标停帧的第一次绘制才会留存，缺少证据时返回 `not_ready`。归档 Store 标为 `recorded-frame`。
 
-`compare_playtest_render_evidence({archiveId, timeline, frameId, runId})` 用隔离 Worker 重演同一帧，并与当前停帧的节点路径、类型、同级顺序及已声明的属性对照。视口或树覆盖不足时返回 `unavailable`。差异回执包含路径和种类，两次采样的运行 ID 可用于核对。
+`compare_playtest_render_evidence({archiveId, timeline, frameId, runId})` 用隔离 Worker 重演同一帧，并与当前停帧的节点路径、类型、同级顺序及已声明的属性对照。回执的 `treeDepth` 给出场景树的比较深度，根节点深度为 0。比较结果覆盖该深度内的节点以及项目声明的属性。视口不同或所请求范围内的采样被截断时返回 `unavailable`。差异回执包含路径和种类，两次采样的运行 ID 可用于核对。
 
 ## 项目接入
 
@@ -169,7 +169,7 @@ Playground 的「新建 React 项目」从受控 Store 计数示例起步。预�
 
 在试玩捕获或回放之外，可使用 `onSeek`、`travelToIndex`、`restoreFromDump` 和 `mergeFrom` 操作本地 Store。定位后的新写入会替换本地历史后缀。`mergeFrom` 将兼容的初始字段变更带入已有历史，提交过的字段保留记录值。试玩中的完整运行恢复通过宿主检查点接口执行。
 
-Store 默认保留提交快照。采集用于跨构建迁移的操作时，在 `ControlledPlaytestStore` 选项中设 `recordOperations: true`，提交可带 `operations`，区分字段写入、删除、显式替换和数组结构编辑。归档预算不足时保留结算快照和可用的提交历史。`mergeFrom(source)` 兼容仅含快照的旧历史。`mergeFrom(source, { requireOperations: true })` 要求变更有操作记录，数组位置无法校验时返回 `false`。带操作记录的数组元素迁移要求同序且唯一的 `id`，结构编辑要求旧数组内容与目标基线一致。
+Store 默认保留提交快照。采集用于跨构建迁移的操作时，在 `ControlledPlaytestStore` 选项中设 `recordOperations: true`，通过 SDK 的 `storeHistory.dump()` 或 `dumpRange()` 获取 `operations`，区分字段写入、删除、显式替换和数组结构编辑。产生状态变更的提交也会保留其中显式赋予原值的字段。新试玩归档保存结算快照和提交快照，已有归档中的操作记录仍可读取。`mergeFrom(source)` 兼容仅含快照的旧历史。`mergeFrom(source, { requireOperations: true })` 要求变更有操作记录，数组位置无法校验时返回 `false`。带操作记录的数组元素迁移要求同序且唯一的 `id`，结构编辑要求旧数组内容与目标基线一致。
 
 在组件或玩法系统初始化时调用 `store.createScope(selector)`，同一个作用域可以跨物理步复用，也可以继续嵌套 `scope.createScope(selector)`。选择器应是纯函数，返回当前快照中已有的对象或数组，例如按 ID 查找实体。目标缺失时返回 `undefined`，这时对该作用域调用 `update()` 会拒绝并使本步写入失败。作用域的 `read()` 能看到本步已暂存的变更，`reader` 只跟随已发布快照，也可在 React 中传给 `useGameStore`。原有 `store.scope(path)` 适用于单步的临时路径作用域。
 
@@ -248,7 +248,7 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 `verify`、`branch` 和 `step` 也接受 `--frame-id` 来定位验证末步、分叉点或续录起点。可同时提供 `--step`（`verify`、`branch`）或 `--from`（`step`）核对步号。成功回执带有所选的 `frameId`。使用 `step` 时仍可用 `--expect-head` 独立核对当前末步。提交事务会再次检查起点 ID，防止并发重录在同一步号放入新帧后继续写入。
 
-`frame plan` 在同一冻结归档视图上执行 1–32 项任务，按输入顺序返回 `results`。Store 查询、比较、历史及 `evidence`、`events` 无需启动游戏，支持 v1 完整帧与 v2 增量归档。CLI 另外支持 `render` 和带归一化坐标 `point` 的 `hit`，由匹配的归档运行时独立复验。缺少运行资产时，只有对应的运行时任务会失败。CLI 的退出状态表示计划能否执行，每项成功与否读取自己的 `ok`。Playground Agent 可用 `read_playtest_store_plan({ archiveId, tasks })` 执行其中的离线任务，归档 ID 从 `get_playtest_archive` 获取。
+`frame plan` 在同一冻结归档视图上执行 1–32 项任务，按输入顺序返回 `results`。Store 查询、比较、历史及 `evidence`、`events` 无需启动游戏，支持 v1 完整帧与 v2 增量归档。截图用 `frame screenshot`，命中查询用 `frame hit`。这两个命令使用匹配的归档运行时复验。CLI 的退出状态表示计划能否执行，每项成功与否读取自己的 `ok`。Playground Agent 可用 `read_playtest_store_plan({ archiveId, tasks })` 执行其中的离线任务，归档 ID 从 `get_playtest_archive` 获取。
 
 批量计划和 Playground API 的帧选择接受 `{ timeline, step }` 或 `{ timeline, frameId }`，也可同时提供步号和 ID 来校验位置。新保存的反馈携带对应的帧 ID。打开或导出回放时会核对反馈是否仍指向原帧。
 

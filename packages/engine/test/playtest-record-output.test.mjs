@@ -237,7 +237,7 @@ async function checkSuitePublication(t, replayPasses) {
 test('suite publishes a replayed candidate', t => checkSuitePublication(t, true));
 test('suite keeps a failed candidate unpublished', t => checkSuitePublication(t, false));
 
-test('CLI mixed frame plans isolate an unavailable runtime and keep offline results in order', async t => {
+test('CLI frame plans return offline results in order without execution assets', async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-mixed-plan-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const archive = path.join(directory, 'archive.godotrecord');
@@ -258,10 +258,10 @@ test('CLI mixed frame plans isolate an unavailable runtime and keep offline resu
   const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
   const { stdout } = await promisify(execFile)(process.execPath, [cli, 'frame', 'plan', archive, '--plan-file', plan], { timeout: 20_000 });
   const { results } = JSON.parse(stdout);
-  assert.deepEqual(results.map(result => result.op), ['query', 'render', 'events', 'hit', 'evidence', 'diff']);
+  assert.deepEqual(results.map(result => result.op), ['query', undefined, 'events', undefined, 'evidence', 'diff']);
   assert.deepEqual(results.map(result => result.ok), [true, false, true, false, true, true]);
   assert.equal(results[0].value, 1);
-  assert.equal(results[1].error.code, 'missing_asset');
+  assert.equal(results[1].error.code, 'invalid_task');
   assert.equal(results[2].frameId, ids[3]);
   assert.equal(results[3].error.code, 'invalid_task');
   assert.equal(results[4].frameId, ids[1]);

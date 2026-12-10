@@ -22,6 +22,10 @@ export interface PresentationStats {
   memoryAccounting?:'estimate: three RGBA-sized render/display reserves plus in-flight bitmap';
 }
 
+export function presentationPixelRatio(devicePixelRatio: number, maxDpr = 4): number {
+  return Math.min(devicePixelRatio || 1, maxDpr);
+}
+
 export function drawingBufferSize(geometry: CanvasGeometry, limits: PresentationLimits = DEFAULT_PRESENTATION_LIMITS): { width: number; height: number } {
   if (!Number.isSafeInteger(geometry.epoch) || geometry.epoch < 0 ||
       !Number.isFinite(geometry.width) || geometry.width < 0 ||

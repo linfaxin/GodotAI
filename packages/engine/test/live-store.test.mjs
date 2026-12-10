@@ -21,8 +21,9 @@ function fixture({initial = {count:0}, purpose, pointers} = {}) {
   });
   binding.beginNativeEpoch('one');
   let channel;
-  const delivered = [];
-  const count = (_step,input) => {
+  const delivered = [], heldActions = [];
+  const count = (_step,input,held) => {
+    heldActions.push([...held]);
     if (pointers) delivered.push({input, pointers:store.pointerEvents(), effects:store.external('hover')});
     store.update(state => { state.count += input.filter(edge => edge.pressed).length; });
   };
@@ -59,7 +60,7 @@ function fixture({initial = {count:0}, purpose, pointers} = {}) {
     return response && readLiveStoreReply(command,response.result,response.owner);
   }
   function clock() { return {physicsFrame:physicsFrame++,iteration:0,rendersBeforeStep:0}; }
-  return {store,game,rebind,command,resultOf,pump,projectEvents,delivered,
+  return {store,game,rebind,command,resultOf,pump,projectEvents,delivered,heldActions,
     qualify: () => game.postStep(clock()),
     tick: () => { if (!paused) game.advance(1/60); game.postStep(clock()); },
     expire: () => { now += 1000; },
@@ -143,6 +144,38 @@ test('paused live steps ignore new human input while still releasing a held poin
   assert.deepEqual(host.delivered.at(-1),{input:[],pointers:[],effects:[]});
   assert.equal(op('resume',4).status,'resumed');
   assert.equal(host.game.pointer(down),true);
+});
+
+test('paused live steps keep script-owned holds when physical input is released', () => {
+  const host = fixture();
+  host.qualify();
+  const {owner} = host.command({kind:'read',path:'/count'}).result;
+  const op = (kind,operationId,fields) => host.command({kind,owner,operationId,...fields}).result;
+  const input = [{action:'count',pressed:true}];
+
+  host.game.input('count',true);
+  host.tick();
+  assert.deepEqual(host.heldActions.at(-1),['count']);
+  assert.equal(op('pause',1).status,'paused');
+  host.game.releaseInput();
+  assert.equal(op('step',2,{steps:1,inputOnly:true}).status,'advanced');
+  assert.deepEqual(host.heldActions.at(-1),[]);
+
+  assert.equal(op('resume',3).status,'resumed');
+  host.game.input('count',true);
+  host.tick();
+  assert.equal(op('pause',4).status,'paused');
+  assert.equal(op('step',5,{steps:1,inputOnly:true,input}).status,'advanced');
+  host.game.input('count',false);
+  host.game.input('count',true);
+  host.game.input('count',false);
+  host.game.releaseInput();
+  assert.equal(op('step',6,{steps:1}).status,'pending');
+  host.tick();
+  assert.deepEqual(host.heldActions.at(-1),['count']);
+  assert.equal(op('operation',6).status,'advanced');
+  assert.equal(op('step',7,{steps:1,inputOnly:true,input:[{action:'count',pressed:false}]}).status,'advanced');
+  assert.deepEqual(host.heldActions.at(-1),[]);
 });
 
 test('live queued requests cannot execute after timeout, cancellation, or rebinding in the same run', () => {

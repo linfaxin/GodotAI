@@ -266,7 +266,11 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         capture.finishProbe(request.requestId);
       } else {
         const {iteration, properties, tree, hit} = result.result;
-        finishProbe(request.requestId, {ok: true, result: {mode: 'state', frame: {iteration}, image: null, properties, tree, ...(hit && {hit})}});
+        const geometry = presentation?.geometry;
+        const viewport = geometry && geometry.width > 0 && geometry.height > 0
+          ? {width: geometry.width, height: geometry.height, dpr: geometry.dpr} : undefined;
+        finishProbe(request.requestId, {ok: true, result: {mode: 'state', frame: {iteration}, image: null, properties, tree,
+          ...(viewport && {viewport}), ...(hit && {hit})}});
       }
     } catch { cancelProbe('probe_failed'); }
   }

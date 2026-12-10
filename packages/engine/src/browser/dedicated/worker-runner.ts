@@ -11,6 +11,7 @@ import { isWorkerEngineOutcome, isWorkerHostCleanupOutcome,
   type WorkerEngineOutcome, type WorkerHostCleanupOutcome } from './worker-session.js';
 import { WorkerProjectCommandCredits,workerProjectCommandBytes } from './worker-project-channel.js';
 import { WorkerLogBudget } from './worker-log.js';
+import { presentationPixelRatio } from './worker-presentation.js';
 import {LIVE_STORE_CHANNEL, MAX_LIVE_STORE_TIMEOUT_MS, liveStoreError, liveStoreSequence, readLiveStoreCommand, readLiveStoreReply,
   type LiveStoreCommand, type LiveStoreInput, type LiveStoreResult} from '../../playtest/live.js';
 export type {LiveStoreCommand, LiveStoreInput, LiveStoreResult} from '../../playtest/live.js';
@@ -134,6 +135,7 @@ export type WorkerRunnerEvent =
   | {type: 'exit'; report: WorkerRunnerExit};
 interface Session {
   identity: WorkerRunIdentity; frame: HTMLIFrameElement; port: MessagePort; peer?: MessagePort;
+  maxDpr: number;
   state: RunnerState; epoch: number; settled: boolean; lastWorkerBeat: number;
   beatSequence: number; resumeEpoch: number; logs: WorkerLogBudget;
   projectQueue: Array<{ data: Record<string, unknown>; projectSequence?: number }>; projectBytes: number;
@@ -289,6 +291,7 @@ export class WorkerPreviewRunner {
     const promise = new Promise<WorkerRunResult>((resolve, reject) => { resolveRun = resolve; rejectRun = reject; }); void promise.catch(() => {});
     const exit = new Promise<WorkerRunnerExit>(resolve => { resolveExit = resolve; });
     const s: Session = { identity, frame, port: channel.port1, peer: channel.port2, state: 'loading-frame', epoch: 0, settled: false,
+      maxDpr: frozen.configuration.budgets.maxDpr,
       lastWorkerBeat: now(), beatSequence: -1, resumeEpoch: 0, logs: new WorkerLogBudget(frozen.configuration.budgets), projectQueue: [], projectBytes: 0,
       commands:new WorkerProjectCommandCredits(frozen.configuration.budgets.maxProjectEvents!,frozen.configuration.budgets.maxProjectBytes!),commandSequence:0,
       liveStoreSequence: 0, inputSequence: 0, inputScriptSequence: 0, observationSampleSeq: 0, accessSequence: 0, probeSequence: 0, resolveRun, rejectRun, exit, resolveExit };
@@ -865,7 +868,8 @@ export class WorkerPreviewRunner {
     const session = this.active;
     if (session?.identity.runId !== runId || session.state !== 'running') return;
     const {clientWidth: width, clientHeight: height} = session.frame;
-    if (width > 0 && height > 0) return {width, height, dpr: globalThis.devicePixelRatio};
+    if (width > 0 && height > 0)
+      return {width, height, dpr: presentationPixelRatio(globalThis.devicePixelRatio, session.maxDpr)};
   }
 
   gameProbe(input: GameProbeInput, signal?: AbortSignal, parkedStep?: number): Promise<GameProbeResult> {

@@ -253,10 +253,10 @@ function collectStoreOperations(before: unknown, after: unknown, raw: unknown,
   edits: WeakMap<Container, StoreEdit>): readonly StoreOperation[] | undefined {
   const operations: StoreOperation[] = [];
   function visit(before: unknown, after: unknown, raw: unknown, path: string[]) {
-    if (before === after || operations.length > MAX_STORE_OPERATIONS) return;
+    if (operations.length > MAX_STORE_OPERATIONS) return;
     const edit = isContainer(raw) && edits.get(raw);
     if (!edit || edit.source !== before || !isContainer(raw) || !isContainer(after)) {
-      operations.push({ kind: 'set', path, value: after as StoreOperationValue });
+      if (before !== after) operations.push({ kind: 'set', path, value: after as StoreOperationValue });
       return;
     }
     const source = edit.source;
@@ -269,8 +269,12 @@ function collectStoreOperations(before: unknown, after: unknown, raw: unknown,
       if (operations.length > MAX_STORE_OPERATIONS) return;
     }
     for (const [key, value] of Object.entries(after)) {
-      const prior = Object.hasOwn(source, key) ? Reflect.get(source, key) : undefined;
-      if (prior !== value) visit(prior, value, edit.assigned?.has(key) ? undefined : Reflect.get(raw, key), [...path, key]);
+      const childPath = [...path, key];
+      if (edit.assigned?.has(key)) operations.push({ kind: 'set', path: childPath, value: value as StoreOperationValue });
+      else {
+        const prior = Object.hasOwn(source, key) ? Reflect.get(source, key) : undefined;
+        visit(prior, value, Reflect.get(raw, key), childPath);
+      }
       if (operations.length > MAX_STORE_OPERATIONS) return;
     }
   }

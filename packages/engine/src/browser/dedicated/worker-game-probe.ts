@@ -2,6 +2,7 @@ import {interactionNow, isCapturedFrame, validInteractionId, validInteractionSeq
 import {pathIsCanonical, readRuntimeObservationResult, MAX_RUNTIME_REQUEST_BYTES, MAX_OBSERVATION_TIMEOUT_MS, type NativeObservationModule, type RuntimeObservedNode} from './worker-runtime-observation.js';
 import {snapshotRuntimePropertyData, propertyRecord, validPropertyName} from './worker-runtime-properties.js';
 import type {WorkerRunIdentity} from './worker-protocol.js';
+import type {CanvasGeometry} from './worker-presentation.js';
 import {readPlaytestFrameHit, readPlaytestHitPoint, type PlaytestFrameHit, type PlaytestHitPoint} from '../../playtest/frame-hit.js';
 import type {VerifiedRelease} from '../verified-loader.js';
 
@@ -40,7 +41,7 @@ type TreeSample = {status: 'not_requested'} | {status: 'root_missing'; path: str
   {status: 'sampled'; nodes: RuntimeObservedNode[]; truncated: boolean; truncationReason?: string};
 type GameProbeSample = {iteration: number; renderSerial?: number; properties: PropertySample[]; tree: TreeSample; hit?: PlaytestFrameHit; geometryHit?: GameProbeGeometryHit};
 export type GameProbeData = Pick<GameProbeSample, 'properties' | 'tree' | 'hit' | 'geometryHit'> & (
-  {mode: 'state'; frame: {iteration: number}; image: null} |
+  {mode: 'state'; frame: {iteration: number}; image: null; viewport?: Pick<CanvasGeometry, 'width' | 'height' | 'dpr'>} |
   {mode: 'rendered'; frame: {iteration: number; renderSerial: number}; image: CapturedFrame}
 );
 export type GameProbeReceipt = {run: WorkerRunIdentity; releaseId: string; requestId: string};
@@ -240,8 +241,19 @@ export function readGameProbeWireResult(query: GameProbeQuery, value: unknown, m
   const sample = readSample(query, {...raw.frame, properties: raw.properties, tree: raw.tree, hit: raw.hit, geometryHit: raw.geometryHit});
   if (!sample) return;
   const {properties, tree, iteration, renderSerial, hit, geometryHit} = sample;
-  if (!query.screenshot && raw.mode === 'state' && raw.image === null)
-    return {ok: true, result: {mode: 'state', frame: {iteration}, image: null, properties, tree, ...(hit && {hit})}};
+  if (!query.screenshot && raw.mode === 'state' && raw.image === null) {
+    let viewport;
+    if (raw.viewport !== undefined) {
+      if (!propertyRecord(raw.viewport)) return;
+      const {width, height, dpr} = raw.viewport;
+      if (typeof width !== 'number' || !Number.isFinite(width) || width <= 0
+        || typeof height !== 'number' || !Number.isFinite(height) || height <= 0
+        || typeof dpr !== 'number' || !Number.isFinite(dpr) || dpr <= 0 || dpr > 16) return;
+      viewport = {width, height, dpr};
+    }
+    return {ok: true, result: {mode: 'state', frame: {iteration}, image: null, properties, tree,
+      ...(viewport && {viewport}), ...(hit && {hit})}};
+  }
   if (query.screenshot && typeof renderSerial === 'number' && raw.mode === 'rendered' && isCapturedFrame(raw.image) &&
       raw.image.iteration === iteration && raw.image.renderSerial === renderSerial && raw.image.geometry.epoch >= minGeometryEpoch) {
     const image = raw.image, {dpr, width, height} = image.geometry;

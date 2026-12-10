@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
-  MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchive, isPlaytestFrameId, playtestDigest, playtestExcerptJSON,
+  MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchive, playtestDigest, playtestExcerptJSON,
   playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
 import { readPlaytestFrameHit, readPlaytestHitPoint } from '../packages/engine/dist/playtest/frame-hit.js';
@@ -211,8 +211,8 @@ node scripts/playtest-archive.mjs frame history FILE (--step N | --frame-id ID) 
 node scripts/playtest-archive.mjs frame storage FILE (--step N | --frame-id ID) --scope SCOPE [--key KEY] [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs frame history-dump FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs frame diff FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
-node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run] [--godot EXECUTABLE] [--timeout MS]
-  Plan ops: query, diff, history, evidence, events, render, hit. Render returns PNG evidence metadata. Hit requires point {x,y}.
+node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run]
+  Plan ops: query, diff, history, evidence, events.
 node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--feedback-id ID] [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs feedback update FILE (--step N | --frame-id ID) --feedback-id ID --text TEXT [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline ID] [--before-id N] [--dry-run]
@@ -426,75 +426,6 @@ async function hitFrame(filename, args) {
     normalized, ...hit, ...(report.dryRun && { dryRun: true, archivePath: report.archivePath, effectivePath: report.effectivePath, stale: report.stale }) };
 }
 
-function planRuntimeTask(task) {
-  if (!task || task.op !== 'render' && task.op !== 'hit') return;
-  const { op, at } = task;
-  try {
-    if (!at || typeof at !== 'object' || Array.isArray(at)
-      || at.timeline !== undefined && (typeof at.timeline !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(at.timeline))
-      || at.frameId !== undefined && !isPlaytestFrameId(at.frameId)
-      || (at.step === undefined ? at.frameId === undefined : !Number.isSafeInteger(at.step) || at.step < 0))
-      throw Error('Expected a valid timeline and step or frame ID');
-    const point = op === 'hit' ? readPlaytestHitPoint(task.point) : undefined;
-    if (op === 'hit' && !point) throw Error('Expected a normalized viewport point in [0,1)');
-    return { op, at, point };
-  } catch (error) {
-    return { op, error: { code: 'invalid_task', message: error.message } };
-  }
-}
-
-async function evaluateFramePlan(snapshot, archive, tasks, requests, { godot, timeout }) {
-  const storeTasks = tasks.filter((_, index) => !requests[index]);
-  const store = storeTasks.length ? archive.storePlan(storeTasks, () => archive.resolveTimeline()).results : [];
-  let storeIndex = 0;
-  const results = [];
-  const deadline = performance.now() + timeout;
-  for (const request of requests) {
-    if (!request) {
-      results.push(store[storeIndex++]);
-      continue;
-    }
-    const { op, at, point, error } = request;
-    if (error) {
-      results.push({ ok: false, op, error });
-      continue;
-    }
-    try {
-      const timeline = archive.resolveTimeline(at.timeline);
-      const { step, frameId, frame } = archive.frameTarget(timeline, at.step, at.frameId);
-      const remaining = Math.floor(deadline - performance.now());
-      if (remaining <= 0) throw Object.assign(Error('Frame plan runtime budget expired'), { code: 'runtime_timeout' });
-      const report = await verifyPlaytestArchive(snapshot, { timeline, step, frameId, godot, timeout: remaining,
-        expectedFrame: playtestJSON(frame), ...(point ? { hit: point } : { screenshot: true }) });
-      if (!report.ok)
-        throw Error(report.original?.reason ?? report.original?.event?.reason ?? 'Could not verify the selected frame');
-      if (report.timeline !== timeline || report.through !== step || (frameId !== undefined && report.frameId !== frameId))
-        throw Error('Runtime evidence does not match the selected frame');
-      const { buildKey, artifactId, releaseId } = report.source;
-      const stamp = { timeline, step, frameId, buildKey, artifactId, releaseId,
-        backend: report.execution?.backend ?? 'web', sourceTimelineSha256: report.sourceTimelineSha256 };
-      if (op === 'hit') {
-        const hit = readPlaytestFrameHit(report.original?.hit);
-        if (!hit) throw Error('Missing verified hit evidence');
-        results.push({ ok: true, op, ...stamp, normalized: point, ...hit });
-      } else {
-        const sample = report.original?.image;
-        if (!sample?.png) throw Error('Missing verified render evidence');
-        const bytes = Buffer.from(sample.png, 'base64');
-        const { width, height } = playtestPngSize(bytes);
-        const image = { width, height, sha256: await playtestDigest(bytes), byteLength: bytes.length,
-          ...(sample.renderSerial !== undefined && { renderSerial: sample.renderSerial }) };
-        results.push({ ok: true, op, ...stamp, image });
-      }
-    } catch (failure) {
-      results.push({ ok: false, op, error: {
-        code: failure?.code ?? 'runtime_failed', message: String(failure?.message ?? failure),
-      } });
-    }
-  }
-  return { results };
-}
-
 function playtestPngSize(bytes) {
   if (bytes.length < 33 || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
     || bytes.toString('ascii', 12, 16) !== 'IHDR') throw Error('Invalid screenshot PNG');
@@ -502,21 +433,13 @@ function playtestPngSize(bytes) {
 }
 
 async function framePlan(filename, args) {
-  const { values } = parseArgs({ args, options: { 'plan-file': { type: 'string' }, 'dry-run': { type: 'boolean' },
-    godot: { type: 'string' }, timeout: { type: 'string' } } });
+  const { values } = parseArgs({ args, options: { 'plan-file': { type: 'string' }, 'dry-run': { type: 'boolean' } } });
   if (!values['plan-file']) throw Error('frame plan requires --plan-file TASKS.json');
-  if (values.godot === '') throw Error('--godot requires an executable');
   const tasks = JSON.parse(await readFile(values['plan-file'], 'utf8'));
   if (!Array.isArray(tasks) || tasks.length < 1 || tasks.length > MAX_PLAYTEST_STORE_TASKS)
     throw Error('Expected a frame plan with 1–' + MAX_PLAYTEST_STORE_TASKS + ' tasks');
-  const requests = tasks.map(planRuntimeTask);
-  const options = { godot: values.godot, timeout: timeoutOption(values) ?? 90_000 };
-  const dryRun = values['dry-run'];
-  if (requests.some(request => request && !request.error))
-    return withPlaytestSnapshot(filename, async (snapshot, archive, trial) =>
-      withDryRun(await evaluateFramePlan(snapshot, archive, tasks, requests, options), trial), { dryRun });
-  const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun });
-  try { return withDryRun(await evaluateFramePlan(undefined, archive, tasks, requests, options), trial); }
+  const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
+  try { return withDryRun(archive.storePlan(tasks, () => archive.resolveTimeline()), trial); }
   finally { close(); }
 }
 

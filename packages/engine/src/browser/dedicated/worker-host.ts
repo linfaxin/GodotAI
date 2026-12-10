@@ -7,7 +7,7 @@ import { WORKER_PROTOCOL, isWorkerEnvelope, prepareWorkerRunConfiguration, sameW
 import { WorkerSessionLease, WorkerExitLedger, WorkerHeartbeat, boundedWorkerCleanup, canSettleEmptyRuntimeFailureCapture,
   type WorkerEngineOutcome } from './worker-session.js';
 import { fetchVerifiedAsset, loadVerifiedRuntimeWorker, type VerifiedRelease } from '../verified-loader.js';
-import { createPresentationHost, type CanvasGeometry } from './worker-presentation.js';
+import { createPresentationHost, presentationPixelRatio, type CanvasGeometry } from './worker-presentation.js';
 import { createInputHost } from './worker-dom-host.js';
 import { WorkerAudioHost } from './worker-audio-host.js';
 import { createWorkerBrowserHost } from './worker-browser.js';
@@ -186,7 +186,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
   }
   function geometry(refresh = false): CanvasGeometry {
     const rect = (options.canvas.parentElement ?? options.canvas).getBoundingClientRect();
-    const dpr = Math.min(devicePixelRatio || 1, configuration?.budgets.maxDpr ?? 4);
+    const dpr = presentationPixelRatio(devicePixelRatio, configuration?.budgets.maxDpr);
     const current = presentation?.geometry;
     if (refresh && current && current.width === rect.width && current.height === rect.height &&
         current.left === rect.left && current.top === rect.top && current.dpr === dpr) return current;

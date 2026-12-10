@@ -91,6 +91,28 @@ test('Store operations distinguish an element update from replacement and reject
   assert.deepEqual(updated.value.players, [{ hp: 1, id: 'hero' }]);
 });
 
+test('strict history migration preserves an explicit reset within a changed commit', () => {
+  const original = new ControlledPlaytestStore('v1', {round:0, profile:{stats:{hp:10}}}, undefined, {recordOperations:true});
+  original.begin(1);
+  original.commitChange('restart', draft => {
+    draft.round++;
+    draft.profile.stats = {hp:10};
+  });
+  original.finish();
+
+  const dump = original.storeHistory.dump();
+  assert.deepEqual(dump.frames[1].operations, [
+    {kind:'set', path:['profile','stats'], value:{hp:10}},
+    {kind:'set', path:['round'], value:1},
+  ]);
+  const updated = new ControlledPlaytestStore('v2', {round:0, profile:{stats:{hp:20,mana:5}}});
+  assert.equal(updated.storeHistory.mergeFrom(dump,{requireOperations:true}),true);
+  assert.deepEqual(updated.value,{round:1, profile:{stats:{hp:10}}});
+  assert.deepEqual(original.frameStoreCommits(original.value), [
+    {reason:'restart', timestamp:dump.frames[1].timestamp},
+  ]);
+});
+
 test('moved draft entries reconstruct every commit and cannot overwrite incompatible arrays', () => {
   const initial = { players: [{ id: 'hero', hp: 2 }, { id: 'boss', hp: 4 }], overlay: { visible: true, detail: true } };
   const original = new ControlledPlaytestStore('v1', initial, undefined, {recordOperations:true});
