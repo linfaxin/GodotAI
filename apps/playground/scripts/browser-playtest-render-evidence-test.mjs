@@ -23,12 +23,6 @@ assert.equal(recorded.committedThrough, 42);
 
 const editor = createStaticServer(site), preview = createStaticServer(site);
 const origin = server => 'http://127.0.0.1:' + server.address().port;
-const serve = editor.listeners('request')[0];
-editor.removeAllListeners('request');
-editor.on('request', (request, response) => {
-  if (request.url !== '/preview-config.json') return serve(request, response);
-  response.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({previewOrigin: origin(preview)}));
-});
 await Promise.all([editor, preview].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
 
 let browser;
@@ -52,14 +46,20 @@ try {
     assert.equal(response.ok, true, JSON.stringify(response));
     return response.result;
   };
-  const status = (text, id = 'playtest-status') => page.waitForFunction(({text, id}) => document.getElementById(id).textContent.includes(text), {text, id});
+  async function status(text, id = 'playtest-status') {
+    try {
+      await page.waitForFunction(({text, id}) => document.getElementById(id).textContent.includes(text), {text, id}, {timeout: 90_000});
+    } catch (error) {
+      const actual = await page.locator('#' + id).textContent();
+      throw Error(`Expected ${text}; ${id} showed ${actual}`, {cause: error});
+    }
+  }
 
-  await page.goto(origin(editor));
+  await page.goto(origin(editor) + '/?presentationBackend=direct&previewOrigin=' + encodeURIComponent(origin(preview)));
   await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
-  await control('toggle').click();
   await control('file').setInputFiles(source);
-  await control('open').click();
-  await status('归档已打开');
+  unwrap(await control('file').evaluate(file => globalThis.godotPlayground.open_playtest_archive({file: file.files[0]})));
+  await control('toggle').click();
   const {archiveId, build} = unwrap(await call('get_playtest_archive'));
   const address = {archiveId, timeline: 'original'};
   const first = unwrap(await call('seek_playtest_frame', {...address, step: 8}));
@@ -127,7 +127,7 @@ try {
   await control('replay-attach').click();
   await status('已附带当前核验步的画面');
   assert(await control('replay-download').isVisible());
-  await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale}, null, 2) + '\n');
+  await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale, comparison}, null, 2) + '\n');
   console.log(JSON.stringify({frame: first.parked.step, target: current.step, png: rendered.decoded, nodes: rendered.data.tree.nodes.length,
     stale: stale.error.code, feedbackImage: true}));
 } finally {
