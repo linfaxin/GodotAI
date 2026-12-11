@@ -2055,40 +2055,49 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       ...(anchor?.frameId && { frameId: anchor.frameId }),
       ...(source.header.clip?.feedbackTarget && { feedbackId: source.header.clip.feedbackTarget.feedbackId }),
     };
-    const report = {
-      sourceTimelineSha256: null as string | null, source: sourceIdentity,
-      buildKey: candidate?.compiled.buildKey ?? null, artifactId: candidate?.compiled.artifactId ?? null,
-      releaseId: candidate?.context.releaseId ?? null, runId: candidate?.runId ?? null, run: candidate?.identity ?? null,
-      ...compared, ...(reason && { outcome: 'insufficient-evidence' as const, reason }),
-      verificationRun: verifiedSource ?? null,
-      takeover: { status: 'unverified' as const, reason: 'checkpoint-coverage-and-egress-unverified' as const },
-    };
     let evidenceSaveError: string | undefined;
     try {
       const currentSource = await storage.summary();
       if (summary?.id !== source.id || currentSource.id !== source.id
         || currentSource.paths.find(path => path.id === item.id)?.through !== item.through) throw Error('候选验证期间原时间线已改变');
-      sourceIdentity.sha256 = await storage.timelineDigest(item.id, item.through);
-      if (originalDigest !== sourceIdentity.sha256) throw Error('候选验证期间原时间线已改变');
+      const digest = await storage.timelineDigest(item.id, item.through);
+      if (originalDigest !== digest) throw Error('候选验证期间原时间线已改变');
       if (anchor?.frameId) await readTarget(currentSource, { timeline: item.id, ...anchor }, signal);
-      report.sourceTimelineSha256 = sourceIdentity.sha256;
-      const notedStep = Math.max(firstVisibleStep(source, item.id), compared.through);
-      await storage.note(item.id, notedStep, 'candidate-result', report,
-        { expectedArchiveId: source.id, ...(anchor?.step === notedStep && anchor.frameId && { frameId: anchor.frameId }) });
-      if (!signal.aborted && report.outcome === 'verified' && candidate && declaration && anchor?.frameId) {
+      sourceIdentity.sha256 = digest;
+    } catch (error) { evidenceSaveError = String(error); }
+
+    if (!reason && !evidenceSaveError) {
+      try { candidate?.assertCurrent?.(); }
+      catch (error) { reason = operationError(error); }
+    }
+    const report = {
+      sourceTimelineSha256: sourceIdentity.sha256, source: sourceIdentity,
+      buildKey: candidate?.compiled.buildKey ?? null, artifactId: candidate?.compiled.artifactId ?? null,
+      releaseId: candidate?.context.releaseId ?? null, runId: candidate?.runId ?? null, run: candidate?.identity ?? null,
+      ...compared, ...((reason || evidenceSaveError) && { outcome: 'insufficient-evidence' as const, passed: false }),
+      ...(reason && { reason }),
+      verificationRun: verifiedSource ?? null,
+      takeover: { status: 'unverified' as const, reason: 'checkpoint-coverage-and-egress-unverified' as const },
+    };
+    if (!evidenceSaveError && !signal.aborted) {
+      try {
+        const notedStep = Math.max(firstVisibleStep(source, item.id), compared.through);
+        await storage.note(item.id, notedStep, 'candidate-result', report,
+          { expectedArchiveId: source.id, ...(anchor?.step === notedStep && anchor.frameId && { frameId: anchor.frameId }) });
+      } catch (error) { evidenceSaveError = String(error); }
+    }
+    let adoptionError: string | undefined;
+    if (!evidenceSaveError && !signal.aborted && report.outcome === 'verified' && candidate && declaration && anchor?.frameId) {
+      try {
         candidate.assertCurrent?.();
         verifiedCandidate = { build: candidate, baseline: declaration, result: report };
-      }
-    } catch (error) {
-      evidenceSaveError = String(error);
-      report.outcome = 'insufficient-evidence';
-      verifiedCandidate = undefined;
+      } catch (error) { adoptionError = operationError(error); }
     }
     show({ ...report, evidenceSaveError });
     const outcomeLabel = report.outcome === 'verified' ? '候选验证通过'
       : report.outcome === 'mismatch' ? '候选验证未通过' + (compared.failure === 'original-target-already-met' ? ' · 原版已经满足目标' : '')
       : '候选证据不足' + (reason ? ' · ' + reason : '');
-    label(outcomeLabel + (evidenceSaveError ? ' · 证据未保存' : ''));
+    label(outcomeLabel + (evidenceSaveError ? ' · 证据未保存' : adoptionError ? ' · ' + adoptionError : ''));
     return { ...report, evidenceSaveError };
   }
   bind('playtest-compare', signal => {

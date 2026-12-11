@@ -50,20 +50,18 @@ export async function readPlaytestArchive(filename, {
   }
 }
 
-export async function withPlaytestSnapshot(filename, use, { dryRun = false, capture } = {}) {
-  const trial = dryRun ? readPlaytestDryRun(filename) : undefined;
+export async function withPlaytestSnapshot(filename, use, { capture } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-snapshot-'));
   try {
     const snapshot = path.join(directory, 'snapshot.godotrecord');
-    return await withPlaytestArchiveCopy(trial?.effectivePath ?? filename, snapshot, (archive, db) => {
-      if (trial) assertPlaytestDryRunSnapshot(trial, db);
+    return await withPlaytestArchiveCopy(filename, snapshot, archive => {
       if (capture) {
         const head = archive.paths().find(timeline => timeline.id === 'original');
         if (!capture.frameId || head?.through !== capture.committedThrough
           || archive.frameTarget('original', head.through).frameId !== capture.frameId)
           throw Error('Captured playtest head changed before verification');
       }
-      return use(snapshot, archive, trial);
+      return use(snapshot, archive);
     });
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
