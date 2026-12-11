@@ -16,10 +16,21 @@ try{
  async function recordWorkerSession(id){
   const handle=await page.locator('#preview iframe').elementHandle(),frame=await handle.contentFrame();await handle.dispose();assert(frame);
   const session=await frame.evaluate(()=>globalThis.__playgroundRuntimeSession);
-  assert.equal(session?.executionBackend,'worker');assert.equal(session.runtime,'react');assert.equal(session.workerState,'running');assert(session.workerId&&session.documentId&&session.runConfigurationHash);
+  assert.equal(session?.executionBackend,'worker');assert.equal(session.workerState,'running');assert(session.workerId&&session.documentId&&session.runConfigurationHash);
   demoSessions.push({demoId:id,runId:session.runId,documentId:session.documentId,workerId:session.workerId,runConfigurationHash:session.runConfigurationHash,presentationBackend:session.presentationBackend});
  }
- async function running(id,previous){await page.waitForFunction(({id,previous})=>{const s=globalThis.__playgroundWorkbench?.inspect();if(s?.project?.demoId!==id)return false;if(s.diagnostics.some(d=>d.category==='error'))throw Error(JSON.stringify(s.diagnostics));const event=s.events.filter(e=>e.type==='stats').at(-1);if(s.engine?.state==='exited'&&document.querySelector('#status').textContent==='运行错误')throw Error(document.querySelector('#logs').textContent);return s.project.runtime==='react'&&s.engine?.state==='running'&&event?.frames>20&&event.generation!==previous;},{id,previous},{timeout:120000});await recordWorkerSession(id);}
+ async function running(id,previous){
+  await page.waitForFunction(({id,previous})=>{
+   const state=globalThis.__playgroundWorkbench?.inspect();if(state?.project?.demoId!==id)return false;
+   if(state.diagnostics.some(item=>item.category==='error'))throw Error(JSON.stringify(state.diagnostics));
+   const event=state.events.filter(item=>item.type==='stats').at(-1),newRun=event&&event.generation!==previous;
+   if(state.engine?.state==='exited'&&(newRun||document.querySelector('#status').textContent==='运行错误'))
+    throw Error('Demo '+id+' exited before producing running frames: '+document.querySelector('#logs').textContent);
+   return state.engine?.state==='running'&&newRun&&event.frames>20;
+  },{id,previous},{timeout:120000});
+  assert.deepEqual((await inspect()).project.engineDocument?.launch,{kind:'script',module:'res://src/start.ts',export:'start'});
+  await recordWorkerSession(id);
+ }
  async function stats(predicate){await page.waitForFunction(source=>{const event=globalThis.__playgroundWorkbench.inspect().events.filter(e=>e.type==='stats').at(-1);return event&&Function('s','return ('+source+')(s)')(event.stats)},predicate.toString(),{timeout:30000});return (await latest()).stats;}
  async function choose(id){const previous=(await latest())?.generation;await page.locator('#project-switcher').click();await page.locator('[data-demo="'+id+'"]').click();await running(id,previous);checks.push(id+' runs with React and Godot in a Worker');}
  async function settings(){if(!await page.locator('#settings-section').evaluate(n=>n.open))await page.locator('#settings-section summary').click();}

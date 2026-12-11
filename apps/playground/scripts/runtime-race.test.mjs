@@ -13,10 +13,10 @@ const functions=source.slice(source.indexOf('function select(demo:Demo,'),source
 const javascript=ts.transpileModule(functions,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
 function fixture(){
  let resolvePreview;const pending=new Promise(resolve=>{resolvePreview=resolve;}),nodes=new Map(),compiles=[];
- const node=id=>{if(!nodes.has(id))nodes.set(id,{disabled:false,setAttribute(name){if(name==='disabled')this.disabled=true;},removeAttribute(name){if(name==='disabled')this.disabled=false;},replaceChildren(){},querySelector(){return this;}});return nodes.get(id);};
+ const node=id=>{if(!nodes.has(id))nodes.set(id,{disabled:false,setAttribute(name){if(name==='disabled')this.disabled=true;},removeAttribute(name){if(name==='disabled')this.disabled=false;},toggleAttribute(name,force){if(name==='disabled')this.disabled=force;},replaceChildren(){},querySelector(){return this;}});return nodes.get(id);};
  const project={engineProfile:'engine-2d-v1',runtime:'react',entry:'/App.tsx',selected:'/App.tsx',files:{'/App.tsx':'export default function App(){return null;}'},mode:'production'};
  const captured={};
- const context={shellOnly:false,current:project,siteEngineProfile:'engine-2d-v1',runtimeSerial:0,ready:false,nativePreview:undefined,nativePreviewPending:undefined,
+ const context={shellOnly:false,current:project,siteEngineProfile:'engine-2d-v1',sessionReleaseContext:{},runtimeSerial:0,ready:false,nativePreview:undefined,nativePreviewPending:undefined,
   $:node,workbench:{setReady(){},resetTabs(){}},editor:{reset(){}},explorer:{reset(){}},status(){},toast(){},onEngineEvent(){},createEnginePreview:()=>pending,compile:()=>compiles.push('compile'),
   debugRecorder:{setContext(value){Object.assign(captured,value);},recordRunEvent(){}},debugFailure(){},debugRelease(){return {};},
   protectedProjectIds:new Set(),projects:new Map(),projectEvents:[],activeEngineRevision:-1,clearTimeout,checkTimer:undefined,runSerial:0,checking:0,revision:0,selected:undefined,storage:{stage(){}},

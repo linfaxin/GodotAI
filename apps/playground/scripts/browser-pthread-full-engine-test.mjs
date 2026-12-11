@@ -36,7 +36,7 @@ async function running(runtime){
  console.error(`[full-engine acceptance] waiting for ${runtime} run ${frames.length+1}`);
  await until(async()=>{
   if(errors.length)throw Error('Production page failed: '+JSON.stringify(errors));
-  return page.evaluate(runtime=>{const state=globalThis.__playgroundWorkbench?.inspect();if(state?.ready&&state.project.runtime===runtime){if(state.diagnostics?.some(d=>d.category==='error'))throw Error(JSON.stringify(state.diagnostics));if(['crashed','unresponsive'].includes(state.engine?.state))throw Error(JSON.stringify({engine:state.engine,logs:document.querySelector('#logs')?.textContent}));}return state?.ready&&state.project.runtime===runtime&&state.engine?.state==='running';},runtime);
+  return page.evaluate(runtime=>{const state=globalThis.__playgroundWorkbench?.inspect();const project=state?.project;const matches=project&&(runtime==='react'&&project.demoId==='react'&&project.engineDocument?.launch.kind==='script'||project.runtime===runtime);if(state?.ready&&matches){if(state.diagnostics?.some(d=>d.category==='error'))throw Error(JSON.stringify(state.diagnostics));if(['crashed','unresponsive'].includes(state.engine?.state))throw Error(JSON.stringify({engine:state.engine,logs:document.querySelector('#logs')?.textContent}));}return state?.ready&&matches&&state.engine?.state==='running';},runtime);
  },`Production ${runtime} did not reach running`);
  const state=await inspect();assert.deepEqual(state.diagnostics.filter(d=>d.category==='error'),[]);
  assert.equal(await page.locator('#preview iframe').count(),1);
@@ -234,7 +234,7 @@ try{
  await page.locator('#files [data-path="/src/Main.ts"]').focus();await page.keyboard.press('F2');
  await page.locator('#filename').fill('src/Renamed.ts');await page.locator('#file-form').press('Enter');
  await page.locator('#file-form').waitFor({state:'hidden'});
- const renamed=await inspect();assert.equal(renamed.project.entry,'/src/Renamed.ts');
+ const renamed=await inspect();assert.equal(renamed.project.selected,'/src/Renamed.ts');
  assert.match(renamed.project.files['/main.tscn'],/path="res:\/\/src\/Renamed.ts"/);
  assert.equal(renamed.project.files['/src/Main.ts'],undefined);
  await page.locator('#run').click();const renamedScript=await running('godot');await stop(renamedScript);

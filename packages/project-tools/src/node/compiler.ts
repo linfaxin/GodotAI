@@ -210,7 +210,7 @@ async function prepareNodeProjectInput(options: NodeCompileOptions, scope: 'buil
   const captured=await workspace.capture(inputFiles,{maxBytes:MAX_ASSET_BYTES,maxFiles:10000});
   try{
   const read = input.directory ? {plan: await createBuildPlan(captured.source, document.launch,
-    {inputs: {engineProfile: manifest.runtimeProfile}})} : await readProjectDocument(document, {inputs: {engineProfile: manifest.runtimeProfile},sourceSnapshot:captured.source});
+    {inputs: {engineProfile: manifest.runtimeProfile}}),document:undefined} : await readProjectDocument(document, {inputs: {engineProfile: manifest.runtimeProfile},sourceSnapshot:captured.source});
   const files = snapshotTextFiles(read.plan.snapshot),preparePlan=await legacyPreparer(options,read.plan);
   const historical=preparePlan&&historicalModuleAdapters.get(preparePlan);
   if (read.plan.inputs.engineProfile !== manifest.runtimeProfile) throw new ProjectToolError('E_PROJECT_ENGINE_PROFILE', 'Project and release engine profiles differ');
@@ -243,11 +243,12 @@ async function prepareNodeProjectInput(options: NodeCompileOptions, scope: 'buil
       throw new ProjectToolError('E_RESOURCE_CONVERTER', `Node has no registered producer ${request.converter}; supply a converter through the shared compiler API`);
     if (resourceImports?.length && prepared.facts.resources.status !== 'available')
       throw new ProjectToolError('E_RESOURCE_CONVERTER', prepared.facts.resources.reason);
+    const importCacheObservations=read.document?read.document.importCacheObservations:data.importCacheObservations;
     Object.assign(preparation, {
       ...(data.importReceipts ? {storedImportReceipts: data.importReceipts} : {}),
       ...(resourceImports ? {resourceImports, resourceConverters: converters,
         ...(prepared.facts.resources.status === 'available' ? {resourceTarget: prepared.facts.resources.target} : {})} : {}),
-      ...(data.importCacheObservations ? {importCacheObservations: data.importCacheObservations} : {}),
+      ...(importCacheObservations ? {importCacheObservations} : {}),
     });
   }
   return {plan: read.plan, environment, preparation, preparePlan,cache:options.cache??context.cache,languageService:options.languageService??context.languageService,signal:options.signal,releaseSnapshot:captured.release,artifactSet:options.artifactSetDirectory?true:undefined,

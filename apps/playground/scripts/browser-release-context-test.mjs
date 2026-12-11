@@ -3,7 +3,7 @@ import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
 import {build} from 'esbuild';
 import {launchBrowser} from './browser-harness.mjs';
-import {prepareWorkerRunConfiguration} from '../../../scripts/jsb.react-browser/dist/worker-protocol.js';
+import {prepareWorkerRunConfiguration} from '@godot-js/engine/browser/dedicated/worker-protocol';
 import {assertArtifactReceipt,assertNativeReleaseIdentity,createArtifactIdentity} from '@godot-js/engine/identities';
 import {nativeReleaseFixture,sealRelease} from '../../../packages/engine/test/fixtures/native-release.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');

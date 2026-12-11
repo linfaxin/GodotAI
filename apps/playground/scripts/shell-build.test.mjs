@@ -27,7 +27,7 @@ test('shell contract build succeeds without engine resources and publishes only 
  const mainMap=JSON.parse(await readFile(path.join(root,'main.js.map'),'utf8'));assert(mainMap.sources.some(name=>name.endsWith('/engine/src/browser/runner.ts')));assert(mainMap.sources.some(name=>name.endsWith('/worker-runner.ts')));
  const examples=await readdir(path.join(root,'examples'));
  assert.deepEqual(examples.sort(),['dungeon.project.json','lights.project.json','match3.project.json','shader.project.json']);
- for(const name of examples){const project=JSON.parse(await readFile(path.join(root,'examples',name),'utf8'));assert.equal(project.schemaVersion,3);assert.equal(project.engineProfile,'engine-2d-v1');assert.equal(project.demoApiVersion,1);}
+ for(const name of examples){const project=JSON.parse(await readFile(path.join(root,'examples',name),'utf8'));assert.equal(project.schemaVersion,4);assert.equal(project.engineProfile,'engine-2d-v1');assert.equal(project.editor.demoApiVersion,1);assert.equal(project.launch.kind,'script');}
  assert.equal(JSON.parse(await readFile(path.join(root,'catalog.json'),'utf8')).length,4);
  for(const name of examples){const project=JSON.parse(await readFile(path.join(root,'examples',name),'utf8'));assert(project.files['/README.md'].includes('Worker'));}
 });
@@ -40,6 +40,16 @@ test('product refresh never treats absent resources as a shell fixture and shell
  await assert.rejects(buildShell(root,{shellOnly:true}),/without an engine release/);
  assert.equal(JSON.parse(await readFile(path.join(root,'engine-release.json'),'utf8')).id,'unchanged');
  await assert.rejects(buildShell(root,{shellOnly:false}),/E_EXECUTION_BACKEND_RETIRED/);assert.deepEqual(await readdir(root),['engine-release.json']);
+});
+
+test('product refresh rejects a Worker release without the current artifact receipt before writing site files',async t=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'refresh-artifact-receipt-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ const release={schemaVersion:2,runtimeProfile:'engine-2d-v1',runtimeAbi:{protocolVersion:2,host:1,audio:1,presentation:1}};
+ const files={'engine-release.json':JSON.stringify(release),'main.js':'original frontend','manifest.json':'original candidate','delivery-manifest.json':'original delivery'};
+ for(const [name,bytes]of Object.entries(files))await writeFile(path.join(root,name),bytes);
+ await assert.rejects(buildShell(root,{shellOnly:false}),/E_WORKER_CANDIDATE_IDENTITY/);
+ assert.deepEqual((await readdir(root)).sort(),Object.keys(files).sort());
+ for(const [name,bytes]of Object.entries(files))assert.equal(await readFile(path.join(root,name),'utf8'),bytes,name);
 });
 
 test('product refresh rejects missing or altered Input Script captures before changing site files', async t => {
@@ -58,7 +68,7 @@ test('product refresh rejects missing or altered Input Script captures before ch
   payloads[file] = asset;
   return [naming, {capture: asset}];
  }));
- const release = {runtimeProfile: 'full-engine-v1', engine, payloads, api: {namingProfiles},
+ const release = {runtimeProfile: 'full-engine-v1', artifactReceiptVersion: 2, engine, payloads, api: {namingProfiles},
   runtimeAbi: {protocolVersion: 2, host: 1, audio: 1, presentation: 1, lifecycle: 1, inputScript: 1}};
  const files = {
   'godot.js': javascript, 'godot.wasm': wasm, 'engine-release.json': JSON.stringify(release),
@@ -97,7 +107,7 @@ test('prepared product frontend refresh invalidates stale variants and can prepa
  await copyFile(path.join(project,'generated/assets.js'),path.join(site,'resource-inputs/generated/assets.js'));
  const engineFiles={'/godot/index.d.ts':'export class Node2D {}','/godot-jsb/index.d.ts':'export {};','/godot.annotations/index.d.ts':'export {};'};
  const typeSnapshot=await createTypeSnapshot({engineFiles});await writeFile(path.join(site,'declarations.json'),JSON.stringify(engineFiles));
- await writeFile(path.join(site,'engine-release.json'),JSON.stringify({schemaVersion:2,runtimeProfile,id:engineReleaseId,build:{sdkBuild:await sdkProof()},runtimeAbi:{protocolVersion:2,host:1,audio:1,presentation:1},api:{typeSnapshot:{path:'types.json'},typeSnapshotHash:digest(typeSnapshot),declarationsSnapshot:{path:'declarations.json'}}}));
+ await writeFile(path.join(site,'engine-release.json'),JSON.stringify({schemaVersion:2,runtimeProfile,id:engineReleaseId,artifactReceiptVersion:2,build:{sdkBuild:await sdkProof()},runtimeAbi:{protocolVersion:2,host:1,audio:1,presentation:1},api:{typeSnapshot:{path:'types.json'},typeSnapshotHash:digest(typeSnapshot),declarationsSnapshot:{path:'declarations.json'}}}));
  const demo=await buildDemoRuntime(site,{runtimeProfile,project:path.join(site,'resource-inputs')});
  await writeFile(path.join(site,'resource-build.json'),JSON.stringify({runtimeProfile,engineReleaseId,output:{sha256:digest(pck)},generatedManifest:{sha256:digest(await readFile(path.join(site,'resource-inputs/generated/assets.js')))},demoPack:{sha256:demo.resources.sha256}}));
  await writeFile(path.join(site,'main.js'),'// old editor\n'+('oldEditor();\n'.repeat(1024)));
@@ -131,7 +141,7 @@ for(const drift of ['SOURCE','OUTPUT'])test('product refresh rejects SDK '+drift
  const proof=structuredClone(await sdkProof());
  if(drift==='SOURCE'){const name=Object.keys(proof.sourceInputs)[0];proof.sourceInputs[name]='0'.repeat(64);proof.sourceSnapshotHash=digest(canonical(proof.sourceInputs));}
  else{const name=Object.keys(proof.outputs)[0];proof.outputs[name].sha256='0'.repeat(64);proof.outputSnapshotHash=digest(canonical(proof.outputs));}
- const files={'engine-release.json':JSON.stringify({schemaVersion:2,runtimeProfile:'engine-2d-v1',id:'unchanged',runtimeAbi:{protocolVersion:2,host:1,audio:1,presentation:1},build:{sdkBuild:proof}}),'main.js':'old frontend','main.js.gz':'old encoded frontend','delivery-manifest.json':'old delivery','manifest.json':'old candidate'};
+ const files={'engine-release.json':JSON.stringify({schemaVersion:2,runtimeProfile:'engine-2d-v1',id:'unchanged',artifactReceiptVersion:2,runtimeAbi:{protocolVersion:2,host:1,audio:1,presentation:1},build:{sdkBuild:proof}}),'main.js':'old frontend','main.js.gz':'old encoded frontend','delivery-manifest.json':'old delivery','manifest.json':'old candidate'};
  for(const [name,bytes]of Object.entries(files))await writeFile(path.join(root,name),bytes);
  await assert.rejects(buildShell(root,{shellOnly:false}),new RegExp('E_WORKER_SDK_'+drift+'_DRIFT'));
  assert.deepEqual((await readdir(root)).sort(),Object.keys(files).sort());

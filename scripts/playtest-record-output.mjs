@@ -81,9 +81,9 @@ export async function publishPlaytestArchive(output, save, signal) {
   }, signal);
 }
 
-export async function publishPlaytestRecording(output, header, prepare, signal, schemaVersion) {
+export async function publishPlaytestRecording(output, header, prepare, signal) {
   await publishPlaytestArchive(output, async database => {
-    const archive = PlaytestArchive.create(database, header, schemaVersion);
+    const archive = PlaytestArchive.create(database, header);
     await prepare(archive);
     await archive.validatePortable({ assetsAlreadyVerified: true, check: () => signal?.throwIfAborted() });
   }, signal);

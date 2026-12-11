@@ -36,7 +36,7 @@ async function captureRunnerLogs(documentId,phase){
 }
 async function running(runtime,{audioDriver='AudioWorklet'}={}){
  console.error(`[full-engine acceptance] waiting for ${runtime} run ${frames.length+1}`);
- await page.waitForFunction(runtime=>{const state=globalThis.__playgroundWorkbench?.inspect();if(state?.ready&&state.project.runtime===runtime&&state.diagnostics?.some(d=>d.category==='error'))throw Error(JSON.stringify(state.diagnostics));return state?.ready&&state.project.runtime===runtime&&state.engine?.state==='running';},runtime,{timeout});
+ await page.waitForFunction(runtime=>{const state=globalThis.__playgroundWorkbench?.inspect();const project=state?.project;const matches=project&&(runtime==='react'&&project.demoId==='react'&&project.engineDocument?.launch.kind==='script'||project.runtime===runtime);if(state?.ready&&matches&&state.diagnostics?.some(d=>d.category==='error'))throw Error(JSON.stringify(state.diagnostics));return state?.ready&&matches&&state.engine?.state==='running';},runtime,{timeout});
  const state=await inspect();assert.deepEqual(state.diagnostics.filter(d=>d.category==='error'),[]);
  assert.equal(await page.locator('#preview iframe').count(),1);
  const iframe=await page.locator('#preview iframe').elementHandle(),frame=await iframe.contentFrame();
@@ -225,7 +225,7 @@ try{
  await page.locator('#files [data-path="/src/Main.ts"]').focus();await page.keyboard.press('F2');
  await page.locator('#filename').fill('src/Renamed.ts');await page.locator('#file-form').press('Enter');
  await page.locator('#file-form').waitFor({state:'hidden'});
- const renamed=await inspect();assert.equal(renamed.project.entry,'/src/Renamed.ts');
+ const renamed=await inspect();assert.equal(renamed.project.selected,'/src/Renamed.ts');
  assert.match(renamed.project.files['/main.tscn'],/path="res:\/\/src\/Renamed.ts"/);
  assert.equal(renamed.project.files['/src/Main.ts'],undefined);
  await page.locator('#run').click();const renamedScript=await running('godot');await stop(renamedScript);

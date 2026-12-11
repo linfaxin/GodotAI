@@ -6,8 +6,8 @@ import {prepareWorkerRelease} from '@godot-js/engine/browser/release-adapter';
 import type {ReleaseFacts} from '@godot-js/engine/release-assets';
 import {prepareArchivedPlaytest,prepareBrowserArtifact} from '@godot-js/project-tools/browser';
 import {samePlaytestRuntime,type PlaytestHeader,type PlaytestReleaseDocument,type PlaytestSiteDocument} from '@godot-js/engine/playtest/archive';
-import {loadEngineRelease,loadReleaseContext,loadReleaseInputs,loadRuntimeCandidate,type ReleaseContext} from './engine-assets';
-import {assertCompiledRelease,assertArtifactTarget} from './release-context';
+import {loadEngineRelease,loadReleaseContext,loadReleaseInputs,type ReleaseContext} from './engine-assets';
+import {assertCompiledRelease,assertArtifactTarget,assertCurrentWorkerRelease} from './release-context';
 import {assertArtifactReceipt} from '@godot-js/engine/identities';
 import {resolveArchivedPlaytestPreview} from './playtest-archive-preview';
 import {assertArtifactSet,type ArtifactSet} from '@godot-js/engine/artifact-set';
@@ -42,7 +42,8 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  if(preview.origin===location.origin)throw Error('预览站点须使用独立域名或端口');
  let release:VerifiedRelease&{releaseContext:ReleaseContext};
  const allowLegacyArtifacts=options.allowLegacyArtifacts===true&&manifest.artifactReceiptVersion!==2;
- const runtime=(manifest.execution??manifest.engine.execution)?.executionModel==='proxy-pthread'?undefined:await loadRuntimeCandidate();
+ const execution=manifest.execution??manifest.engine.execution;
+ const pthread=execution?.executionModel==='proxy-pthread';
  let target:ReleaseFacts|undefined;
  let configuration:DebugPreviewConfiguration|undefined;
  let runner:PreviewRunner|WorkerPreviewRunner;
@@ -53,11 +54,12 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   container:mount,previewUrl,release,deadlines:{initializing:120_000,starting:60_000,downloading:120_000},
   configuration:{presentationBackend:presentationBackend as 'direct'|'bitmap',...(benchmark?{budgets:{benchmarkTimingSamples:512}}:{})},
  });
- if(runtime?.executionBackend==='worker'){
+ if(!pthread){
   const inputs=await loadReleaseInputs();
   if(!inputs.siteManifestBytes)throw Error('E_WORKER_CANDIDATE_ABI');
   const prepared=await prepareWorkerRelease({...inputs,siteManifestBytes:inputs.siteManifestBytes,previewBaseUrl:previewRoot.href,
    presentationBackend:presentationBackend as 'direct'|'bitmap',allowedOrigins:[preview.origin],cachePolicy:context.publicAssets?'public-immutable':'revalidate'});
+  assertCurrentWorkerRelease(prepared.facts);
   if(prepared.facts.descriptorSha256!==context.descriptorHash||prepared.facts.candidateId!==context.candidateId)throw Error('E_PREVIEW_RELEASE_CONTEXT');
   target=prepared.facts;release={...prepared.release,releaseContext:context};
   configuration={executionBackend:'worker',presentationBackend:presentationBackend as 'direct'|'bitmap'};
@@ -69,8 +71,8 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   release={releaseId:manifest.id,profile:manifest.runtimeProfile,releaseContext:context,
    engineJs:resolve(manifest.engine.javascript),engineWasm:resolve(manifest.engine.wasm),
    worklets:(manifest.engine.worklets??[]).map(asset=>({...resolve(asset),name:asset.path.split('/').at(-1)!.replace(/\.gz$/,'')})),
-   execution:manifest.execution??manifest.engine.execution,artifactReceiptVersion:manifest.artifactReceiptVersion,
-   workerAssets:(manifest.engine.workerAssets??(manifest.execution??manifest.engine.execution)?.workerAssets??[]).map(asset=>({...resolve(asset),name:asset.path.split('/').at(-1)!.replace(/\.gz$/,''),role:asset.role})),
+   execution,artifactReceiptVersion:manifest.artifactReceiptVersion,
+   workerAssets:(manifest.engine.workerAssets??execution?.workerAssets??[]).map(asset=>({...resolve(asset),name:asset.path.split('/').at(-1)!.replace(/\.gz$/,''),role:asset.role})),
    allowedOrigins:[preview.origin],cachePolicy:context.publicAssets?'public-immutable':'revalidate'};
   runner=new PreviewRunner({container,previewUrl:preview.href,release,deadlines:{initializing:120_000,starting:60_000,downloading:120_000},allowLegacyArtifacts});
  }
@@ -181,7 +183,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
    if(compiled.artifactReceipt.buildKey!==compiled.buildKey)throw Error('E_ARTIFACT_BUILD_KEY');
   }
   const buildKey=typeof compiled.buildKey==='string'&&/^[a-f0-9]{64}$/i.test(compiled.buildKey)?compiled.buildKey:packSha256;
-  const receipt=await assertArtifactReceipt(compiled.artifactReceipt,{pack:snapshot,buildKey,artifactId:compiled.artifactId,allowLegacy:allowLegacyArtifacts||(!manifest.artifactReceiptVersion&&!!runtime)});
+  const receipt=await assertArtifactReceipt(compiled.artifactReceipt,{pack:snapshot,buildKey,artifactId:compiled.artifactId,allowLegacy:allowLegacyArtifacts});
   if(signal?.aborted||disposed||operation!==operationSequence)throw new DOMException('Superseded','AbortError');
   return runner.run({revision,buildKey,generation,packSha256,artifactId:receipt?.artifactId,pack:snapshot,manifest:{...compiled,generation}});
  },

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createProjectStorage,projectDatabaseName,copyLegacyProjectStorage,isProjectPersistenceUnavailable} from '../src/project-storage.ts';
 import {parseProject,exportProject} from '../src/project-model.ts';
-import {defaultProject} from '../src/project-templates.ts';
+import {legacyDefaultProject as defaultProject} from './fixtures/legacy-project.mjs';
 import {database} from './project-storage-fixture.mjs';
 
 // An asynchronous transaction fixture: writes become visible only at commit,

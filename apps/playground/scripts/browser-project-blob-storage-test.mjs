@@ -144,7 +144,26 @@ try{
   check((await guarded.load()).snapshot.projects[0][1].files['/later.txt']==='typed after completion','post-completion edit persists without being replaced');
   const applicable=await guarded.restore(recoveryInput);check(applicable.canApply(),'unchanged restore view can be published');
   guarded.stage('a',postCommitEdit);await guarded.save('a');check(!applicable.canApply(),'saving a new edit cannot revive an old publication ticket');
-  restoreDb.close();reopened.close();source.close();return {status:'passed',checks:46,scope:'real-chromium-indexeddb',browser:navigator.userAgent};
+  const utf8='\uFEFFexport function start() {}\r\n',binary=[239,187,191,13,10];
+  const document={schemaVersion:4,runtime:'engine',engineProfile:'review-bytes',launch:{kind:'script',module:'res://src/start.ts'},files:{'/src/start.ts':utf8,'/asset.bin':binary}};
+  const envelope={kind:'godotjs-editor-schema4',schemaVersion:4,project:document,originalDocument:document};
+  const byteDb=await A.openProjectDatabase('review-bytes'),byteBatch=A.createBlobWriteBatch(byteDb);
+  const row=await A.encodeProjectSnapshot(byteDb,byteBatch,{selected:'a',projects:[['a',envelope]],versions:{a:1}});
+  await new Promise((resolve,reject)=>{const tx=A.projectWriteTransaction(byteDb);byteBatch.put(tx);tx.objectStore('projects').put(row,'current');tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error);});
+  byteDb.close();
+  const byteReopened=await A.openProjectDatabase('review-bytes'),byteStore=A.createProjectStorage(Promise.resolve(byteReopened));
+  check((await byteStore.load()).snapshot.projects[0][1].files['/src/start.ts']===utf8,'reloaded UTF-8 source retains BOM and CRLF');
+  const recoveryBytes=await byteStore.exportRecovery(),exported=recoveryBytes.records.find(([key])=>key==='current')[1].projects[0][1];
+  check(exported.project.files['/src/start.ts']===utf8&&exported.originalDocument.files['/src/start.ts']===utf8,'recovery retains both UTF-8 documents');
+  check(equal(exported.project.files['/asset.bin'],binary)&&equal(exported.originalDocument.files['/asset.bin'],binary),'binary bytes also round-trip');
+  const recoveredBytes=await byteStore.importRecovery(recoveryBytes);
+  const restoredDocument=(await byteStore.restore(recoveredBytes.currentKey)).snapshot.projects[0][1];
+  check(restoredDocument.project.files['/src/start.ts']===utf8&&restoredDocument.originalDocument.files['/src/start.ts']===utf8,'backup restores the exact UTF-8 source');
+  const savedBranch=recovery.records.find(([key,value])=>String(key).startsWith('migration-source:')&&value?.projects?.[0]?.[1]?.files?.['/old-page.txt']==='late source edit')[1];
+  const branchDb=await A.openProjectDatabase('review-legacy-branch'),branchStore=A.createProjectStorage(Promise.resolve(branchDb));
+  await branchStore.restore(savedBranch);
+  check((await branchStore.load()).snapshot.projects[0][1].files['/old-page.txt']==='late source edit'&&!(await reader.load()).snapshot.projects[0][1].files['/old-page.txt'],'late old-writer branch restores separately');
+  branchDb.close();byteReopened.close();restoreDb.close();reopened.close();source.close();return {status:'passed',checks:51,scope:'real-chromium-indexeddb',browser:navigator.userAgent};
  });
  assert.equal(report.status,'passed');console.log(JSON.stringify(report,null,2));
 }finally{await browser?.close();server.close();await once(server,'close');}

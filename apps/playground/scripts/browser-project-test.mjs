@@ -3,10 +3,10 @@ import {launchBrowser,withAcceptanceContext,defaultTestDirectory} from './browse
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {gzipSync} from 'node:zlib';
-import {fileURLToPath} from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import {createStaticServer} from './serve.mjs';
+import {legacyDefaultProject} from './fixtures/legacy-project.mjs';
 const directory=defaultTestDirectory();
 const server=createStaticServer(directory);await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const base=`http://127.0.0.1:${server.address().port}`;
@@ -14,19 +14,31 @@ const legacyBase=base+'/?project=shader';
 const browser=await launchBrowser({args:['--no-sandbox','--enable-webgl','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-dev-shm-usage']});
 const shellOnly=process.env.PLAYGROUND_TEST_SHELL==='1';
 const siteProfile=(await(await fetch(base+'/shell-profile.json')).json()).runtimeProfile??'full-engine-v1';
+const shader=JSON.parse(await fs.readFile(path.join(directory,'catalog.json'),'utf8')).find(item=>item.id==='shader');
+const legacyShader=legacyDefaultProject('react',siteProfile),shaderModule='/src/'+shader.file;
+delete legacyShader.files[legacyShader.entry];
+Object.assign(legacyShader,{demoId:shader.id,demoApiVersion:1,entry:shaderModule,selected:shaderModule,
+ controls:Object.fromEntries(shader.controls.map(control=>[control.key,control.value]))});
+legacyShader.files[shaderModule]=shader.source;
 const checks=[];const record=message=>{checks.push(message);process.stderr.write('[project-contract] '+message+'\n');};
 const temp=await fs.mkdtemp(path.join(os.tmpdir(),'playground-projects-'));
 async function newPage(context){context.setDefaultTimeout(45000);const page=await context.newPage();if(shellOnly)await page.route('**/preview.html*',route=>route.fulfill({contentType:'text/html',body:'<!doctype html><title>Compiler and persistence regression shell</title>'}));return page;}
 const state=p=>p.evaluate(()=>window.__playgroundWorkbench.inspect().project);
 const projectId=p=>p.evaluate(()=>window.__playgroundWorkbench.inspect().projectId);
-async function loaded(p){await p.waitForFunction(()=>window.__playgroundWorkbench?.inspect().project&&document.querySelector('#saved').textContent==='已自动保存',null,{timeout:120000});await p.locator('#source .monaco-editor').waitFor();assert.equal((await state(p)).runtime,'react','Persistence regressions use the native React runtime');
+async function saved(p){await p.waitForFunction(()=>window.__playgroundWorkbench?.inspect().project&&document.querySelector('#saved').textContent==='已自动保存',null,{timeout:120000});}
+async function loaded(p){await saved(p);await p.locator('#source .monaco-editor').waitFor();const project=await state(p);assert(project.runtime==='react'||project.engineDocument?.launch.kind==='script');
  if(!shellOnly)await p.waitForFunction(()=>window.__playgroundWorkbench?.inspect().engine?.state==='running',null,{timeout:120000});
  // The query selects the initial compatibility project only. Subsequent reloads
  // must exercise the saved selection, including selections made by another tab.
  await p.evaluate(()=>{const url=new URL(location.href);if(url.searchParams.has('project')){url.searchParams.delete('project');history.replaceState(null,'',url.pathname+url.search+url.hash);}});
 }
-async function init(url=legacyBase){const context=await browser.newContext({viewport:{width:1536,height:1000}}),page=await newPage(context);await page.goto(url);await loaded(page);return {context,page};}
-async function mark(p,name){await p.locator('#source .monaco-editor').click({position:{x:180,y:80}});await p.keyboard.press('ControlOrMeta+End');await p.keyboard.insertText('\n// '+name+'\n');await p.waitForFunction(name=>{const p=window.__playgroundWorkbench.inspect().project;return p.files[p.entry].includes(name)&&document.querySelector('#saved').textContent==='已自动保存';},name);}
+async function init(url=legacyBase){const context=await browser.newContext({viewport:{width:1536,height:1000}}),page=await newPage(context);await page.goto(url);
+ if(url===legacyBase){
+  await saved(page);await writeStorageSnapshot(page,{selected:shader.id,projects:[[shader.id,legacyShader]]});await page.reload();
+ }
+ await loaded(page);return {context,page};
+}
+async function mark(p,name){await p.locator('#source .monaco-editor').click({position:{x:180,y:80}});await p.keyboard.press('ControlOrMeta+End');await p.keyboard.insertText('\n// '+name+'\n');await p.waitForFunction(name=>{const p=window.__playgroundWorkbench.inspect().project;return p.files[p.selected].includes(name)&&document.querySelector('#saved').textContent==='已自动保存';},name);}
 async function importProject(page,project){await page.locator('#import').setInputFiles({name:'project.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(project))});}
 async function menuAction(page,id){if(!await page.locator('#project-menu').evaluate(node=>node.open))await page.locator('#project-menu summary').click();await page.locator('#'+id).click();}
 const snapshot=page=>readStorageSnapshot(page);
@@ -97,21 +109,28 @@ try{
   const nearLimitId=await projectId(page);
   await page.locator('#source .monaco-editor').click({position:{x:180,y:80}});await page.keyboard.press('ControlOrMeta+End');await page.keyboard.insertText('\n// beyond project limit\n');await page.waitForFunction(()=>document.querySelector('#saved').textContent==='保存失败');
   assert.ok((await state(page)).files[original.entry].includes('beyond project limit'));assert.equal((await snapshot(page)).projects.find(([id])=>id===nearLimitId)[1].files[original.entry],nearLimit.files[original.entry]);
-  await page.locator('#project-switcher').click();await page.locator('[data-demo="lights"]').click();await mark(page,'KEEP_HEALTHY_PROJECT');await page.reload();await loaded(page);const lights=await state(page);assert.ok(lights.files[lights.entry].includes('KEEP_HEALTHY_PROJECT'));await page.locator('#project-switcher').click();await page.locator(`[data-demo="${nearLimitId}"]`).click();assert.equal((await state(page)).files[original.entry],nearLimit.files[original.entry]);record('oversized edits preserve the last autosave without blocking healthy projects');await context.close();
+  await page.locator('#project-switcher').click();await page.locator('[data-demo="lights"]').click();await mark(page,'KEEP_HEALTHY_PROJECT');await page.reload();await loaded(page);const lights=await state(page);assert.ok(lights.files[lights.selected].includes('KEEP_HEALTHY_PROJECT'));await page.locator('#project-switcher').click();await page.locator(`[data-demo="${nearLimitId}"]`).click();assert.equal((await state(page)).files[original.entry],nearLimit.files[original.entry]);record('oversized edits preserve the last autosave without blocking healthy projects');await context.close();
  }
  {
   const {context,page:a}=await init(),b=await newPage(context);await b.goto(legacyBase);await loaded(b);
   await mark(a,'KEEP_TAB_A');await b.locator('#project-switcher').click();await b.locator('[data-demo="lights"]').click();await mark(b,'KEEP_TAB_B');
-  await a.reload();await loaded(a);let q=await state(a);assert.ok(q.files[q.entry].includes('KEEP_TAB_B'));await a.locator('#project-switcher').click();await a.locator('[data-demo="shader"]').click();q=await state(a);assert.ok(q.files[q.entry].includes('KEEP_TAB_A'));record('different tabs preserve edits to different projects');
+  await a.reload();await loaded(a);let q=await state(a);assert.ok(q.files[q.selected].includes('KEEP_TAB_B'));await a.locator('#project-switcher').click();await a.locator('[data-demo="shader"]').click();q=await state(a);assert.ok(q.files[q.entry].includes('KEEP_TAB_A'));record('different tabs preserve edits to different projects');
   await b.locator('#project-switcher').click();await b.locator('[data-demo="shader"]').click();await b.locator('#source .monaco-editor').click({position:{x:180,y:80}});await b.keyboard.press('ControlOrMeta+End');await b.keyboard.insertText('\n// local conflicting edit\n');await b.waitForFunction(()=>document.querySelector('#saved').textContent==='保存冲突');const conflict=await state(b);assert.ok(conflict.files[conflict.entry].includes('local conflicting edit'));assert.ok(!(await snapshot(b)).projects.find(([id])=>id==='shader')[1].files[q.entry].includes('local conflicting edit'));record('same-project conflicts retain local changes and protect the stored version');await context.close();
  }
  {
-  const {context,page}=await init();const files=[1,2].map(n=>({name:`binary-${n}.png`,mimeType:'image/png',buffer:Buffer.alloc(1048576,255)}));await page.locator('#asset-import').setInputFiles(files);await page.waitForFunction(()=>Object.keys(window.__playgroundWorkbench.inspect().project.files).length===6&&document.querySelector('#saved').textContent==='已自动保存');
+  const {context,page}=await init(),binaryBytes=672*1024;
+  const files=[1,2].map(n=>({name:`binary-${n}.png`,mimeType:'image/png',buffer:Buffer.alloc(binaryBytes,255)}));await page.locator('#asset-import').setInputFiles(files);await page.waitForFunction(()=>Object.keys(window.__playgroundWorkbench.inspect().project.files).length===6&&document.querySelector('#saved').textContent==='已自动保存');
   await page.locator('#project-menu summary').click();const download=page.waitForEvent('download');await page.locator('#export').click();const file=path.join(temp,'project.json');await (await download).saveAs(file);assert.ok((await fs.stat(file)).size>12*1024*1024);
-  await page.locator('#project-menu summary').click();await page.locator('#reset').click();await loaded(page);assert.equal(Object.keys((await state(page)).files).length,4);
-  await page.locator('#import').setInputFiles(file);await page.waitForFunction(()=>Object.keys(window.__playgroundWorkbench.inspect().project.files).length===6&&document.querySelector('#saved').textContent==='已自动保存');let q=await state(page);assert.deepEqual(q.files['/assets/binary-1.png'],Array(1048576).fill(255));assert.deepEqual(q.files['/assets/binary-2.png'],Array(1048576).fill(255));record('binary project exports larger than 12 MB import successfully');
+  await page.locator('#project-menu summary').click();await page.locator('#reset').click();await loaded(page);const reset=await state(page);assert.equal(reset.engineDocument?.launch.kind,'script');assert.equal(reset.files['/assets/binary-1.png'],undefined);
+  await page.locator('#import').setInputFiles(file);await page.waitForFunction(bytes=>window.__playgroundWorkbench.inspect().project.files['/assets/binary-1.png']?.length===bytes&&document.querySelector('#saved').textContent==='已自动保存',binaryBytes);
+  const matches=tab=>tab.evaluate(bytes=>{
+   const files=window.__playgroundWorkbench.inspect().project.files;
+   return [1,2].every(n=>{const file=files[`/assets/binary-${n}.png`];return file?.length===bytes&&file.every(value=>value===255);});
+  },binaryBytes);
+  assert(await matches(page));record('binary project exports larger than 12 MB import successfully');
   await mark(page,'AFTER_IMPORT');assert.equal(await page.locator('#import').inputValue(),'');await page.locator('#import').setInputFiles(file);await page.waitForFunction(()=>{const q=window.__playgroundWorkbench.inspect().project;return !q.files[q.entry].includes('AFTER_IMPORT')&&document.querySelector('#saved').textContent==='已自动保存';});assert.equal(await page.locator('#import').inputValue(),'');record('the same JSON file can be imported repeatedly');
-  const hash=gzipSync(JSON.stringify(await state(page))).toString('base64url'),shared=await newPage(context);await shared.goto(base+'/#project='+hash);await loaded(shared);await shared.waitForFunction(()=>!location.hash);q=await state(shared);assert.equal(q.files['/assets/binary-1.png'].length,1048576);assert.equal(q.files['/assets/binary-2.png'].length,1048576);record('binary shared projects use decoded file limits after bounded decompression');await context.close();
+  const compact=JSON.stringify(JSON.parse(await fs.readFile(file,'utf8'))),hash=gzipSync(compact).toString('base64url'),shared=await newPage(context);
+  await shared.goto(base+'/#project='+hash);await loaded(shared);await shared.waitForFunction(()=>!location.hash);assert(await matches(shared));record('binary shared projects use decoded file limits after bounded decompression');await context.close();
  }
  if(!shellOnly){
   const {context,page}=await init();
@@ -121,7 +140,9 @@ try{
    const source='import React from "react";import {EngineNode} from "@godot-js/react";import {Label} from "godot";import {answer} from "res://src/value.ts";export default function App(){return <EngineNode ctor={Label} native={{text:String(answer)}}/>;}';
    try{return {valid:await request('compile',{'/src/App.tsx':source,'/src/value.ts':'export const answer=42;'}),invalid:await request('check',{'/src/App.tsx':source,'/src/value.ts':'export const answer:number="wrong";'})};}finally{worker.terminate();}
   });
-  assert.deepEqual(result.valid.diagnostics,[]);assert(result.valid.pack.byteLength>0);assert(result.invalid.diagnostics.some(d=>d.category==='error'&&d.file==='/src/value.ts'));
+  assert.deepEqual(result.valid.diagnostics,[]);const set=result.valid.artifactSet;
+  const pack=result.valid.pack??set?.packs.get(set.manifest.bootstrap.sha256);assert(pack?.byteLength>0);
+  assert(result.invalid.diagnostics.some(d=>d.category==='error'&&d.file==='/src/value.ts'));
   record('native React imports compile into a PCK and retain navigable diagnostics');await context.close();
  }
  console.log(JSON.stringify(await withAcceptanceContext({status:'passed',runtime:'react',checks},{directory,browser,testMode:shellOnly?'shell':'real-engine'}),null,2));

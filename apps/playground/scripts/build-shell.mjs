@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import ts from 'typescript';
 import {catalog} from '../src/catalog.ts';
+import {assertCurrentWorkerRelease} from '../src/release-context.ts';
 import {buildFrontend} from './build-frontend.mjs';
 import {buildDemoRuntime} from './build-demo-runtime.mjs';
 import {getEngineProfile} from '../../../scripts/release/engine-profiles.mjs';
@@ -99,6 +100,7 @@ export async function buildShell(dist,options={}){
  if(!shellOnly){
   if((existing.execution??existing.engine?.execution)?.executionModel!=='proxy-pthread'){
    try{assertWorkerRuntimeAbi(existing.runtimeAbi);}catch{throw Error('E_EXECUTION_BACKEND_RETIRED: rebuild the complete playground as a Worker release before refreshing');}
+   assertCurrentWorkerRelease(existing);
   }
   const sealedBuild=existing.build;
   assertPlaytestReleaseBuildProof({...sealedBuild,status:'built',runtimeProfile,

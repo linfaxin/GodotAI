@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {importProjectAssets} from '../src/project-asset-import.ts';
 import {parseProject,newEngineProject,exportProject,projectCompileRequest} from '../src/project-model.ts';
-import {defaultProject} from '../src/project-templates.ts';
+import {legacyDefaultProject as defaultProject} from './fixtures/legacy-project.mjs';
 import {compileEngineProject} from '../src/engine-project.ts';
 import {createBrowserResourceConverters,BINARY_RESOURCE_TARGET_ABI} from '@godot-js/project-tools/resource-converters';
 

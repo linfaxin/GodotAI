@@ -46,13 +46,21 @@ test('editor pins the complete descriptor, helper and site seal across cached an
  files.set('/releases/candidate-a/manifest.json',site);files.set('/releases/candidate-a/demo-release.json',demo+'\n');const helper=await moduleFor(t,'../src/engine-assets.ts');await assert.rejects(helper.initializeReleaseContext(expected),/E_SITE_DEMO_MISMATCH/);
 });
 test('preview adapter verifies target and schema2 receipt before a runner receives the pack',async t=>{
- const {manifest}=await nativeReleaseFixture(),r=JSON.stringify(manifest);mockFetch(t,new Map([['/releases/candidate-a/engine-release.json',r],['/releases/candidate-a/preview-config.json',JSON.stringify({previewOrigin:'https://preview.test'})]]));
+ const {manifest,asset}=await nativeReleaseFixture();
+ manifest.runtimeAbi={protocolVersion:2,host:1,audio:1,presentation:1};
+ const entry='runtime.worker.js',audioWorklet='runtime.audio.worklet.js';
+ const assets={[entry]:asset(entry,'/* worker */'),[audioWorklet]:asset(audioWorklet,'/* audio worklet */')};
+ sealRelease(manifest);
+ const r=JSON.stringify(manifest),site={...JSON.parse(siteFor(manifest,r,manifest.payloads)),schemaVersion:3,
+  runtime:{executionBackend:'worker',presentationBackends:['direct'],defaultPresentationBackend:'direct',abi:manifest.runtimeAbi,entry,audioWorklet,assets}};
+ mockFetch(t,new Map([['/releases/candidate-a/engine-release.json',r],['/releases/candidate-a/manifest.json',JSON.stringify(site)],['/releases/candidate-a/preview-config.json',JSON.stringify({previewOrigin:'https://preview.test'})]]));
  const module=await moduleFor(t,'../src/engine-preview.ts'),preview=await module.createEnginePreview({ownerDocument:{location:{origin:'https://editor.test'}}},()=>{});let artifact;preview.runner.run=async value=>{artifact=value;return {state:'running'};};
- const pack=new Uint8Array([1]),proof=await receipt(pack),provenance={engineProfile:manifest.runtimeProfile,engineReleaseId:manifest.id,releaseContext:preview.context,engineId:manifest.engineId,buildKey:proof.buildKey,artifactId:proof.artifactId,artifactReceipt:proof,sourceMarker:'unchanged'};
+ const pack=new Uint8Array([1]),proof=await receipt(pack),provenance={variant:'single-pack',engineProfile:manifest.runtimeProfile,engineReleaseId:manifest.id,releaseContext:preview.context,engineId:manifest.engineId,buildKey:proof.buildKey,sourceHash:proof.sourceHash,packSha256:proof.packSha256,artifactId:proof.artifactId,artifactReceipt:proof,sourceMarker:'unchanged'};
  await assert.rejects(preview.run(pack,1,{...provenance,engineReleaseId:'other'}),/E_ARTIFACT_RELEASE_MISMATCH/);
  await assert.rejects(preview.run(pack,1,{...provenance,engineId:'4'.repeat(64)}),/E_RUNTIME_TARGET_ENGINE/);
  await assert.rejects(preview.run(pack,1,{...provenance,extensionId:'4'.repeat(64)}),/E_RUNTIME_TARGET_EXTENSION/);
- await assert.rejects(preview.run(pack,1,{...provenance,artifactReceipt:undefined}),/E_ARTIFACT_RECEIPT/);
+ const {artifactReceipt:_,...withoutReceipt}=provenance;
+ await assert.rejects(preview.run(pack,1,withoutReceipt),/E_ARTIFACT_RECEIPT/);
  await assert.rejects(preview.run(pack,1,{...provenance,artifactReceipt:{...proof,packSha256:'5'.repeat(64)}}),/E_ARTIFACT_PACK_HASH|E_ARTIFACT_IDENTITY/);
  await assert.rejects(preview.run(pack,1,{...provenance,artifactReceipt:{...proof,buildKey:'5'.repeat(64)}}),/E_ARTIFACT_BUILD_KEY/);
  await preview.run(pack,2,provenance);assert.equal(artifact.artifactId,proof.artifactId);assert.equal(artifact.manifest.sourceMarker,'unchanged');assert.equal(artifact.manifest.extensionId,undefined);

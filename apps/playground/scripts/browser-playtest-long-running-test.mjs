@@ -4,7 +4,7 @@ import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { PLAYTEST_CLIP_VERSION, PLAYTEST_ROLLING_VERSION, PlaytestArchive } from '../../../packages/engine/dist/playtest/archive.js';
+import { PLAYTEST_SCHEMA_VERSION, PlaytestArchive } from '../../../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS } from '../../../packages/engine/dist/playtest/game.js';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { adaptPlaytestDatabase } from '../../../scripts/playtest-sqlite.mjs';
@@ -39,11 +39,12 @@ const windowSteps = 600;
 const { archive: source, close: closeSource } = await readPlaytestArchive(capture);
 const db = new DatabaseSync(seed);
 try {
+  assert.equal(source.schemaVersion, PLAYTEST_SCHEMA_VERSION);
   const database = adaptPlaytestDatabase(db);
   const header = source.header;
   const first = offset + 1;
   const clip = { timeline: 'original', first, last: seededThrough, owners: [{ path: 'original', first, last: seededThrough }] };
-  const shifted = PlaytestArchive.create(database, { ...header, clip }, PLAYTEST_CLIP_VERSION);
+  const shifted = PlaytestArchive.create(database, { ...header, clip });
   shifted.setProject(source.project());
   for (const { path: asset } of source.assetEntries()) await shifted.addAsset(await source.asset(asset));
   shifted.append('original', source.frames('original', 1, recorded.committedThrough).map(frame => {
@@ -52,10 +53,14 @@ try {
     return { ...frame, step: frame.step + offset };
   }));
   shifted.finish('original', 'complete');
-  db.exec('BEGIN IMMEDIATE; CREATE INDEX observations_by_frame ON observations(path,step);');
+  db.exec('BEGIN IMMEDIATE;');
   database.exec('UPDATE header SET json=? WHERE id=1', JSON.stringify({ ...header, retentionSteps: windowSteps }));
-  db.exec('PRAGMA user_version=' + PLAYTEST_ROLLING_VERSION + '; COMMIT;');
-  await PlaytestArchive.open(database).validatePortable();
+  db.exec("UPDATE paths SET cut=0 WHERE id='original';");
+  database.exec("INSERT INTO path_retention(path,first) VALUES ('original',?)", first);
+  db.exec('COMMIT;');
+  const reopened = PlaytestArchive.open(database);
+  assert.equal(reopened.schemaVersion, PLAYTEST_SCHEMA_VERSION);
+  await reopened.validatePortable();
 } finally { db.close(); closeSource(); }
 
 const cliArchive = path.join(output, 'cli-continued.godotrecord');
@@ -137,17 +142,21 @@ try {
 
   const share = path.join(output, 'shared.godotrecord');
   await control(player, 'live-windows').getByRole('button', { name: '60 秒' }).click();
-  const [shared] = await Promise.all([player.waitForEvent('download'), control(player, 'live-share').click()]);
+  const capture = await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result);
+  assert(capture?.capture && capture.capturePaused !== true, 'The recording must be running when sharing');
+  const [shared] = await Promise.all([player.waitForEvent('download', { timeout: 90_000 }), control(player, 'live-share').click()])
+    .catch(async error => { throw Error('Live clip download: ' + await control(player, 'live-share-status').textContent(), { cause: error }); });
   await shared.saveAs(share);
   const captureResult = await finish(player);
   const archivePath = path.join(output, 'continued.godotrecord');
-  const [exported] = await Promise.all([player.waitForEvent('download'), control(player, 'export').click()]);
+  const [exported] = await Promise.all([player.waitForEvent('download', { timeout: 90_000 }), control(player, 'export').click()]);
   await exported.saveAs(archivePath);
   await player.close();
 
   const { archive: clipped, close: closeClip } = await readPlaytestArchive(share);
   let sharedRange;
   try {
+    assert.equal(clipped.schemaVersion, PLAYTEST_SCHEMA_VERSION);
     const { first, last } = clipped.header.clip;
     assert(first > MAX_PLAYTEST_STEPS);
     assert.equal(last - first + 1, windowSteps);

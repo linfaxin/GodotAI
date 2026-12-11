@@ -144,7 +144,7 @@ export async function decodeProjectRecord(db:IDBDatabase,value:unknown,blobs?:Re
   if(item.t!=='file')return fail('Unknown storage record');
   const contents=await bytes(item);
   if(item.encoding==='binary')return Array.from(contents);
-  if(item.encoding==='utf8')return new TextDecoder('utf-8',{fatal:true}).decode(contents);
+  if(item.encoding==='utf8')return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(contents);
   if(item.encoding==='utf16le'){
    if(contents.length%2)fail('Malformed UTF-16 file');const view=new DataView(contents.buffer,contents.byteOffset,contents.byteLength),parts:string[]=[];
    for(let i=0;i<contents.length;i+=16384){const codes:number[]=[];for(let j=i;j<Math.min(i+16384,contents.length);j+=2)codes.push(view.getUint16(j,true));parts.push(String.fromCharCode(...codes));}return parts.join('');

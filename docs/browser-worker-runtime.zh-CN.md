@@ -23,7 +23,7 @@ flowchart LR
   Host --> Audio["AudioContext / AudioWorklet"]
 ```
 
-默认请求 `direct`，把 canvas 转移给 Worker 内的 GLES3/WebGL2。`bitmap` 必须显式选择，使用有额度限制的 ImageBitmap 呈现。不会因一次 WebGL 失败自动改用另一个执行后端，也不新增上线时 WebGL 探针或首帧探针。当前产品只提供 Worker 执行；legacy 预览页面、build/dev 命令和执行参数均已移除。普通 `build` / `dev` / demo 直接使用 Worker，`--worker-execution` 和 `:worker` 命令仅保留为同义入口。此产品策略变更由用户明确要求，不代表三浏览器、性能或设备验收已经通过。
+默认请求 `direct`，把 canvas 转移给 Worker 内的 GLES3/WebGL2。`bitmap` 必须显式选择，使用有额度限制的 ImageBitmap 呈现。普通 `build` / `dev` / demo 直接使用 Worker。浏览器、性能和设备覆盖按实际候选验收。
 
 bitmap 的单帧额度同时约束原生绘制：上一张图仍未收到精确匹配的消费 ACK 时，原生循环继续执行脚本、物理和计时，只抑制普通画面的 draw。被抑制绘制的时间累计到下一次实际 draw，保持 shader 时间连续；项目自己关闭渲染的意图仍然有效。resize 不伪造额度，旧 epoch 的正确 ACK 仍可归还原 ticket，错误 ACK 不放行。XR 使用自己的帧节奏并绕过普通画面的额度门。消费 ACK 证明宿主已消费或释放 ImageBitmap，不证明物理显示器已经显示该帧。
 
@@ -87,7 +87,7 @@ C15 的历史性能结果为 123/128，原报告及失败样本继续保留，�
 
 ```sh
 pnpm build
-node apps/playground/scripts/build.mjs --worker-execution --engine-report /absolute/new-engine-report.json --skip-sdk-build --out /absolute/site-worker
+node apps/playground/scripts/build.mjs --engine-report /absolute/new-engine-report.json --skip-sdk-build --out /absolute/site-worker
 node apps/playground/scripts/prepare-site-delivery.mjs /absolute/site-worker
 node apps/playground/scripts/worker-acceptance-matrix.mjs --site /absolute/site-worker --out /absolute/reports-worker --plan
 node apps/playground/scripts/worker-acceptance-matrix.mjs --site /absolute/site-worker --out /absolute/reports-worker
@@ -284,7 +284,7 @@ C27 复用未修改且认证与哈希一致的 Native v6 模板，独立构建 f
 
 按用户明确要求，产品的 legacy 执行入口已废弃。普通 build、dev、无执行参数的预览和全部内置 demo 使用 Worker；旧 `build:legacy` / `dev:legacy` 命令删除，`--legacy-execution` 和 `?executionBackend=legacy` 明确拒绝。删除旧预览源文件，构建及刷新会清除旧页面、脚本、map 和压缩变体；旧 URL 返回 404。产品 main bundle 不再包含主线程 PreviewRunner。保留历史项目数据的解析迁移及独立测试工具，不提供 legacy 运行回退。
 
-普通输出为 `dist`、`dist-2d-debug`、`dist-2d-release` 和 `dist-full-release`。`:worker` 命令及 `--worker-execution` 仅作同义入口，不再追加目录后缀。旧非 Worker 发布目录不能只刷新前端，必须完整重建。生成的新项目和示例说明已同步；demo 浏览器测试逐个断言真实 Worker 会话，覆盖完整 profile 的 8 个 demo、2D 的 4 个 demo、两种呈现、控件与原生输入、城市 JSON 下载、停止重跑及运行前后组件挂载。
+普通输出为 `dist`、`dist-2d-debug`、`dist-2d-release` 和 `dist-full-release`。普通 Worker 站点刷新前端需要 v2 构建产物回执，旧发布目录需要完整重建。示例使用显式 Schema 4 启动。demo 浏览器测试逐个断言真实 Worker 会话，覆盖完整 profile 的 8 个 demo、2D 的 4 个 demo、两种呈现、控件与原生输入、城市 JSON 下载、停止重跑及运行前后组件挂载。
 
 性能对照使用独立冻结的历史站点。用当前测量工具重新采集其 legacy 基线，再按固定预算验证当前 Worker。两个站点分别保留真实 releaseId、descriptorHash、candidateId 和 siteHash。`godotjs-performance-material-v1` 通过实际文件核对引擎、SDK、API、资源和场景输入。target、浏览器构建、工具、硬件和采样参数也须匹配。缺少旧站点时仅采集 Worker 指标，回归验收记为 `not-evaluated`。`defaultSwitch` 是历史兼容字段，实际执行后端已固定为 Worker。
 

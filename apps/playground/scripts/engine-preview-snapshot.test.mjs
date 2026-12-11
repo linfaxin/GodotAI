@@ -15,26 +15,26 @@ const app=fileURLToPath(new URL('../',import.meta.url));
 const output=await build({entryPoints:[path.join(app,'src/engine-preview.ts')],bundle:true,write:false,format:'iife',globalName:'PreviewModule',platform:'browser',target:'es2022',plugins:[{name:'snapshot-boundaries',setup(builder){
  builder.onResolve({filter:/^@godot-js\/engine\/browser\/(?:dedicated\/worker-)?runner$/},()=>({path:'runner',namespace:'snapshot'}));
  builder.onResolve({filter:/^\.\/engine-assets$/},()=>({path:'assets',namespace:'snapshot'}));
- builder.onLoad({filter:/.*/,namespace:'snapshot'},({path})=>({loader:'js',resolveDir:app,contents:path==='runner'?`export{supportsWorkerInteraction}from '../../packages/engine/src/browser/dedicated/worker-interaction.ts';export{supportsInputScript}from '../../packages/engine/src/browser/dedicated/worker-input-script.ts';export{supportsWorkerObservation}from '../../packages/engine/src/browser/dedicated/worker-runtime-observation.ts';export{supportsWorkerRuntimeWrite}from '../../packages/engine/src/browser/dedicated/worker-runtime-write.ts';class Runner {constructor(options){globalThis.__runnerOptions=options;}subscribe(){}run(artifact){globalThis.__artifact=artifact;return Promise.resolve(artifact);}stop(){}dispose(){}}class Legacy extends Runner {constructor(options){super(options);globalThis.__backend='legacy';}}class Worker extends Runner {constructor(options){super(options);globalThis.__backend='worker';}}export{Legacy as PreviewRunner,Worker as WorkerPreviewRunner};`:`export async function loadEngineRelease(){return globalThis.__manifest;}export async function loadReleaseContext(){return globalThis.__context;}export async function loadRuntimeCandidate(){return globalThis.__candidate;}export async function loadReleaseInputs(){return {descriptorBytes:globalThis.__descriptorBytes.slice(),siteManifestBytes:globalThis.__siteBytes.slice()};}`}));
+ builder.onLoad({filter:/.*/,namespace:'snapshot'},({path})=>({loader:'js',resolveDir:app,contents:path==='runner'?`export{supportsWorkerInteraction}from '../../packages/engine/src/browser/dedicated/worker-interaction.ts';export{supportsInputScript}from '../../packages/engine/src/browser/dedicated/worker-input-script.ts';export{supportsWorkerObservation}from '../../packages/engine/src/browser/dedicated/worker-runtime-observation.ts';export{supportsWorkerRuntimeWrite}from '../../packages/engine/src/browser/dedicated/worker-runtime-write.ts';class Runner {constructor(options){globalThis.__runnerOptions=options;}subscribe(){}run(artifact){globalThis.__artifact=artifact;return Promise.resolve(artifact);}stop(){}dispose(){}}class Legacy extends Runner {constructor(options){super(options);globalThis.__backend='legacy';}}class Worker extends Runner {constructor(options){super(options);globalThis.__backend='worker';}}export{Legacy as PreviewRunner,Worker as WorkerPreviewRunner};`:`export async function loadEngineRelease(){return globalThis.__manifest;}export async function loadReleaseContext(){return globalThis.__context;}export async function loadReleaseInputs(){return {descriptorBytes:globalThis.__descriptorBytes.slice(),siteManifestBytes:globalThis.__siteBytes.slice()};}`}));
 }}]});
 
-async function fixture(digest,query='',defaultBackend){
+async function fixture(digest,query='',options={}){
  // The IO boundary is synthetic, while both public preparation adapters use
  // genuinely sealed descriptors and the compiler's actual artifact metadata.
- const native=await nativeReleaseFixture(),manifest=native.manifest;
- manifest.runtimeAbi={protocolVersion:2,host:1,audio:1,presentation:1};
+ const native=await nativeReleaseFixture({legacy:options.legacy}),manifest=native.manifest;
+ if(!options.noWorker)manifest.runtimeAbi={protocolVersion:2,host:1,audio:1,presentation:1};
+ if(options.pthread)manifest.execution={...manifest.execution,executionModel:'proxy-pthread',wasmThreads:true,proxyToPthread:true,requiresCrossOriginIsolation:true};
  const assets={'runtime.worker.js':native.asset('runtime.worker.js','/* snapshot worker */'),
   'runtime.audio.worklet.js':native.asset('runtime.audio.worklet.js','/* snapshot audio worklet */')};
  sealRelease(manifest);
  const descriptorBytes=new TextEncoder().encode(JSON.stringify(manifest));
- const candidate={executionBackend:'worker',presentationBackends:['direct','bitmap'],defaultPresentationBackend:'direct',abi:{...manifest.runtimeAbi},entry:'runtime.worker.js',audioWorklet:'runtime.audio.worklet.js',assets};
+ const candidate=options.noWorker?undefined:{executionBackend:'worker',presentationBackends:['direct','bitmap'],defaultPresentationBackend:'direct',abi:{...manifest.runtimeAbi},entry:'runtime.worker.js',audioWorklet:'runtime.audio.worklet.js',assets};
  const site={schemaVersion:3,runtimeProfile:manifest.runtimeProfile,engineReleaseId:manifest.id,runtime:candidate,
   payloads:{...manifest.payloads,'engine-release.json':{sha256:hash(descriptorBytes),bytes:descriptorBytes.length}}};
  const siteBytes=new TextEncoder().encode(JSON.stringify(site));
  const context={engineProfile:manifest.runtimeProfile,engineReleaseId:manifest.id,descriptorHash:hash(descriptorBytes),candidateId:hash(siteBytes),releaseRoot:'http://editor.test/'};
  const scope={URL,Uint8Array,TextEncoder,TextDecoder,DOMException,AbortSignal,location:{href:'http://editor.test/'+query},
-  ...(defaultBackend?{__PLAYGROUND_EXECUTION_BACKEND__:defaultBackend}:{}),
-  __context:context,__manifest:manifest,__candidate:candidate,__descriptorBytes:descriptorBytes,__siteBytes:siteBytes,
+  __context:context,__manifest:manifest,__descriptorBytes:descriptorBytes,__siteBytes:siteBytes,
   fetch:async()=>({ok:true,json:async()=>({previewOrigin:'http://preview.test/'})}),
   crypto:{randomUUID:()=> 'generation',subtle:{digest(algorithm,input){
    const bytes=ArrayBuffer.isView(input)?new Uint8Array(input.buffer,input.byteOffset,input.byteLength):new Uint8Array(input);
@@ -97,4 +97,13 @@ test('ordinary preview is Worker-only with direct presentation and opt-in benchm
  const benchmark=await fixture(hash,'?benchmarkTimings=1');assert.equal(benchmark.scope.__runnerOptions.configuration.budgets.benchmarkTimingSamples,512);
  const compatible=await fixture(hash,'?executionBackend=worker');assert.equal(compatible.scope.__backend,'worker');
  for(const query of ['?executionBackend=legacy','?executionBackend=main-thread','?executionBackend='])await assert.rejects(fixture(hash,query),/E_EXECUTION_BACKEND_RETIRED/);
+});
+
+test('ordinary preview requires a modern Worker candidate and keeps explicit pthread routing',async()=>{
+ const digest=(algorithm,input)=>webcrypto.subtle.digest(algorithm,input);
+ await assert.rejects(fixture(digest,'',{noWorker:true}),/E_WORKER_RELEASE_RUNTIME/);
+ await assert.rejects(fixture(digest,'',{legacy:true}),/E_WORKER_CANDIDATE_IDENTITY/);
+ const pthread=await fixture(digest,'',{noWorker:true,pthread:true});
+ assert.equal(pthread.scope.__backend,'legacy');
+ assert.equal(pthread.scope.__runnerOptions.release.execution.executionModel,'proxy-pthread');
 });

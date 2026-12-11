@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {launchBrowser,withAcceptanceContext,defaultTestDirectory} from './browser-harness.mjs';
 import {createStaticServer} from './serve.mjs';
 import {defaultProject} from '../src/project-templates.ts';
+import {exportProject} from '../src/project-model.ts';
 const directory=defaultTestDirectory();
 const release=JSON.parse(await fs.readFile(path.join(directory,'engine-release.json'),'utf8'));
 const servers=[createStaticServer(directory),createStaticServer(directory)];
@@ -18,9 +19,9 @@ async function selected(page,id='react'){
  await page.waitForFunction(()=>globalThis.__playgroundWorkbench?.inspect().ready,null,{timeout:90000});
 }
 async function imported(page,source,runtime='react'){
- const project=defaultProject(runtime,release.runtimeProfile);project.files[project.entry]=source;
- await page.locator('#import').setInputFiles({name:'demo-regression.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(project))});
- await page.waitForFunction(source=>{const state=globalThis.__playgroundWorkbench.inspect();return state.project.files[state.project.entry]===source;},source);
+ const project=defaultProject(runtime,release.runtimeProfile);project.files[project.selected]=source;
+ await page.locator('#import').setInputFiles({name:'demo-regression.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(exportProject(project)))});
+ await page.waitForFunction(source=>{const state=globalThis.__playgroundWorkbench.inspect();return state.project.files[state.project.selected]===source;},source);
 }
 async function running(page){
  await page.waitForFunction(()=>{const state=globalThis.__playgroundWorkbench.inspect();if(state.diagnostics.some(d=>d.category==='error'))throw Error(JSON.stringify(state.diagnostics));if(state.engine?.state==='exited'&&document.querySelector('#status').textContent==='运行错误')throw Error(document.querySelector('#logs').textContent);return state.engine?.state==='running';},null,{timeout:120000});

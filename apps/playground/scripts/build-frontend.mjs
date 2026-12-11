@@ -5,6 +5,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {catalog} from '../src/catalog.ts';
 import {demoProject} from '../src/project-templates.ts';
+import {exportProject} from '../src/project-model.ts';
 import {profileCatalog} from './profile-resources.mjs';
 import {buildPreviewHost,assertPreviewHost,writePreviewHtml} from './build-preview-host.mjs';
 const app=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -23,7 +24,7 @@ export async function buildFrontend(dist,mainSource,options={}){
  await fs.rm(path.join(dist,'examples'),{recursive:true,force:true});await fs.mkdir(path.join(dist,'examples'),{recursive:true});
  const demos=await Promise.all(profileCatalog(catalog,runtimeProfile).map(async demo=>({...demo,runtime:'react',source:await fs.readFile(path.join(app,'src/demos',demo.file),'utf8')})));
  await fs.writeFile(path.join(dist,'catalog.json'),JSON.stringify(demos));
- for(const demo of demos)await fs.writeFile(path.join(dist,'examples',demo.id+'.project.json'),JSON.stringify(demoProject(demo,runtimeProfile),null,2)+'\n');
+ for(const demo of demos)await fs.writeFile(path.join(dist,'examples',demo.id+'.project.json'),JSON.stringify(exportProject(demoProject(demo,runtimeProfile)),null,2)+'\n');
  const common={bundle:true,format:'iife',platform:'browser',target:'es2022',minify:true,sourcemap:true,define:{'process.env.NODE_ENV':'"production"'}};
  const playtestDirectory=path.resolve(app,'../../packages/engine/src/playtest');
  const playtestFiles=Object.fromEntries(await Promise.all([

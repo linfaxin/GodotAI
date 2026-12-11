@@ -9,7 +9,8 @@ import {decodeProjectText,readProjectBooleanSetting} from '@godot-js/project-too
 import {ProjectToolError} from '@godot-js/project-tools/errors';
 import {prepareScriptRename} from '@godot-js/project-tools/script-renames';
 import {compileEngineProject} from "./engine-project";
-import {loadReleaseInputs,readReleaseRawAsset,loadDemoRuntime,loadDemoDeclarations,initializeReleaseContext,type ReleaseContext} from "./engine-assets";
+import {loadEngineRelease,loadReleaseInputs,readReleaseRawAsset,loadDemoRuntime,loadDemoDeclarations,initializeReleaseContext,type ReleaseContext} from "./engine-assets";
+import {assertCurrentWorkerRelease} from './release-context';
 import {DEMO_INPUT_SOURCE} from "./demo-input-source";
 import type {TypeDiagnostic} from './compiler-types';
 import {projectRuntimeDependencies} from './project-runtime-dependencies';
@@ -48,6 +49,11 @@ self.onmessage=async(event:MessageEvent<Request>)=>{
   serial=kind==='compile'?++buildSerial:0;aborter=kind==='compile'?new AbortController():undefined;
   if(aborter){activeBuild?.abort(Error('E_BUILD_SUPERSEDED'));activeBuild=aborter;}
   const releaseContext=await initialize(request);aborter?.signal.throwIfAborted();
+  if(kind==='compile'){
+   const manifest=await loadEngineRelease();
+   if((manifest.execution??manifest.engine.execution)?.executionModel!=='proxy-pthread')assertCurrentWorkerRelease(manifest);
+   aborter?.signal.throwIfAborted();
+  }
   const runtime=request.runtime??'react';
   if(runtime!=='godot'&&runtime!=='react'&&runtime!=='engine')throw Error('Unsupported engine launch');
   if(kind==='rename'){publish({id,renamePlan:prepareScriptRename(allFiles,request.path!,request.newPath!)});return;}

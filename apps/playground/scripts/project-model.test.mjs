@@ -4,7 +4,10 @@ import {parseProject,filePath,addProjectFiles,renameProjectFile,canRenameProject
 import {compileEngineProject} from '../src/engine-project.ts';
 import {createBrowserResourceConverters} from '@godot-js/project-tools/resource-converters';
 import {renamedProjectFiles} from '../src/project-rename.ts';
-import {defaultProject,demoProject,migrateDemoProject} from '../src/project-templates.ts';
+import {defaultProject as currentDefaultProject,demoProject,migrateDemoProject} from '../src/project-templates.ts';
+import {legacyDefaultProject as defaultProject} from './fixtures/legacy-project.mjs';
+import {readProjectDocument} from '@godot-js/project-tools/project-document';
+import {prepareBuildPlan} from '@godot-js/project-tools/build-plan';
 import {resolveResourceUidFromCache,resourceUidTextToId} from '@godot-js/react-build/resource-uids';
 import {prepareScriptRename} from '@godot-js/react-build/script-renames';
 const input=()=>({schemaVersion:3,engineProfile:'full-engine-v1',runtime:'react',demoId:'shader',entry:'/src/App.tsx',selected:'/README.md',files:{'/src/App.tsx':'export default function App(){return null;}','/README.md':'说明','/assets/image.png':[0,128,255]},controls:{speed:1},mode:'development'});
@@ -78,6 +81,26 @@ test('UI preserves legacy-cache observations across edit/export/reload and an ex
  const project=parseProject(doc),observed=structuredClone(project.importCacheObservations),options={...projectCompileRequest(project),files:project.files};
  const first=await compileEngineProject(options);assert(first.diagnostics.some(item=>item.code==='W_ENGINE_IMPORT_UNVERIFIED'));
  project.files['/tone.wav'][45]=64;const reloaded=parseProject(exportProject(project));assert.deepEqual(reloaded.importCacheObservations,observed);assert.deepEqual(exportProject(reloaded,'original'),exportProject(project));
+ const exported=exportProject(project);
+ assert.deepEqual(exported.importCacheObservations,observed);
+ assert.equal(exported.editor.importCacheObservations,undefined);
+ const {importCacheObservations,...envelope}=exported;
+ const editor={...exported.editor,importCacheObservations};
+ const nestedOnly={...envelope,editor},both={...exported,editor};
+ for(const saved of [nestedOnly,exported,both]){
+  const parsed=parseProject(saved);
+  assert.deepEqual(parsed.importCacheObservations,observed);
+  assert.deepEqual(exportProject(parsed),exported);
+  const read=await readProjectDocument(saved);
+  assert.deepEqual(read.document.importCacheObservations,observed);
+  assert.deepEqual(read.document.editor,exported.editor);
+  await assert.rejects(prepareBuildPlan(read.plan,{importCacheObservations:read.document.importCacheObservations}),/E_IMPORT_STALE/);
+ }
+ const conflict={...both,importCacheObservations:[]};
+ assert.throws(()=>parseProject(conflict),/Conflicting project import cache observations/);
+ await assert.rejects(readProjectDocument(conflict),/Conflicting project import cache observations/);
+ const empty={...exported,importCacheObservations:[]};
+ assert.deepEqual(exportProject(parseProject(empty)).importCacheObservations,[]);
  await assert.rejects(compileEngineProject({...projectCompileRequest(reloaded),files:reloaded.files}),error=>error.diagnostics?.some(item=>item.code==='E_IMPORT_STALE'));
  reloaded.engineDocument.baseDocument.resourceImports=[{resource:'res://tone.wav',converter:'godotjs/wav-pcm'}];
  const restored=await compileEngineProject({...projectCompileRequest(reloaded),files:reloaded.files,resourceConverters:createBrowserResourceConverters(),resourceTarget:{resourceAbi:'godot-4-text-resource-v1',features:{}}});
@@ -235,8 +258,8 @@ test('framework rename boundaries reject resource/declaration edits without chan
 test('removed renderer documents upgrade bundled demos only once and retain original edits',()=>{
  const old={...input(),schemaVersion:2,runtime:'legacy-react',entry:'/src/ShaderLab.tsx',selected:'/src/ShaderLab.tsx',files:{'/src/ShaderLab.tsx':'// my old shader changes','/assets/kept.bin':[0,255]}};
  const demo={id:'shader',file:'ShaderLab.tsx',source:'export default function Modern(){return null;}',name:'Shader',hint:'Native React',controls:[{key:'speed',value:2}]};
- const migrated=migrateDemoProject(parseProject(old),demo);assert.equal(migrated.runtime,'react');assert.equal(migrated.files[migrated.entry],demo.source);assert.deepEqual(exportProject(migrated,'original'),old);assert.equal(migrated.controls.speed,1);
- migrated.files[migrated.entry]+='\n// native edit after migration';const restored=parseProject(exportProject(migrated));assert.strictEqual(migrateDemoProject(restored,demo),restored);assert.match(restored.files[restored.entry],/native edit after migration/);
+ const migrated=migrateDemoProject(parseProject(old),demo);assert.equal(migrated.engineDocument.launch.kind,'script');assert.equal(migrated.files[migrated.selected],demo.source);assert.deepEqual(exportProject(migrated,'original'),old);assert.equal(migrated.controls.speed,1);
+ migrated.files[migrated.selected]+='\n// native edit after migration';const restored=parseProject(exportProject(migrated));assert.strictEqual(migrateDemoProject(restored,demo),restored);assert.match(restored.files[restored.selected],/native edit after migration/);assert.deepEqual(exportProject(restored,'original'),old);
  const custom=parseProject({...old,entry:'/src/Custom.tsx',files:{'/src/Custom.tsx':'// custom source'}});assert.strictEqual(migrateDemoProject(custom,demo),custom);
 });
 
@@ -265,7 +288,12 @@ test('schema2 migrates once to full while retaining an earlier original document
  assert.deepEqual(parseProject(chained).migration,chained.migration);assert.deepEqual(exportProject(parseProject(chained),'original'),original);
 });
 test('native and demo templates bind the requested target profile without cross-profile remapping',()=>{
- for(const runtime of ['godot','react']){const project=defaultProject(runtime,'engine-2d-v1');assert.equal(project.schemaVersion,3);assert.equal(project.engineProfile,'engine-2d-v1');assert.equal(project.migration,undefined);}
+ for(const runtime of ['godot','react']){
+  const project=currentDefaultProject(runtime,'engine-2d-v1'),exported=exportProject(project);
+  assert.equal(exported.schemaVersion,4);assert.equal(exported.engineProfile,'engine-2d-v1');assert.equal(project.migration,undefined);
+  assert.equal(exported.launch.kind,runtime==='godot'?'scene':'script');
+  assert.equal(project.selected,runtime==='godot'?'/src/Main.ts':'/src/App.tsx');
+ }
  const demo={id:'match3',file:'Match3.tsx',source:'export default function App(){return null;}',name:'Match3',hint:'2D',controls:[]};
  const project=demoProject(demo,'engine-2d-v1');assert.equal(project.engineProfile,'engine-2d-v1');assert.equal(project.demoApiVersion,1);assert.equal(project.demoId,'match3');
 });

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {deflateSync} from 'node:zlib';
 import {build as bundle} from 'esbuild';
+import {compileNodeProject} from '@godot-js/project-tools/node';
 import {launchBrowser,withAcceptanceContext} from './browser-harness.mjs';
 import {createStaticServer} from './serve.mjs';
 import {runReportedBrowserTest,browserTestFailureStatus,listenBrowserTestServer as listen,closeBrowserTestServer as close} from './browser-contract-report.mjs';
@@ -59,6 +61,42 @@ const inspect=()=>page.evaluate(()=>{const value=globalThis.__playgroundWorkbenc
 async function imported(document){await page.locator('#import').setInputFiles({name:'resource-project.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(document))});await ready();}
 async function running(after=0,seconds=0.0005){await page.waitForFunction(({after,seconds})=>{const state=globalThis.__playgroundWorkbench.inspect();if(globalThis.__resourceBuildErrors.length)throw Error(globalThis.__resourceBuildErrors.join('\n'));if(state.diagnostics.some(item=>item.category==='error'))throw Error(JSON.stringify(state.diagnostics));return state.engine?.state==='running'&&document.querySelector('#logs')?.textContent.includes('RESOURCE_FORMAT_NATIVE_OK '+seconds)&&globalThis.__resourceBuilds.length>after;},{after,seconds},{timeout});assert.deepEqual(errors,[]);assert.doesNotMatch(await page.locator('#logs').textContent(),/ERROR:|SCRIPT ERROR|\[jsb\]\[Error\]/);test.checkpoint({engineExecuted:true});return page.evaluate(()=>globalThis.__resourceBuilds.at(-1));}
 async function download(id){const promise=page.waitForEvent('download');if(!await page.locator('#'+id).isVisible())await page.locator('#project-menu summary').click();await page.locator('#'+id).click();return JSON.parse(await fs.readFile(await(await promise).path(),'utf8'));}
+async function verifyLegacyObservationRoundTrip(){
+ const original={schemaVersion:4,runtime:'engine',engineProfile:release.runtimeProfile,launch:{kind:'script',module:'res://src/start.ts'},files:{
+  '/src/start.ts':'export function start() {}\n',
+  '/assets/legacy.wav':[...wav([0,128,255,128])],
+  '/assets/legacy.wav.import':'[remap]\npath="res://.godot/imported/legacy.tres"\n',
+  '/.godot/imported/legacy.tres':'[gd_resource type="AudioStreamWAV" format=3]\n[resource]\ndata=PackedByteArray(0,127)\n',
+ }};
+ await imported(original);
+ await page.waitForFunction(()=>globalThis.__playgroundWorkbench.inspect().diagnostics.some(item=>item.code==='W_ENGINE_IMPORT_UNVERIFIED'&&item.message.includes('legacy.wav')),null,{timeout});
+ const replacement=wav([8,16,32,64,128,255,128,64]);
+ await page.locator('.file[data-path="/assets/legacy.wav"]').click({button:'right'});await page.locator('#delete-file').click();
+ await page.locator('#asset-import').setInputFiles({name:'legacy.wav',mimeType:'audio/wav',buffer:replacement});
+ await page.waitForFunction(()=>globalThis.__playgroundWorkbench.inspect().project.files['/assets/legacy.wav']?.length===52);
+ await ready();await page.locator('#run').click();
+ const stale=()=>page.waitForFunction(()=>globalThis.__playgroundWorkbench.inspect().diagnostics.some(item=>item.code==='E_IMPORT_STALE'&&item.message.includes('legacy.wav')),null,{timeout});
+ await stale();
+ const exported=await download('export');
+ assert.deepEqual(exported.files['/assets/legacy.wav'],[...replacement]);
+ assert(exported.importCacheObservations.length>0);assert.equal(exported.editor.importCacheObservations,undefined);
+ const temporary=await fs.mkdtemp(path.join(tmpdir(),'godotai-import-observations-'));
+ test.defer(()=>fs.rm(temporary,{recursive:true,force:true}));
+ const filename=path.join(temporary,'project.json'),nodeOptions={project:filename,release:path.join(directory,'engine-release.json')};
+ await fs.writeFile(filename,JSON.stringify(exported));
+ await assert.rejects(compileNodeProject(nodeOptions),error=>error.code==='E_IMPORT_STALE'&&error.message.includes('legacy.wav'));
+ const previousId=(await inspect()).projectId;
+ await imported(JSON.parse(await fs.readFile(filename,'utf8')));
+ await page.waitForFunction(id=>globalThis.__playgroundWorkbench.inspect().projectId!==id,previousId,{timeout});
+ await ready();await stale();
+ assert.deepEqual((await download('export')).importCacheObservations,exported.importCacheObservations);
+ const repaired={...exported,resourceImports:[{resource:'res://assets/legacy.wav',converter:'godotjs/wav-pcm'}]};
+ await fs.writeFile(filename,JSON.stringify(repaired));
+ const rebuilt=await compileNodeProject(nodeOptions);
+ assert.equal(rebuilt.receipt.imports[0].converter.id,'godotjs/wav-pcm');
+ assert.equal(rebuilt.receipt.imports[0].sources[0].sha256,hash(replacement));
+ checks.push('Browser and Node reject the same edited Schema 4 export with E_IMPORT_STALE; reopening it preserves the observation and an explicit recipe rebuilds the edited content');
+}
 const source=`import {ResourceLoader,Resource,CompressedTexture2D,AudioStreamWAV,Image,FileAccess,AudioStreamOggVorbis,GLTFDocument,GLTFState,PackedScene,Node,print} from 'godot';
 export function start({mount}:{mount:Node}){
  const realm=globalThis as any;if(typeof realm.WorkerGlobalScope!=='function'||!(realm instanceof realm.WorkerGlobalScope))throw Error('Project must execute in the native engine Worker');
@@ -164,7 +202,9 @@ try{
  const secondExport=await download('export');assert.deepEqual(secondExport.files['/assets/tone.wav'],[...secondWav]);assert.deepEqual(secondExport.importReceipts,receiptImports(second));assert.deepEqual((await download('export-original')).files['/assets/tone.wav'],[...firstWav]);checks.push('replacing WAV through the resource UI reexecutes conversion and changes source/output hashes and buildKey while original export stays intact');
  await imported({...original,resourceImports:[{resource:'res://assets/tone.wav',converter:'unavailable-editor-importer'}]});await page.waitForFunction(()=>globalThis.__playgroundWorkbench.inspect().diagnostics.some(item=>item.code==='E_RESOURCE_CONVERTER'&&item.message.includes('not registered')),null,{timeout});checks.push('unavailable converters fail explicitly instead of blessing an existing cache');
  await page.locator('#stop').click();
- await page.waitForFunction(()=>globalThis.__playgroundWorkbench.inspect().engine?.state==='exited'&&!document.querySelector('#preview iframe'),null,{timeout});if(process.env.PLAYGROUND_ENGINE_CONTRACTS!=='1'){await largeTextureCase(true);await largeTextureCase(false);}
+ await page.waitForFunction(()=>globalThis.__playgroundWorkbench.inspect().engine?.state==='exited'&&!document.querySelector('#preview iframe'),null,{timeout});
+ await verifyLegacyObservationRoundTrip();
+ if(process.env.PLAYGROUND_ENGINE_CONTRACTS!=='1'){await largeTextureCase(true);await largeTextureCase(false);}
  report=await withAcceptanceContext({status:'passed',scope:'actual-product-resource-converters',engineExecuted:true,checks,cases,artifactBuilds,pageErrors:errors,receiptExamples:firstImports.map(({resource,converter,target,uid,parameterHash})=>({resource,converter,target,...(uid?{uid}:{}),parameterHash}))},{directory,browser});
 }catch(error){report={...report,status:browserTestFailureStatus(error,test.stage),error:String(error),stack:error?.stack,checks,cases,artifactBuilds,pageErrors:errors,...(page?{observed:await inspect().catch(()=>undefined),logs:await page.locator('#logs').textContent().catch(()=>undefined)}:{})};process.exitCode=1;}
 return report;

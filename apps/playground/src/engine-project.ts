@@ -1,7 +1,7 @@
-import {prepareEngineProject as prepareCore,EngineProjectBuildError,type EngineProjectOptions as CoreOptions} from '@godot-js/project-tools/engine-project';
+import {EngineProjectBuildError,type EngineProjectOptions as CoreOptions} from '@godot-js/project-tools/engine-project';
 import {createSourceSnapshot,createBuildPlan,adaptLegacyLaunch,type ProjectLaunch,type SourceSnapshot} from '@godot-js/project-tools/build-plan';
 import {compileBuildPlan,compileProject,type CompilerEnvironment,ProjectBuildCache,type CompileResult,type CheckedCompileResult,type ProjectLanguageService} from '@godot-js/project-tools/compiler';
-import {prepareEngineProject as prepareReactProject,prepareLegacyBuildPlan,type EngineProjectOptions as LegacyOptions,type EngineProjectManifest,type EngineProjectDiagnostic} from '@godot-js/react-build/core';
+import {prepareLegacyBuildPlan,type EngineProjectOptions as LegacyOptions} from '@godot-js/react-build/core';
 import type {ImportReceipt,ImportInspection,LegacyImportObservation} from '@godot-js/project-tools/import-receipts';
 import type {ImportTarget} from '@godot-js/project-tools/import-receipts';
 import type {ResourceImportRequest,ResourceConverterRegistry} from '@godot-js/project-tools/resource-converters';
@@ -27,12 +27,6 @@ export interface EngineProjectOptions extends Omit<LegacyOptions,'runtime'> {
  resourceImports?:readonly ResourceImportRequest[];
  resourceConverters?:ResourceConverterRegistry;
  resourceTarget?:ImportTarget;
-}
-
-// Retained synchronous compatibility API. Actual browser compilation uses the
-// immutable snapshot/plan/overlay pipeline below, with one shared emitter.
-export function prepareEngineProject(options:EngineProjectOptions) {
- return options.runtime==='react'&&options.launch===undefined?prepareReactProject({...options,runtime:'react'}):prepareCore(options);
 }
 
 export type EngineProjectResult=CompileResult|CheckedCompileResult;
