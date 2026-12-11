@@ -68,11 +68,13 @@ execFileSync(process.execPath, [cli, 'extract', checkpointSource, '--from', '4',
 const editor = createStaticServer(site), preview = createStaticServer(site);
 const origin = server => 'http://127.0.0.1:' + server.address().port;
 await Promise.all([editor, preview].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
+const editorUrl = origin(editor) + '/?presentationBackend=direct&previewOrigin=' + encodeURIComponent(origin(preview));
+const browserArgs = ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
 
 let browser;
 try {
-  browser = await launchBrowser({headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
-  const page = await browser.newPage({viewport: {width: 1440, height: 960}});
+  browser = await launchBrowser({headless: true, args: browserArgs});
+  let page = await browser.newPage({viewport: {width: 1440, height: 960}});
   await page.addInitScript(() => {
     const post = Worker.prototype.postMessage;
     Worker.prototype.postMessage = function (message, ...transfer) {
@@ -108,7 +110,7 @@ try {
     }
   }
 
-  await page.goto(origin(editor) + '/?presentationBackend=direct&previewOrigin=' + encodeURIComponent(origin(preview)));
+  await page.goto(editorUrl);
   await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
   await control('file').setInputFiles(source);
   unwrap(await control('file').evaluate(file => globalThis.godotPlayground.open_playtest_archive({file: file.files[0]})));
@@ -215,7 +217,13 @@ try {
   assert.equal(checkpointComparison.status, 'match', JSON.stringify(checkpointComparison));
   assert.notEqual(checkpointComparison.runId, checkpointComparison.remountedRunId);
 
-  await control('close').click();
+  await browser.close();
+  browser = await launchBrowser({headless: true, args: [...browserArgs, '--force-device-scale-factor=1.5', '--window-size=2160,1440']});
+  page = await browser.newPage({viewport: null});
+  await page.goto(editorUrl);
+  await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  const deviceScaleFactor = await page.evaluate(() => devicePixelRatio);
+  assert.equal(deviceScaleFactor, 1.5);
   const counterPath = '/src/Counter.ts';
   const counter = nativeProject.files[counterPath].replace('native: {},',
     'native: { viewportWidth: this.get_viewport()!.get_visible_rect().size.x },');
@@ -241,7 +249,7 @@ try {
   const viewportAddress = {archiveId: viewportArchive.archiveId, timeline: 'original'};
   const step = viewportArchive.paths.find(item => item.id === viewportAddress.timeline).through;
   const viewportObservation = unwrap(await call('read_playtest_frame', {...viewportAddress, step}));
-  assert.equal(viewportObservation.frame.native.viewportWidth, viewportWidth);
+  assert.equal(viewportObservation.frame.native.viewportWidth, Math.round(viewportWidth * deviceScaleFactor));
   await control('close').click();
   await page.locator('#stop').click();
   await viewportFrame.waitFor({state: 'detached'});
@@ -249,7 +257,7 @@ try {
     assertion: 'counted', preserveThrough: 0, mode: 'regression'}));
   assert.equal(candidate.outcome, 'verified', JSON.stringify(candidate));
   await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale, comparison, checkpointComparison,
-    firstParkedComparison, firstMarker, currentMarker, viewportWidth, candidate}, null, 2) + '\n');
+    firstParkedComparison, firstMarker, currentMarker, viewportWidth, deviceScaleFactor, candidate}, null, 2) + '\n');
   console.log(JSON.stringify({frame: first.parked.step, target: current.step, png: rendered.decoded, nodes: rendered.data.tree.nodes.length,
     stale: stale.error.code, feedbackImage: true}));
 } finally {

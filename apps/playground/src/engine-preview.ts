@@ -88,10 +88,14 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  function previewSize():PreviewSize{
   const frame=container.querySelector('iframe');
   if(frame?.clientWidth&&frame.clientHeight)return {width:frame.clientWidth,height:frame.clientHeight};
-  const style=getComputedStyle(container);
-  // The fitted dimensions include the normal iframe's one-pixel border on each side.
-  return {width:Math.max(1,(parseFloat(style.getPropertyValue('--canvas-width'))||640)-2),
-   height:Math.max(1,(parseFloat(style.getPropertyValue('--canvas-height'))||360)-2)};
+  // Share the frame's CSS so the browser applies the same border rounding.
+  const probe=container.ownerDocument.createElement('div');
+  probe.className='preview-size-probe';
+  probe.style.visibility='hidden';
+  container.append(probe);
+  const {clientWidth,clientHeight}=probe;
+  probe.remove();
+  return {width:Math.max(1,clientWidth),height:Math.max(1,clientHeight)};
  }
  async function startVerification(
   verified:VerifiedRelease&{releaseContext:ReleaseContext;playtestReleaseInputs?:PlaytestReleaseInputs},
