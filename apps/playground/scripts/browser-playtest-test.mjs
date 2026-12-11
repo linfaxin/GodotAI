@@ -500,6 +500,7 @@ try {
     await page.locator('#playtest-candidate-mode').selectOption('repair');
     await page.locator('#playtest-preserve-through').fill(String(secondJump.step - 1));
     await page.locator('#playtest-compare').click();
+    await page.waitForFunction(() => !document.querySelector('#playtest-compare').disabled, null, { timeout: 90_000 });
   }
   assert(project.files['/src/Player.ts'].includes('allowDoubleJump = false'));
   project.files['/src/Player.ts'] = project.files['/src/Player.ts'].replace('allowDoubleJump = false', 'allowDoubleJump = true');
