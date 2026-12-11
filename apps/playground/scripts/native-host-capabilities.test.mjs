@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {nativeHostFixture,observeNativeHost,observeNativeHostPorts,hasNativeFullscreenDenial,assessNativeHostCase,assertNativeHostSession,buildNativeHostProbe,blockedNativeHostHardware,HOST_CAPABILITIES} from './browser-native-host-capabilities.mjs';
 import {runConfigurationHash} from './worker-candidate.mjs';
-import {DEFAULT_WORKER_RUN_CONFIGURATION} from '../../../scripts/jsb.react-browser/dist/worker-protocol.js';
+import {DEFAULT_WORKER_RUN_CONFIGURATION} from '@godot-js/engine/browser/dedicated/worker-protocol';
 
 const sdkVendor=new TextEncoder().encode('module.exports={React:{createElement(){}},engineReact:{createRoot(){}}};');
 const options={capability:'url-open',token:'native-host-unit',popupUrl:'http://127.0.0.1:8080/__host_popup?token=native-host-unit',sdkVendor};

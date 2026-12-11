@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
 import {newEngineReactProject,defaultProject,demoProject} from '../src/project-templates.ts';
+import {legacyDefaultProject} from './fixtures/legacy-project.mjs';
 import {parseProject,exportProject,projectCompileRequest} from '../src/project-model.ts';
 import {createProjectStorage} from '../src/project-storage.ts';
 import {projectRuntimeDependencies} from '../src/project-runtime-dependencies.ts';
@@ -27,17 +28,29 @@ test('new React projects export ordinary Schema4 script startup while old compon
   assert.deepEqual(request,{runtime:'engine',launch:{kind:'script',module:'res://src/start.ts',export:'start'}});
   assert.equal(project.entry,'/src/start.ts');assert.equal(project.selected,'/src/App.tsx');assert.equal(project.mainScene,undefined);
   assert.equal(document.entry,undefined);assert.equal(document.mainScene,undefined);assert.equal(document.editor.selected,'/src/App.tsx');
-  assert.match(project.files[project.entry],/createRoot\(ctx.mount, \{entry: ctx.entry, runtimeHost: ctx.host\}\)/);
+  assert.match(project.files[project.entry],/createRoot\(ctx.mount, \{\s*entry: ctx.entry,\s*runtimeHost: ctx.host/);
+  assert.match(project.files[project.entry],/ctx.host\?\.reportDiagnostic/);
   assert.match(project.files[project.entry],/entry\?: EngineEntryCapability/);
   assert.match(project.files[project.entry],/return \(\) => root.shutdown\(\)/);
   assert.equal(projectRuntimeDependencies(project.files).react,true);assert.equal(projectRuntimeDependencies(project.files).demo,false);
   assert.deepEqual(projectCompileRequest(parseProject(JSON.parse(JSON.stringify(document)))),request);
   const again=newEngineReactProject(profile);project.files['/src/App.tsx']='edited';assert.notEqual(again.files['/src/App.tsx'],'edited');
  }
- const legacy=defaultProject('react');assert.equal(legacy.engineDocument,undefined);assert.equal(legacy.runtime,'react');
+ const legacy=legacyDefaultProject('react');assert.equal(legacy.engineDocument,undefined);assert.equal(legacy.runtime,'react');
  assert.equal(exportProject(legacy).schemaVersion,3);assert.equal(legacy.entry,'/src/App.tsx');
- const demo=demoProject({id:'old-demo',file:'Demo.tsx',source:'export default function Demo(){return null}',name:'Demo',hint:'kept',controls:[]});
- assert.equal(demo.engineDocument,undefined);assert.equal(projectCompileRequest(demo).runtime,'react');assert.equal(demo.entry,'/src/Demo.tsx');
+ assert.equal(exportProject(defaultProject('react')).schemaVersion,4);
+ const demo=demoProject({id:'old-demo',file:'Demo.tsx',source:'export default function Demo(){return null}',name:'Demo',hint:'kept',controls:[{key:'speed',value:2}]});
+ assert.equal(projectCompileRequest(demo).runtime,'engine');assert.equal(demo.selected,'/src/Demo.tsx');
+ assert.match(demo.files[demo.entry],/createElement\(Component, \{ controls \}\)/);
+ demo.controls.speed=3;
+ const exported=exportProject(demo);
+ assert.equal(exported.editor.demoApiVersion,1);assert.equal(exported.editor.controls.speed,3);
+ assert.match(exported.files[demo.entry],/"speed": 2/);
+ assert.equal(exported.files['/.playground/demo-controls.ts'],undefined);
+ const path='/.playground/demo-controls.ts',source='export const controls = {speed: 7};\n';
+ const imported=parseProject({...exported,files:{...exported.files,[path]:source}});
+ assert.equal(exportProject(imported).files[path],source);
+ assert.equal(parseProject(exported).demoApiVersion,1);
 });
 
 test('React template saves both authored files, reloads explicit startup and restores the original versioned snapshot',async()=>{

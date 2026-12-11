@@ -26,6 +26,12 @@ export function assertCompiledRelease(context:ReleaseContext,manifest:unknown):v
  if(!value||value.engineProfile!==context.engineProfile||value.engineReleaseId!==context.engineReleaseId)throw Error('E_ARTIFACT_RELEASE_MISMATCH');
  assertSameRelease(context,value.releaseContext as ReleaseContext);
 }
+/** New builds use the current producer's identity contract. Historical readers
+ * still verify archives against the generation that produced them. */
+export function assertCurrentWorkerRelease(facts:{artifactReceiptVersion?:2}):void {
+ if(facts.artifactReceiptVersion!==2)
+  throw Error('E_WORKER_CANDIDATE_IDENTITY: Rebuild the Playground Worker site');
+}
 /** A project may use the engine alone or require its sealed React extension. */
 export function assertArtifactTarget(release:{engineId?:string;extensionId?:string},manifest:unknown):void {
  const project=manifest as {engineId?:string;extensionId?:string};

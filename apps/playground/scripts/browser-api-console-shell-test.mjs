@@ -33,9 +33,13 @@ await runReportedBrowserTest({scope: 'real-main-api-console-shell',
       addEventListener('pageshow', event => {if (event.persisted) document.body.dataset.restoredFromHistory = 'true';});
     });
     const pageErrors = [], consoleErrors = [], failedRequests = [];
+    const runtimeRequests = [];
     page.on('pageerror', error => pageErrors.push(String(error)));
     page.on('console', entry => {if (entry.type() === 'error') consoleErrors.push(entry.text());});
     page.on('requestfailed', request => failedRequests.push({url: request.url(), error: request.failure()?.errorText}));
+    page.on('request', request => {
+      if (/\/engine\/|\/runtime\.worker\.js$|\/preview\.html$/.test(new URL(request.url()).pathname))runtimeRequests.push(request.url());
+    });
     const screenshots = [];
     async function capture(name, target = page) {
       const filename = path.join(output, name + '.png');
@@ -59,7 +63,7 @@ await runReportedBrowserTest({scope: 'real-main-api-console-shell',
       await page.waitForFunction(() => window.__playgroundWorkbench?.inspect().project &&
         document.querySelector('#saved')?.textContent === '已自动保存', null, {timeout: 120000});
       await page.locator('#source .monaco-editor').waitFor();
-      assert.equal(await page.locator('iframe').count(), 0);
+      assert.equal(await page.locator('#preview iframe').count(), 0);
       assert.equal(await page.locator('#run').isDisabled(), true);
       initial = await inspect();
       assert.equal(initial.build, null);
@@ -286,7 +290,24 @@ await runReportedBrowserTest({scope: 'real-main-api-console-shell',
       assert.deepEqual(pageErrors, []);
       assert.deepEqual(consoleErrors, []);
       assert.deepEqual(failedRequests, []);
+      assert.deepEqual(runtimeRequests, []);
     }, {after: ['guarded-script-edit-uses-the-real-workspace']});
+    await test.step('an unavailable engine release leaves saved projects readable and exportable', async () => {
+      await page.waitForFunction(() => document.querySelector('#saved')?.textContent === '已自动保存');
+      const saved=await inspect();
+      await page.route('**/shell-profile.json',route=>route.fulfill({json:{...profile,shellOnly:false}}));
+      await page.route('**/engine-release.json',route=>route.fulfill({status:200,json:{}}));
+      await page.reload({waitUntil:'domcontentloaded'});
+      await page.waitForFunction(() => window.__playgroundWorkbench?.inspect().project);
+      assert.deepEqual((await inspect()).files,saved.files);
+      assert.equal(await page.locator('#run').isDisabled(),true);
+      assert.equal(await page.locator('#check').isDisabled(),true);
+      assert.equal(await page.locator('#preview iframe').count(),0);
+      await page.locator('#project-menu summary').click();
+      const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#export').click()]);
+      assert.deepEqual(JSON.parse(await readFile(await download.path(),'utf8')).files,saved.files);
+      assert.deepEqual(runtimeRequests,[]);
+    },{after:['no-page-or-console-errors']});
     return {status: 'passed', browser: {name: browser.browserType().name(), version: browser.version()},
       engineExecuted: false, mainReplaced: false, compilerReplaced: false, nodeVersion: process.version,
       profile, pageErrors, consoleErrors, failedRequests, screenshots};

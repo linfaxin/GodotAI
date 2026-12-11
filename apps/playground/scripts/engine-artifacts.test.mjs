@@ -59,7 +59,7 @@ test('frontend refresh rejects an unproven or mixed runtime call engine before m
  const root=await workspace(t),javascript='godot.js',wasm='godot.wasm';
  const input={wasmSha256:digest('wasm'),javascriptSha256:digest('current bridge')};
  const {runtimeAbi,runtimeCall}=runtimeCallProofFixture(input);
- const release={runtimeProfile:'full-engine-v1',runtimeAbi,engine:{javascript:{path:javascript},wasm:{path:wasm}},build:{runtimeCall}};
+ const release={runtimeProfile:'full-engine-v1',artifactReceiptVersion:2,runtimeAbi,engine:{javascript:{path:javascript},wasm:{path:wasm}},build:{runtimeCall}};
  await writeFile(path.join(root,wasm),'wasm');
  await writeFile(path.join(root,'manifest.json'),'original manifest');
  for(const [bytes,proof] of [['old bridge',runtimeCall],['current bridge',undefined]]){
@@ -204,7 +204,6 @@ test('the product CLI infers native configuration but requires Worker proof befo
  const env={...process.env,GODOT:host,GODOT_IMPORTER:host,GODOT_WEB_TEMPLATE:path.join(out,'engine-template.zip')};
  for(const key of ['ENGINE_BUILD_REPORT','ENGINE_PROFILE','ENGINE_TARGET','ENGINE_LTO','ENGINE_MODULE_MODE','JOBS'])delete env[key];
  const args=['apps/playground/scripts/build.mjs','--out',path.join(root,'site'),'--work-dir',path.join(root,'work'),'--skip-sdk-build'];
- const workerCandidate=spawnSync(process.execPath,[...args.filter(value=>value!=='--legacy-execution'),'--worker-execution'],{cwd:repo,encoding:'utf8',env});assert.equal(workerCandidate.status,1);assert.match(workerCandidate.stderr,/E_WORKER_RUNTIME_ABI/);assert.doesNotMatch(workerCandidate.stderr,/REACHED_RESOURCE_EXPORTER/);
  for(const extra of [[],['--engine-report',path.join(out,'engine-report.json')]]){
   const result=spawnSync(process.execPath,[...args,...extra],{cwd:repo,encoding:'utf8',env});assert.equal(result.status,1);assert.match(result.stderr,/E_WORKER_RUNTIME_ABI/);assert.doesNotMatch(result.stderr,/REACHED_RESOURCE_EXPORTER|E_PLAYGROUND_ENGINE_REPORT/);
  }

@@ -13,7 +13,7 @@ export interface EngineRelease {
  api:{ir:ReleaseAsset;typeSnapshot:ReleaseAsset;authoring?:{version:1;runtimeMethod:boolean};declarations?:unknown;hash?:string;bindingVersion?:string;namingProfiles?:Partial<Record<'snake'|'camel',{typeSnapshot:ReleaseAsset}>>};
  sdk:{vendor:ReleaseAsset;vendors?:Partial<Record<'development'|'production',ReleaseAsset>>;runtimeModules:Record<string,ReleaseAsset>};
 }
-interface ReleaseState {manifest:EngineRelease;context:ReleaseContext;descriptorBytes:Uint8Array;siteBytes?:Uint8Array;demo?:any;site?:any}
+interface ReleaseState {manifest:EngineRelease;context:ReleaseContext;descriptorBytes:Uint8Array;siteBytes?:Uint8Array;demo?:any}
 let state:Promise<ReleaseState>|undefined;
 const cache=new Map<string,Promise<Uint8Array>>();
 const digest=async(bytes:Uint8Array)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes.slice().buffer)),n=>n.toString(16).padStart(2,'0')).join('');
@@ -37,10 +37,10 @@ async function readState(expected?:ReleaseContext):Promise<ReleaseState>{
  let demo:any;
  if(demoResponse.ok){const bytes=new Uint8Array(await demoResponse.arrayBuffer());const demoHash=await digest(bytes);demo={...JSON.parse(new TextDecoder().decode(bytes)),descriptorHash:demoHash};context.demoDescriptorHash=demoHash;}
  else if(demoResponse.status!==404)throw Error('E_DEMO_RELEASE_HTTP: '+demoResponse.status);
- let site:any,siteBytes:Uint8Array|undefined;
+ let siteBytes:Uint8Array|undefined;
  const siteResponse=await fetch(new URL('manifest.json',context.releaseRoot),{cache:'no-cache',credentials:'same-origin',redirect:'error'});
  if(siteResponse.ok){
-  const bytes=new Uint8Array(await siteResponse.arrayBuffer());siteBytes=bytes;site=JSON.parse(new TextDecoder().decode(bytes));
+  const bytes=new Uint8Array(await siteResponse.arrayBuffer());siteBytes=bytes;const site=JSON.parse(new TextDecoder().decode(bytes));
   if(site.runtimeProfile!==context.engineProfile||site.engineReleaseId!==context.engineReleaseId)throw Error('E_SITE_RELEASE_MISMATCH');
   assertSiteDescriptorIdentity(site,{sha256:hash,bytes:descriptorLength},{required:manifest.engineId!==undefined});
   if(site.payloads?.['demo-release.json']&&site.payloads['demo-release.json'].sha256!==context.demoDescriptorHash)throw Error('E_SITE_DEMO_MISMATCH');
@@ -49,7 +49,7 @@ async function readState(expected?:ReleaseContext):Promise<ReleaseState>{
  }else if(siteResponse.status!==404)throw Error('E_SITE_MANIFEST_HTTP: '+siteResponse.status);
  assertReleaseContext(context);
  if(expected)assertSameRelease(expected,context);
- return {manifest:deepFreeze(manifest),context,descriptorBytes,siteBytes,demo:demo&&deepFreeze(demo),site:site&&deepFreeze(site)};
+ return {manifest:deepFreeze(manifest),context,descriptorBytes,siteBytes,demo:demo&&deepFreeze(demo)};
 }
 function deepFreeze<T>(value:T):T{if(value&&typeof value==='object'){for(const child of Object.values(value))deepFreeze(child);Object.freeze(value);}return value;}
 /** Workers initialize from the editor's context, not their own latest pointer. */
@@ -60,7 +60,6 @@ export async function initializeReleaseContext(expected?:ReleaseContext):Promise
 }
 export async function loadReleaseContext():Promise<ReleaseContext>{return initializeReleaseContext();}
 export async function loadEngineRelease():Promise<EngineRelease>{state??=readState();return (await state).manifest;}
-export async function loadRuntimeCandidate():Promise<any>{state??=readState();return (await state).site?.runtime;}
 export async function loadReleaseInputs():Promise<{descriptorBytes:Uint8Array;siteManifestBytes?:Uint8Array}>{
  state??=readState();const loaded=await state;
  return {descriptorBytes:loaded.descriptorBytes.slice(),...(loaded.siteBytes?{siteManifestBytes:loaded.siteBytes.slice()}:{})};

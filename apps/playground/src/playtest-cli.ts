@@ -1,4 +1,5 @@
 import { prepareWorkerRelease } from '@godot-js/engine/browser/release-adapter';
+import { assertCurrentWorkerRelease } from './release-context';
 import { WorkerPreviewRunner } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { PlaytestHeader, PlaytestSiteDocument } from '@godot-js/engine/playtest/archive';
 import type { PlaytestFrame, PlaytestState, PlaytestStepRequest } from '@godot-js/engine/playtest/game';
@@ -35,6 +36,7 @@ const playtestCLI = {
       presentationBackend: 'direct', allowedOrigins: [new URL(root).origin], cachePolicy: 'revalidate' });
     const site = JSON.parse(new TextDecoder().decode(siteManifestBytes)) as PlaytestSiteDocument;
     const { facts } = prepared;
+    if (!archived) assertCurrentWorkerRelease(facts);
     const releaseContext = { engineProfile: facts.engineProfile, engineReleaseId: facts.releaseId,
       descriptorHash: facts.descriptorSha256, candidateId: facts.candidateId, releaseRoot: root,
       demoDescriptorHash: site.payloads['demo-release.json'].sha256, ...(site.publicAssets === true ? { publicAssets: true } : {}) };

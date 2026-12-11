@@ -61,6 +61,17 @@ export function parseImportCacheObservations(value:unknown):LegacyImportObservat
  if(new Set(parsed.map(item=>item.resource.toLowerCase())).size!==parsed.length)throw new ProjectToolError('E_IMPORT_OBSERVATION','Duplicate legacy observations');
  return parsed;
 }
+/** Schema 4 initially stored these build inputs under editor in Playground. */
+export function readProjectImportCacheObservations(document:{importCacheObservations?:unknown;editor?:unknown}):LegacyImportObservation[]|undefined{
+ const top=document.importCacheObservations;
+ const editor=document.editor;
+ const nested=editor&&typeof editor==='object'&&'importCacheObservations' in editor?editor.importCacheObservations:undefined;
+ if(top===undefined)return nested===undefined?undefined:parseImportCacheObservations(nested);
+ const observations=parseImportCacheObservations(top);
+ if(nested!==undefined&&canonicalJson(observations)!==canonicalJson(parseImportCacheObservations(nested)))
+  throw new ProjectToolError('E_IMPORT_OBSERVATION','Conflicting project import cache observations');
+ return observations;
+}
 export function assessLegacyImportCaches(files:ReadonlyMap<string,Uint8Array>,observations:readonly LegacyImportObservation[]=[]):ImportAssessment[]{
  const baseline=parseImportCacheObservations(observations),inventory=inventoryImportCaches(files),byResource=new Map(inventory.map(entry=>[entry.resource,entry]));
  for(const item of baseline)if(!byResource.has(item.resource)&&item.files.some(file=>files.has(file.path)))byResource.set(item.resource,{resource:item.resource,metadata:item.resource+'.import',outputs:[]});

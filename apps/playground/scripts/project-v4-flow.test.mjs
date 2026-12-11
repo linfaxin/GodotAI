@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {parseProject,exportProject,newEngineProject,projectCompileRequest,projectStorageDocument,renameProjectFile} from '../src/project-model.ts';
 import {compileEngineProject} from '../src/engine-project.ts';
 import {createProjectStorage} from '../src/project-storage.ts';
-import {defaultProject} from '../src/project-templates.ts';
+import {legacyDefaultProject as defaultProject} from './fixtures/legacy-project.mjs';
 import {database} from './project-storage-fixture.mjs';
 import {createImportReceipt} from '@godot-js/project-tools/import-receipts';
 import {createBrowserResourceConverters} from '@godot-js/project-tools/resource-converters';

@@ -67,6 +67,7 @@ async function workerBundle(){
    build.onResolve({filter:/^@godot-js\/project-tools\/environment$/},()=>({path:'environment',namespace:'fixture'}));
    build.onLoad({filter:/.*/,namespace:'fixture'},args=>({loader:'js',contents:args.path==='assets'?`
 export async function initializeReleaseContext(){return {...fixture.context}}
+export async function loadEngineRelease(){return fixture.manifest}
 export async function loadReleaseInputs(){return {descriptorBytes:new Uint8Array([1,2,3])}}
 export const readReleaseRawAsset=async()=>{throw Error('unexpected I/O')};
 export async function loadDemoDeclarations(){return 'export function used():void;'}
@@ -86,6 +87,7 @@ export async function prepareCompilerEnvironmentInput(options){
 }
 async function workerFixture(){
  const fixture={context:{engineProfile:'full-engine-v1',engineReleaseId:'r'.repeat(64),descriptorHash:'d'.repeat(64),releaseRoot:'https://fixture.example/'},
+  manifest:{engine:{},artifactReceiptVersion:2},
   declarations:{...await standardLibraries(),'/godot/index.d.ts':'export class Node {}'},calls:[],
   demo:{runtime:encode('exports.used=()=>{};'),resources:packProject(new Map()).pack,demoDescriptorHash:'m'.repeat(64),demoApiVersion:1}};
  const messages=[],self={postMessage(value,transfer=[]){messages.push(structuredClone(value,{transfer}))}};
@@ -119,9 +121,11 @@ test('Worker compiles legacy launches against the active 2D engine profile',asyn
 
 test('Worker check and build share final demo environment and composed source identity',async()=>{
  const {fixture,request}=await workerFixture();
- const files={'/start.ts':'import {used} from "@playground/api";export function start(){used()}'};
- const checked=await request({kind:'check',files});assert.deepEqual(checked.diagnostics,[]);assert.equal(checked.error,undefined);
- const built=await request({id:2,kind:'compile',files});assert.equal(built.error,undefined);assert.deepEqual(built.diagnostics,[]);
+ const path='/.playground/demo-controls.ts',source='export const controls = {intensity: 7} as const;';
+ const files={'/start.ts':'import {used} from "@playground/api";import {controls} from "./.playground/demo-controls";export function start(){const intensity:7=controls.intensity;used();return intensity}',[path]:source};
+ const checked=await request({kind:'check',files,demoApiVersion:1,controls:{intensity:1}});assert.deepEqual(checked.diagnostics,[]);assert.equal(checked.error,undefined);
+ const built=await request({id:2,kind:'compile',files,demoApiVersion:1,controls:{intensity:1}});assert.equal(built.error,undefined);assert.deepEqual(built.diagnostics,[]);
+ assert.equal(packedText(built.pack,'res://'+path.slice(1)),source);
  assert.equal(checked.sourceHash,built.manifest.sourceHash);assert.equal(checked.sourceHash,built.sourceHash);
  assert.deepEqual(checked.compilerIdentity,built.compilerIdentity);assert.deepEqual(checked.environmentFacts.baseRuntimeModules,[]);
  assert.equal(typeof checked.compilerIdentity.runtimeModules['@playground/api'],'string');

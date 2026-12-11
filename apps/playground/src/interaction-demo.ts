@@ -1,5 +1,5 @@
 import {defaultProject} from './project-templates';
-import type {EditorProject} from './project-model';
+import {exportProject,parseProject,type EditorProject} from './project-model';
 
 export const INTERACTION_DEMO_ID = 'interaction-demo';
 export const INTERACTION_DEMO_PLAYER = {name: 'Player', startX: 64, endX: 128, y: 256, viewportWidth: 960, viewportHeight: 640};
@@ -11,7 +11,7 @@ export function createInteractionDemo(profile: string) {
   project.demoId = INTERACTION_DEMO_ID;
   project.files['/project.godot'] = (project.files['/project.godot'] as string).replace(
     'window/stretch/mode="canvas_items"', 'window/stretch/mode="canvas_items"\nwindow/stretch/aspect="ignore"');
-  project.files[project.entry] = `import {Node2D, ColorRect, Vector2, Color, InputEvent, InputEventKey, InputEventMouseButton, Key, print} from "godot";
+  project.files['/src/Main.ts'] = `import {Node2D, ColorRect, Vector2, Color, InputEvent, InputEventKey, InputEventMouseButton, Key, print} from "godot";
 
 export default class Main extends Node2D {
   private fill!: ColorRect;
@@ -63,14 +63,15 @@ export default class Main extends Node2D {
 }
 `;
   project.files['/README.md'] = '按右箭头将 Player 从 x=64 移到 x=128，按左箭头移除 Player。按 Space 将红色背景变成绿色，点击左上方色块将它变成黄色。';
-  return project;
+  return parseProject(exportProject(project));
 }
 
 export function matchesInteractionDemo(project: EditorProject, sample: EditorProject): boolean {
   return project.demoId === sample.demoId && project.engineProfile === sample.engineProfile &&
     project.runtime === sample.runtime && project.entry === sample.entry && project.mode === sample.mode &&
     project.mainScene === sample.mainScene && project.mainSceneSource === sample.mainSceneSource &&
-    project.demoApiVersion === sample.demoApiVersion && !project.engineDocument && !project.migration &&
+    project.demoApiVersion === sample.demoApiVersion && !project.migration &&
+    JSON.stringify(project.engineDocument?.launch) === JSON.stringify(sample.engineDocument?.launch) &&
     !Object.keys(project.controls).length && Object.keys(project.files).length === Object.keys(sample.files).length &&
     Object.entries(sample.files).every(([path, contents]) => project.files[path] === contents);
 }

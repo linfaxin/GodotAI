@@ -1,7 +1,7 @@
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {parseEngineApi,generateEngineDeclarations,canonicalEngineApi,ENGINE_DECLARATIONS_VERSION} from '../../../scripts/jsb.react-browser/dist/engine-api.js';
+import {parseEngineApi,generateEngineDeclarations,canonicalEngineApi,ENGINE_DECLARATIONS_VERSION} from '@godot-js/engine/api';
 import {verifyEngineTypes} from './engine-api-typecheck.mjs';
 
 const input=process.argv[2];if(!input)throw Error('Usage: node verify-engine-api-types.mjs actual-target-api.json [output-directory]');

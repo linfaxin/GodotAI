@@ -20,7 +20,7 @@ export function createFileMenu(options: Options) {
   function open(file: string, x: number, y: number) {
     options.select(file); path = file;
     document.getElementById('file-menu-path')!.textContent = file.split('/').at(-1)!;
-    remove.disabled = !options.canDelete(file); remove.title = remove.disabled ? '入口文件或最后一个文件不能删除' : '删除此文件';
+    remove.disabled = !options.canDelete(file); remove.title = remove.disabled ? '启动所需的文件不能删除' : '删除此文件';
     rename.disabled = options.canRename?.(file)===false;rename.title=rename.disabled?'框架阶段暂只支持普通脚本和文本场景改名':'重命名此文件';
     menu.hidden = false; const bounds = menu.getBoundingClientRect();
     menu.style.left = Math.max(6, Math.min(x, innerWidth - bounds.width - 6)) + 'px';
@@ -40,7 +40,7 @@ export function createFileMenu(options: Options) {
     const file = row.dataset.path!;
     if (event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10') { event.preventDefault(); const bounds = row.getBoundingClientRect(); open(file, bounds.left + 28, bounds.bottom); }
     else if (event.key === 'F2') { event.preventDefault(); options.rename(file); }
-    else if (event.key === 'Delete' && options.canDelete(file)) { event.preventDefault(); options.remove(file); }
+    else if (event.key === 'Delete') { event.preventDefault(); options.remove(file); }
   });
   document.addEventListener('pointerdown', event => { if (!menu.contains(event.target as Node)) close(); });
   document.addEventListener('focusin', event => { if (!menu.hidden && !menu.contains(event.target as Node)) close(); });

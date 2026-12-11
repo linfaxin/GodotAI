@@ -298,23 +298,26 @@ test('an exported playhead refers to the retained frame on its selected timeline
 });
 
 test('clips use absolute steps beyond the full capture limit and bound the stored prefix separately', async () => {
-  const sqlite = new DatabaseSync(':memory:');
-  try {
-    const db = adapt(sqlite);
-    const first = MAX_PLAYTEST_STEPS - 1;
-    const last = MAX_PLAYTEST_STEPS + 2;
-    const clip = { timeline: 'original', first, last, owners: [{ path: 'original', first, last }] };
-    assert.throws(() => PlaytestArchive.create(db, { ...header, clip: { ...clip, replayPrefix: true } }, 3), /clip range/);
-    const archive = await createPortableFixture(db, 3, { clip });
-    archive.append('original', [frame(first), frame(first + 1), frame(first + 2), frame(last)]);
-    archive.finish('original', 'complete');
-    const reopened = PlaytestArchive.open(db);
-    await reopened.validatePortable();
-    assert.equal(reopened.clipCheckpoint().step, first);
-    assert.equal(reopened.frameList('original').toStep, last);
-    assert.equal(reopened.queryFrame('original', last, '/count').value, last);
-    assert.deepEqual(reopened.replayFrames('original', first + 2, last), [frame(first + 2), frame(last)]);
-  } finally { sqlite.close(); }
+  const first = MAX_PLAYTEST_STEPS - 1;
+  const last = MAX_PLAYTEST_STEPS + 2;
+  const clip = { timeline: 'original', first, last, owners: [{ path: 'original', first, last }] };
+  for (const version of [3, PLAYTEST_SCHEMA_VERSION]) {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = adapt(sqlite);
+      assert.throws(() => PlaytestArchive.create(db, { ...header, clip: { ...clip, replayPrefix: true } }, version), /clip range/);
+      const archive = await createPortableFixture(db, version, { clip });
+      archive.append('original', [frame(first), frame(first + 1), frame(first + 2), frame(last)]);
+      archive.finish('original', 'complete');
+      const reopened = PlaytestArchive.open(db);
+      await reopened.validatePortable();
+      assert.equal(reopened.schemaVersion, version);
+      assert.equal(reopened.clipCheckpoint().step, first);
+      assert.equal(reopened.frameList('original').toStep, last);
+      assert.equal(reopened.queryFrame('original', last, '/count').value, last);
+      assert.deepEqual(reopened.replayFrames('original', first + 2, last), [frame(first + 2), frame(last)]);
+    } finally { sqlite.close(); }
+  }
 });
 
 test('enabling retention from a full recording preserves its encoding and protects frames on other timelines', async () => {

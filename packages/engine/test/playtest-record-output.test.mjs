@@ -11,9 +11,9 @@ import { promisify } from 'node:util';
 import { readPlaytestArchive, withPlaytestSnapshot } from '../../../scripts/playtest-archive.mjs';
 import { runProjectPlaytests } from '../../../scripts/playtest-project-tests.mjs';
 import { runPlaytestSuite } from '../../../scripts/playtest-suite.mjs';
-import { publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, withPlaytestArchiveCopy, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
+import { publishPlaytestArchive, publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, withPlaytestArchiveCopy, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
 import { finishPlaytestDryRun, markPlaytestDryRun, readPlaytestDryRun } from '../../../scripts/playtest-dry-run.mjs';
-import { playtestDigest } from '../dist/playtest/archive.js';
+import { PLAYTEST_STORE_DELTA_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
 
 async function fixture() {
   const identity = '1'.repeat(64);
@@ -275,7 +275,7 @@ test('CLI feedback paginates inherited frames and writes atomically to main or t
   const main = path.join(directory, 'source.godotrecord');
   const swap = main + '.swp';
   const data = await fixture();
-  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data), undefined, 2);
+  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data));
   const frames = [1, 2, 3].map(step => ({ ...data.frame, step }));
   let sharedId, retiredId, siblingId;
   try {
@@ -474,10 +474,12 @@ test('branch copy publication keeps the source and discards failed private write
   const source = path.join(directory, 'source.godotrecord');
   const destination = path.join(directory, 'branch.godotrecord');
   const data = await fixture();
-  const writer = await publishPlaytestRecording(source, data.header, archive => storeFixture(archive, data), undefined, 2);
-  writer.archive.append('original', [data.frame, { ...data.frame, step: 2 }]);
-  writer.archive.finish('original', 'complete');
-  writer.close();
+  await publishPlaytestArchive(source, async database => {
+    const archive = PlaytestArchive.create(database, data.header, PLAYTEST_STORE_DELTA_VERSION);
+    await storeFixture(archive, data);
+    archive.append('original', [data.frame, { ...data.frame, step: 2 }]);
+    archive.finish('original', 'complete');
+  });
 
   const original = await readFile(source);
   const append = archive => archive.forkAndAppendFirst('branch', 'original', 1, {
@@ -497,7 +499,7 @@ test('branch copy publication keeps the source and discards failed private write
   assert.deepEqual(await readFile(source), original);
   const saved = await readPlaytestArchive(destination);
   try {
-    assert.equal(saved.archive.schemaVersion, 2);
+    assert.equal(saved.archive.schemaVersion, PLAYTEST_STORE_DELTA_VERSION);
     assert.deepEqual(saved.archive.frames('original', 1, 2), [data.frame, { ...data.frame, step: 2 }]);
     assert.equal(saved.archive.frames('branch', 2, 2)[0].store.count, 9);
   } finally { saved.close(); }
@@ -513,7 +515,7 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
   await assert.rejects(writePlaytestArchive(missing, () => assert.fail('Unexpected archive')));
   await assert.rejects(stat(missing), { code: 'ENOENT' });
   const data = await fixture();
-  const writer = await publishPlaytestRecording(filename, data.header, archive => storeFixture(archive, data), undefined, 2);
+  const writer = await publishPlaytestRecording(filename, data.header, archive => storeFixture(archive, data));
   writer.archive.append('original', [data.frame]);
   writer.archive.finish('original', 'complete');
   const branchFrame = step => ({ ...data.frame, step, store: { count: step } });
@@ -565,7 +567,7 @@ test('historical continuation replaces only an exclusive suffix and rolls back f
   t.after(() => rm(directory, { recursive: true, force: true }));
   const filename = path.join(directory, 'source.godotrecord');
   const data = await fixture();
-  const writer = await publishPlaytestRecording(filename, data.header, archive => storeFixture(archive, data), undefined, 2);
+  const writer = await publishPlaytestRecording(filename, data.header, archive => storeFixture(archive, data));
   const frame = (step, count = step) => ({ ...data.frame, step, store: { count, label: 'stable state '.repeat(20) } });
   const oldHead = 38;
   const from = 35;
@@ -651,7 +653,7 @@ test('dry-run identity follows committed WAL data and survives a checkpoint', as
   const main = path.join(directory, 'source.godotrecord');
   const swap = main + '.swp';
   const data = await fixture();
-  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data), undefined, 2);
+  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data));
   try {
     writer.archive.append('original', [data.frame]);
     writer.archive.finish('original', 'complete');
@@ -683,7 +685,7 @@ test('dry-run adoption requires exclusive SQLite access and keeps committed WAL 
   const main = path.join(directory, 'source.godotrecord');
   const swap = main + '.swp';
   const data = await fixture();
-  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data), undefined, 2);
+  const writer = await publishPlaytestRecording(main, data.header, archive => storeFixture(archive, data));
   writer.archive.append('original', [data.frame]);
   writer.archive.finish('original', 'complete');
   writer.close();

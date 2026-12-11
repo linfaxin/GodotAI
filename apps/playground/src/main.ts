@@ -3,12 +3,12 @@ import {createExplorer} from './workbench/explorer';
 import {createCodeEditor} from './workbench/code-editor';
 import {createFileMenu} from './workbench/file-menu';
 import {createDebugPanel} from './workbench/debug-panel';
-import {filePath,parseProject,addProjectFiles,renameProjectFile,canRenameProjectFile,MAX_PROJECT_DOCUMENT_BYTES,exportProject,projectCompileRequest,type EditorProject} from './project-model';
+import {filePath,parseProject,addProjectFiles,renameProjectFile,canRenameProjectFile,canDeleteProjectFile,MAX_PROJECT_DOCUMENT_BYTES,exportProject,projectCompileRequest,newEngineProject,type EditorProject} from './project-model';
 import {importProjectAssets} from './project-asset-import';
 import {applyCompiledImportReceipts} from './compiled-project-metadata';
 import {createProjectStorage,openProjectDatabase,projectBlobDatabaseName,isProjectPersistenceUnavailable} from './project-storage';
 import type {TypeDiagnostic} from './compiler-types';
-import {defaultProject,demoProject,newStoreProject,migrateDemoProject as migrateDemo,type StoreStarterFiles} from './project-templates';
+import {defaultProject,demoProject,newReactStoreProject,migrateDemoProject as migrateDemo,type StoreStarterFiles} from './project-templates';
 import {createEnginePreview} from './engine-preview';
 import {loadEngineRelease,loadReleaseContext,loadSiteConfiguration,type ReleaseContext} from './engine-assets';
 import {assertCompiledRelease} from './release-context';
@@ -231,7 +231,7 @@ function reconcileCancelledLaunches(){
  }}finally{reconcilingCancelledLaunches=false;}
 }
 window.addEventListener('pagehide',event=>{if(!event.persisted)playground.disposeWaits();});
-const fileMenu=createFileMenu({select:selectFile,rename:path=>fileForm(path),remove:deleteFile,canDelete:path=>path!==current?.entry,canRename:path=>canRenameProjectFile(current,path),toast});
+const fileMenu=createFileMenu({select:selectFile,rename:path=>fileForm(path),remove:deleteFile,canDelete:path=>canDeleteProjectFile(current,path),canRename:path=>canRenameProjectFile(current,path),toast});
 const explorer=createExplorer(path=>{workbench.filePicked();selectFile(path);editor.focus();},(path,x,y)=>fileMenu.open(path,x,y));
 function toast(message:string){clearTimeout(toastTimer);$('toast').textContent=message;$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,4000);}
 function log(message:string,level='log',shownInDebug=false){
@@ -313,14 +313,14 @@ function appendDemoButton(demo:Demo){
 }
 function registerProjectDemo(id:string,project:EditorProject):Demo{
  const existing=demos.find(d=>d.id===id);if(existing)return existing;
- const source=demos.find(d=>d.id===project.demoId),file=(project.entry||project.selected).split('/').at(-1)!;
+ const source=demos.find(d=>d.id===project.demoId),file=project.selected.split('/').at(-1)!;
  const properties=project.demoId===RUNTIME_PROPERTIES_DEMO_ID,playtest=project.demoId===INTERACTION_DEMO_ID,inputScript=project.demoId===INPUT_SCRIPT_DEMO_ID;
  const recovery=project.demoId===RUNTIME_RECOVERY_DEMO_ID,liveDiagnostics=project.demoId===LIVE_SCRIPT_DIAGNOSTICS_DEMO_ID;
  const demo:Demo=source?{...source,id,name:source.name+' · 副本'}:{id,
   name:liveDiagnostics?'实时脚本诊断':recovery?'运行错误恢复':inputScript?'物理帧输入验证':properties?'公开脚本属性验证':playtest?'试玩验证':'导入项目 · '+file,
   subtitle:properties||inputScript||recovery||liveDiagnostics?'Summer API / GodotJS':playtest?'Godot 原生示例':project.engineProfile,file,
   hint:playtest?'按右箭头移动 Player，按左箭头移除 Player。':project.engineProfile===siteEngineProfile?'独立项目，修改会单独保存。':'此项目需要 '+project.engineProfile+'；可查看与导出原文。',
-  source:typeof project.files[project.entry]==='string'?project.files[project.entry] as string:'',runtime:project.runtime,controls:[]};
+  source:typeof project.files[project.selected]==='string'?project.files[project.selected] as string:'',runtime:project.runtime,controls:[]};
  demos.push(demo);appendDemoButton(demo);return demo;
 }
 async function restore(){
@@ -347,7 +347,7 @@ async function restore(){
  }
 }
 function invalidatePlay(){if(playIntent?.attemptId)cancelLaunch(playIntent.attemptId);else{playIntent?.controller.abort();notifyConsoleContext();}}
-function changed(){storage.stage(selected.id,current);invalidatePlay();revision++;debugRecorder.setContext({editorRevision:revision});$('saved').textContent=persistenceBlocked?'保存失败':'正在保存';clearTimeout(saveTimer);saveTimer=setTimeout(()=>void save(),250);clearTimeout(checkTimer);checkTimer=setTimeout(()=>void check(),1100);}
+function changed(){storage.stage(selected.id,current);invalidatePlay();revision++;debugRecorder.setContext({editorRevision:revision});$('saved').textContent=persistenceBlocked?'保存失败':'正在保存';clearTimeout(saveTimer);saveTimer=setTimeout(()=>void save(),250);clearTimeout(checkTimer);if(sessionReleaseContext)checkTimer=setTimeout(()=>void check(),1100);}
 function editProjectText(path:string,content:string){
  if(!current)return;
  current.files[path]=content;
@@ -365,7 +365,7 @@ function setDiagnostics(items:TypeDiagnostic[],reveal=false){
  if(reveal&&items.length)workbench.showProblems();
 }
 function check(path?:string){
- if(!current||pendingChecks>=MAX_PENDING_OPERATIONS)return;
+ if(!current||!sessionReleaseContext||pendingChecks>=MAX_PENDING_OPERATIONS)return;
  const key=++checking,rev=revision,request=debugRecorder.startCheck(selected.id,rev);
  pendingChecks++;
  return (async()=>{
@@ -494,7 +494,10 @@ function select(demo:Demo,run=true,persist=true){
  for(const tab of document.querySelectorAll<HTMLElement>('[data-demo]')){const active=tab.dataset.demo===demo.id;tab.classList.toggle('active',active);tab.setAttribute('aria-checked',String(active));}
  $<HTMLSelectElement>('profile').replaceChildren(new Option(getEngineProfile(siteEngineProfile).label,siteEngineProfile));
  $('release-info').textContent='Godot 4.6.1 · '+getEngineProfile(siteEngineProfile).label;
- $('runtime-meta').textContent=demo.name;document.title=`${demo.name} · GodotAI Playground`;if(persist)void save();if(current.engineProfile!==siteEngineProfile){runtimeSerial++;ready=false;debugRecorder.setContext({preview:{status:'unsupported',reason:'项目需要 '+current.engineProfile}});void nativePreview?.stop();$('run').setAttribute('disabled','');$('check').setAttribute('disabled','');status('项目需要 '+current.engineProfile,'error');toast('已保留此项目，请在匹配的引擎站点打开或导出原文');}else{$('check').removeAttribute('disabled');return prepareRuntime(run);}
+ $('runtime-meta').textContent=demo.name;document.title=`${demo.name} · GodotAI Playground`;if(persist)void save();
+ $('check').toggleAttribute('disabled',!sessionReleaseContext||current.engineProfile!==siteEngineProfile);
+ if(current.engineProfile===siteEngineProfile)return prepareRuntime(run);
+ runtimeSerial++;ready=false;debugRecorder.setContext({preview:{status:'unsupported',reason:'项目需要 '+current.engineProfile}});void nativePreview?.stop();$('run').setAttribute('disabled','');status('项目需要 '+current.engineProfile,'error');toast('已保留此项目，请在匹配的引擎站点打开或导出原文');
 }
 function fileForm(old?:string){if(old&&!canRenameProjectFile(current,old)){toast('框架阶段暂只支持普通脚本和文本场景改名，资源与声明文件改名尚未开放');return;}const form=$<HTMLFormElement>('file-form'),input=$<HTMLInputElement>('filename');form.hidden=false;input.value=old?.slice(1)??'src/NewComponent.tsx';form.dataset.old=old??'';$('submit-file').textContent=old?'重命名':'创建';input.focus();input.select();}
 $<HTMLFormElement>('file-form').onsubmit=async event=>{event.preventDefault();try{
@@ -512,7 +515,12 @@ $<HTMLFormElement>('file-form').onsubmit=async event=>{event.preventDefault();tr
  else addProjectFiles(current,[[path,path.endsWith('.json')?'{}\n':/\.[jt]sx?$/.test(path)?'export const value = 1;\n':'']]);
  form.hidden=true;selectFile(path,true);editor.focus();if(modified)changed();
 }catch(error){toast(String(error));}};
-function deleteFile(path:string){if(path===current.entry)return;delete current.files[path];selectFile(current.selected===path?current.entry:current.selected);changed();}
+function deleteFile(path:string){
+ if(!canDeleteProjectFile(current,path)){toast('启动所需的文件不能删除');return;}
+ const next=current.selected===path?current.entry||Object.keys(current.files).find(file=>file!==path&&visibleFile(file)):current.selected;
+ if(!next)return;
+ delete current.files[path];selectFile(next);changed();
+}
 $('new-file').onclick=()=>fileForm();$('file-search').oninput=renderFiles;
 $<HTMLInputElement>('asset-import').onchange=async event=>{
  const input=event.target as HTMLInputElement,target=current,files=Array.from(input.files??[]);if(!files.length)return;
@@ -528,7 +536,7 @@ function download(name:string,value:unknown){let text=JSON.stringify(value);if(t
 $('export').onclick=()=>download('godot-playground-project.json',exportProject(current));
 declare const GODOTAI_STORE_STARTER_FILES: StoreStarterFiles;
 const createStarter=(runtime: 'native' | 'react')=>{
- const project=newStoreProject(runtime,siteEngineProfile,GODOTAI_STORE_STARTER_FILES),id='project-'+crypto.randomUUID();
+ const project=runtime==='native'?newEngineProject(siteEngineProfile):newReactStoreProject(siteEngineProfile,GODOTAI_STORE_STARTER_FILES),id='project-'+crypto.randomUUID();
  projects.set(id,project);storage.stage(id,project);select(registerProjectDemo(id,project));menu.open=false;
 };
 $('new-engine-project').onclick=()=>createStarter('native');
@@ -720,6 +728,7 @@ function onEngineEvent(event:RunnerEvent){
 async function prepareRuntime(run:boolean){
  const sequence=++runtimeSerial;ready=false;$('run').setAttribute('disabled','');
  if(shellOnly){debugRecorder.setContext({preview:{status:'unsupported',reason:'仅编辑器测试模式'}});status('仅编辑器测试模式');workbench.setReady();return;}
+ if(!sessionReleaseContext){workbench.setReady();return;}
  if(current?.engineProfile!==siteEngineProfile){debugRecorder.setContext({preview:{status:'unsupported',reason:'项目需要其他引擎配置'}});status('项目需要其他引擎配置','error');return;}
  debugRecorder.setContext({preview:{status:'loading'}});
  try{
@@ -733,23 +742,25 @@ async function prepareRuntime(run:boolean){
  }catch(error){if(sequence===runtimeSerial){debugRecorder.setContext({preview:{status:'failed',error:debugFailure('preview-initialize',error)}});status('加载失败','error');log(String(error),'error',true);$('preview-placeholder').querySelector('p')!.textContent=String(error);}}
 }
 async function start(){
+ const site=await loadSiteConfiguration();siteEngineProfile=site.runtimeProfile;shellOnly=site.shellOnly;
  try{
-  const site=await loadSiteConfiguration();siteEngineProfile=site.runtimeProfile;shellOnly=site.shellOnly;
   if(shellOnly)debugRecorder.setContext({release:{status:'unsupported',reason:'仅编辑器测试模式'},preview:{status:'unsupported',reason:'仅编辑器测试模式'}});
   else{
-   sessionReleaseContext=await loadReleaseContext();if(sessionReleaseContext.engineProfile!==siteEngineProfile)throw Error('E_SITE_ENGINE_PROFILE');
+   const context=await loadReleaseContext();if(context.engineProfile!==siteEngineProfile)throw Error('E_SITE_ENGINE_PROFILE');
    const manifest=await loadEngineRelease();
    $('playtest-jolt-template').hidden=!manifest.build?.engineRecipe?.patches?.some(patch=>patch.patchId==='godotjs-playtest-jolt-v1');
    methodExampleAvailable=manifest.api.authoring?.runtimeMethod===true&&manifest.runtimeAbi?.runtimeCall===1 &&
     new URL(location.href).searchParams.get('presentationBackend')!=='bitmap';
-   debugRecorder.setContext({release:{status:'available',value:debugRelease(sessionReleaseContext)}});
+   sessionReleaseContext=context;
+   debugRecorder.setContext({release:{status:'available',value:debugRelease(context)}});
   }
  }catch(error){
   const failure={status:'failed' as const,error:debugFailure('release',error)};
-  debugRecorder.setContext({release:failure,preview:failure});throw error;
+  debugRecorder.setContext({release:failure,preview:failure});
+  status('引擎发布加载失败','error');log(String(error),'error',true);
  }
  await initializeProjectStorage(siteEngineProfile);
- const response=await fetch('catalog.json');if(!response.ok)throw Error('无法加载示例目录');demos=[...(['godot','react'] as const).map(runtime=>{const project=defaultProject(runtime,siteEngineProfile);return {id:project.demoId,name:runtime==='godot'?'Godot 原生项目':'React + Godot',subtitle:runtime==='godot'?'NATIVE ENGINE / TYPESCRIPT':'NATIVE ENGINE / REACT',file:project.entry.split('/').at(-1)!,hint:runtime==='godot'?'直接编写 Godot 脚本、场景与资源，使用'+getEngineProfile(siteEngineProfile).label+' API。':'使用 React 声明场景树，节点、资源和方法来自'+getEngineProfile(siteEngineProfile).label+'。',source:project.files[project.entry] as string,runtime,controls:[]};}),...(await response.json()).map((demo:Demo)=>({...demo,runtime:'react' as const}))];$('project-count').textContent=`${demos.length} 个示例`;
+ const response=await fetch('catalog.json');if(!response.ok)throw Error('无法加载示例目录');demos=[...(['godot','react'] as const).map(runtime=>{const project=defaultProject(runtime,siteEngineProfile);return {id:project.demoId,name:runtime==='godot'?'Godot 原生项目':'React + Godot',subtitle:runtime==='godot'?'NATIVE ENGINE / TYPESCRIPT':'NATIVE ENGINE / REACT',file:project.selected.split('/').at(-1)!,hint:runtime==='godot'?'直接编写 Godot 脚本、场景与资源，使用'+getEngineProfile(siteEngineProfile).label+' API。':'使用 React 声明场景树，节点、资源和方法来自'+getEngineProfile(siteEngineProfile).label+'。',source:project.files[project.selected] as string,runtime,controls:[]};}),...(await response.json()).map((demo:Demo)=>({...demo,runtime:'react' as const}))];$('project-count').textContent=`${demos.length} 个示例`;
  for(const demo of demos)appendDemoButton(demo);
  for(const [name,version] of Object.entries({godot:'4.6.1 · '+getEngineProfile(siteEngineProfile).label,react:'19.3.1','@godot-js/react':'0.1.0','@playground/api':'内置'})){const item=document.createElement('div');item.className='dependency-item';const label=document.createElement('span');label.textContent=name;const code=document.createElement('code');code.textContent=version;item.append(label,code);$('dependencies').append(item);}
  const restored=await restore(),shared=await importShared();

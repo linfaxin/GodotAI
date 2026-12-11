@@ -8,7 +8,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {compileEngineProject,EngineProjectBuildError} from '../src/engine-project.ts';
-import {defaultProject} from '../src/project-templates.ts';
+import {legacyDefaultProject as defaultProject} from './fixtures/legacy-project.mjs';
 import {renameProjectFile} from '../src/project-model.ts';
 import {prepareScriptRename} from '@godot-js/react-build/script-renames';
 import {hashBytes} from '@godot-js/project-tools/hash';

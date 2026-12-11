@@ -208,7 +208,7 @@ export async function loadProductionApi({engineJs,engineWasm,irPath,reportPath,c
   irPath=path.join(captureDirectory,'engine-ir.json');reportPath=irPath+'.capture.json';
   await captureEngineApi({engineJs,engineWasm,output:irPath,reportPath,naming,execution,inputScript});
  }
- const [irBytes,captureBytes,api]=await Promise.all([readFile(irPath),readFile(reportPath),import(path.join(repo,'scripts/jsb.react-browser/dist/engine-api.js'))]);
+ const [irBytes,captureBytes,api]=await Promise.all([readFile(irPath),readFile(reportPath),import('@godot-js/engine/api')]);
  const ir=api.parseEngineApi(JSON.parse(irBytes.toString('utf8'))),capture=JSON.parse(captureBytes.toString('utf8'));
  if(ir.namingVersion!==api.ENGINE_NAMING_VERSION)throw Error('E_FULL_ENGINE_VERSIONS: Unsupported native naming version');
  if(ir.bindingNaming!==naming||capture.naming!==naming)throw Error('E_FULL_ENGINE_NAMING: Expected '+naming+' API capture');

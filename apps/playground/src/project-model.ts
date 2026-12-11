@@ -4,7 +4,7 @@ import {renamedProjectFiles} from './project-rename.ts';
 import type {ScriptRenamePlan} from '@godot-js/react-build/script-renames';
 import {parseProjectLaunch} from '@godot-js/project-tools/launch';
 import type {ProjectLaunch} from '@godot-js/project-tools/build-plan';
-import {parseImportReceipt,createImportCacheObservations,parseImportCacheObservations,type LegacyImportObservation,type ImportReceipt} from '@godot-js/project-tools/import-receipts';
+import {parseImportReceipt,createImportCacheObservations,parseImportCacheObservations,readProjectImportCacheObservations,type LegacyImportObservation,type ImportReceipt} from '@godot-js/project-tools/import-receipts';
 import {parseResourceImports,type ResourceImportRequest} from '@godot-js/project-tools/resource-converters';
 
 export type ProjectRuntime='godot'|'react';
@@ -17,6 +17,17 @@ export interface EngineDocumentView {kind:'godotjs-schema4-view';launch:ProjectL
 export interface EditorProject {schemaVersion:3;engineProfile:string;demoApiVersion?:number;runtime:ProjectRuntime;demoId:string;entry:string;mainScene?:string;mainSceneSource?:'project'|'explicit';selected:string;files:Record<string,string|number[]>;controls:Record<string,number>;mode:'production'|'development';engineDocument?:EngineDocumentView;importCacheObservations?:LegacyImportObservation[];migration?:{fromSchemaVersion:1|2|3;removedRenderer?:boolean;originalDocument:unknown}}
 export function canRenameProjectFile(project:EditorProject,path:string):boolean {
  return (project.engineDocument?/\.(?:[cm]?[jt]s|tsx|jsx|tscn)$/i:/\.(?:[jt]sx?|tscn)$/i).test(path)&&!(/\.d\.[cm]?ts$/i.test(path));
+}
+export function canDeleteProjectFile(project:EditorProject,path:string):boolean {
+ if(path===project.entry)return false;
+ const launch=project.engineDocument?.launch;
+ if(launch?.kind!=='scene')return true;
+ if(launch.source==='project'&&path===(Object.hasOwn(project.files,'/project.godot')?'/project.godot':'/project.binary'))return false;
+ if(!/\.(?:tscn|scn)$/.test(path))return true;
+ try{
+  const mainScene=resolveProjectMainScene({files:project.files,mainScene:launch.source==='override'?launch.path:undefined});
+  return mainScene!=='res:/'+path;
+ }catch{return true;}
 }
 // Legacy exports pretty-print byte arrays; their JSON can be much larger than decoded files.
 export {MAX_PROJECT_DOCUMENT_BYTES} from '@godot-js/engine/browser/protocol';
@@ -41,7 +52,7 @@ export function parseProject(value:unknown):EditorProject {
   }
   if(data.resourceImports!==undefined)parseResourceImports(data.resourceImports);
   const originalDocument=document.kind==='godotjs-editor-schema4'&&Object.hasOwn(document,'originalDocument')?document.originalDocument:value;
-  return parseProject({schemaVersion:3,engineProfile:data.engineProfile,runtime:'godot',demoId:editor.demoId??'engine',selected:editor.selected,controls:editor.controls,mode:editor.mode,files:data.files,importCacheObservations:editor.importCacheObservations,
+  return parseProject({schemaVersion:3,engineProfile:data.engineProfile,runtime:'godot',demoId:editor.demoId??'engine',demoApiVersion:editor.demoApiVersion,selected:editor.selected,controls:editor.controls,mode:editor.mode,files:data.files,importCacheObservations:readProjectImportCacheObservations(data),migration:data.migration,
    engineDocument:{kind:'godotjs-schema4-view',launch,baseDocument:structuredClone(data),originalDocument:structuredClone(originalDocument)}});
  }
  const removedRuntime=version===1||(version<3&&data?.runtime==='legacy-react');
@@ -87,7 +98,7 @@ export function parseProject(value:unknown):EditorProject {
  const migration=data.migration??(version<3?{fromSchemaVersion:version as 1|2,...(removedRuntime?{removedRenderer:true}:{}),originalDocument:structuredClone(value)}:undefined);
  if(migration&&(![1,2,3].includes(migration.fromSchemaVersion)||!Object.hasOwn(migration,'originalDocument')))throw Error('无效迁移备份');
  const demoId=String(data.demoId??(runtime==='godot'?'native':'react'));
- return {schemaVersion:3,engineProfile,...(demoApiVersion!==undefined?{demoApiVersion}:{}),runtime,demoId,entry,...(mainScene?{mainScene,mainSceneSource}:{}),selected,files,controls,mode:(data.mode??data.config?.mode)==='development'?'development':'production',...(importCacheObservations.length?{importCacheObservations}:{}),...(engineDocument?{engineDocument}:{}),...(migration?{migration:structuredClone(migration)}:{})};
+ return {schemaVersion:3,engineProfile,...(demoApiVersion!==undefined?{demoApiVersion}:{}),runtime,demoId,entry,...(mainScene?{mainScene,mainSceneSource}:{}),selected,files,controls,mode:(data.mode??data.config?.mode)==='development'?'development':'production',...(importCacheObservations.length||data.importCacheObservations!==undefined?{importCacheObservations}:{}),...(engineDocument?{engineDocument}:{}),...(migration?{migration:structuredClone(migration)}:{})};
 }
 /** Read project.godot without rewriting it or interpreting scene/resource schemas. */
 export function resolveProjectMainScene(project:{files:Record<string,string|number[]>;mainScene?:string;mainSceneSource?:'project'|'explicit'}):string|undefined {
@@ -113,17 +124,25 @@ export function resolveProjectMainScene(project:{files:Record<string,string|numb
 }
 /** The original migration input is always available independently of later edits. */
 export function exportProject(project:EditorProject,format:'original'|'migrated'='migrated'):unknown {
+ if(format==='original'&&project.migration)return structuredClone(project.migration.originalDocument);
  if(project.engineDocument){
   if(format==='original')return structuredClone(project.engineDocument.originalDocument);
-  const valid=parseProject(project),view=valid.engineDocument!,base=view.baseDocument,editor=base.editor&&typeof base.editor==='object'&&!Array.isArray(base.editor)?base.editor as Record<string,unknown>:{};
-  return {...structuredClone(base),schemaVersion:4,runtime:'engine',engineProfile:valid.engineProfile,launch:structuredClone(view.launch),files:structuredClone(valid.files),editor:{...structuredClone(editor),selected:valid.selected,controls:valid.controls,mode:valid.mode,demoId:valid.demoId,...(valid.importCacheObservations?{importCacheObservations:structuredClone(valid.importCacheObservations)}:{})}};
+  const valid=parseProject(project),view=valid.engineDocument!,base=view.baseDocument;
+  const editor=base.editor&&typeof base.editor==='object'&&!Array.isArray(base.editor)?base.editor as Record<string,unknown>:{};
+  delete editor.importCacheObservations;
+  const observations=valid.importCacheObservations;
+  return {...base,schemaVersion:4,runtime:'engine',engineProfile:valid.engineProfile,launch:view.launch,files:valid.files,
+   ...(valid.migration?{migration:structuredClone(valid.migration)}:{}),
+   ...(observations?{importCacheObservations:structuredClone(observations)}:{}),
+   editor:{...editor,selected:valid.selected,controls:valid.controls,mode:valid.mode,demoId:valid.demoId,
+    ...(valid.demoApiVersion!==undefined?{demoApiVersion:valid.demoApiVersion}:{})}};
  }
- return structuredClone(format==='original'&&project.migration?project.migration.originalDocument:parseProject(project));
+ return structuredClone(parseProject(project));
 }
 /** Persist opted-in projects with a schema 4 envelope so old readers reject them
  * rather than silently dropping launch metadata. Legacy records are unchanged. */
 export function projectStorageDocument(project:EditorProject):unknown {
- return project.engineDocument?{kind:'godotjs-editor-schema4',schemaVersion:4,project:exportProject(project),originalDocument:structuredClone(project.engineDocument.originalDocument)}:project;
+ return project.engineDocument?{kind:'godotjs-editor-schema4',schemaVersion:4,project:exportProject(project),originalDocument:exportProject(project,'original')}:project;
 }
 export function projectCompileRequest(project:EditorProject):{runtime:'godot'|'react'|'engine';launch?:ProjectLaunch;importReceipts?:ImportReceipt[];resourceImports?:ResourceImportRequest[];importCacheObservations?:LegacyImportObservation[]}{
  const observed=project.importCacheObservations?{importCacheObservations:parseImportCacheObservations(project.importCacheObservations)}:{};

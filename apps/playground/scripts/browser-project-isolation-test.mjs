@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {createStaticServer} from './serve.mjs';
 import {launchBrowser,withAcceptanceContext,defaultTestDirectory} from './browser-harness.mjs';
+import {exportProject} from '../src/project-model.ts';
 
 // Editor/data contracts deliberately use shell mode; they are never engine-run evidence.
 const directory=defaultTestDirectory();
@@ -18,7 +19,7 @@ async function profilePage(context,profile){
 }
 async function mark(page,marker){
  await page.locator('#source .monaco-editor').click({position:{x:180,y:80}});await page.keyboard.press('ControlOrMeta+End');await page.keyboard.insertText('\n// '+marker+'\n');
- await page.waitForFunction(marker=>{const p=window.__playgroundWorkbench.inspect().project;return p.files[p.entry].includes(marker)&&document.querySelector('#saved').textContent==='已自动保存';},marker);
+ await page.waitForFunction(marker=>{const p=window.__playgroundWorkbench.inspect().project;return p.files[p.selected].includes(marker)&&document.querySelector('#saved').textContent==='已自动保存';},marker);
 }
 const readCurrent=(page,name)=>readStorageSnapshot(page,name);
 async function importRaw(page,document){await page.locator('#import').setInputFiles({name:'project.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(document))});}
@@ -29,20 +30,25 @@ try{
   await mark(full,'FULL_NAMESPACE');await mark(two,'TWO_D_NAMESPACE');
   const f=await inspect(full),t=await inspect(two);assert.notEqual(f.storageDatabaseName,t.storageDatabaseName);assert.equal(f.project.engineProfile,'full-engine-v1');assert.equal(t.project.engineProfile,'engine-2d-v1');
   const fullRows=new Map((await readCurrent(full,f.storageDatabaseName)).projects),twoRows=new Map((await readCurrent(two,t.storageDatabaseName)).projects);
-  assert.match(fullRows.get('shader').files[fullRows.get('shader').entry],/FULL_NAMESPACE/);assert.doesNotMatch(fullRows.get('shader').files[fullRows.get('shader').entry],/TWO_D_NAMESPACE/);
-  assert.match(twoRows.get('shader').files[twoRows.get('shader').entry],/TWO_D_NAMESPACE/);assert.doesNotMatch(twoRows.get('shader').files[twoRows.get('shader').entry],/FULL_NAMESPACE/);
-  checks.push('same-origin full and 2d editors keep independent schema3 project namespaces');
+  const fullDocument=fullRows.get('shader').project,twoDocument=twoRows.get('shader').project;
+  assert.equal(fullDocument.schemaVersion,4);assert.equal(twoDocument.schemaVersion,4);
+  assert.match(fullDocument.files[fullDocument.editor.selected],/FULL_NAMESPACE/);assert.doesNotMatch(fullDocument.files[fullDocument.editor.selected],/TWO_D_NAMESPACE/);
+  assert.match(twoDocument.files[twoDocument.editor.selected],/TWO_D_NAMESPACE/);assert.doesNotMatch(twoDocument.files[twoDocument.editor.selected],/FULL_NAMESPACE/);
+  checks.push('same-origin full and 2d editors keep independent schema4 project namespaces');
   const before=await inspect(two),beforeSaved=await readCurrent(two,t.storageDatabaseName);
-  for(const document of [{...f.project,files:{...f.project.files,'/full-only.txt':'FULL_DOCUMENT'}},{...t.project,engineProfile:'future-engine-v7',controls:{unrecognized:999}}]){
+  for(const document of [{...fullDocument,files:{...fullDocument.files,'/full-only.txt':'FULL_DOCUMENT'}},{...twoDocument,engineProfile:'future-engine-v7',editor:{...twoDocument.editor,controls:{unrecognized:999}}}]){
    await importRaw(two,document);await two.locator('#unsupported-project').waitFor({state:'visible'});assert.deepEqual((await inspect(two)).project,before.project);assert.deepEqual(await readCurrent(two,t.storageDatabaseName),beforeSaved);assert.deepEqual(await exportedOriginal(two),document);
    await two.locator('#unsupported-project button').filter({hasText:'关闭'}).click();
   }
   checks.push('mismatched and unknown imports preserve original JSON and never replace a 2d demo save');
-  const imported={...t.project,demoId:'external-project-without-catalog-entry',controls:{custom:999},files:{...t.project.files,'/import.txt':'INDEPENDENT_IMPORT'}};
+  const editor={...twoDocument.editor,demoId:'external-project-without-catalog-entry',controls:{custom:999}};
+  const imported={...twoDocument,editor,files:{...twoDocument.files,'/import.txt':'INDEPENDENT_IMPORT'}};
   await importRaw(two,imported);await two.waitForFunction(()=>window.__playgroundWorkbench.inspect().project.files['/import.txt']==='INDEPENDENT_IMPORT'&&document.querySelector('#saved').textContent==='已自动保存');
-  const importedState=await inspect(two);assert.match(importedState.projectId,/^project-/);assert.equal(importedState.project.demoId,imported.demoId);assert.deepEqual(importedState.project.controls,imported.controls);
-  await two.reload();await two.waitForFunction(()=>window.__playgroundWorkbench?.inspect().project?.files['/import.txt']==='INDEPENDENT_IMPORT'&&document.querySelector('#saved').textContent==='已自动保存',null,{timeout:120000});assert.deepEqual((await inspect(two)).project,importedState.project);
-  const rows=new Map((await readCurrent(two,t.storageDatabaseName)).projects);assert.deepEqual(rows.get('shader'),twoRows.get('shader'));assert.deepEqual(rows.get(importedState.projectId),importedState.project);
+  const importedState=await inspect(two);assert.match(importedState.projectId,/^project-/);assert.equal(importedState.project.demoId,editor.demoId);assert.deepEqual(importedState.project.controls,editor.controls);
+  await two.reload();await two.waitForFunction(()=>window.__playgroundWorkbench?.inspect().project?.files['/import.txt']==='INDEPENDENT_IMPORT'&&document.querySelector('#saved').textContent==='已自动保存',null,{timeout:120000});
+  const reloaded=(await inspect(two)).project;
+  assert.deepEqual(exportProject(reloaded),exportProject(importedState.project));assert.deepEqual(exportProject(reloaded,'original'),imported);
+  const rows=new Map((await readCurrent(two,t.storageDatabaseName)).projects);assert.deepEqual(rows.get('shader'),twoRows.get('shader'));assert.deepEqual(rows.get(importedState.projectId).project,exportProject(reloaded));
   checks.push('custom imports use independent IDs, retain provenance and controls, and restore outside the built-in catalog');await context.close();
  }
  {

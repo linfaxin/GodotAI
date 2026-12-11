@@ -61,12 +61,16 @@ export async function performanceComparisonInputs(directory,{demos}={}){
  const catalog=JSON.parse(await read('catalog.json')),workloads={};
  for(const id of demos){
   const item=catalog.find(item=>item.id===id),project=JSON.parse(await read('examples/'+id+'.project.json'));
-  if(typeof item?.source!=='string'||project.demoId!==id||project.engineProfile!==release.runtimeProfile||project.runtime!=='react'||!project.files?.[project.entry])fail('workload '+id);
-  const {schemaVersion,engineProfile,demoApiVersion,runtime,demoId,entry,controls,mode}=project;
+  const {schemaVersion,engineProfile,runtime,launch}=project;
+  const explicit=schemaVersion===4;
+  const {demoApiVersion,demoId,controls,mode}=explicit?project.editor??{}:project;
+  const entry=explicit?launch?.module?.replace(/^res:\/\//,'/'):project.entry;
+  if(typeof item?.source!=='string'||demoId!==id||engineProfile!==release.runtimeProfile||!project.files?.[entry]||
+     (explicit?runtime!=='engine'||launch?.kind!=='script':runtime!=='react'))fail('workload '+id);
   // README is editor documentation and never compiled. Every executable or
   // configuration file, including project.godot/package.json, remains bound.
   const files=Object.fromEntries(Object.entries(project.files).filter(([name])=>name!=='/README.md'));
-  workloads[id]=digest(canonical({catalogSource:item.source,schemaVersion,engineProfile,demoApiVersion,runtime,demoId,entry,controls,mode,files}));
+  workloads[id]=digest(canonical({catalogSource:item.source,schemaVersion,engineProfile,demoApiVersion,runtime,demoId,entry,controls,mode,files,...(explicit?{launch}:{})}));
  }
  const material={schemaVersion:1,kind:'godotjs-performance-material-v1',profile:release.runtimeProfile,target,engine:{version:release.engine.version,modules:release.engine.modules,runtimeFamily:release.runtimeFamily,runtimeAbi:release.runtimeAbi},sdk:{version:release.sdk.version,moduleExports:release.sdk.moduleExports,moduleContract:release.sdk.moduleContract,sourceSnapshotHash:sdk.sourceSnapshotHash,outputSnapshotHash:sdk.outputSnapshotHash},api,demo:{demoApiVersion:demo.demoApiVersion,assetIds:demo.assetIds},demos:[...demos],inputs,workloads};
  return {...material,sha256:digest(canonical(material))};

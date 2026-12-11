@@ -291,8 +291,9 @@ async function newReactTemplate(){
  checks.push('An observer derived from the UI-created React template is imported through the real UI, then a short marker is edited with Find and per-key input; its unchanged start(ctx) renders a real native Label, exposes the public scoped RuntimeHost and runs effect cleanup after entry admission closes, with native exit 0 and complete cleanup');
 }
 async function runReactDemo(){
- const demo=JSON.parse(await fs.readFile(path.join(directory,'examples/shader.project.json'),'utf8')),entry=demo.entry;
- assert.equal(demo.runtime,'react');assert.equal(demo.demoId,'shader');
+ const demo=JSON.parse(await fs.readFile(path.join(directory,'examples/shader.project.json'),'utf8')),entry=demo.editor.selected;
+ assert.equal(demo.schemaVersion,4);assert.equal(demo.runtime,'engine');assert.equal(demo.editor.demoId,'shader');
+ assert.deepEqual(demo.launch,{kind:'script',module:'res://src/start.ts',export:'start'});
  const original=demo.files[entry];assert(original.includes('export default withDemo(ShaderLab);'));
  // Keep the shipped shader demo and its resource/input services. This authored
  // component only observes the public root context; it never replaces runtime
