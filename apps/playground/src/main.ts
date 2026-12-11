@@ -597,10 +597,11 @@ const playtestPanel=createPlaytestPanel({
   if(!ready||!current)throw Error('编译器未准备好');
   const projectId=selected.id;
   const previousRevision=revision;
+  const viewport=preview.previewSize();
   const assertCurrent=()=>{
    if(preview!==nativePreview||revision!==previousRevision||selected.id!==projectId)throw Error('项目已变化，请重新验证候选');
   };
-  return async signal=>{
+  const start=async (signal:AbortSignal):Promise<PlaytestBuildRun>=>{
    signal.throwIfAborted();
    assertCurrent();
    if(!ready||pendingBuilds>=MAX_PENDING_OPERATIONS)throw Error('编译器未准备好');
@@ -614,7 +615,7 @@ const playtestPanel=createPlaytestPanel({
    if(response.cancelled===true||response.diagnostics?.some((item:{category:string})=>item.category==='error'))
     throw Error('候选 TypeScript 编译未通过');
    if(!(response.pack instanceof Uint8Array)&&!response.artifactSet)throw Error('候选编译未产生运行包');
-   const {run,transport,stop}=await preview.runVerification(response.pack,previousRevision,response.manifest,response.artifactSet,signal);
+   const {run,transport,stop}=await preview.runVerification(response.pack,previousRevision,response.manifest,response.artifactSet,signal,viewport);
    try{
     signal.throwIfAborted();
     assertCurrent();
@@ -628,6 +629,7 @@ const playtestPanel=createPlaytestPanel({
      sourceRevision:previousRevision,compiled:manifest,project,manifest:response.artifactSet?.manifest,packs,assertCurrent};
    }catch(error){await stop();throw error;}
   };
+  return {start,viewport};
  },
  async startCapture(signal){
   signal.throwIfAborted();

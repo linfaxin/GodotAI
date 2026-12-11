@@ -67,7 +67,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 宿主可调用 `continue_playtest_from_frame({archiveId, timeline, step?, frameId?, mode, retentionSeconds?}, signal?)`，在已打开的源归档定位并接管。`step` 为原时间线步号，也可用 `frameId` 定位，两者同时传入时必须指向同一帧。`mode: 'fork'` 创建分支。`mode: 'replace'` 优先续写指定时间线，遇到其他时间线仍在引用的后缀或继承的历史时建立分支。`retentionSeconds` 省略时沿用归档默认，传 `0` 保留全部后续，也可选 `10`、`30`、`60`。
 
-传 `checkpointPolicy: 'replay-required'` 要求从起点重放并核验到接管帧。输入前缀不完整或重放不匹配时，操作返回错误，未写入新分支。成功回执的 `recovery.basis` 说明使用了完整输入重放还是项目声明的检查点。候选核验会使用隔离预览；当前活局的输入和画面继续归原运行所有。
+传 `checkpointPolicy: 'replay-required'` 要求从起点重放并核验到接管帧。输入前缀不完整或重放不匹配时，操作返回错误，未写入新分支。成功回执的 `recovery.basis` 说明使用了完整输入重放还是项目声明的检查点。候选核验启动时读取普通预览的视口尺寸，原构建和候选共用该尺寸进行隔离核验。当前活局的输入和画面继续归原运行所有。
 
 替换请求在接管前记录起点、末帧身份和后缀反馈。首个新帧提交时会再次核对起点和末帧。实际替换后缀时还会核对后缀反馈，期间增改反馈会中止写入，需要重新选择起点。自动建立分支时，原后缀及其反馈会保留。旧版归档缺少稳定帧身份时，可用新分支继续。
 

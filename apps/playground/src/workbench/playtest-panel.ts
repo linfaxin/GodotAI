@@ -39,7 +39,7 @@ interface PlaytestBindings {
   captureHistoryEnabled(): boolean;
   newProject(project: unknown): Promise<unknown>;
   startCapture(signal: AbortSignal): Promise<PlaytestBuildRun>;
-  prepareCandidate(): (signal: AbortSignal) => Promise<PlaytestBuildRun>;
+  prepareCandidate(): { start(signal: AbortSignal): Promise<PlaytestBuildRun>; viewport: { width: number; height: number } };
   startArchive(header: PlaytestHeader, inputs: PlaytestReleaseInputs,
     loadPack: (sha256: string) => Promise<Uint8Array>, signal: AbortSignal, beforeLaunch: () => Promise<void>,
     isolated?: boolean, viewport?: { width: number; height: number }): Promise<PlaytestRun>;
@@ -2009,11 +2009,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let reason: string | undefined;
     let unbind = () => {};
     try {
-      const startCandidate = bindings.prepareCandidate();
+      const { start: startCandidate, viewport } = bindings.prepareCandidate();
       const originalFrame = anchor = await readTarget(source, { timeline: item.id, step: item.through }, operationSignal);
       originalDigest = await storage.timelineDigest(item.id, item.through);
       label('正在独立核验原构建…');
-      verifiedSource = await withIsolatedSource(source, item, originalFrame, operationSignal, run => run.identity);
+      verifiedSource = await withIsolatedSource(source, item, originalFrame, operationSignal, run => run.identity, { viewport });
       label('正在构建和验证候选…');
       candidate = await startCandidate(operationSignal);
       const owner = candidateOwner = new PlaytestSession(candidate.transport, candidate.runId);

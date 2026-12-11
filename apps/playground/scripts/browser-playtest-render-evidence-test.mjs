@@ -214,8 +214,42 @@ try {
   const checkpointComparison = unwrap(await call('compare_playtest_render_evidence', checkpointFrame));
   assert.equal(checkpointComparison.status, 'match', JSON.stringify(checkpointComparison));
   assert.notEqual(checkpointComparison.runId, checkpointComparison.remountedRunId);
+
+  await control('close').click();
+  const counterPath = '/src/Counter.ts';
+  const counter = nativeProject.files[counterPath].replace('native: {},',
+    'native: { viewportWidth: this.get_viewport()!.get_visible_rect().size.x },');
+  assert.notEqual(counter, nativeProject.files[counterPath]);
+  nativeProject.files[counterPath] = counter;
+  await page.locator('#import').setInputFiles({name: 'viewport-project.json', mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(nativeProject))});
+  await page.waitForFunction(({counterPath, counter}) => globalThis.__playgroundWorkbench.inspect().project.files[counterPath] === counter
+    && globalThis.godotPlayground.get_project_context().result.capabilities.play === 'available', {counterPath, counter});
+  await control('toggle').click();
+  await control('record').click();
+  await status('正在录制。');
+  const viewportFrame = page.locator('#preview iframe');
+  await viewportFrame.contentFrame().locator('canvas').focus();
+  await page.keyboard.press('Space', {delay: 70});
+  await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.some(event =>
+    event.kind === 'frame' && event.frame?.step >= 3 && event.frame.store.count > 0));
+  const viewportWidth = await viewportFrame.evaluate(frame => frame.clientWidth);
+  await control('toggle').click();
+  await control('finish').click();
+  await status('录制结束 · 已写入');
+  const viewportArchive = unwrap(await call('get_playtest_archive'));
+  const viewportAddress = {archiveId: viewportArchive.archiveId, timeline: 'original'};
+  const step = viewportArchive.paths.find(item => item.id === viewportAddress.timeline).through;
+  const viewportObservation = unwrap(await call('read_playtest_frame', {...viewportAddress, step}));
+  assert.equal(viewportObservation.frame.native.viewportWidth, viewportWidth);
+  await control('close').click();
+  await page.locator('#stop').click();
+  await viewportFrame.waitFor({state: 'detached'});
+  const candidate = unwrap(await call('verify_playtest_candidate', {...viewportAddress,
+    assertion: 'counted', preserveThrough: 0, mode: 'regression'}));
+  assert.equal(candidate.outcome, 'verified', JSON.stringify(candidate));
   await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale, comparison, checkpointComparison,
-    firstParkedComparison, firstMarker, currentMarker}, null, 2) + '\n');
+    firstParkedComparison, firstMarker, currentMarker, viewportWidth, candidate}, null, 2) + '\n');
   console.log(JSON.stringify({frame: first.parked.step, target: current.step, png: rendered.decoded, nodes: rendered.data.tree.nodes.length,
     stale: stale.error.code, feedbackImage: true}));
 } finally {

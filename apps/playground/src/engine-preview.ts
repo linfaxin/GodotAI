@@ -14,6 +14,8 @@ import {assertArtifactSet,type ArtifactSet} from '@godot-js/engine/artifact-set'
 import type {DebugPreviewConfiguration} from './debug-api';
 import type {PlaytestReleaseInputs} from './playtest-preview-context';
 
+type PreviewSize={width:number;height:number};
+
 /** A fresh cross-origin preview consumes the editor's pinned release tuple. */
 export async function createEnginePreview(container:HTMLElement, listener:(event:RunnerEvent)=>void,options:{allowLegacyArtifacts?:boolean;onWorkerEvent?:(event:WorkerRunnerEvent)=>void}={}) {
  const manifest=await loadEngineRelease(),context=Object.freeze({...await loadReleaseContext()});
@@ -83,24 +85,29 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  function assertLaunch(operation:number,signal?:AbortSignal,isolated=false){
   if(signal?.aborted||disposed||operation!==(isolated?verificationEpoch:operationSequence))throw new DOMException('Superseded','AbortError');
  }
+ function previewSize():PreviewSize{
+  const frame=container.querySelector('iframe');
+  if(frame?.clientWidth&&frame.clientHeight)return {width:frame.clientWidth,height:frame.clientHeight};
+  const style=getComputedStyle(container);
+  // The fitted dimensions include the normal iframe's one-pixel border on each side.
+  return {width:Math.max(1,(parseFloat(style.getPropertyValue('--canvas-width'))||640)-2),
+   height:Math.max(1,(parseFloat(style.getPropertyValue('--canvas-height'))||360)-2)};
+ }
  async function startVerification(
   verified:VerifiedRelease&{releaseContext:ReleaseContext;playtestReleaseInputs?:PlaytestReleaseInputs},
   previewUrl:string,artifact:Parameters<WorkerPreviewRunner['run']>[0],signal:AbortSignal,operation:number,
-  viewport?:{width:number;height:number}){
+  viewport=previewSize()){
   assertLaunch(operation,signal,true);
   if(verification)throw Error('E_PLAYTEST_VERIFICATION_BUSY');
   const document=container.ownerDocument;
-  const surface=document.createElement('aside'), mount=document.createElement('div'), cover=document.createElement('div');
+  const surface=document.createElement('aside');
   surface.className='playtest-verification-preview';
   surface.setAttribute('aria-hidden','true');
-  if(viewport)Object.assign(surface.style,{width:viewport.width+'px',height:viewport.height+'px',boxSizing:'content-box',opacity:'0',pointerEvents:'none'});
-  mount.inert=true;
-  cover.className='playtest-verification-cover';
-  for(const type of ['pointerdown','mousedown'])cover.addEventListener(type,event=>event.preventDefault());
-  surface.append(mount,cover);
+  Object.assign(surface.style,{width:viewport.width+'px',height:viewport.height+'px'});
+  surface.inert=true;
   document.body.append(surface);
   let transport:WorkerPreviewRunner;
-  try{transport=createWorkerRunner(verified,previewUrl,mount);}
+  try{transport=createWorkerRunner(verified,previewUrl,surface);}
   catch(error){surface.remove();throw error;}
   let stopping:Promise<void>|undefined;
   const stop=()=>stopping??=(async()=>{
@@ -124,7 +131,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  const supportsScriptDiagnostics=release.runtimeAbi?.scriptDiagnostics===1&&configuration?.presentationBackend==='direct';
  const supportsInputExample=release.runtimeAbi?.gameProbe===1&&supportsInputScript(release,configuration?.presentationBackend,globalThis.navigator?.userAgent??'');
  const supportsArchivePlaytest=supportsInputExample||release.runtimeAbi?.playtest===1&&configuration?.presentationBackend==='direct';
- return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsArchivePlaytest,supportsScriptDiagnostics,captureHistoryEnabled,
+ return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsArchivePlaytest,supportsScriptDiagnostics,captureHistoryEnabled,previewSize,
  get state(){return archivedRunner?.state??runner.state;},
  async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal,playtestPurpose?:'capture'|'verify'){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
@@ -174,7 +181,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   if(signal?.aborted||disposed||operation!==operationSequence)throw new DOMException('Superseded','AbortError');
   return runner.run({revision,buildKey,generation,packSha256,artifactId:receipt?.artifactId,pack:snapshot,manifest:{...compiled,generation}});
  },
- async runVerification(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet:ArtifactSet|undefined,signal:AbortSignal){
+ async runVerification(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet:ArtifactSet|undefined,signal:AbortSignal,viewport:PreviewSize){
   const operation=verificationEpoch;
   assertLaunch(operation,signal,true);
   if(!target||!supportsArchivePlaytest)throw Error('E_PLAYTEST_VERIFICATION_UNAVAILABLE');
@@ -184,11 +191,11 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   const compilation=compiled as Record<string,unknown>;
   const output=artifactSet?{variant:'pack-set' as const,artifactSet,manifest:compilation}:{variant:'single-pack' as const,pack:pack!,manifest:compilation};
   const artifact=await prepareBrowserArtifact({output,target,revision,generation:crypto.randomUUID()});
-  return startVerification(release,preview.href,artifact,signal,operation);
+  return startVerification(release,preview.href,artifact,signal,operation,viewport);
  },
  async runArchive(header:PlaytestHeader,inputs:PlaytestReleaseInputs,
   loadPack:(sha256:string)=>Promise<Uint8Array>,signal:AbortSignal,beforeLaunch:()=>Promise<void>,isolated=false,
-  viewport?:{width:number;height:number}){
+  viewport?:PreviewSize){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
   signal.throwIfAborted();
   if(!supportsArchivePlaytest)throw Error('试玩归档需要支持受控步进的 Direct 预览');

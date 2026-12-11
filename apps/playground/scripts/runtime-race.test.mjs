@@ -119,7 +119,8 @@ test('overlapping builds for one revision share only an in-flight compiler reque
 test('candidate preparation rejects a revision edited before compilation',async()=>{
  const f=buildFixture();
  f.context.nativePreview.supportsArchivePlaytest=true;
- const start=vm.runInContext('prepareCandidate()',f.context);
+ f.context.nativePreview.previewSize=()=>({width:640,height:360});
+ const {start}=vm.runInContext('prepareCandidate()',f.context);
  f.edit();
  await assert.rejects(start(new AbortController().signal),/项目已变化，请重新验证候选/);
  assert.equal(f.requests.length,0);
