@@ -7,11 +7,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
-  MAX_PLAYTEST_FILE_BYTES, PlaytestArchive, playtestDigest, playtestExcerptJSON, playtestRuntimeAssets,
+  MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchive, playtestDigest, playtestExcerptJSON,
+  playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
 import { readPlaytestFrameHit, readPlaytestHitPoint } from '../packages/engine/dist/playtest/frame-hit.js';
 import { playtestJSON } from '../packages/engine/dist/playtest/game.js';
-import { materializePlaytest, publishPlaytestArtifact, publishPlaytestClip, publishPlaytestCopy, requireNewPlaytestOutput, writePlaytestArchive } from './playtest-record-output.mjs';
+import {
+  materializePlaytest, publishPlaytestArtifact, publishPlaytestClip, publishPlaytestCopy, requireNewPlaytestOutput,
+  withPlaytestArchiveCopy, writePlaytestArchive,
+} from './playtest-record-output.mjs';
 import {
   assertNoPlaytestSwap, assertPlaytestDryRunSnapshot, dryRunOutput, finishPlaytestDryRun, hasPlaytestSwap, markPlaytestDryRun,
   playtestSwapPath, readPlaytestDryRun, requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
@@ -44,6 +48,22 @@ export async function readPlaytestArchive(filename, {
     db.close();
     throw error;
   }
+}
+
+export async function withPlaytestSnapshot(filename, use, { capture } = {}) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-snapshot-'));
+  try {
+    const snapshot = path.join(directory, 'snapshot.godotrecord');
+    return await withPlaytestArchiveCopy(filename, snapshot, archive => {
+      if (capture) {
+        const head = archive.paths().find(timeline => timeline.id === 'original');
+        if (!capture.frameId || head?.through !== capture.committedThrough
+          || archive.frameTarget('original', head.through).frameId !== capture.frameId)
+          throw Error('Captured playtest head changed before verification');
+      }
+      return use(snapshot, archive);
+    });
+  } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
 async function extractPlaytestRange(filename, args) {
@@ -190,6 +210,7 @@ node scripts/playtest-archive.mjs frame storage FILE (--step N | --frame-id ID) 
 node scripts/playtest-archive.mjs frame history-dump FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs frame diff FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run]
+  Plan ops: query, diff, history, evidence, events.
 node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--feedback-id ID] [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs feedback update FILE (--step N | --frame-id ID) --feedback-id ID --text TEXT [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline ID] [--before-id N] [--dry-run]
@@ -370,8 +391,7 @@ async function screenshotFrame(filename, args) {
     if (nativeBinary && report.execution?.binarySha256 !== nativeBinary) throw Error('Native Godot executable changed before capture');
     bytes = Buffer.from(report.original.image.png, 'base64');
   }
-  if (bytes.length < 33 || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-    || bytes.toString('ascii', 12, 16) !== 'IHDR') throw Error('Invalid screenshot PNG');
+  const size = playtestPngSize(bytes);
   const sha256 = await playtestDigest(bytes);
   if (values.cache) await publishPlaytestCopy(filename, values.cache, async copy => {
     const current = await resolve(copy, timeline, step);
@@ -380,8 +400,8 @@ async function screenshotFrame(filename, args) {
     await copy.validatePortable();
   });
   await publishPlaytestArtifact(values.out, bytes);
-  return { ok: true, timeline, step, frameId: resolvedId, out: path.resolve(values.out), width: bytes.readUInt32BE(16),
-    height: bytes.readUInt32BE(20), sha256, source: cached ? 'cached' : 'rendered',
+  return { ok: true, timeline, step, frameId: resolvedId, out: path.resolve(values.out), ...size,
+    sha256, source: cached ? 'cached' : 'rendered',
     backend: nativeBinary || cached?.path.startsWith(position.nativePrefix) ? 'native' : 'web', ...(values.cache && { cache: path.resolve(values.cache) }) };
 }
 
@@ -402,6 +422,23 @@ async function hitFrame(filename, args) {
   return { ok: true, timeline, step: through, frameId, backend: execution?.backend ?? 'web', ...(execution && { execution }),
     buildKey: source.buildKey, artifactId: source.artifactId, releaseId: source.releaseId, sourceTimelineSha256,
     normalized, ...hit, ...(report.dryRun && { dryRun: true, archivePath: report.archivePath, effectivePath: report.effectivePath, stale: report.stale }) };
+}
+
+function playtestPngSize(bytes) {
+  if (bytes.length < 33 || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    || bytes.toString('ascii', 12, 16) !== 'IHDR') throw Error('Invalid screenshot PNG');
+  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+}
+
+async function framePlan(filename, args) {
+  const { values } = parseArgs({ args, options: { 'plan-file': { type: 'string' }, 'dry-run': { type: 'boolean' } } });
+  if (!values['plan-file']) throw Error('frame plan requires --plan-file TASKS.json');
+  const tasks = JSON.parse(await readFile(values['plan-file'], 'utf8'));
+  if (!Array.isArray(tasks) || tasks.length < 1 || tasks.length > MAX_PLAYTEST_STORE_TASKS)
+    throw Error('Expected a frame plan with 1–' + MAX_PLAYTEST_STORE_TASKS + ' tasks');
+  const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
+  try { return withDryRun(archive.storePlan(tasks, () => archive.resolveTimeline()), trial); }
+  finally { close(); }
 }
 
 async function readFrameCommand(operation, filename, args) {
@@ -440,14 +477,7 @@ async function readFrameCommand(operation, filename, args) {
         fromFrameId: values['from-frame-id'], toFrameId: values['to-frame-id'] }), trial);
     } finally { close(); }
   }
-  if (operation === 'plan') {
-    const { values } = parseArgs({ args, options: { 'plan-file': { type: 'string' }, 'dry-run': { type: 'boolean' } } });
-    if (!values['plan-file']) throw Error('frame plan requires --plan-file TASKS.json');
-    const tasks = JSON.parse(await readFile(values['plan-file'], 'utf8'));
-    const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
-    try { return withDryRun(archive.storePlan(tasks, () => archive.resolveTimeline()), trial); }
-    finally { close(); }
-  }
+  if (operation === 'plan') return framePlan(filename, args);
   const isDiff = operation === 'diff';
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string' }, 'dry-run': { type: 'boolean' },
@@ -543,6 +573,9 @@ async function playtestFeedbackCommand(operation, filename, args) {
   } finally { close(); }
 }
 
+const addFeedbackToFrame = (source, { timeline, step, frameId }, text) => playtestFeedbackCommand('add', source,
+  ['--timeline', timeline, '--step', String(step), '--frame-id', frameId, '--text=' + text]);
+
 async function main([operation, filename, ...args]) {
   if (operation === 'serve-player') {
     const { values } = parseArgs({ args: [filename, ...args].filter(value => value !== undefined), options: {
@@ -568,9 +601,7 @@ async function main([operation, filename, ...args]) {
     const { runProjectPlaytests } = await import('./playtest-project-tests.mjs');
     const { recordPlaytest } = await import('./playtest-run.mjs');
     const result = await runProjectPlaytests(filename, { ...values, execute: executePlaytest,
-      record: recordPlaytest,
-      open: source => readPlaytestArchive(source, { stateOnly: true }),
-      addFeedback: (source, step, message) => playtestFeedbackCommand('add', source, ['--step', String(step), '--text=' + message]) });
+      record: recordPlaytest, withSnapshot: withPlaytestSnapshot, addFeedback: addFeedbackToFrame });
     console.log(JSON.stringify(result));
     if (!result.ok) process.exitCode = 1;
     return;
@@ -580,7 +611,7 @@ async function main([operation, filename, ...args]) {
     if (!filename || !values.site || !values.out) throw Error('suite requires SUITE.json --site DIRECTORY --out NEW_DIR');
     const { runPlaytestSuite } = await import('./playtest-suite.mjs');
     const result = await runPlaytestSuite(filename, { ...values, execute: executePlaytest, verify: verifyPlaytestArchive,
-      addFeedback: (source, step, text) => playtestFeedbackCommand('add', source, ['--step', String(step), '--text=' + text]) });
+      withSnapshot: withPlaytestSnapshot, addFeedback: addFeedbackToFrame });
     console.log(JSON.stringify(result));
     if (!result.ok) process.exitCode = 1;
     return;

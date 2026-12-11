@@ -334,12 +334,21 @@ struct ProbeProperty {
     String name;
 };
 
+struct GeometryTarget {
+    String path;
+    Vector<String> components;
+};
+
 struct ProbeQuery {
     bool rendered = false;
     bool tree = false;
     bool hit = false;
     double hit_x = 0.0;
     double hit_y = 0.0;
+    bool geometry_top = false;
+    double geometry_x = 0.0;
+    double geometry_y = 0.0;
+    std::vector<GeometryTarget> geometry_targets;
     String tree_path;
     Vector<String> tree_components;
     int depth = 2;
@@ -366,7 +375,7 @@ unsigned commits = 0;
 
 bool read_query(const Dictionary& input, ProbeQuery& query) {
     int max_dimension;
-    if (!keys(input, {"screenshot", "props", "maxDimension"}, {"tree", "hit"}) ||
+    if (!keys(input, {"screenshot", "props", "maxDimension"}, {"tree", "hit", "geometryHit"}) ||
         input["screenshot"].get_type() != Variant::BOOL || input["props"].get_type() != Variant::ARRAY ||
         !read_integer(input, "maxDimension", 1024, 16, 1024, max_dimension))
         return false;
@@ -392,6 +401,23 @@ bool read_query(const Dictionary& input, ProbeQuery& query) {
         query.hit_y = hit["y"];
         if (!valid_hit_coordinate(query.hit_x) || !valid_hit_coordinate(query.hit_y)) return false;
         query.hit = true;
+    }
+    if (input.has("geometryHit")) {
+        if (!query.rendered || input["geometryHit"].get_type() != Variant::DICTIONARY) return false;
+        const Dictionary geometry = input["geometryHit"];
+        if (!keys(geometry, {"x", "y", "targets", "pick"}) || !geometry["x"].is_num() || !geometry["y"].is_num() ||
+            geometry["targets"].get_type() != Variant::ARRAY || (geometry["pick"] != "all" && geometry["pick"] != "top")) return false;
+        query.geometry_x = geometry["x"];
+        query.geometry_y = geometry["y"];
+        query.geometry_top = geometry["pick"] == "top";
+        if (!valid_hit_coordinate(query.geometry_x) || !valid_hit_coordinate(query.geometry_y)) return false;
+        const Array targets = geometry["targets"];
+        if (targets.is_empty() || targets.size() > 16) return false;
+        for (int index = 0; index < targets.size(); ++index) {
+            GeometryTarget target;
+            if (targets.find(targets[index]) != index || !read_path(targets[index], target.path, target.components)) return false;
+            query.geometry_targets.push_back(std::move(target));
+        }
     }
     if (input.has("tree")) {
         if (input["tree"].get_type() != Variant::DICTIONARY) return false;
@@ -422,6 +448,61 @@ const char* probe_scene(const SceneTree*& tree) {
 void fail_probe(const char* code, const char* reason) {
     pending.sample = error_reply(code, reason);
     pending.finished = true;
+}
+
+bool geometry_contains(const Control* control, const Vector2& point, bool& contains) {
+    const Vector2 size = control->get_size();
+    const Transform2D transform = control->get_global_transform_with_canvas();
+    const real_t determinant = transform.determinant();
+    if (!size.is_finite() || size.x < 0 || size.y < 0 || !transform.is_finite() || !Math::is_finite(determinant)) return false;
+    if (determinant == 0) {
+        contains = false;
+        return true;
+    }
+    const Vector2 local = transform.affine_inverse().xform(point);
+    if (!local.is_finite()) return false;
+    contains = Rect2(Vector2(), size).has_point(local);
+    return true;
+}
+
+Dictionary geometry_hit(const SceneTree* tree, const ProbeQuery& query) {
+    const auto root = tree->get_root();
+    const Rect2 viewport = root->get_visible_rect();
+    const Vector2 point = viewport.position + Vector2(query.geometry_x, query.geometry_y) * viewport.size;
+    if (!point.is_finite() || !viewport.size.is_finite() || viewport.size.x <= 0 || viewport.size.y <= 0)
+        return error_reply("not_ready", "geometry_viewport");
+    Array matches;
+    for (const GeometryTarget& target : query.geometry_targets) {
+        Node* node = find_node(tree, target.components);
+        if (!node) return error_reply("not_ready", "geometry_target_missing");
+        const Control* control = Object::cast_to<Control>(node);
+        if (!control || control->get_viewport() != root) return error_reply("unsupported", "geometry_requires_root_controls");
+        if (!control->is_visible_in_tree()) continue;
+        bool contains;
+        if (!geometry_contains(control, point, contains)) return error_reply("unsupported", "geometry_transform");
+        if (!contains || !viewport.has_point(point)) continue;
+        int depth = 0;
+        for (CanvasItem* parent = control->get_parent_item(); parent; parent = parent->get_parent_item()) {
+            if (++depth > MAX_PATH_COMPONENTS) return error_reply("probe_failed", "geometry_budget");
+            if (parent->get_clip_children_mode() != CanvasItem::CLIP_CHILDREN_DISABLED)
+                return error_reply("unsupported", "geometry_mask");
+            Control* scope = Object::cast_to<Control>(parent);
+            if (scope && scope->is_clipping_contents()) {
+                if (!geometry_contains(scope, point, contains)) return error_reply("unsupported", "geometry_transform");
+                if (!contains) break;
+            }
+        }
+        if (!contains || (query.geometry_top && !matches.is_empty())) continue;
+        Dictionary match;
+        match["path"] = target.path;
+        match["instanceId"] = instance_id(control);
+        matches.push_back(match);
+    }
+    Dictionary result;
+    result["point"] = coordinates(point);
+    result["viewport"] = coordinates(viewport.size);
+    result["matches"] = matches;
+    return success_reply(result);
 }
 
 Dictionary snapshot(const SceneTree* tree, uint32_t iteration, uint32_t serial) {
@@ -475,6 +556,11 @@ Dictionary snapshot(const SceneTree* tree, uint32_t iteration, uint32_t serial) 
         if (!tree->is_paused()) return error_reply("not_ready", "A parked viewport is required");
         result["hit"] = hit_control(tree, pending.query.hit_x, pending.query.hit_y);
     }
+    if (!pending.query.geometry_targets.empty()) {
+        const Dictionary geometry = geometry_hit(tree, pending.query);
+        if (!bool(geometry["ok"])) return geometry;
+        result["geometryHit"] = geometry["result"];
+    }
     return success_reply(result);
 }
 } // namespace
@@ -515,6 +601,10 @@ void commit(uint32_t iteration, uint32_t serial, bool own_context) {
     }
     if (!EM_ASM_INT({ const fn = Module['godotGameProbeMayFreeze']; return fn && fn() ? 1 : 0; })) return;
     pending.sample = snapshot(tree, iteration, serial);
+    if (!bool(pending.sample["ok"])) {
+        pending.finished = true;
+        return;
+    }
     pending.copied = EM_ASM_INT({
         const fn = Module['godotGameProbeFreeze'];
         return fn && fn($0 >>> 0, $1 >>> 0) ? 1 : 0;
@@ -570,6 +660,7 @@ uint32_t take() {
 #endif
 
 #if JSB_WITH_WEB && !defined(THREADS_ENABLED)
+extern "C" EMSCRIPTEN_KEEPALIVE uint32_t godotjs_game_probe_geometry_hit_abi() { return 1; }
 extern "C" EMSCRIPTEN_KEEPALIVE uint32_t godotjs_runtime_observation_abi() { return 1; }
 extern "C" EMSCRIPTEN_KEEPALIVE uintptr_t godotjs_runtime_observation_buffer() {
     return reinterpret_cast<uintptr_t>(jsb::runtime_access::buffer());

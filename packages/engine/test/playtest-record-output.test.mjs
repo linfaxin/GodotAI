@@ -8,7 +8,9 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { readPlaytestArchive, withPlaytestSnapshot } from '../../../scripts/playtest-archive.mjs';
+import { runProjectPlaytests } from '../../../scripts/playtest-project-tests.mjs';
+import { runPlaytestSuite } from '../../../scripts/playtest-suite.mjs';
 import { publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, withPlaytestArchiveCopy, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
 import { finishPlaytestDryRun, markPlaytestDryRun, readPlaytestDryRun } from '../../../scripts/playtest-dry-run.mjs';
 import { playtestDigest } from '../dist/playtest/archive.js';
@@ -45,6 +47,227 @@ async function storeFixture(archive, { assets }) {
   archive.setProject('{}');
   for (const asset of assets) await archive.addAsset({ ...asset, bytes: Buffer.from(asset.bytes) });
 }
+
+async function writeThreeFrameFixture(filename) {
+  const data = await fixture();
+  const writer = await publishPlaytestRecording(filename, data.header, archive => storeFixture(archive, data));
+  try {
+    const frames = [1, 2, 3].map(step => ({ ...data.frame, step, store: { count: step } }));
+    writer.archive.append('original', frames);
+    writer.archive.finish('original', 'complete');
+    return writer.archive.frameList('original').items.map(item => item.frameId);
+  } finally { writer.close(); }
+}
+
+async function replaceFinalFrame(filename, count) {
+  return writePlaytestArchive(filename, archive => {
+    const old = archive.frameTarget('original', 3);
+    const expected = archive.continuationExpectation('original', 2);
+    archive.continueAndAppendFirst(expected, 'fallback', { ...old.frame, store: { count } },
+      { run: archive.header.recordingRun, captureId: 1 });
+    archive.finish('original', 'complete');
+    return archive.frameTarget('original', 3).frameId;
+  });
+}
+
+test('project assertions share the verified snapshot and annotate only their original frame', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-project-snapshot-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const manifest = path.join(directory, 'tests.json');
+  await writeFile(manifest, JSON.stringify({ version: 1, tests: [{ name: 'counter', project: 'project.json', input: 'input.json',
+    checks: [{ at: 'last', field: '/store/count', equals: 99 }, { at: 2, field: '/store/count', equals: 0 }] }] }));
+  let source, ids, replacement;
+  const report = await runProjectPlaytests(manifest, {
+    site: directory, out: path.join(directory, 'output'), withSnapshot: withPlaytestSnapshot,
+    async execute(operation, filename, args) {
+      if (operation === 'record') {
+        source = args[args.indexOf('--out') + 1];
+        ids = await writeThreeFrameFixture(source);
+        return { ok: true, committedThrough: 3, frameId: ids[3] };
+      }
+      assert.equal(operation, 'verify');
+      assert.notEqual(filename, source);
+      replacement = await replaceFinalFrame(source, 99);
+      return { ok: true, through: 3 };
+    },
+    addFeedback: (filename, { timeline, step, frameId }, text) => writePlaytestArchive(filename, archive =>
+      ({ feedback: archive.addFeedback(timeline, step, text, frameId) })),
+  });
+  const [result] = report.tests;
+  assert.equal(report.ok, false);
+  assert.equal(result.error, undefined);
+  assert.notEqual(replacement, ids[3]);
+  assert.deepEqual(result.checks.map(check => [check.frameId, check.actual, check.feedback.status]),
+    [[ids[3], 3, 'unavailable'], [ids[2], 2, 'attached']]);
+  assert.equal(result.checks[0].feedback.code, 'frame_unavailable');
+  const { archive, close } = await readPlaytestArchive(source, { stateOnly: true });
+  try {
+    assert.equal(archive.feedbackAt('original', 3, null, replacement).items.length, 0);
+    assert.equal(archive.feedbackAt('original', 2, null, ids[2]).items[0].frameId, ids[2]);
+  } finally { close(); }
+});
+
+test('project and suite verification reject a content-identical head replacement before their snapshot', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-captured-head-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const manifest = path.join(directory, 'tests.json');
+  const suite = path.join(directory, 'suite.json');
+  await writeFile(manifest, JSON.stringify({ version: 1, tests: [{ name: 'counter', project: 'game.json', input: 'input.json',
+    checks: [{ at: 'last', field: '/store/count', equals: 3 }] }] }));
+  await writeFile(suite, JSON.stringify({ version: 1, project: 'game.json', input: 'input.json',
+    rounds: [{ id: 'next', candidate: 'candidate.json', assertion: 'counted', feedback: 'use original frame' }] }));
+  const options = {
+    site: directory, withSnapshot: withPlaytestSnapshot,
+    async execute(operation, filename, args) {
+      assert.equal(operation, 'record');
+      const source = args[args.indexOf('--out') + 1];
+      const frameId = (await writeThreeFrameFixture(source))[3];
+      assert.notEqual(await replaceFinalFrame(source, 3), frameId);
+      return { ok: true, committedThrough: 3, frameId };
+    },
+    addFeedback: () => assert.fail('replacement must not receive feedback'),
+    verify: () => assert.fail('replacement must not be used as a candidate source'),
+  };
+  const projects = await runProjectPlaytests(manifest, { ...options, out: path.join(directory, 'projects') });
+  assert.equal(projects.ok, false);
+  assert.match(projects.tests[0].error, /Captured playtest head changed/);
+  assert.equal(projects.tests[0].replay, undefined);
+  const rounds = await runPlaytestSuite(suite, { ...options, out: path.join(directory, 'rounds') });
+  assert.equal(rounds.ok, false);
+  assert.match(rounds.error, /Captured playtest head changed/);
+  assert.equal(rounds.accepted, null);
+});
+
+test('suite refuses feedback or candidate comparison after a content-identical re-recording of its accepted head', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-suite-snapshot-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const config = path.join(directory, 'suite.json');
+  await writeFile(config, JSON.stringify({ version: 1, project: 'game.json', input: 'input.json',
+    rounds: [{ id: 'second', candidate: 'candidate.json', assertion: 'counted', feedback: 'preserve this frame' }] }));
+  let source, sourceTimelineSha256, originalId, newId;
+  const result = await runPlaytestSuite(config, {
+    site: directory, out: path.join(directory, 'output'), withSnapshot: withPlaytestSnapshot,
+    async execute(operation, filename, args) {
+      if (operation === 'record') {
+        source = args[args.indexOf('--out') + 1];
+        originalId = (await writeThreeFrameFixture(source))[3];
+        return { ok: true, committedThrough: 3, frameId: originalId };
+      }
+      assert.equal(operation, 'verify');
+      const reader = await readPlaytestArchive(filename, { stateOnly: true });
+      try { sourceTimelineSha256 = await reader.archive.timelineDigest('original', 3); }
+      finally { reader.close(); }
+      newId = await replaceFinalFrame(source, 3);
+      return { ok: true, through: 3, timeline: 'original', sourceTimelineSha256, source: { buildKey: 'a', artifactId: 'b' } };
+    },
+    addFeedback: () => assert.fail('mismatched accepted version must not receive feedback'),
+    verify: () => assert.fail('mismatched accepted version must not be replayed as candidate source'),
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Accepted suite version changed/);
+  assert.equal(result.accepted.frameId, originalId);
+  assert.notEqual(originalId, newId);
+  const reader = await readPlaytestArchive(source, { stateOnly: true });
+  try { assert.equal(await reader.archive.timelineDigest('original', 3), sourceTimelineSha256); }
+  finally { reader.close(); }
+});
+
+async function checkSuitePublication(t, replayPasses) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-suite-publish-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const config = path.join(directory, 'suite.json');
+  const out = path.join(directory, 'output');
+  const published = path.join(out, 'candidate.godotrecord');
+  await writeFile(config, JSON.stringify({ version: 1, project: 'game.json', input: 'input.json',
+    rounds: [{ id: 'candidate', candidate: 'candidate.json', assertion: 'counted', feedback: 'use original frame' }] }));
+  let originalHead, candidateHead, replayCount = 0;
+  const result = await runPlaytestSuite(config, {
+    site: directory, out, withSnapshot: withPlaytestSnapshot,
+    async execute(operation, filename, args) {
+      if (operation === 'record') {
+        originalHead = (await writeThreeFrameFixture(args[args.indexOf('--out') + 1]))[3];
+        return { ok: true, committedThrough: 3, frameId: originalHead };
+      }
+      assert.equal(operation, 'verify');
+      assert.notEqual(filename, published);
+      assert.notEqual(filename, path.join(out, 'baseline.godotrecord'));
+      await assert.rejects(stat(published), { code: 'ENOENT' });
+      const reader = await readPlaytestArchive(filename, { stateOnly: true });
+      try {
+        const candidate = replayCount++ > 0;
+        assert.equal(reader.archive.frameTarget('original', 3).frameId, candidate ? candidateHead : originalHead);
+        if (candidate && !replayPasses) return { ok: false, reason: 'diverged' };
+        const { buildKey, artifactId } = reader.archive.header;
+        return { ok: true, through: 3, timeline: 'original', sourceTimelineSha256: await reader.archive.timelineDigest('original', 3),
+          source: { buildKey, artifactId } };
+      } finally { reader.close(); }
+    },
+    addFeedback: (filename, { timeline, step, frameId }, text) => writePlaytestArchive(filename, archive => {
+      assert.equal(frameId, originalHead);
+      return { feedback: archive.addFeedback(timeline, step, text, frameId) };
+    }),
+    async verify(snapshot, { timeline, step, frameId, candidateOutput }) {
+      assert.equal(timeline, 'original');
+      assert.equal(step, 3);
+      assert.equal(frameId, originalHead);
+      assert.notEqual(candidateOutput, published);
+      const reader = await readPlaytestArchive(snapshot, { stateOnly: true });
+      try {
+        assert.equal(reader.archive.frameTarget(timeline, step, frameId).frameId, originalHead);
+        candidateHead = (await writeThreeFrameFixture(candidateOutput))[3];
+        const { buildKey, artifactId } = reader.archive.header;
+        return { ok: true, through: 3, candidate: { buildKey, artifactId } };
+      } finally { reader.close(); }
+    },
+  });
+  assert.equal(result.ok, replayPasses);
+  assert.equal(replayCount, 2);
+  if (!replayPasses) {
+    assert.equal(result.accepted.frameId, originalHead);
+    await assert.rejects(stat(published), {code:'ENOENT'});
+    return;
+  }
+  assert.equal(result.accepted.frameId, candidateHead);
+  assert.equal(result.accepted.archive, published);
+  const reader = await readPlaytestArchive(published, { stateOnly: true });
+  try { assert.equal(reader.archive.frameTarget('original', 3).frameId, candidateHead); }
+  finally { reader.close(); }
+}
+
+test('suite publishes a replayed candidate', t => checkSuitePublication(t, true));
+test('suite keeps a failed candidate unpublished', t => checkSuitePublication(t, false));
+
+test('CLI frame plans return offline results in order without execution assets', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-mixed-plan-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const archive = path.join(directory, 'archive.godotrecord');
+  const ids = await writeThreeFrameFixture(archive);
+  const db = new DatabaseSync(archive);
+  try { assert.equal(db.prepare("DELETE FROM assets WHERE path='engine.wasm'").run().changes, 1); }
+  finally { db.close(); }
+  const before = await readFile(archive);
+  const plan = path.join(directory, 'plan.json');
+  await writeFile(plan, JSON.stringify([
+    { op: 'query', at: { frameId: ids[1] }, field: '/count' },
+    { op: 'render', at: { frameId: ids[2] } },
+    { op: 'events', at: { frameId: ids[3] } },
+    { op: 'hit', at: { frameId: ids[1] }, point: { x: 1, y: 0 } },
+    { op: 'evidence', at: { frameId: ids[1] } },
+    { op: 'diff', from: { frameId: ids[1] }, to: { frameId: ids[3] }, field: '/count' },
+  ]));
+  const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, 'frame', 'plan', archive, '--plan-file', plan], { timeout: 20_000 });
+  const { results } = JSON.parse(stdout);
+  assert.deepEqual(results.map(result => result.op), ['query', undefined, 'events', undefined, 'evidence', 'diff']);
+  assert.deepEqual(results.map(result => result.ok), [true, false, true, false, true, true]);
+  assert.equal(results[0].value, 1);
+  assert.equal(results[1].error.code, 'invalid_task');
+  assert.equal(results[2].frameId, ids[3]);
+  assert.equal(results[3].error.code, 'invalid_task');
+  assert.equal(results[4].frameId, ids[1]);
+  assert.deepEqual(results[5].changes, [{ path: '/count', kind: 'changed', before: 1, after: 3 }]);
+  assert.deepEqual(await readFile(archive), before);
+});
 
 test('CLI feedback paginates inherited frames and writes atomically to main or trial archives', async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-feedback-'));

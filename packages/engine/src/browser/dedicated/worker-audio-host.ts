@@ -6,6 +6,7 @@ export interface WorkerAudioHostOptions {
   createContext?: (options: AudioContextOptions) => AudioContext;
   createWorklet?: (context: AudioContext, name: string, options?: AudioWorkletNodeOptions) => AudioWorkletNode;
   requestInput?: () => Promise<MediaStream>;
+  silent?: boolean;
   onInputStatus?: (state: 'pending' | 'active' | 'denied' | 'stopped', error?: Error) => void;
   timeoutMs?: number; onError?: (error: Error) => void;
 }
@@ -153,7 +154,7 @@ export class WorkerAudioHost {
       this.buses.push(this.makeBus(null));
       context.onstatechange = () => this.postState();
       this.descriptor = { ...this.envelope(), kind: 'worklet', driver: 'AudioWorklet', sampleRate: context.sampleRate, channels, inputChannels: NATIVE_AUDIO_INPUT_CHANNELS, state: context.state, outputLatency: this.outputLatency(), pcm, limits: { ...this.limits } };
-      this.gate.gain.value = 1;
+      this.gate.gain.value = this.options.silent ? 0 : 1;
       this.latencyTimer = setInterval(() => {
         if (!this.descriptor || this.stopping) return;
         const latency = this.outputLatency();
@@ -224,6 +225,7 @@ export class WorkerAudioHost {
     if(this.stopping||this.draining||this.inputEpoch!==inputEpoch)return;
     let acquired:MediaStream|undefined;
     try {
+      if (this.options.silent) throw Error('E_VERIFICATION_MICROPHONE_DENIED');
       const stream = acquired = await (this.options.requestInput ? this.options.requestInput() : navigator.mediaDevices.getUserMedia({ audio: true }));
       if (this.stopping || this.draining || this.inputEpoch !== inputEpoch) { this.stopTracks(stream); return; }
       this.inputStream = stream;
@@ -512,5 +514,7 @@ export class WorkerAudioHost {
     this.post({ type: 'stop' });
     this.forceClosePromise = this.disposeResources(); return this.forceClosePromise;
   }
-  snapshot() { return { pcm: this.descriptor?.pcm ?? null, driver: this.descriptor?.driver ?? null, kind: this.descriptor?.kind ?? null, abandonedEpoch: this.abandonedEpoch, abandonedChunks: this.abandonedEpoch ? 'unknown' as const : 0, contextsCreated: this.contextsCreated, contextsClosed: this.contextsClosed, liveNodes: this.nodesDisposed ? 0 : (this.gate ? 1 : 0) + (this.streamConnected ? 1 : 0) + (this.meterNode ? 1 : 0) + this.buses.length * 3 + Array.from(this.voices.values()).reduce((sum, voice) => sum + 1 + (voice.source ? 1 : 0) + voice.edges.length * 8, 0) + (this.inputSource ? 1 : 0), latePackets: this.latePackets, transferredChunksOwned: this.transferredChunksOwned, inputDroppedFrames: this.inputDroppedFrames, outputUnderruns: this.outputUnderruns, outputPeak: this.outputPeak, outputChecks: this.outputChecks, sampleBytes: this.sampleBytes, voiceBytes: this.voiceBytes, samples: this.samples.size, voices: this.voices.size, pendingInputRequests:this.inputOperations.size,maxPendingInputRequests:this.maxPendingInputRequests,contextClosed:!this.context||this.context.state==='closed',stopping: this.stopping, closed: this.closed }; }
+  snapshot() { return { pcm: this.descriptor?.pcm ?? null, driver: this.descriptor?.driver ?? null, kind: this.descriptor?.kind ?? null,
+    outputPolicy: this.options.silent ? 'muted-verification' : 'normal', outputGain: this.gate?.gain.value ?? null,
+    abandonedEpoch: this.abandonedEpoch, abandonedChunks: this.abandonedEpoch ? 'unknown' as const : 0, contextsCreated: this.contextsCreated, contextsClosed: this.contextsClosed, liveNodes: this.nodesDisposed ? 0 : (this.gate ? 1 : 0) + (this.streamConnected ? 1 : 0) + (this.meterNode ? 1 : 0) + this.buses.length * 3 + Array.from(this.voices.values()).reduce((sum, voice) => sum + 1 + (voice.source ? 1 : 0) + voice.edges.length * 8, 0) + (this.inputSource ? 1 : 0), latePackets: this.latePackets, transferredChunksOwned: this.transferredChunksOwned, inputDroppedFrames: this.inputDroppedFrames, outputUnderruns: this.outputUnderruns, outputPeak: this.outputPeak, outputChecks: this.outputChecks, sampleBytes: this.sampleBytes, voiceBytes: this.voiceBytes, samples: this.samples.size, voices: this.voices.size, pendingInputRequests:this.inputOperations.size,maxPendingInputRequests:this.maxPendingInputRequests,contextClosed:!this.context||this.context.state==='closed',stopping: this.stopping, closed: this.closed }; }
 }

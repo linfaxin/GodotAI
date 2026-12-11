@@ -1,4 +1,5 @@
 import {createWorkerPlaytest} from './worker-playtest.js';
+import {readParkedDrawProof, validParkedProbeStep, type ParkedDrawProof} from './worker-parked-probe.js';
 import { createRuntimeBinding, installRuntimeHost, type RuntimeBinding } from '../../runtime-host.js';
 import { isProjectData, previewDiagnostic, type RunPhase } from '../protocol.js';
 import { WORKER_PROTOCOL, isWorkerEnvelope, prepareWorkerRunConfiguration, sameWorkerRun, type WorkerRunIdentity, type WorkerRunConfiguration } from './worker-protocol.js';
@@ -212,11 +213,14 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     stopTimer?: () => void;
     sample?: ProbeSample;
     failure?: ReturnType<typeof gameProbeError>;
+    parkedStep?: number;
+    parked?: NonNullable<ReturnType<typeof playtest.armParkedProbe>>;
   }) | undefined;
 
-  function postProbe(requestId: string, result: {ok: true; result: GameProbeData} | ReturnType<typeof gameProbeError>) {
+  function postProbe(requestId: string, result: {ok: true; result: GameProbeData} | ReturnType<typeof gameProbeError>,
+    parkedDraw?: ParkedDrawProof) {
     const image = result.ok ? result.result.image : null;
-    sendInteractionResult({type: 'game-probe-result', requestId, result},
+    sendInteractionResult({type: 'game-probe-result', requestId, result, ...(parkedDraw && {firstParkedDraw: parkedDraw})},
       {result: result.ok ? gameProbeError('probe_failed', 'dispatch_failed') : result}, image ? [image.bytes] : []);
   }
 
@@ -227,12 +231,16 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
 
   function finishProbe(requestId: string, result: Parameters<typeof postProbe>[1]) {
     if (probeRequest?.requestId !== requestId) return;
+    const proof = result.ok && probeRequest.parkedStep !== undefined
+      ? readParkedDrawProof(probeRequest.parked?.proof(), probeRequest.parkedStep, result.result) : undefined;
+    if (result.ok && probeRequest.parkedStep !== undefined && !proof) result = gameProbeError('not_ready', 'parked_draw_unconfirmed');
+    probeRequest.parked?.cancel();
     probeRequest.stopTimer?.();
     probeRequest = undefined;
     queueMicrotask(() => {
       if (!probeRequest && !closed && !nativeExited) nativeProbe?.clear();
     });
-    postProbe(requestId, result);
+    postProbe(requestId, result, proof);
   }
 
   function cancelProbe(code: GameProbeError) {
@@ -249,7 +257,13 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     if (!request || request.sample || request.failure || !nativeProbe) return;
     try {
       const result = nativeProbe.take(request.query);
-      if (!result) return;
+      if (!result) {
+        if (request.parked?.proof()) {
+          request.failure = gameProbeError('not_ready', 'parked_draw_unconfirmed');
+          cancelProbe('not_ready');
+        }
+        return;
+      }
       if (!result.ok) {
         request.failure = result;
         cancelProbe(result.error.code);
@@ -258,7 +272,11 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         capture.finishProbe(request.requestId);
       } else {
         const {iteration, properties, tree, hit} = result.result;
-        finishProbe(request.requestId, {ok: true, result: {mode: 'state', frame: {iteration}, image: null, properties, tree, ...(hit && {hit})}});
+        const geometry = presentation?.geometry;
+        const viewport = geometry && geometry.width > 0 && geometry.height > 0
+          ? {width: geometry.width, height: geometry.height, dpr: geometry.dpr} : undefined;
+        finishProbe(request.requestId, {ok: true, result: {mode: 'state', frame: {iteration}, image: null, properties, tree,
+          ...(viewport && {viewport}), ...(hit && {hit})}});
       }
     } catch { cancelProbe('probe_failed'); }
   }
@@ -280,8 +298,9 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         finishProbe(requestId, current.failure ?? gameProbeError(error ?? 'probe_failed'));
         return;
       }
-      const {iteration, renderSerial, properties, tree} = sample;
-      finishProbe(requestId, {ok: true, result: {mode: 'rendered', frame: {iteration, renderSerial}, image: frame, properties, tree}});
+      const {iteration, renderSerial, properties, tree, geometryHit} = sample;
+      finishProbe(requestId, {ok: true, result: {mode: 'rendered', frame: {iteration, renderSerial}, image: frame, properties, tree,
+        ...(geometryHit && {geometryHit})}});
     },
     estimated => !!presentation && (presentation.stats().aggregateEstimatedBytes ?? Infinity) + estimated <=
       (boot.configuration.budgets.maxPresentationBytes ?? 0),
@@ -315,7 +334,8 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       ...(value === 'running' && supportsWrite && writeNativeProperty ? {runtimeWriteVersion: RUNTIME_WRITE_VERSION} : {}),
       ...(value === 'running' && supportsProperties && accessNativeProperties ? {runtimePropertiesVersion: RUNTIME_PROPERTIES_VERSION} : {}),
       ...(value === 'running' && supportsCall && nativeCall ? {runtimeCallVersion: RUNTIME_CALL_VERSION} : {}),
-      ...(value === 'running' && nativeProbe ? {gameProbeVersion: GAME_PROBE_VERSION} : {})});
+      ...(value === 'running' && nativeProbe ? {gameProbeVersion: GAME_PROBE_VERSION} : {}),
+      ...(value === 'running' ? {liveStoreVersion: 1} : {})});
   };
   let presentation: ReturnType<typeof createWorkerPresentation> | undefined;
   let dom: ReturnType<typeof createWorkerDom> | undefined;
@@ -349,6 +369,12 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     status:()=>binding?.playtestStatus(),
     startupComplete:()=>nativeStarted&&!!binding&&binding.snapshotSummary().entries.every(entry=>entry.state!=='starting'),
     post:postProject,
+    now:interactionNow,
+    postLive(request,owner,result){
+      if(!lease.active||stopping)return false;
+      try { post({type:'live-store-result',request,owner,result}); return true; }
+      catch { return false; }
+    },
   });
   function postProject(data: Record<string, unknown>, serialized = JSON.stringify(data)) {
     if (!lease.active) return false;
@@ -469,6 +495,46 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     if(requestQuit)requestNativeQuit();
     if(!module||!engine)post({type:'worker-termination-required',stage:'before-native-start'});
   }
+  function receiveGameProbe(m: Record<string, unknown>) {
+    const requestId = m.requestId;
+    if (!validInteractionId(requestId)) return;
+    try {
+      if (m.type === 'game-probe-cancel') {
+        if (probeRequest?.requestId === requestId) cancelProbe('cancelled');
+        return;
+      }
+      const sequence = readGameProbeSequence(requestId, identity.runId);
+      if (sequence === undefined || sequence <= lastProbeSequence) return;
+      lastProbeSequence = sequence;
+      const request = readGameProbeRequest(m);
+      const {minGeometryEpoch, firstParkedStep} = m;
+      const parkedStep = validParkedProbeStep(firstParkedStep) ? firstParkedStep : undefined;
+      const geometryEpoch = validInteractionSequence(minGeometryEpoch) ? minGeometryEpoch : 0;
+      const error = !request || request.query.screenshot && !geometryEpoch ||
+        firstParkedStep !== undefined && (!request.query.screenshot || parkedStep === undefined) ? 'invalid_input' :
+        !lease.active || stopping || nativeExited ? 'run_ended' :
+        !nativeStarted ? 'not_ready' : !nativeProbe || !supportsInteraction || request.query.geometryHit && !nativeProbe.geometryHit ? 'unsupported' :
+        request.deadline <= interactionNow() ? 'timeout' :
+        probeRequest || request.query.screenshot && capture.busy ? 'busy' :
+        request.query.screenshot ? interactionRejection() : undefined;
+      if (error || !request || !nativeProbe) {
+        postProbe(requestId, gameProbeError(error ?? 'unsupported'));
+        return;
+      }
+      probeRequest = {...request, minGeometryEpoch: geometryEpoch, parkedStep};
+      if (!request.query.screenshot)
+        probeRequest.stopTimer = scheduleRuntimeWriteDeadline(request.deadline, () => cancelProbe('timeout'));
+      else capture.request(requestId, request.deadline, 'probe', request.query.maxDimension);
+      if (probeRequest?.requestId !== requestId) return;
+      if (!nativeProbe.stage(request.query, request.deadline))
+        cancelProbe(interactionNow() >= request.deadline ? 'timeout' : 'not_ready');
+      else if (parkedStep !== undefined) {
+        probeRequest.parked = playtest.armParkedProbe(parkedStep);
+        if (!probeRequest.parked) cancelProbe('not_ready');
+      }
+    } catch { cancelProbe('probe_failed'); }
+  }
+
   control.onmessage = event => {
     if (!isWorkerEnvelope(event.data) || !sameWorkerRun(event.data, identity)) return;
     const m: any = event.data;
@@ -476,6 +542,8 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       beginStopping(typeof m.cause==='string'?m.cause:'session-stop');
     } else if (m.type === 'input-script-request' || m.type === 'input-script-cancel') {
       receiveInputScript(m);
+    } else if (!closed && (m.type === 'game-probe-request' || m.type === 'game-probe-cancel')) {
+      receiveGameProbe(m);
     } else if (!closed && m.type === 'project-receipt' && Number.isSafeInteger(m.projectSequence)) {
       const bytes = pendingProjects.get(m.projectSequence); if(bytes!==undefined){pendingProjects.delete(m.projectSequence);pendingProjectBytes-=bytes;}
     } else if (!closed && m.type === 'project-command' && isProjectData(m.data)) {
@@ -484,9 +552,9 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       const receipt=()=>post({type:'project-command-receipt',commandSequence:m.commandSequence});
       if(lease.active&&!stopping&&binding){
         let dispatched=false;
-        playtest.command(m.data,owner=>{
+        playtest.command(m.data,(owner,packet,admit)=>{
           dispatched=true;
-          return owner?binding!.receivePlaytestCommand(m.data,owner,receipt):binding!.receiveProjectCommand(m.data,receipt);
+          return owner?binding!.receivePlaytestCommand(packet??m.data,owner,receipt,admit):binding!.receiveProjectCommand(m.data,receipt);
         });
         if(!dispatched)receipt();
       }else receipt();
@@ -520,30 +588,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       return;
     }
     if (m.type === 'game-probe-request' || m.type === 'game-probe-cancel') {
-      try {
-        if (m.type === 'game-probe-cancel' && probeRequest?.requestId === m.requestId) cancelProbe('cancelled');
-        const sequence = m.type === 'game-probe-request' ? readGameProbeSequence(m.requestId, identity.runId) : undefined;
-        if (sequence !== undefined && sequence > lastProbeSequence) {
-          lastProbeSequence = sequence;
-          const request = readGameProbeRequest(m);
-          const minGeometryEpoch = m.minGeometryEpoch;
-          const error = !request || request.query.screenshot && !validInteractionSequence(minGeometryEpoch) ? 'invalid_input' :
-            !lease.active || stopping || nativeExited ? 'run_ended' :
-            !nativeStarted ? 'not_ready' : !nativeProbe || !supportsInteraction ? 'unsupported' :
-            request.deadline <= interactionNow() ? 'timeout' :
-            probeRequest || request.query.screenshot && capture.busy ? 'busy' :
-            request.query.screenshot ? interactionRejection() : undefined;
-          if (error) postProbe(m.requestId, gameProbeError(error));
-          else if (request && nativeProbe) {
-            probeRequest = {...request, minGeometryEpoch: minGeometryEpoch ?? 0};
-            if (!request.query.screenshot)
-              probeRequest.stopTimer = scheduleRuntimeWriteDeadline(request.deadline, () => cancelProbe('timeout'));
-            else capture.request(request.requestId, request.deadline, 'probe', request.query.maxDimension);
-            if (probeRequest?.requestId === request.requestId && !nativeProbe.stage(request.query, request.deadline))
-              cancelProbe(interactionNow() >= request.deadline ? 'timeout' : 'not_ready');
-          }
-        }
-      } catch { cancelProbe('probe_failed'); }
+      receiveGameProbe(m);
       if (Number.isSafeInteger(m.dataSequence)) acknowledgeData(m.dataSequence);
       return;
     }
@@ -717,7 +762,8 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         value.godotGameProbeMayFreeze = () => {
           const geometry = presentation?.geometry;
           if (!probeRequest?.query.screenshot || probeRequest.failure || !geometry || interactionRejection() ||
-              geometry.epoch < probeRequest.minGeometryEpoch) return false;
+              geometry.epoch < probeRequest.minGeometryEpoch ||
+              probeRequest.parkedStep !== undefined && !probeRequest.parked?.ready()) return false;
           const {maxCanvasDimension, maxCanvasPixels} = boot.configuration.budgets;
           const size = drawingBufferSize(geometry, {maxDimension: maxCanvasDimension, maxPixels: maxCanvasPixels});
           const gl = (boot.canvas as OffscreenCanvas & {GLctxObject?: {GLctx?: WebGL2RenderingContext}}).GLctxObject?.GLctx;

@@ -4,6 +4,10 @@ export type StoreObject = { [key: string]: StoreValue };
 export type StoreSnapshot<T> = { readonly [K in keyof T]: StoreSnapshot<T[K]> };
 export type StoreRecipe<T> = (draft: T) => void;
 export type StorePath = readonly (string | number)[];
+type StoreOperationValue = null | boolean | number | string | readonly StoreOperationValue[]
+  | { readonly [key: string]: StoreOperationValue };
+export type StoreOperation = { readonly kind: 'delete'; readonly path: readonly string[] }
+  | { readonly kind: 'set' | 'array'; readonly path: readonly string[]; readonly value: StoreOperationValue };
 
 export function selectStoreValue<Value>(store: Value, field: string): Value | undefined {
   if (field === '') return store;
@@ -73,6 +77,15 @@ function setData(target: Container, key: PropertyKey, value: unknown) {
 const snapshots = new WeakSet<object>();
 const writeTargets = new WeakMap<object, object>();
 const MAX_DEPTH = 16;
+const MAX_STORE_OPERATIONS = 256;
+const arrayIndex = (key: PropertyKey) => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key);
+type StoreEdit = { source: Container; assigned?: Set<PropertyKey>; structural: boolean };
+const recipeOperations = new WeakMap<object, WeakMap<object, readonly StoreOperation[]>>();
+
+/** Only a recipe run against this exact snapshot supplies an operation log. */
+export function storeRecipeOperations(before: object, after: object): readonly StoreOperation[] | undefined {
+  return recipeOperations.get(after)?.get(before);
+}
 
 export function requireSynchronous(result: unknown, operation: string): void {
   if (result !== null && (typeof result === 'object' || typeof result === 'function')
@@ -132,9 +145,9 @@ function reconcileStore<T>(candidate: T, previous?: StoreSnapshot<T>, edited?: W
 }
 
 /** No mutable candidate or draft is retained outside a synchronous recipe. */
-export function applyStoreRecipe<T>(state: StoreSnapshot<T>, recipe: StoreRecipe<T>): StoreSnapshot<T> {
+export function applyStoreRecipe<T>(state: StoreSnapshot<T>, recipe: StoreRecipe<T>, recordOperations = false): StoreSnapshot<T> {
   if (!isContainer(state)) throw Error('Store draft requires an object or array');
-  type Draft = { source: Container; shadow?: Container; children: Map<PropertyKey, Draft>; proxy: Container };
+  type Draft = StoreEdit & { shadow?: Container; children: Map<PropertyKey, Draft>; proxy: Container };
   const proxies = new WeakMap<object, Draft>();
   const revoke: (() => void)[] = [];
   const current = (draft: Draft) => draft.shadow ?? draft.source;
@@ -142,7 +155,7 @@ export function applyStoreRecipe<T>(state: StoreSnapshot<T>, recipe: StoreRecipe
     ? draft.source.slice() : { ...draft.source };
   function open(source: Container): Draft {
     const target: Container = Array.isArray(source) ? [] : {};
-    const node: Draft = { source, children: new Map(), proxy: target };
+    const node: Draft = { source, structural: false, children: new Map(), proxy: target };
     const draft = Proxy.revocable(target, {
       get(_target, key, receiver) {
         const snapshot = current(node);
@@ -159,12 +172,23 @@ export function applyStoreRecipe<T>(state: StoreSnapshot<T>, recipe: StoreRecipe
       set(_target, key, value) {
         const destination = editable(node);
         node.children.delete(key);
-        if (Array.isArray(destination) && key === 'length') return Reflect.set(destination, key, value);
+        if (recordOperations) (node.assigned ??= new Set()).add(key);
+        if (Array.isArray(destination)) {
+          if (key === 'length') {
+            if (recordOperations) node.structural ||= value !== destination.length;
+            return Reflect.set(destination, key, value);
+          }
+          if (recordOperations && arrayIndex(key)) {
+            const moved = isContainer(value) && proxies.get(value);
+            node.structural ||= Number(key) >= destination.length || !!moved && moved.source !== Reflect.get(destination, key);
+          }
+        }
         setData(destination, key, value);
         return true;
       },
       deleteProperty(_target, key) {
         node.children.delete(key);
+        if (recordOperations && Array.isArray(node.source) && arrayIndex(key) && Object.hasOwn(current(node), key)) node.structural = true;
         return Reflect.deleteProperty(editable(node), key);
       },
       has: (_target, key) => Reflect.has(current(node), key),
@@ -189,6 +213,7 @@ export function applyStoreRecipe<T>(state: StoreSnapshot<T>, recipe: StoreRecipe
     requireSynchronous(recipe(root.proxy as T), 'Store recipes');
     // Traverse only edited paths before canonical reconciliation with the original.
     const visiting = new Set<Draft>();
+    const edits = recordOperations ? new WeakMap<Container, StoreEdit>() : undefined;
     let edited: WeakMap<Container, Container> | undefined;
     function materialize(draft: Draft): Container {
       if (visiting.has(draft)) throw Error('Invalid Store data');
@@ -203,24 +228,136 @@ export function applyStoreRecipe<T>(state: StoreSnapshot<T>, recipe: StoreRecipe
             if (next !== value) setData(editable(draft), key, next);
           }
         }
-        if (draft.shadow && writeTargets.has(draft.source))
-          (edited ??= new WeakMap()).set(draft.shadow, draft.source);
+        if (draft.shadow) {
+          edits?.set(draft.shadow, draft);
+          if (writeTargets.has(draft.source)) (edited ??= new WeakMap()).set(draft.shadow, draft.source);
+        }
         return current(draft);
       } finally {
         visiting.delete(draft);
       }
     }
     const value = materialize(root);
-    return reconcileStore(value as T, state, edited);
+    const next = reconcileStore(value as T, state, edited);
+    if (edits && next !== state && isContainer(next)) {
+      const operations = collectStoreOperations(state, next, value, edits);
+      if (operations) recipeOperations.set(next, new WeakMap([[state, operations]]));
+    }
+    return next;
   } finally {
     for (const dispose of revoke) dispose();
   }
 }
 
+function collectStoreOperations(before: unknown, after: unknown, raw: unknown,
+  edits: WeakMap<Container, StoreEdit>): readonly StoreOperation[] | undefined {
+  const operations: StoreOperation[] = [];
+  function visit(before: unknown, after: unknown, raw: unknown, path: string[]) {
+    if (operations.length > MAX_STORE_OPERATIONS) return;
+    const edit = isContainer(raw) && edits.get(raw);
+    if (!edit || edit.source !== before || !isContainer(raw) || !isContainer(after)) {
+      if (before !== after) operations.push({ kind: 'set', path, value: after as StoreOperationValue });
+      return;
+    }
+    const source = edit.source;
+    if (Array.isArray(source) && edit.structural) {
+      operations.push({ kind: 'array', path, value: after as StoreOperationValue });
+      return;
+    }
+    for (const key of Object.keys(source)) {
+      if (!Object.hasOwn(after, key)) operations.push({ kind: 'delete', path: [...path, key] });
+      if (operations.length > MAX_STORE_OPERATIONS) return;
+    }
+    for (const [key, value] of Object.entries(after)) {
+      const childPath = [...path, key];
+      if (edit.assigned?.has(key)) operations.push({ kind: 'set', path: childPath, value: value as StoreOperationValue });
+      else {
+        const prior = Object.hasOwn(source, key) ? Reflect.get(source, key) : undefined;
+        visit(prior, value, Reflect.get(raw, key), childPath);
+      }
+      if (operations.length > MAX_STORE_OPERATIONS) return;
+    }
+  }
+  visit(before, after, raw, []);
+  if (operations.length <= MAX_STORE_OPERATIONS)
+    return Object.freeze(operations.map(operation => Object.freeze({ ...operation, path: Object.freeze(operation.path) })));
+}
+
+/** Validate and own an optional operation log received with a history frame. */
+export function readStoreOperations(value: unknown): readonly StoreOperation[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_STORE_OPERATIONS)
+    throw Error('Invalid Store operations');
+  return Object.freeze(Array.from({ length: value.length }, (_, index): StoreOperation => {
+    const entry = Object.getOwnPropertyDescriptor(value, String(index))?.value;
+    if (!isContainer(entry) || Array.isArray(entry)) throw Error('Invalid Store operation');
+    const descriptors = Object.getOwnPropertyDescriptors(entry);
+    const kind = descriptors.kind?.value;
+    const rawPath = descriptors.path?.value;
+    if (!Array.isArray(rawPath) || rawPath.length > MAX_DEPTH) throw Error('Invalid Store operation path');
+    const path = snapshotStore(rawPath) as readonly unknown[];
+    if (path.some(key => typeof key !== 'string') || !path.length && (value.length > 1 || kind !== 'set'))
+      throw Error('Invalid Store operation path');
+    const keys = path as readonly string[];
+    if (kind === 'delete' && !descriptors.value) return Object.freeze({ kind, path: keys });
+    if ((kind !== 'set' && kind !== 'array') || !descriptors.value || !('value' in descriptors.value)
+      || kind === 'array' && !Array.isArray(descriptors.value.value)) throw Error('Invalid Store operation');
+    return Object.freeze({ kind, path: keys, value: snapshotStore(descriptors.value.value) as StoreOperationValue });
+  }));
+}
+
+function equalStoreValue(value: unknown, other: unknown): boolean {
+  return value === other || isContainer(value) && isContainer(other) && JSON.stringify(value) === JSON.stringify(other);
+}
+
+function sameArrayOrder(before: unknown[], target: unknown[]): boolean {
+  if (equalStoreValue(before, target)) return true;
+  if (before.length !== target.length) return false;
+  const identity = (value: unknown) => {
+    if (!isContainer(value) || Array.isArray(value) || !Object.hasOwn(value, 'id')) return;
+    const id = value.id;
+    if (typeof id === 'string' || typeof id === 'number') return id;
+  };
+  const ids = before.map(identity);
+  return ids.every(id => id !== undefined) && new Set(ids).size === ids.length
+    && target.every((entry, index) => identity(entry) === ids[index]);
+}
+
+/** Apply recorded edits to a compatible Store while preserving new defaults. */
+export function applyStoreOperations<State extends StoreObject>(before: StoreSnapshot<State>, base: StoreSnapshot<State>,
+  operations: readonly StoreOperation[]): StoreSnapshot<State> {
+  const root = operations[0];
+  if (root?.path.length === 0) {
+    if (operations.length !== 1 || root.kind !== 'set' || !isContainer(root.value) || Array.isArray(root.value))
+      throw Error('Invalid Store root replacement');
+    return snapshotStore(root.value as State, base);
+  }
+  for (const operation of operations) {
+    let previous: unknown = before;
+    let current: unknown = base;
+    for (const key of operation.path) {
+      if (!isContainer(previous) || !isContainer(current) || Array.isArray(previous) !== Array.isArray(current)
+        || Array.isArray(previous) && (!Array.isArray(current) || !arrayIndex(key) || !sameArrayOrder(previous, current)))
+        throw Error('Incompatible Store operation path');
+      previous = Object.hasOwn(previous, key) ? Reflect.get(previous, key) : undefined;
+      current = Object.hasOwn(current, key) ? Reflect.get(current, key) : undefined;
+    }
+    if (operation.kind === 'array' && (!Array.isArray(previous) || !equalStoreValue(previous, current)))
+      throw Error('Incompatible Store array edit');
+  }
+  return applyStoreRecipe(base, draft => {
+    for (const operation of operations) {
+      const key = operation.path.at(-1)!;
+      const parent = scopeAt(draft, operation.path.slice(0, -1));
+      if (operation.kind === 'delete') Reflect.deleteProperty(parent, key);
+      else Reflect.set(parent, key, operation.value);
+    }
+  });
+}
+
 export function updateStoreScope<T, U extends object>(
-  state: StoreSnapshot<T>, path: StorePath, recipe: StoreRecipe<U>,
+  state: StoreSnapshot<T>, path: StorePath, recipe: StoreRecipe<U>, recordOperations = false,
 ): StoreSnapshot<T> {
-  return applyStoreRecipe(state, draft => recipe(scopeAt(draft, path) as U));
+  return applyStoreRecipe(state, draft => recipe(scopeAt(draft, path) as U), recordOperations);
 }
 
 export function readStoreScope<U extends object>(value: unknown, path: StorePath): StoreSnapshot<U> {
@@ -284,7 +421,7 @@ export function createGameStoreScope<State extends object, Slice extends object>
   root: GameStoreReader<State>, readRoot: () => StoreSnapshot<State>,
   editRoot: (change: (value: StoreSnapshot<State>) => StoreSnapshot<State>, reason?: string) => void,
   writebackRoot: (stage: StageStoreWriteback<State>) => StoreWritebackReceipt,
-  select: StoreSelector<State, Slice>,
+  select: StoreSelector<State, Slice>, recordOperations = false,
 ): GameStoreScope<Slice> {
   function scope<T extends object>(locate: (snapshot: StoreSnapshot<State>) => ScopeLocation<T> | undefined): GameStoreScope<T> {
     let observed: StoreSnapshot<State> | undefined;
@@ -313,7 +450,7 @@ export function createGameStoreScope<State extends object, Slice extends object>
     const update = (recipe: StoreRecipe<StoreDraft<T>>, reason?: string) => editRoot(snapshot => {
       const location = locate(snapshot);
       if (!location) throw Error('Store scope is unavailable');
-      return updateStoreScope<State, StoreDraft<T>>(snapshot, location.path, recipe);
+      return updateStoreScope<State, StoreDraft<T>>(snapshot, location.path, recipe, recordOperations);
     }, reason);
     return Object.freeze({
       reader,
@@ -331,7 +468,7 @@ export function createGameStoreScope<State extends object, Slice extends object>
           writeTargets.set(location.value, target);
           const value = updateStoreScope<State, StoreDraft<T>>(snapshot, location.path, draft => {
             for (const [key, field] of fields) Reflect.set(draft, key, field);
-          });
+          }, recordOperations);
           const written = readStoreScope<T>(value, location.path);
           const keys = fields.map(([key]) => key);
           return { value, check(staged, published) {

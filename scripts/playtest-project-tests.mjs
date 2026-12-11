@@ -17,7 +17,7 @@ function validCase(test) {
       && Object.hasOwn(check, 'equals')));
 }
 
-export async function runProjectPlaytests(filename, { site, out, execute, record, open, addFeedback }) {
+export async function runProjectPlaytests(filename, { site, out, execute, record, withSnapshot, addFeedback }) {
   const config = path.extname(filename) === '.mjs' ? (await import(pathToFileURL(path.resolve(filename)).href)).default
     : JSON.parse(await readFile(filename, 'utf8'));
   if (config?.version !== 1 || !Array.isArray(config.tests) || !config.tests.length || config.tests.length > 100
@@ -40,9 +40,8 @@ export async function runProjectPlaytests(filename, { site, out, execute, record
           storage: test.storage && resolve(test.storage), script: parsePlaytestActions({ steps: test.steps }, { ui: true }) });
       receipt.capture = captured;
       if (!captured.ok && (test.steps === undefined || !captured.committedThrough)) continue;
-      receipt.replay = await execute('verify', archivePath, []);
-      const { archive, close } = await open(archivePath);
-      try {
+      await withSnapshot(archivePath, async (snapshot, archive) => {
+        receipt.replay = await execute('verify', snapshot, []);
         for (const check of test.checks ?? []) {
           const step = check.at === 'last' ? captured.committedThrough : check.at;
           const result = { step, field: check.field, ok: false };
@@ -56,10 +55,18 @@ export async function runProjectPlaytests(filename, { site, out, execute, record
             result.ok = true;
           } catch (error) { result.error = error instanceof Error ? error.message : String(error); }
         }
-      } finally { close(); }
+      }, { capture: captured });
       if (addFeedback) for (const check of receipt.checks) {
-        if (!check.ok && check.frameId && check.step > 0)
-          await addFeedback(archivePath, check.step, 'Failed assertion at ' + check.field);
+        if (check.ok || !check.frameId || check.step <= 0) continue;
+        try {
+          const { feedback } = await addFeedback(archivePath, {
+            timeline: 'original', step: check.step, frameId: check.frameId,
+          }, 'Failed assertion at ' + check.field);
+          check.feedback = { status: 'attached', feedbackId: feedback.feedbackId };
+        } catch (error) {
+          if (error?.code !== 'frame_unavailable') throw error;
+          check.feedback = { status: 'unavailable', code: error.code, message: error.message };
+        }
       }
       receipt.ok = captured.ok && receipt.replay.ok && receipt.checks.every(check => check.ok);
     } catch (error) { receipt.error = error instanceof Error ? error.message : String(error); }

@@ -27,7 +27,7 @@ export async function buildFrontend(dist,mainSource,options={}){
  const common={bundle:true,format:'iife',platform:'browser',target:'es2022',minify:true,sourcemap:true,define:{'process.env.NODE_ENV':'"production"'}};
  const playtestDirectory=path.resolve(app,'../../packages/engine/src/playtest');
  const playtestFiles=Object.fromEntries(await Promise.all([
-  ['Playtest.ts','game.ts'],...['store.ts','store-history.ts','playtest-data.ts','archive-store-codec.ts'].map(name=>[name,name]),
+  ['Playtest.ts','game.ts'],...['store.ts','store-history.ts','playtest-data.ts','archive-store-codec.ts','live.ts'].map(name=>[name,name]),
  ].map(async ([output,source])=>['/src/'+output,await fs.readFile(path.join(playtestDirectory,source),'utf8')])));
  const counterFiles={...playtestFiles,...await readProjectFiles('playtest-starter',{
   '/src/Counter.ts':'Counter.ts','/src/mount-counter.ts':'mount-counter.ts','/counter.tscn':'counter.tscn',

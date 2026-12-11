@@ -87,7 +87,8 @@ try {
         if (globalThis.rejectPlaytestEvidence && message?.op === 'observe') throw Error('Injected evidence write failure');
         if (globalThis.rejectPlaytestAssets && message?.op === 'put-asset') throw Error('Injected asset write failure');
         if (globalThis.pausePlaytestOperation && message?.op === globalThis.pausePlaytestOperation
-          && (message.op !== 'asset' || message.path.startsWith('packs/'))) {
+          && (message.op !== 'asset' || message.path.startsWith('packs/'))
+          && (message.op !== 'observe' || message.kind === 'candidate-result')) {
           globalThis.pausePlaytestOperation = undefined;
           globalThis.releasePlaytestOperation = () => post.call(this, message, ...transfer);
           return;
@@ -499,6 +500,7 @@ try {
     await page.locator('#playtest-candidate-mode').selectOption('repair');
     await page.locator('#playtest-preserve-through').fill(String(secondJump.step - 1));
     await page.locator('#playtest-compare').click();
+    await page.waitForFunction(() => !document.querySelector('#playtest-compare').disabled, null, { timeout: 90_000 });
   }
   assert(project.files['/src/Player.ts'].includes('allowDoubleJump = false'));
   project.files['/src/Player.ts'] = project.files['/src/Player.ts'].replace('allowDoubleJump = false', 'allowDoubleJump = true');
@@ -561,6 +563,37 @@ try {
   await page.locator('#playtest-seek').click();
   await status(page, /原记录已核验到末尾/, 90_000);
   record('saved-candidate-links-to-the-verified-source-archive');
+
+  await page.waitForFunction(() => !document.querySelector('#playtest-compare').disabled);
+  await page.locator('#playtest-close').click();
+  await pauseArchiveOperation(page, 'observe');
+  const candidateSourcePosition = { archiveId: sourceContext.archiveId, timeline: 'original' };
+  await page.evaluate(input => {
+    globalThis.savingCandidate = globalThis.godotPlayground.verify_playtest_candidate(input);
+  }, { ...candidateSourcePosition, assertion: 'reachedTarget', preserveThrough: secondJump.step - 1, mode: 'repair' });
+  await page.waitForFunction(() => Boolean(globalThis.releasePlaytestOperation), null, { timeout: 90_000 });
+  const revision = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.editorRevision);
+  const playerFile = page.locator('button.file[data-path="/src/Player.ts"]');
+  if (!(await playerFile.isVisible())) await page.locator('button.folder[data-path="/src"]').click();
+  await playerFile.click();
+  await page.locator('#source .monaco-editor').click({ position: { x: 180, y: 80 } });
+  await page.keyboard.press('ControlOrMeta+End');
+  await page.keyboard.insertText('\n// Edited while saving the candidate evidence.');
+  await page.waitForFunction(previous => globalThis.godotPlayground.get_project_context().result.editorRevision > previous, revision);
+  await releaseArchiveOperation(page);
+  const completed = await page.evaluate(() => globalThis.savingCandidate);
+  assert.equal(completed.result?.outcome, 'verified', JSON.stringify(completed));
+  assert.equal(completed.result.evidenceSaveError, undefined);
+  const savedEvidence = await page.evaluate(({ archiveId, timeline, step }) => globalThis.godotPlayground.read_playtest_store_plan({
+    archiveId, tasks: [{ op: 'evidence', at: { timeline, step } }],
+  }), { ...candidateSourcePosition, step: completed.result.through });
+  const observation = savedEvidence.result.results[0].observations.find(note => note.kind === 'candidate-result' && note.data.runId === completed.result.runId);
+  assert.deepEqual(observation?.data, Object.fromEntries(Object.entries(completed.result).filter(([, value]) => value !== undefined)));
+  const staleCandidate = await page.evaluate(input => globalThis.godotPlayground.adopt_playtest_candidate(input),
+    { archiveId: candidateSourcePosition.archiveId, artifactId: completed.result.artifactId, runId: completed.result.runId });
+  assert.equal(staleCandidate.error?.code, 'not_ready', JSON.stringify(staleCandidate));
+  record('candidate-receipt-agrees-with-saved-evidence-after-editor-change');
+  await showPanel(page);
 
   const initialRegression = structuredClone(project);
   const starter = initialRegression.files['/src/Player.ts'];

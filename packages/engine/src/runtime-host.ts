@@ -73,7 +73,7 @@ export interface RuntimeBinding extends RuntimeHost {
  detachEntryCleanup(host:RuntimeHost,participant:RuntimeCleanupParticipant):boolean;
  isEntryCapability(value:unknown,host?:RuntimeHost):value is RuntimeEntryCapability;
  playtestStatus():RuntimePlaytestStatus|undefined;
- receivePlaytestCommand(value:unknown,owner:object,receipt?:()=>void):boolean;
+ receivePlaytestCommand(value:unknown,owner:object,receipt?:()=>void,admit?:()=>boolean):boolean;
 }
 
 /** pthread bootstrap serializes this exact function. All runtime helpers must
@@ -99,7 +99,7 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
  let binding:{handler:ProjectCommandHandler;entry?:Entry}|undefined,legacyDrop:(()=>void)|undefined,commandEntry:Entry|undefined;
  type BoundPlaytest={entry:Entry;participant?:object;identity:object;ready:boolean;handler:ProjectCommandHandler};
  let playtestBinding:BoundPlaytest|undefined;
- type QueuedCommand={data:ProjectData;bytes:number;receipt?:()=>void;entry?:Entry;playtest?:BoundPlaytest};
+ type QueuedCommand={data:ProjectData;bytes:number;receipt?:()=>void;entry?:Entry;playtest?:BoundPlaytest;admit?:()=>boolean};
  const queue:QueuedCommand[]=[];
  let queuedBytes=0,scheduled=false,pumping=false;
  const ownRecord=(value:unknown):value is Record<string,unknown>=>{if(!value||typeof value!=='object'||Array.isArray(value))return false;const p=Object.getPrototypeOf(value);return p===Object.prototype||p===null;};
@@ -274,7 +274,7 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
    const [item]=queue.splice(index,1);if(!item)break;queuedBytes-=item.bytes;
    const current=item.playtest?activePlaytest():binding;
    if(!current||item.entry!==current.entry||item.playtest&&item.playtest!==current){ack(item.receipt);continue;}
-   try{const result=current.handler(item.data);if(result!==null&&(typeof result==='object'||typeof result==='function'))void Promise.resolve(result).catch(error=>failureFrom(error,current.entry));}
+   try{if(item.admit&&!item.admit())continue;const result=current.handler(item.data);if(result!==null&&(typeof result==='object'||typeof result==='function'))void Promise.resolve(result).catch(error=>failureFrom(error,current.entry));}
    catch(error){failureFrom(error,current.entry);}finally{ack(item.receipt);}
   }}finally{pumping=false;}
   if(queue.length&&next()>=0)requestPump();
@@ -299,12 +299,12 @@ export function createRuntimeBinding(options:RuntimeBindingOptions):RuntimeBindi
   bindLegacyProjectCommand(callback){legacyDrop?.();legacyDrop=undefined;if(callback!==null){if(typeof callback!=='function')fail('E_RUNTIME_COMMAND_HANDLER');legacyDrop=bind(data=>callback(encode(data)));}},
   receiveProjectCommand(value,receipt){if(role!=='engine'||!active(commandEntry)){ack(receipt);return false;}const observedGeneration=generation,entry=commandEntry,owned=snapshot(value);if(!owned||generation!==observedGeneration||commandEntry!==entry||!active(entry)||queue.length>=maxCommands||queuedBytes+owned.bytes>maxBytes){ack(receipt);return false;}queue.push({...owned,receipt,entry});queuedBytes+=owned.bytes;requestPump();return true;},
   playtestStatus(){const current=activePlaytest();return current&&{identity:current.identity,ready:current.ready};},
-  receivePlaytestCommand(value,owner,receipt){
+  receivePlaytestCommand(value,owner,receipt,admit){
    const current=activePlaytest(),owned=snapshot(value);
    if(!current||current.identity!==owner||!owned||current!==activePlaytest()||queue.length>=maxCommands||queuedBytes+owned.bytes>maxBytes){
     ack(receipt);return false;
    }
-   queue.push({...owned,receipt,entry:current.entry,playtest:current});queuedBytes+=owned.bytes;requestPump();return true;
+   queue.push({...owned,receipt,admit,entry:current.entry,playtest:current});queuedBytes+=owned.bytes;requestPump();return true;
   },
   openEntry(){
    if(role==='host')fail('E_RUNTIME_ROLE');if(!active())fail('E_RUNTIME_CLOSING');if(entries.size>=maxEntries){overflow=true;fail('E_RUNTIME_ENTRY_BUDGET');}

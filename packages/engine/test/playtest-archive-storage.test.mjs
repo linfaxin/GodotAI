@@ -1314,9 +1314,10 @@ test('deleting a non-leaf moves the shared prefix once and keeps the surviving f
     const archive = await createPortableFixture(db, PLAYTEST_SCHEMA_VERSION);
     archive.append('original', [frame(1), frame(2)]);
     archive.finish('original', 'complete');
+    const heal = [{ kind: 'set', path: ['count'], value: 2 }];
     const second = { ...frame(2), storeCommits: [
       { reason: 'damage', timestamp: 100, state: { kind: 'full', json: '{"count":1}' } },
-      { reason: 'heal', timestamp: 101 },
+      { reason: 'heal', timestamp: 101, operations: heal },
     ] };
     const origin = { run: archive.header.recordingRun, captureId: 1 };
     archive.forkAndAppendFirst('removed', 'original', 1, second, origin);
@@ -1342,6 +1343,8 @@ test('deleting a non-leaf moves the shared prefix once and keeps the surviving f
     assert.equal(exported.coveredFrom, 2);
     assert.deepEqual(exported.dump.frames.map(entry => [entry.reason, entry.state.count]),
       [['checkpoint', 1], ['damage', 1], ['heal', 2]]);
+    assert.deepEqual(exported.dump.frames.at(-1).operations, heal);
+    assert.deepEqual(JSON.parse(reopened.checkpointStoreHistory('shorter', 2)).frames.at(-1).operations, heal);
     assert.equal(reopened.frameTarget('longer', 2).frameId, target.frameId);
     assert.equal(reopened.feedbackById('shorter', feedback.feedbackId).text, 'Shared feedback');
     assert.deepEqual(reopened.paths().map(path => [path.id, path.parent, path.cut]), [

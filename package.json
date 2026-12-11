@@ -14,6 +14,7 @@
     "dev:playground": "pnpm --filter @godot-js/playground dev",
     "dev:playground:2d": "pnpm --filter @godot-js/playground dev:2d",
     "test:playground": "pnpm --filter @godot-js/playground typecheck && pnpm --filter @godot-js/playground test",
+    "test:store-parity": "node scripts/test/store-parity.mjs",
     "test": "node scripts/test/run-runtime-matrix.mts",
     "test:skip-builds": "node scripts/test/run-runtime-matrix.mts --skip-builds",
     "test:react": "pnpm --filter @godot-js/react test && pnpm --filter @godot-js/react-build test",

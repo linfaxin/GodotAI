@@ -4,7 +4,7 @@ import { canonicalIdentityJson } from '../identities.js';
 import { pckMd5 } from '../pck-index.js';
 import { decodePlaytestStore, encodePlaytestStore, MAX_PLAYTEST_STORE_DELTA_CHAIN, validateParsedPlaytestData } from './archive-store-codec.js';
 import { diffStoreValues, isPlaytestFrameId, type PlaytestFramePosition, type PlaytestFrameSelector } from './frame-selection.js';
-import { selectStoreValue } from './store.js';
+import { selectStoreValue, type StoreOperation } from './store.js';
 import { MAX_CHECKPOINT_HISTORY_BYTES, MAX_STORE_HISTORY_FRAMES } from './store-history.js';
 import {
   MAX_FRAME_BYTES, MAX_PLAYTEST_STEPS, followsPlaytestFrame, playtestBytes, playtestJSON, playtestSimulationStep, playtestSimulationTimeMs, readPlaytestStoreCommits, validPlaytestCheckpoint, validPlaytestCheckpointFields, validPlaytestContract, validPlaytestFrame, validPlaytestState,
@@ -27,6 +27,9 @@ export type PlaytestArchiveVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 export const MAX_PLAYTEST_FILE_BYTES = 320 * 1024 * 1024;
 export const PLAYTEST_ASSET_BYTES = 110 * 1024 * 1024;
 export const MAX_PLAYTEST_EXCERPT_POSITIONS = 600;
+
+type ArchiveHistoryFrame = { state: PlaytestObject; reason: string; tickedTimeMs: number; timestamp: number;
+  operations?: readonly StoreOperation[] };
 export const MAX_PLAYTEST_EXCERPT_BYTES = 8 * 1024 * 1024;
 export const MAX_PLAYTEST_STORE_TASKS = 32;
 export const MAX_PLAYTEST_APPEND_FRAMES = 64;
@@ -34,6 +37,8 @@ export const MAX_PLAYTEST_APPEND_FRAMES = 64;
 export type PlaytestStoreTask =
   | { op: 'query'; at: PlaytestFrameSelector; field?: string }
   | { op: 'history'; at: PlaytestFrameSelector }
+  | { op: 'evidence'; at: PlaytestFrameSelector }
+  | { op: 'events'; at: PlaytestFrameSelector }
   | { op: 'diff'; from: PlaytestFrameSelector; to: PlaytestFrameSelector; field?: string };
 
 export interface PlaytestFeedback {
@@ -281,14 +286,14 @@ function readStorePosition(value: unknown, defaultTimeline?: () => string): Play
 }
 
 function parseStoreTask(input: unknown, defaultTimeline?: () => string): PlaytestStoreTask {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('Expected a Store query, diff or history task');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('Expected a Store or archived evidence task');
   const { op, at, from, to, field = '' } = input as Record<string, unknown>;
-  if (op === 'history') return { op, at: readStorePosition(at, defaultTimeline) };
+  if (op === 'history' || op === 'evidence' || op === 'events') return { op, at: readStorePosition(at, defaultTimeline) };
   if (typeof field !== 'string' || field.length > 512) throw Error('Expected a Store field up to 512 characters');
   selectStoreValue(null, field);
   if (op === 'query') return { op, at: readStorePosition(at, defaultTimeline), field };
   if (op === 'diff') return { op, from: readStorePosition(from, defaultTimeline), to: readStorePosition(to, defaultTimeline), field };
-  throw Error('Expected a Store query, diff or history task');
+  throw Error('Expected a Store or archived evidence task');
 }
 
 function queryStore(read: (at: PlaytestFramePosition) => PlaytestValue, at: PlaytestFramePosition, field: string) {
@@ -1235,7 +1240,7 @@ export class PlaytestArchive {
     const base = anchor === 0 ? undefined : this.frameAt(chain, anchor).frame;
     const ms = (frame?: Pick<PlaytestFrame, 'step' | 'simulationStep' | 'simulationTimeMs'>) =>
       frame ? playtestSimulationTimeMs(frame) : 0;
-    const frames = [{ state: base?.store ?? initial, reason: base ? 'checkpoint' : 'init', tickedTimeMs: ms(base), timestamp: 0 }];
+    const frames: ArchiveHistoryFrame[] = [{ state: base?.store ?? initial, reason: base ? 'checkpoint' : 'init', tickedTimeMs: ms(base), timestamp: 0 }];
     const start = Math.max(1, from, anchor + 1);
     let coveredFrom = start;
     let bytes = playtestBytes(playtestJSON(frames[0]));
@@ -1249,8 +1254,8 @@ export class PlaytestArchive {
         coveredFrom = frame.step + 1;
         continue;
       }
-      for (const { reason, timestamp, tickedTimeMs, store: state } of history) {
-        const entry = { reason, timestamp, tickedTimeMs, state };
+      for (const { reason, timestamp, tickedTimeMs, store: state, operations } of history) {
+        const entry = { reason, timestamp, tickedTimeMs, state, ...(operations && { operations }) };
         bytes += playtestBytes(playtestJSON(entry));
         if (frames.length >= MAX_STORE_HISTORY_FRAMES || bytes > MAX_PLAYTEST_EXCERPT_BYTES) throw Error('Store history range exceeds its export budget');
         frames.push(entry);
@@ -1278,10 +1283,9 @@ export class PlaytestArchive {
       if (first > oldest) anchor = this.lastStoreHistoryAnchor(chain, oldest, first - 1) ?? (oldest === 1 ? 0 : oldest);
     }
     const initialState = this.header.initial.store;
-    type HistoryFrame = { state: PlaytestObject; reason: string; tickedTimeMs: number; timestamp: number };
-    const entries: { frame: HistoryFrame; bytes: number }[] = [];
+    const entries: { frame: ArchiveHistoryFrame; bytes: number }[] = [];
     let bytes = playtestBytes(JSON.stringify(initialState)) + 120;
-    const push = (frame: HistoryFrame) => {
+    const push = (frame: ArchiveHistoryFrame) => {
       const size = playtestBytes(JSON.stringify(frame)) + 1;
       entries.push({ frame, bytes: size });
       bytes += size;
@@ -1303,12 +1307,16 @@ export class PlaytestArchive {
         }
         if (!entries.length && !commits?.length)
           push({ state: frame.store, reason: 'checkpoint', tickedTimeMs: playtestSimulationTimeMs(frame), timestamp: 0 });
-        for (const { reason, timestamp, tickedTimeMs, store: state } of commits ?? [])
-          push({ reason, timestamp, tickedTimeMs, state });
+        for (const { reason, timestamp, tickedTimeMs, store: state, operations } of commits ?? [])
+          push({ reason, timestamp, tickedTimeMs, state, ...(operations && { operations }) });
       }
     }
     // A legacy frame can supply its settled state even when it has no readable commits.
     const frames = entries.map(entry => entry.frame);
+    if (frames[0]?.operations) {
+      const { operations: _prior, ...base } = frames[0];
+      frames[0] = base;
+    }
     if (!frames.length || playtestJSON(frames.at(-1)!.state) !== playtestJSON(target.store))
       frames.push({ state: target.store, reason: 'checkpoint', tickedTimeMs, timestamp: 0 });
     const json = JSON.stringify({ frames, currentFrameIndex: frames.length - 1, initialState, tickedTimeMs });
@@ -1351,6 +1359,12 @@ export class PlaytestArchive {
       const { op } = task;
       try {
         if (op === 'history') return { op, ...this.frameStoreHistory(task.at.timeline, task.at.step, task.at.frameId) };
+        if (op === 'evidence') return { ok: true as const, op, ...this.frameEvidence(task.at.timeline, task.at.step, task.at.frameId) };
+        if (op === 'events') {
+          const { timeline, step, frameId, ownerPath, frame } = this.frameTarget(task.at.timeline, task.at.step, task.at.frameId);
+          const { input, held, effects } = 'clock' in frame ? frame : { input: [], held: [], effects: [] };
+          return { ok: true as const, op, timeline, step, frameId, ownerPath, input, held, effects };
+        }
         const { field = '' } = task;
         return op === 'query' ? { op, ...queryStore(read, this.resolvePosition(task.at), field) }
           : { op, ...diffStore(read, this.resolvePosition(task.from), this.resolvePosition(task.to), field) };

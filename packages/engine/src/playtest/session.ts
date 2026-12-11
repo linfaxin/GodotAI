@@ -35,6 +35,7 @@ export interface PlaytestSessionEvent {
   playbackRate?: number;
   recording?: 'pending' | 'eligible' | 'unsupported';
   through?: number;
+  iteration?: number;
   renderSerial?: number;
   geometryEpoch?: number;
   manual?: boolean;
@@ -210,7 +211,7 @@ export class PlaytestSession {
   }
 
   async prepare(header: Pick<PlaytestHeader, 'contract' | 'initial'>, steps: number, target: number,
-    read: ReadFrames, options: SourceOptions & { candidate?: boolean; fast?: boolean; single?: boolean } = {}) {
+    read: ReadFrames, options: SourceOptions & { candidate?: boolean; fast?: boolean; single?: boolean; beforeSeek?: () => void } = {}) {
     if (!Number.isSafeInteger(steps) || steps > MAX_PLAYTEST_STEPS || !Number.isSafeInteger(target) || target < 1 || target > steps) throw Error('Target is outside the recorded prefix');
     options.signal?.throwIfAborted();
     const declaration = await this.send('prepare', {
@@ -220,6 +221,7 @@ export class PlaytestSession {
     const load = this.attachSource(0, steps, target, read, options);
     await load(Math.min(32, target));
     options.signal?.throwIfAborted();
+    options.beforeSeek?.();
     await this.send('seek', { step: target, fast: options.fast !== false, single: options.single === true });
   }
 

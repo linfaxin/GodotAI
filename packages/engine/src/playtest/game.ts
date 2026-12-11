@@ -1,8 +1,10 @@
 /** The project side of playtest v1. Also shipped as source in the Godot template. */
-import { applyStoreRecipe, createGameStoreScope, createStorePublisher, readStoreScope, requireSynchronous, selectStoreValue, snapshotStore, updateStoreScope,
-  type GameStoreReader, type GameStoreScope, type StageStoreWriteback, type StoreObject, type StorePath, type StoreRecipe,
+import { applyStoreRecipe, createGameStoreScope, createStorePublisher, readStoreOperations, readStoreScope, requireSynchronous, selectStoreValue, snapshotStore, storeRecipeOperations, updateStoreScope,
+  type GameStoreReader, type GameStoreScope, type StageStoreWriteback, type StoreObject, type StoreOperation, type StorePath, type StoreRecipe,
   type StoreScope, type StoreSelector, type StoreSnapshot, type StoreWritebackReceipt, type StoreWritebackResult } from './store.js';
 import { playtestBytes, playtestJSON, type PlaytestObject, type PlaytestValue } from './playtest-data.js';
+import { LIVE_STORE_CHANNEL, MAX_LIVE_STORE_BYTES, liveStoreError, liveStoreJSON, liveStorePredicateJSON, liveStoreSequence, readLiveStoreCommand,
+  type LiveStoreCapabilities, type LiveStoreCommand, type LiveStoreHistoryWireEntry, type LiveStoreOperation, type LiveStoreWireResult } from './live.js';
 import { decodePlaytestStore, encodePlaytestStore } from './archive-store-codec.js';
 import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_BYTES, MAX_STORE_COMMITS_PER_STEP, StoreHistory, type StoreCommit, type StoreHistoryDump } from './store-history.js';
 export { MAX_PLAYTEST_DATA_DEPTH, playtestBytes, playtestJSON, type PlaytestObject, type PlaytestValue } from './playtest-data.js';
@@ -14,6 +16,7 @@ export const PLAYTEST_CHANNEL = 'godotai.playtest/1';
 export const PLAYTEST_GROUP = '__godotai_playtest_v1';
 export const PLAYTEST_TICK_RATE = 60;
 const defaultDeltaMs = 1000 / PLAYTEST_TICK_RATE;
+const MAX_PENDING_INPUTS = 48;
 export const MAX_PLAYTEST_DELTA_MS = 1000;
 const validPlaytestDelta = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
   && value > 0 && value <= MAX_PLAYTEST_DELTA_MS;
@@ -94,7 +97,7 @@ export interface PlaytestStepRequest {
 
 export function validPlaytestStep(value: unknown): value is PlaytestStepRequest {
   if (!isObject(value) || !Number.isSafeInteger(value.steps) || Number(value.steps) < 1 || Number(value.steps) > MAX_CAPTURE_STEP_BATCH
-    || value.input !== undefined && (!Array.isArray(value.input) || value.input.length > 48 || !value.input.every(edge =>
+    || value.input !== undefined && (!Array.isArray(value.input) || value.input.length > MAX_PENDING_INPUTS || !value.input.every(edge =>
       isObject(edge) && typeof edge.action === 'string' && idPattern.test(edge.action) && typeof edge.pressed === 'boolean'
       && Object.keys(edge).length === 2))
     || value.pointers !== undefined && (!Array.isArray(value.pointers) || value.pointers.length > 24
@@ -160,15 +163,17 @@ export function followsPlaytestFrame(frame: PlaytestFrame, priorSimulationStep: 
     && frame.inputTimeMs! >= priorInputTimeMs
     && (frame.simulationTimeMs === undefined || frame.simulationTimeMs === priorSimulationTimeMs + frame.deltaMs!));
 }
-export type PlaytestStoreCommit = { reason: string; timestamp: number; state?: ReturnType<typeof encodePlaytestStore> };
+export type PlaytestStoreCommit = { reason: string; timestamp: number; state?: ReturnType<typeof encodePlaytestStore>;
+  operations?: readonly StoreOperation[] };
 
 export function readPlaytestStoreCommits(frame: PlaytestFrame) {
   if (frame.storeCommits === undefined) return undefined;
   if (!frame.storeCommits.length) return [];
   const final = JSON.stringify(frame.store);
-  return frame.storeCommits.map(({ reason, timestamp, state }, index) => ({
+  return frame.storeCommits.map(({ reason, timestamp, state, operations }, index) => ({
     index, reason, timestamp, tickedTimeMs: playtestSimulationTimeMs(frame),
     store: state ? decodePlaytestStore(state.kind, state.json, final) : JSON.parse(final) as PlaytestObject,
+    ...(operations !== undefined && { operations: readStoreOperations(operations) }),
   }));
 }
 
@@ -182,6 +187,7 @@ function validStoreCommits(frame: PlaytestFrame) {
     return commits.every((commit, index) => {
       if (!isObject(commit) || typeof commit.reason !== 'string' || !commit.reason.length || commit.reason.length > 128
         || !Number.isSafeInteger(commit.timestamp) || Number(commit.timestamp) < 0) return false;
+      if (commit.operations !== undefined) readStoreOperations(commit.operations);
       if (index === commits.length - 1) return !Object.hasOwn(commit, 'state');
       if (!isObject(commit.state) || typeof commit.state.json !== 'string' || playtestBytes(commit.state.json) > MAX_FRAME_BYTES)
         return false;
@@ -406,6 +412,7 @@ type PendingStoreWriteback<State> = {
 /** Gameplay changes commit once in the current step. The controller owns the step and its side effects. */
 export class ControlledPlaytestStore<State extends PlaytestObject> {
   #value: StoreSnapshot<State>;
+  #storeRevision = 0;
   #presentation: ReturnType<typeof createStorePublisher<State>>;
   #native: Readonly<PlaytestObject> = Object.freeze({});
   #draft?: {
@@ -448,16 +455,18 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     | 'getInitialState' | 'getHistoryLength' | 'getPruneEpoch' | 'getHistoryDuration' | 'getFrameInfoAt' | 'dump'
     | 'dumpRange' | 'onSeek' | 'travelToIndex' | 'restoreFromDump' | 'mergeFrom' | 'retentionMs'>;
   #history: StoreHistory<State>;
+  #recordOperations: boolean;
   #lastCommits: StoreCommit<State>[] | undefined = [];
   #canSeekLocally?: () => boolean;
 
   constructor(stateVersion: string, initial: State, seed?: number,
-    options?: { storage?: PlaytestObject; scopedStorage?: true; storageBinding?: PlaytestStorageBinding; maxHistoryDuration?: number }) {
+    options?: { storage?: PlaytestObject; scopedStorage?: true; storageBinding?: PlaytestStorageBinding; maxHistoryDuration?: number; recordOperations?: boolean }) {
     if (!idPattern.test(stateVersion) || seed !== undefined && !validRandomState(seed))
       throw Error('Invalid controlled store identity');
     const binding = options?.storageBinding;
     if (binding && options?.storage !== undefined) throw Error('Playtest storage already has a host binding');
     this.scopedStorage = options?.scopedStorage === true;
+    this.#recordOperations = options?.recordOperations === true;
     const storage = binding ? binding.snapshot() : options?.storage ?? (this.scopedStorage ? {} : undefined);
     if ((binding || storage !== undefined) && !this.validStorage(storage)) throw Error('Invalid playtest storage');
     this.#storageBinding = binding;
@@ -468,7 +477,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     this.#presentation = createStorePublisher<State>(this.#value);
     this.reader = this.#presentation.reader;
     this.#history = new StoreHistory(this.#value, state => {
-      this.#value = state;
+      this.installValue(state);
       this.#lastCommits = [];
       this.publish(state);
     }, () => {
@@ -499,6 +508,24 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   }
 
   get value(): StoreSnapshot<State> { return this.#value; }
+  get storeRevision(): number { return this.#storeRevision; }
+
+  private installValue(value: StoreSnapshot<State>) {
+    if (value !== this.#value) this.#storeRevision++;
+    this.#value = value;
+  }
+
+  /** @internal Project only the requested field of an owned history frame. */
+  liveHistoryEntry(index:number,path:string): LiveStoreHistoryWireEntry | undefined {
+    const frame = this.#history.peekFrame(index);
+    if (!frame) return;
+    const value = selectStoreValue<PlaytestValue>(frame.state as PlaytestObject,path);
+    const json = value === undefined ? undefined : liveStoreJSON(value);
+    if (value !== undefined && json === undefined) return;
+    return {index,reason:frame.reason,timestamp:frame.timestamp,tickedTimeMs:frame.tickedTimeMs,
+      operationsAvailable:frame.operations !== undefined,found:value !== undefined,...(json !== undefined && {json})};
+  }
+
   get step(): number { return this.#step; }
   get native(): Readonly<PlaytestObject> { return this.#native; }
   get hasPendingEffects() { return this.#pending.length > 0; }
@@ -716,7 +743,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     this.applyStorage(nextStorage);
     this.#pending = pending;
     this.#pointers = pointers?.map(pointer => ({ ...pointer }));
-    this.#value = value;
+    this.installValue(value);
     this.#step = step;
     this.#restoredCheckpoint = true;
     this.#rng = checkpoint.rng;
@@ -770,24 +797,24 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     const draft = this.#draft;
     if (!draft || draft.prepared || draft.written || draft.preparing) throw Error('Controlled store requires one commit per step');
     const next = snapshotStore(value, this.#value);
-    this.trackCommit(next, reason);
+    this.trackCommit(next, reason, this.#recordOperations ? [{ kind: 'set', path: [], value: next }] : undefined);
     draft.value = next;
     draft.replacement = draft.written = true;
   }
 
   /** Stage another synchronous write; uncommitted snapshots never reach subscribers. */
   update(recipe: StoreRecipe<State>) {
-    this.edit(value => applyStoreRecipe(value, recipe));
+    this.edit(value => applyStoreRecipe(value, recipe, this.#recordOperations));
   }
 
   commitChange(reason: string, recipe: StoreRecipe<State>) {
-    this.edit(value => applyStoreRecipe(value, recipe), false, reason);
+    this.edit(value => applyStoreRecipe(value, recipe, this.#recordOperations), false, reason);
   }
 
   /** Keep a slice across steps and resolve each write in the current root transaction. */
   createScope<Slice extends object>(select: StoreSelector<State, Slice>): GameStoreScope<Slice> {
     return createGameStoreScope<State, Slice>(this.reader, () => this.read(), (change, reason) => this.edit(change, false, reason),
-      stage => this.writeback(stage), select);
+      stage => this.writeback(stage), select, this.#recordOperations);
   }
 
   scope<U extends object = StoreObject>(path: StorePath): StoreScope<U> {
@@ -799,7 +826,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     };
     const update = (recipe: StoreRecipe<U>, reason?: string) => {
       assertOwner();
-      this.edit(value => updateStoreScope(value, keys, recipe), false, reason);
+      this.edit(value => updateStoreScope(value, keys, recipe, this.#recordOperations), false, reason);
     };
     return Object.freeze({
       read: () => { assertOwner(); return readStoreScope<U>(owner.value, keys); },
@@ -815,14 +842,15 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     return draft.writingBack ? draft.value : draft.prepared ?? draft.value;
   }
 
-  private trackCommit(next: StoreSnapshot<State>, reason: string) {
+  private trackCommit(next: StoreSnapshot<State>, reason: string, explicit?: readonly StoreOperation[]) {
     const draft = this.#draft!;
     if (!draft.commits || next === draft.value) return;
     if (draft.commits.length >= MAX_STORE_COMMITS_PER_STEP || typeof reason !== 'string' || !reason.length || reason.length > 128) {
       draft.commits = undefined;
       return;
     }
-    draft.commits.push({ reason, state: next, timestamp: Date.now() });
+    const operations = this.#recordOperations ? explicit ?? storeRecipeOperations(draft.value, next) : undefined;
+    draft.commits.push({ reason, state: next, timestamp: Date.now(), ...(operations && { operations }) });
   }
 
   private edit(change: (snapshot: StoreSnapshot<State>) => StoreSnapshot<State> | undefined, writeback = false,
@@ -907,7 +935,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
       catch (error) { writeback.result = { status: 'failed', error }; }
     }
     const simulatedTime = deltaMs ?? (draft.step === this.#step ? 0 : defaultDeltaMs);
-    this.#value = value;
+    this.installValue(value);
     this.#step = draft.step;
     this.#rng = draft.rng;
     this.#timers = draft.timers;
@@ -992,6 +1020,15 @@ export function playtestDifferences(expected: PlaytestFrame, actual: PlaytestFra
 
 type Mode = 'idle' | 'presenting' | 'viewing' | 'live' | 'record' | 'preparing' | 'replay' | 'buffering' | 'parked' | 'takeover' | 'branch' | 'failed';
 export type PlaytestCaptureStatus = 'waiting-input' | 'recording' | 'pausing' | 'paused';
+type LiveMutation = Exclude<LiveStoreCommand, {kind:'read' | 'history' | 'operation'}>;
+type LiveOperation = {
+  intent: string;
+  receipt: LiveStoreOperation;
+  target: number;
+  kind: 'pause' | 'resume' | 'step';
+  inputTimeMs?: number;
+  until?: { path: string; equals: string };
+};
 
 type PendingStep = {
   step: number;
@@ -1018,6 +1055,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private target = 0;
   private settled = 0;
   private held = new Set<string>();
+  private readonly physicalHeld = new Set<string>();
   private inputs: PlaytestInput[] = [];
   private inputEffects = new Map<string, PlaytestEffect>();
   private applied: PlaytestInput[] = [];
@@ -1053,6 +1091,11 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private pendingStep?: PendingStep;
   private parkedFrame?: PlaytestFrame;
   private settling = false;
+  private liveOwner = 0;
+  private liveOperationHead = 0;
+  private livePaused = false;
+  private liveOperations = new Map<number, LiveOperation>();
+  private activeLiveOperation?: LiveOperation;
 
   constructor(private readonly game: PlaytestGame<State>) {
     if (!validPlaytestContract(game.contract) || game.contract.variableDelta && !game.setPhysicsTimeScale || !(game.store instanceof ControlledPlaytestStore)
@@ -1091,30 +1134,53 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     this.waitingForFirstInput = pause;
     if (pause) this.game.pause(true);
     this.emit('ready', { contract: this.game.contract, initial: this.initial });
+    this.game.publish({ channel: LIVE_STORE_CHANNEL, kind: 'ready' });
+  }
+
+  private admitsInput(releasing = false) {
+    return !!this.initial && !this.manualCapture && ['idle', 'live', 'record', 'takeover', 'branch'].includes(this.mode)
+      && (releasing || !this.livePaused && this.activeLiveOperation?.kind !== 'pause');
   }
 
   input(action: string, pressed: boolean, repeated = false) {
-    if (!this.initial || this.manualCapture || repeated || !this.game.contract.actions.includes(action)) return;
-    if (!['idle', 'live', 'record', 'takeover', 'branch'].includes(this.mode)) return;
-    // A release from before takeover must not start the new input session.
-    if (this.mode === 'takeover' && !pressed && !this.inputs.length) return;
-    if (this.inputs.length >= 48) {
+    if (!this.admitsInput(!pressed) || repeated || !this.game.contract.actions.includes(action)) return;
+    if (!this.physicalHeld.has(action)) {
+      if (!pressed) return;
+      // A scripted hold owns the action until release. Takeover clears inherited replay holds.
+      let held = !this.transfer && this.mode !== 'takeover' && this.held.has(action);
+      for (let index = this.inputs.length - 1; index >= 0; index--) {
+        const edge = this.inputs[index];
+        if (edge.action !== action) continue;
+        held = edge.pressed;
+        break;
+      }
+      if (held) return;
+    }
+    const consumed = this.pendingStep?.consumedInput ?? 0;
+    // While paused only releases can arrive. They queue behind any admitted step inputs.
+    if (!this.livePaused && this.inputs.length - consumed >= MAX_PENDING_INPUTS) {
       // Keep previously admitted input intact while the recording is paused.
       if (this.capturePaused || this.capturePauseRequest) return;
       if ((this.mode === 'record' || this.mode === 'branch') && !this.streamFailed) {
         this.emit('capture-ended', { through: this.settled, reason: 'input-capacity' });
         this.streamFailed = true;
       }
-      this.inputs = Array.from(this.held, held => ({ action: held, pressed: false }));
+      const releases = new Set(this.physicalHeld);
+      for (const edge of this.inputs.slice(consumed))
+        if (!edge.pressed) releases.add(edge.action);
+      this.inputs.splice(consumed, this.inputs.length - consumed,
+        ...Array.from(releases, action => ({ action, pressed: false })));
+      this.physicalHeld.clear();
     }
+    if (pressed) this.physicalHeld.add(action);
+    else this.physicalHeld.delete(action);
     this.inputs.push({ action, pressed });
     this.notifyCaptureState();
   }
 
   /** Admit the latest resolved intent for this name. Replay supplies the recorded value. */
   inputEffect(name: string, value: PlaytestValue): boolean {
-    if (!this.initial || this.manualCapture || this.settling
-        || !['idle', 'live', 'record', 'takeover', 'branch'].includes(this.mode)) return false;
+    if (!this.admitsInput() || this.settling) return false;
     if (!idPattern.test(name) || name === pointerEffect || this.game.contract.scopedStorage && name === storageEffect)
       throw Error('Invalid controlled input effect name');
     if (this.inputEffects.size >= 64 && !this.inputEffects.has(name)) return false;
@@ -1130,9 +1196,15 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   pointer(input: PlaytestPointer) {
-    if (!this.initial || this.manualCapture || !['idle', 'live', 'record', 'takeover', 'branch'].includes(this.mode))
-      return false;
-    return this.game.store.queuePointers([input], input.phase === 'up' || input.phase === 'cancel');
+    const releasing = input.phase === 'up' || input.phase === 'cancel';
+    return this.admitsInput(releasing) && this.game.store.queuePointers([input], releasing);
+  }
+
+  private queueScriptedInput(input: readonly PlaytestInput[]) {
+    for (const edge of input) {
+      this.physicalHeld.delete(edge.action);
+      this.inputs.push({ ...edge });
+    }
   }
 
   private hasInput() {
@@ -1142,19 +1214,15 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   releaseInput() {
     if (this.manualCapture || !['idle', 'live', 'record', 'branch', 'takeover'].includes(this.mode)) return;
     this.game.store.releasePointers();
-    const held = new Set(this.held);
-    for (const edge of this.inputs) {
-      if (edge.pressed) held.add(edge.action);
-      else held.delete(edge.action);
-    }
+    const hadPhysicalInput = this.physicalHeld.size > 0;
     if (this.mode === 'takeover' && !this.capturePaused && !this.capturePauseRequest) {
       this.inputs = [];
       this.inputEffects.clear();
-      this.notifyCaptureState();
-      return;
+    } else {
+      for (const action of this.physicalHeld) this.inputs.push({ action, pressed: false, cause: 'focus-lost' });
     }
-    for (const action of held) this.inputs.push({ action, pressed: false, cause: 'focus-lost' });
-    if (held.size) this.notifyCaptureState();
+    this.physicalHeld.clear();
+    if (hadPhysicalInput || this.mode === 'takeover') this.notifyCaptureState();
   }
 
   private observe(value = this.game.store.value, attach = true): PlaytestState {
@@ -1191,6 +1259,126 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     } catch { failed(); }
   }
 
+  private liveCapabilities(): LiveStoreCapabilities {
+    const qualified = !!this.game.staged && this.configured && (this.mode === 'idle' || this.mode === 'live');
+    return { interpreted: true, pause: qualified, physics: qualified,
+      inputOnly: qualified && this.game.contract.inputFrames === true && !!this.game.applyInput };
+  }
+
+  private commandLive(command: LiveStoreCommand): LiveStoreWireResult {
+    if (!this.initial) return liveStoreError('not_ready');
+    const owner = command.owner;
+    if (!owner) return liveStoreError('owner_changed');
+    if (owner < this.liveOwner) return liveStoreError('owner_changed');
+    if (owner !== this.liveOwner) {
+      if (this.activeLiveOperation) this.completeLive('failed', 'project_step_failed');
+      this.liveOwner = owner;
+      this.liveOperationHead = 0;
+      this.liveOperations.clear();
+    }
+    if (command.kind === 'read') {
+      const store = this.game.store;
+      const path = command.path ?? '';
+      const value = selectStoreValue<PlaytestValue>(store.value as PlaytestObject, path);
+      const json = value === undefined ? undefined : liveStoreJSON(value);
+      if (value !== undefined && json === undefined) return liveStoreError('too_large');
+      return {ok:true,result:{kind:'snapshot',owner,path,found:value !== undefined,step:this.settled,
+        simulationStep:store.step,storeRevision:store.storeRevision,capabilities:this.liveCapabilities(),
+        ...(this.game.contract.inputFrames && {inputTimeMs: this.inputTimeMs}),
+        ...(this.livePaused && !this.activeLiveOperation && {paused: true}),
+        history:{index:store.storeHistory.getCurrentFrameIndex(),length:store.storeHistory.getHistoryLength(),
+          pruneEpoch:store.storeHistory.getPruneEpoch()}, ...(json !== undefined && {json})}};
+    }
+
+    if (command.kind === 'history') {
+      const history = this.game.store.storeHistory;
+      const pruneEpoch = history.getPruneEpoch(), length = history.getHistoryLength();
+      const first = command.cursor?.index ?? 0, path = command.path ?? '';
+      if (command.cursor && (command.cursor.pruneEpoch !== pruneEpoch || first > length))
+        return liveStoreError('invalid_cursor');
+      const entries:LiveStoreHistoryWireEntry[] = [];
+      let remaining = MAX_LIVE_STORE_BYTES - 2;
+      for (let index = first; index < Math.min(length,first + (command.limit ?? 8)); index++) {
+        const entry = this.game.store.liveHistoryEntry(index,path);
+        const encoded = entry && liveStoreJSON(entry,remaining);
+        if (!encoded || !entry) {
+          if (!entries.length) return liveStoreError('too_large');
+          break;
+        }
+        remaining -= playtestBytes(encoded)+1;
+        entries.push(entry);
+      }
+      return {ok:true,result:{kind:'history',owner,path,entries,length,next:{pruneEpoch,index:first+entries.length}}};
+    }
+
+    const operationId = command.operationId;
+    const previous = this.liveOperations.get(operationId);
+    if (command.kind === 'operation') return previous ? {ok:true,result:previous.receipt}
+      : liveStoreError(operationId <= this.liveOperationHead ? 'operation_expired' : 'not_found');
+    const mutation = command as LiveMutation;
+    const intent = playtestJSON(mutation);
+    if (previous) return previous.intent === intent ? {ok:true,result:previous.receipt} : liveStoreError('operation_conflict');
+    if (operationId <= this.liveOperationHead) return liveStoreError('operation_expired');
+    if (!this.liveCapabilities().pause) return liveStoreError('unsupported');
+    if (this.activeLiveOperation || this.settling || this.pendingStep && mutation.kind !== 'pause') return liveStoreError('busy');
+
+    if (mutation.kind === 'step') {
+      if (!this.livePaused || mutation.inputOnly && !this.liveCapabilities().inputOnly)
+        return liveStoreError('not_ready');
+      if (mutation.input?.some(edge => !this.game.contract.actions.includes(edge.action)) ||
+        mutation.inputTimeMs !== undefined && (!this.game.contract.inputFrames || mutation.inputTimeMs < this.inputTimeMs) ||
+        mutation.input?.length && mutation.input.length + this.inputs.length > MAX_PENDING_INPUTS ||
+        this.step > Number.MAX_SAFE_INTEGER - mutation.steps)
+        return liveStoreError('invalid_input');
+    }
+    const operation: LiveOperation = { intent, kind:mutation.kind, target: this.pendingStep?.step ?? this.settled, receipt: {kind:'operation',owner,operationId,
+      from:this.settled,through:this.settled,simulationStep:this.game.store.step,paused:this.livePaused,status:'pending'} };
+    this.liveOperationHead = operationId;
+    this.liveOperations.set(operationId, operation);
+    if (this.liveOperations.size > 64) this.liveOperations.delete(this.liveOperations.keys().next().value!);
+    this.activeLiveOperation = operation;
+
+    if (mutation.kind === 'pause' || mutation.kind === 'resume') {
+      this.waitingForFirstInput = false;
+      if (this.mode === 'idle') this.mode = 'live';
+      if (!this.pendingStep) this.completeLive(mutation.kind === 'pause' ? 'paused' : 'resumed');
+    } else if (mutation.kind === 'step') {
+      if (mutation.until) {
+        operation.until = {path:mutation.until.path,equals:liveStorePredicateJSON(mutation.until.equals)!};
+        const current = selectStoreValue<PlaytestValue>(this.game.store.value as PlaytestObject, operation.until.path);
+        if (current === undefined) this.completeLive('path_missing');
+        else if (liveStorePredicateJSON(current) === operation.until.equals) this.completeLive('matched');
+      }
+      if (this.activeLiveOperation === operation) {
+        operation.target = this.settled + mutation.steps;
+        operation.inputTimeMs = mutation.inputTimeMs ?? this.inputTimeMs;
+        this.queueScriptedInput(mutation.input ?? []);
+        if (mutation.inputOnly) this.consumeInputFrame(this.lastClock!);
+        else {
+          try {
+            this.game.pause(false);
+            operation.receipt = {...operation.receipt,paused:false};
+          } catch { this.completeLive('failed','project_step_failed'); }
+        }
+      }
+    }
+    return {ok:true,result:operation.receipt};
+  }
+
+  private completeLive(status: LiveStoreOperation['status'], reason?: LiveStoreOperation['reason']) {
+    const operation = this.activeLiveOperation;
+    if (!operation) return;
+    this.activeLiveOperation = undefined;
+    this.livePaused = status !== 'resumed';
+    operation.receipt = { ...operation.receipt, status, through:this.settled, simulationStep:this.game.store.step,
+      paused:this.livePaused, ...(reason && {reason}) };
+    try { this.game.pause(this.livePaused); }
+    catch {
+      this.livePaused = false;
+      operation.receipt = {...operation.receipt, status:'failed',paused:false,reason:'project_step_failed'};
+    }
+  }
+
   private takeCheckpointHistory(message: PlaytestObject) {
     const history = message.stagedHistory === true ? this.checkpointHistoryParts.join('') : message.history;
     this.checkpointHistoryParts = [];
@@ -1199,7 +1387,14 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   command(message: unknown): boolean {
-    if (!isObject(message) || message.channel !== PLAYTEST_CHANNEL) return false;
+    if (!isObject(message)) return false;
+    if (message.channel === LIVE_STORE_CHANNEL) {
+      if (!liveStoreSequence(message.request)) return false;
+      const command = readLiveStoreCommand(message.command);
+      const result = command ? this.commandLive(command) : liveStoreError('invalid_input');
+      return this.game.publish({channel: LIVE_STORE_CHANNEL, kind: 'reply', request: message.request, result});
+    }
+    if (message.channel !== PLAYTEST_CHANNEL) return false;
     const command = message.command;
     const reject = (reason: string) => this.emit('rejected', { command, request: message.request ?? null, reason, step: this.step });
     const acknowledge = (fields: object = {}) => this.emit('ack', { command, request: message.request ?? null, ...fields });
@@ -1334,6 +1529,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         this.waitingForFirstInput = !this.manualCapture;
         if (this.manualCapture) {
           this.inputs = [];
+          this.physicalHeld.clear();
           this.inputEffects.clear();
         }
         this.game.pause(true);
@@ -1376,7 +1572,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
           || advance.steps > this.captureLimit - this.step || advance.input?.some(edge => !this.game.contract.actions.includes(edge.action))
           || advance.storage?.length && !this.game.contract.scopedStorage
           || advance.deltaMs !== undefined && !this.game.contract.variableDelta
-          || live && (!advance.inputOnly || this.inputs.length + (advance.input?.length ?? 0) > 48)) {
+          || live && (!advance.inputOnly || this.inputs.length + (advance.input?.length ?? 0) > MAX_PENDING_INPUTS)) {
           reject('invalid-capture-step'); break;
         }
         if (advance.inputOnly && (!this.game.contract.inputFrames || !this.lastClock)) { reject('input-frame-unavailable'); break; }
@@ -1386,8 +1582,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         if (advance.pointers?.length && !this.game.store.queuePointers(advance.pointers)) {
           reject('invalid-pointer-sequence'); break;
         }
-        const requested = (advance.input ?? []).map(edge => ({ action: edge.action, pressed: edge.pressed }));
-        this.inputs = live ? [...this.inputs, ...requested] : requested;
+        if (!live) this.inputs = [];
+        this.queueScriptedInput(advance.input ?? []);
         if (live && this.waitingForFirstInput && this.hasInput()) this.waitingForFirstInput = false;
         this.storageChanges = (advance.storage ?? []).map(change => ({ kind: 'external', name: storageEffect, value: change }));
         this.captureStep = { request, command, end: this.step + advance.steps, inputTimeMs: advance.inputTimeMs, deltaMs: advance.deltaMs,
@@ -1452,6 +1648,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         }
         if (this.mode === 'takeover') {
           this.inputs = [];
+          this.physicalHeld.clear();
           this.inputEffects.clear();
           this.mode = 'parked';
         }
@@ -1472,6 +1669,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
           || message.steps < 1 || message.steps > MAX_PLAYTEST_STEPS) { reject('source-range'); break; }
         this.sourceEnd = message.steps;
         this.inputs = [];
+        this.physicalHeld.clear();
         this.inputEffects.clear();
         this.mode = 'preparing';
         this.game.pause(true);
@@ -1557,6 +1755,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         if (this.step >= limit) { reject('step-capacity'); break; }
         this.captureLimit = limit;
         this.inputs = [];
+        this.physicalHeld.clear();
         this.game.store.releasePointers(true);
         if (message.manual === true) {
           this.manualCapture = true;
@@ -1597,7 +1796,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   budget(): number {
-    if (this.captureStep) return 1;
+    if (this.captureStep || this.activeLiveOperation && this.activeLiveOperation.target > this.settled) return 1;
     if (this.mode !== 'replay') return 0;
     const variable = this.game.contract.variableDelta === true;
     if (this.single || this.fast) return Math.min(this.target - this.step, this.source.length, this.single || variable ? 1 : 24);
@@ -1621,7 +1820,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     if (this.replayGate || this.settling || this.capturePaused || this.capturePauseRequest || !this.initial
       || ['presenting', 'viewing', 'preparing', 'buffering', 'parked', 'takeover', 'failed'].includes(this.mode)) return;
     if (this.manualCapture && !this.captureStep) return;
-    if (this.step === 0 && this.mode !== 'replay' && !this.captureStep && !this.hasInput()) return;
+    if (this.livePaused && (!this.activeLiveOperation || this.activeLiveOperation.target <= this.settled)) return;
+    if (this.step === 0 && this.mode !== 'replay' && !this.captureStep && !this.activeLiveOperation && !this.hasInput()) return;
     if (this.mode === 'idle') this.mode = 'live';
     if (this.step >= this.captureLimit && (this.mode === 'record' || this.mode === 'branch')) {
       this.emit('capture-ended', { through: this.settled, reason: 'step-capacity' });
@@ -1660,18 +1860,21 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   private prepareInput(simulationStep: number, source?: PlaytestFrame): PendingStep {
-    const input = (source?.input ?? this.inputs).slice();
+    const inputLimit = this.activeLiveOperation?.kind === 'step' ? MAX_PENDING_INPUTS : this.inputs.length;
+    const input = source ? source.input.slice() : this.inputs.slice(0, inputLimit);
+    const consumedInput = source ? 0 : input.length;
     if (this.transfer) input.unshift(...Array.from(this.held, action => ({ action, pressed: false, cause: 'takeover' as const })));
     const held = new Set(this.held);
     for (const edge of input) {
       if (edge.pressed) held.add(edge.action);
       else held.delete(edge.action);
     }
-    const scriptedInputTime = this.captureStep && (this.captureStep.inputTimeMs ?? this.inputTimeMs);
+    const scriptedInputTime = this.captureStep
+      ? this.captureStep.inputTimeMs ?? this.inputTimeMs : this.activeLiveOperation?.inputTimeMs;
     const inputTimeMs = this.game.contract.inputFrames
       ? source?.inputTimeMs ?? scriptedInputTime ?? Math.max(this.inputTimeMs, Date.now()) : 0;
     const deltaMs = simulationStep === this.game.store.step ? 0 : source?.deltaMs ?? this.captureStep?.deltaMs ?? defaultDeltaMs;
-    return { step: this.step + 1, simulationStep, deltaMs, inputTimeMs, input, held, consumedInput: source ? 0 : this.inputs.length };
+    return { step: this.step + 1, simulationStep, deltaMs, inputTimeMs, input, held, consumedInput };
   }
 
   private frameTiming(kind: 'tick' | 'input-only', simulationStep: number, inputTimeMs: number, deltaMs: number, settled = false) {
@@ -1712,7 +1915,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         input: pending.input, held: [...pending.held].sort(), ...state, clock, effects: this.game.store.preparedEffects(),
         ...(storageOnly && { storageOnly: true }), nativeSource: 'project',
         ...(this.game.contract.checkpointVersion === 1 ? { checkpoint: this.game.store.checkpoint(pending.held) } : {}) };
-      if (!validPlaytestFrame(frame, this.game.contract, pending.step) || playtestBytes(playtestJSON(frame)) > MAX_FRAME_BYTES)
+      if (!validPlaytestFrame(frame, this.game.contract, pending.step) ||
+        !this.activeLiveOperation && playtestBytes(playtestJSON(frame)) > MAX_FRAME_BYTES)
         throw Error('Invalid input frame');
       this.addFrameHistory(frame, true);
       const retainedTransfer = this.transfer;
@@ -1768,6 +1972,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private failStep(reason: string, error?: unknown) {
     this.pendingStep = undefined;
     this.game.store.abort(error ?? Error(reason));
+    if (this.activeLiveOperation) this.completeLive('failed', reason === 'unqualified-clock' ? 'unqualified_clock' : 'project_step_failed');
     if (this.mode === 'replay' || this.mode === 'buffering') { this.fail(reason); return; }
     if (!this.game.staged) { this.interruptCapture(reason, true); return; }
     this.mode = 'failed';
@@ -1786,7 +1991,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     this.replayGate = false;
     this.configured = validClock(clock) && tickRate === PLAYTEST_TICK_RATE && driverCount === 1 && Math.abs(timeScale - this.physicsScale) <= 1e-7;
     if (!this.configured) {
-      if (this.pendingStep) this.failStep('unqualified-clock');
+      if (this.pendingStep || this.activeLiveOperation) this.failStep('unqualified-clock');
       else if (this.mode === 'replay' || this.mode === 'buffering') this.fail('unqualified-clock');
       else if (this.mode === 'record' || this.mode === 'branch') this.interruptCapture('unqualified-clock', true);
       return;
@@ -1819,7 +2024,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
           clock, effects: this.game.store.preparedEffects(), nativeSource: 'project',
           ...(this.game.contract.checkpointVersion === 1 ? { checkpoint: this.game.store.checkpoint(pending.held) } : {}),
         };
-        if (this.mode !== 'live' && !validPlaytestFrame(frame, this.game.contract, pending.step))
+        if ((this.mode !== 'live' || this.activeLiveOperation) && !validPlaytestFrame(frame, this.game.contract, pending.step))
           throw Error('Invalid controlled observation');
         this.addFrameHistory(frame, true);
         this.finishStep(pending, state.native);
@@ -1853,6 +2058,15 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   private publishFrame(frame: PlaytestFrame) {
+    const live = this.activeLiveOperation;
+    if (live) {
+      const observed = live.until && selectStoreValue<PlaytestValue>(frame.store, live.until.path);
+      const matched = observed !== undefined && live.until && liveStorePredicateJSON(observed) === live.until.equals;
+      if (matched) this.completeLive('matched');
+      else if (live.until && observed === undefined) this.completeLive('path_missing');
+      else if (this.settled === live.target) this.completeLive(live.until ? 'condition_not_met' : live.kind === 'pause' ? 'paused' : 'advanced');
+      else live.receipt = {...live.receipt, through:this.settled,simulationStep:this.game.store.step};
+    }
     if (this.mode === 'live' || this.streamFailed && (this.mode === 'record' || this.mode === 'branch')) return;
     let frameFits = false;
     try {

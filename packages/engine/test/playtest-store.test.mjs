@@ -26,6 +26,7 @@ test('settled Store history retains two writes in one step without publishing th
   assert.equal(history.getPruneEpoch(), epoch + 1);
   assert.equal(history.getFrameInfoAt(2).reason, 'recover');
   const dump = history.dump();
+  assert(dump.frames.every(frame => frame.operations === undefined));
   assert.throws(() => history.restoreFromDump({ ...dump, currentFrameIndex: -1 }), /Invalid Store history/);
   assert.equal(store.value.count, 5);
 
@@ -56,6 +57,101 @@ test('history migration replays a recorded reset and preserves newly added neste
   assert.deepEqual(updated.storeHistory.dump().frames.map(({ reason, state }) => [reason, state.count, state.profile]), [
     ['init', 10, { stage: 10, active: true }], ['increment', 1, { stage: 1, active: true }], ['reset', 0, { stage: 0, active: true }],
   ]);
+});
+
+test('Store operations distinguish an element update from replacement and reject reordered migration', () => {
+  const initial = { players: [{ id: 'hero', hp: 2 }, { id: 'boss', hp: 4 }] };
+  const original = new ControlledPlaytestStore('v1', initial, undefined, {recordOperations:true});
+  original.begin(1);
+  original.commitChange('damage', draft => { draft.players[0].hp = 1; });
+  original.commitChange('recover', draft => { draft.players[0].hp = 2; });
+  original.finish();
+  const history = original.storeHistory.dump();
+  assert.deepEqual(history.frames.slice(1).map(frame => frame.operations), [
+    [{ kind: 'set', path: ['players', '0', 'hp'], value: 1 }],
+    [{ kind: 'set', path: ['players', '0', 'hp'], value: 2 }],
+  ]);
+  const initialV2 = { players: initial.players.map(player => ({ ...player, mana: 7 })) };
+  const updated = new ControlledPlaytestStore('v2', initialV2);
+  assert.equal(updated.storeHistory.mergeFrom(history), true);
+  updated.storeHistory.travelToIndex(1);
+  assert.deepEqual(updated.value.players[0], { hp: 1, id: 'hero', mana: 7 });
+  const reordered = new ControlledPlaytestStore('v2', { players: initialV2.players.toReversed() });
+  const before = reordered.value;
+  assert.equal(reordered.storeHistory.mergeFrom(history), false);
+  assert.equal(reordered.value, before);
+
+  original.begin(2);
+  original.commitChange('replace', draft => { draft.players = [{ id: 'hero', hp: 1 }]; });
+  original.finish();
+  assert.deepEqual(original.storeHistory.getFrameInfoAt(3).operations, [
+    { kind: 'set', path: ['players'], value: [{ hp: 1, id: 'hero' }] },
+  ]);
+  assert.equal(updated.storeHistory.mergeFrom(original.storeHistory, {requireOperations:true}), true);
+  assert.deepEqual(updated.value.players, [{ hp: 1, id: 'hero' }]);
+});
+
+test('strict history migration preserves an explicit reset within a changed commit', () => {
+  const original = new ControlledPlaytestStore('v1', {round:0, profile:{stats:{hp:10}}}, undefined, {recordOperations:true});
+  original.begin(1);
+  original.commitChange('restart', draft => {
+    draft.round++;
+    draft.profile.stats = {hp:10};
+  });
+  original.finish();
+
+  const dump = original.storeHistory.dump();
+  assert.deepEqual(dump.frames[1].operations, [
+    {kind:'set', path:['profile','stats'], value:{hp:10}},
+    {kind:'set', path:['round'], value:1},
+  ]);
+  const updated = new ControlledPlaytestStore('v2', {round:0, profile:{stats:{hp:20,mana:5}}});
+  assert.equal(updated.storeHistory.mergeFrom(dump,{requireOperations:true}),true);
+  assert.deepEqual(updated.value,{round:1, profile:{stats:{hp:10}}});
+  assert.deepEqual(original.frameStoreCommits(original.value), [
+    {reason:'restart', timestamp:dump.frames[1].timestamp},
+  ]);
+});
+
+test('moved draft entries reconstruct every commit and cannot overwrite incompatible arrays', () => {
+  const initial = { players: [{ id: 'hero', hp: 2 }, { id: 'boss', hp: 4 }], overlay: { visible: true, detail: true } };
+  const original = new ControlledPlaytestStore('v1', initial, undefined, {recordOperations:true});
+  original.begin(1);
+  original.update(draft => {
+    const moved = draft.players[0];
+    draft.players.splice(0, 1);
+    draft.players.push(moved);
+    moved.hp = 3;
+    delete draft.overlay.detail;
+  });
+  original.finish();
+  const history = original.storeHistory.dump();
+  assert.deepEqual(history.frames[1].operations, [
+    { kind: 'delete', path: ['overlay', 'detail'] },
+    { kind: 'array', path: ['players'], value: [{ id: 'boss', hp: 4 }, { id: 'hero', hp: 3 }] },
+  ]);
+  const restored = new ControlledPlaytestStore('v1', initial);
+  restored.storeHistory.restoreFromDump(history);
+  assert.deepEqual(restored.value, original.value);
+  const updated = new ControlledPlaytestStore('v2', { ...initial, players: [{ ...initial.players[0], mana: 7 }, initial.players[1]] });
+  assert.equal(updated.storeHistory.mergeFrom(history), false);
+  const frame = original.frameStoreCommits(original.value, false, 70);
+  assert.deepEqual(frame, [{ reason: 'update', timestamp: history.frames[1].timestamp }]);
+  history.frames[1].operations[0].path = ['overlay', 'visible'];
+  assert.throws(() => restored.storeHistory.restoreFromDump(history), /do not reconstruct/);
+});
+
+test('legacy array commits merge by default and strict migration requires operation evidence', () => {
+  const original = new ControlledPlaytestStore('v1', {rooms:['intro']});
+  original.begin(1);
+  original.update(draft => { draft.rooms.push('boss'); });
+  original.finish();
+  const updated = new ControlledPlaytestStore('v2', {rooms:['intro-v2'], additionalDefault:true});
+  const dump = original.storeHistory.dump();
+  assert.equal(updated.storeHistory.mergeFrom(dump, {requireOperations:true}), false);
+  assert.deepEqual(updated.value.rooms,['intro-v2']);
+  assert.equal(updated.storeHistory.mergeFrom(dump), true);
+  assert.deepEqual(updated.value,{rooms:['intro','boss'], additionalDefault:true});
 });
 
 test('history migration preserves writes already present in the first retained state', () => {
@@ -617,7 +713,8 @@ test('a fresh checkpoint restores the Store history at the saved frame', () => {
   shortHistory.controller.postStep(clock(0));
   shortHistory.send('restore-checkpoint', { frame, steps: frame.step, history: JSON.stringify(history) });
   assert.equal(shortHistory.events.at(-1).kind, 'ack');
-  assert.deepEqual(shortHistory.store.storeHistory.dump().frames, history.frames.slice(-1));
+  const { operations: _relativeToEvictedHistory, ...shortAnchor } = history.frames.at(-1);
+  assert.deepEqual(shortHistory.store.storeHistory.dump().frames, [shortAnchor]);
   assert.equal(shortHistory.store.storeHistory.getTickedTimeMs(), history.tickedTimeMs);
 });
 

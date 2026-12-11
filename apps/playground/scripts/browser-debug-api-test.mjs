@@ -19,8 +19,29 @@ const readOnlyCase='runtime-set-unsupported';
 const propertiesCase='runtime-script-properties';
 const propertiesBoundariesCase='runtime-script-properties-boundaries';
 const propertiesUnsupportedCase='runtime-script-properties-unsupported';
-const publicMethods=['call_runtime_method','check','describe_runtime_methods','describe_runtime_properties','diff_playtest_frames','export_playtest_capture_clip','export_playtest_feedback_clip','export_playtest_live_capture_clip','game_input','game_probe','get_build','get_diagnostics','get_playtest_archive','get_project_context','get_run','get_runtime_script_diagnostics','get_runtime_tree',
- 'inspect_runtime_node','open_playtest_capture_clip','open_playtest_feedback_clip','play','read_playtest_frame','read_playtest_store_plan','read_run_events','read_runtime_properties','run_game_input_script','runtime_set','schemaVersion','screenshot','stop','summer_call','wait_for_event','wait_for_input','write_runtime_property'];
+const publicMethods=[
+  'adopt_playtest_candidate', 'call_runtime_method', 'capture_playtest_input_frame', 'check',
+  'checkout_playtest_branch', 'compare_playtest_render_evidence', 'continue_playtest_from_frame', 'control_live_playtest',
+  'create_playtest_branch', 'delete_playtest_branch', 'describe_runtime_methods',
+  'describe_runtime_properties', 'diff_playtest_frames', 'export_playtest_archive',
+  'export_playtest_capture_clip', 'export_playtest_feedback_clip', 'export_playtest_live_capture_clip',
+  'finish_playtest_capture', 'game_input', 'game_probe', 'get_build', 'get_diagnostics',
+  'get_live_playtest_operation', 'get_playtest_archive', 'get_playtest_capture_state',
+  'get_playtest_replay_rate', 'get_playtest_replay_state', 'get_project_context', 'get_run',
+  'get_runtime_script_diagnostics', 'get_runtime_tree', 'inspect_runtime_node',
+  'list_online_playtest_feedback', 'list_online_playtest_releases', 'list_playtest_branches',
+  'open_online_playtest_feedback', 'open_playtest_archive', 'open_playtest_capture_clip',
+  'open_playtest_feedback_clip', 'pause_playtest_capture', 'pause_playtest_replay',
+  'plan_playtest_branch_deletion', 'plan_playtest_branch_truncation', 'play', 'probe_stable_live_store',
+  'read_live_store', 'read_live_store_history', 'read_playtest_frame', 'read_playtest_render_evidence',
+  'read_playtest_storage', 'read_playtest_store_plan', 'read_run_events', 'read_runtime_properties',
+  'restore_online_playtest_project', 'restore_playtest_checkpoint', 'resume_playtest_capture',
+  'resume_playtest_replay', 'rollback_playtest_candidate', 'run_game_input_script', 'runtime_set',
+  'schemaVersion', 'screenshot', 'scrub_playtest_replay', 'seek_playtest_frame', 'set_playtest_replay_rate',
+  'step_playtest_replay', 'stop', 'stop_playtest_replay', 'subscribe_playtest_capture_state',
+  'subscribe_playtest_replay_state', 'summer_call', 'truncate_playtest_branch', 'verify_playtest_candidate',
+  'wait_for_event', 'wait_for_input', 'write_playtest_storage', 'write_runtime_property'
+];
 await runReportedBrowserTest({scope,reportFile:process.env.PLAYGROUND_DEBUG_API_REPORT,run:async test=>{
  const directory=path.resolve(defaultTestDirectory());
  const diagnosticsOnly=diagnosticCases.includes(selectedCase);

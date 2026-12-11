@@ -83,6 +83,7 @@ const playground=createPlaygroundApi(debugRecorder,{
  runtimeCall:()=>nativePreview?.runtimeCall,
  gameProbe:()=>nativePreview?.runtimeCall,
  inputScript:()=>nativePreview?.inputScript,
+ liveStore:()=>nativePreview?.liveStore,
  playtestArchive:()=>playtestPanel,
  summerCall:(input,signal,selected)=>summerDispatcher(input,signal,selected),
 });
@@ -259,6 +260,14 @@ function rpc(kind:string,extra:Record<string,unknown>={}):Promise<any>{
  const pinInput=kind==='compile'?{files:sources.snapshotFiles()}:undefined;
  return compiler.request(payload,pinInput?()=>storage.pinSnapshot(pinInput,'compile:'+id):undefined);
 }
+let pendingCompilation:{projectId:string;revision:number;context:ReleaseContext|undefined;result:ReturnType<typeof rpc>}|undefined;
+function compileRevision(){
+ if(pendingCompilation?.projectId===selected.id&&pendingCompilation.revision===revision&&pendingCompilation.context===sessionReleaseContext)
+  return pendingCompilation.result;
+ const result=rpc('compile').finally(()=>{if(pendingCompilation?.result===result)pendingCompilation=undefined;});
+ pendingCompilation={projectId:selected.id,revision,context:sessionReleaseContext,result};
+ return result;
+}
 async function languageQuery(kind:'completion'|'hover',path:string,offset:number){const response=await rpc(kind,{path,offset});return response.result;}
 let db:Promise<IDBDatabase|undefined>,storage:ReturnType<typeof createProjectStorage>;
 let persistenceWarningShown=false;
@@ -385,7 +394,7 @@ function restorePreviewStatus(state:RunnerState){
  showPreviewState(state);
  workbench.setPreviewCanStop(state!=='idle'&&state!=='exited');
 }
-function compile(focusPreview=false, playtest?: { signal:AbortSignal;purpose:'capture'|'verify';resolve(run: PlaytestBuildRun): void; reject(error: unknown): void }){
+function compile(focusPreview=false, playtest?: { signal:AbortSignal;resolve(run: PlaytestBuildRun): void; reject(error: unknown): void }){
  if(!ready||!current||!nativePreview)return;if(current.engineProfile!==siteEngineProfile){toast('项目与当前引擎配置不匹配，原文已保留');return;}
  if(pendingBuilds>=MAX_PENDING_OPERATIONS||cancelledLaunches.size>=MAX_PENDING_OPERATIONS)return;
  const playtestSource=playtest?JSON.stringify(exportProject(current)):undefined;
@@ -411,7 +420,7 @@ function compile(focusPreview=false, playtest?: { signal:AbortSignal;purpose:'ca
  async function settle(){
   let compileReceived=false,preparing=false,completedPlaytest=false;
   try{
-   const response=await rpc('compile');
+   const response=await compileRevision();
    debugRecorder.recordCompileResponse(attemptId,response);compileReceived=true;
    if(intent.signal.aborted||key!==runSerial||rev!==revision){if(preview.configuration)debugRecorder.skipPreview(attemptId);return;}
    if(response.cancelled===true){status('已取消构建');return;}
@@ -426,7 +435,7 @@ function compile(focusPreview=false, playtest?: { signal:AbortSignal;purpose:'ca
    assertCompiledRelease(sessionReleaseContext,response.manifest);
    if(applyCompiledImportReceipts(current,response.manifest)){storage.stage(selected.id,current);void save();}
    const result=await preview.run(response.pack,rev,response.manifest,response.artifactSet,configuration?generation=>
-    debugRecorder.registerPreview(attemptId,{generation,release:debugRelease(preview.context,preview.manifest),configuration}):undefined,intent.signal,playtest?.purpose);
+    debugRecorder.registerPreview(attemptId,{generation,release:debugRelease(preview.context,preview.manifest),configuration}):undefined,intent.signal,playtest?'capture':undefined);
    if(playtest&&key===runSerial&&!intent.signal.aborted){
     if(!preview.interaction||!preview.context.candidateId||!('runId' in result)||!result.runId||!('workerId' in result)||typeof result.workerId!=='string'
      ||!('runConfigurationHash' in result)||typeof result.runConfigurationHash!=='string')throw Error('试玩录制需要 Full/debug Worker');
@@ -435,7 +444,8 @@ function compile(focusPreview=false, playtest?: { signal:AbortSignal;purpose:'ca
     playtest.resolve({runId:result.runId,transport:preview.interaction,stop:async()=>preview.interaction!.stopRun(result.runId),
      releaseRoot:preview.context.releaseRoot,context:{releaseId:preview.context.engineReleaseId,descriptorHash:preview.context.descriptorHash,candidateId:preview.context.candidateId},
      identity:{runId:result.runId,workerId:result.workerId,runConfigurationHash:result.runConfigurationHash},
-     probe:(input,signal)=>preview.interaction!.gameProbe({...input,runId:result.runId},signal),
+     probe:(input,signal,parkedStep)=>preview.interaction!.gameProbe({...input,runId:result.runId},signal,parkedStep),
+     viewport:()=>preview.interaction!.previewViewport(result.runId),
      sourceRevision:rev,compiled:response.manifest,project:playtestSource!,manifest:response.artifactSet?.manifest,packs});
    }
    if(key===runSerial&&!intent.signal.aborted){
@@ -581,7 +591,47 @@ const playtestPanel=createPlaytestPanel({
   if(project.engineProfile!==siteEngineProfile)throw Error(`项目需要 ${project.engineProfile}，本站使用 ${siteEngineProfile}`);
   await select(registerImportedProject(project),false);
  },
- async startCurrent(signal,purpose){
+ prepareCandidate(){
+  const preview=nativePreview;
+  if(!preview?.supportsArchivePlaytest)throw Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览');
+  if(!ready||!current)throw Error('编译器未准备好');
+  const projectId=selected.id;
+  const previousRevision=revision;
+  const viewport=preview.previewSize();
+  const assertCurrent=()=>{
+   if(preview!==nativePreview||revision!==previousRevision||selected.id!==projectId)throw Error('项目已变化，请重新验证候选');
+  };
+  const start=async (signal:AbortSignal):Promise<PlaytestBuildRun>=>{
+   signal.throwIfAborted();
+   assertCurrent();
+   if(!ready||pendingBuilds>=MAX_PENDING_OPERATIONS)throw Error('编译器未准备好');
+   const project=JSON.stringify(exportProject(current));
+   if(playtestBytes(project)>MAX_PROJECT_DOCUMENT_BYTES)throw Error('项目文档不能超过 128 MB');
+   let response;
+   pendingBuilds++;
+   try{response=await compileRevision();}finally{pendingBuilds--;}
+   signal.throwIfAborted();
+   assertCurrent();
+   if(response.cancelled===true||response.diagnostics?.some((item:{category:string})=>item.category==='error'))
+    throw Error('候选 TypeScript 编译未通过');
+   if(!(response.pack instanceof Uint8Array)&&!response.artifactSet)throw Error('候选编译未产生运行包');
+   const {run,transport,stop}=await preview.runVerification(response.pack,previousRevision,response.manifest,response.artifactSet,signal,viewport);
+   try{
+    signal.throwIfAborted();
+    assertCurrent();
+    if(!preview.context.candidateId)throw Error('候选验证需要已固定的 Worker 构建');
+    const manifest=response.manifest;
+    const packs=response.artifactSet?.packs??new Map([[String(manifest.packSha256),response.pack]]);
+    return {runId:run.runId,identity:{runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash},
+     transport,stop,probe:(input,signal,parkedStep)=>transport.gameProbe({...input,runId:run.runId},signal,parkedStep),
+     viewport:()=>transport.previewViewport(run.runId),
+     releaseRoot:preview.context.releaseRoot,context:{releaseId:preview.context.engineReleaseId,descriptorHash:preview.context.descriptorHash,candidateId:preview.context.candidateId},
+     sourceRevision:previousRevision,compiled:manifest,project,manifest:response.artifactSet?.manifest,packs,assertCurrent};
+   }catch(error){await stop();throw error;}
+  };
+  return {start,viewport};
+ },
+ async startCapture(signal){
   signal.throwIfAborted();
   const preview=nativePreview;
   if(!preview?.supportsArchivePlaytest)throw Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览');
@@ -591,11 +641,11 @@ const playtestPanel=createPlaytestPanel({
   signal.throwIfAborted();
   if(preview!==nativePreview||revision!==previousRevision)throw Error('项目已变化，请重新开始试玩操作');
   return new Promise((resolve,reject)=>{
-   if(!compile(false,{signal,purpose,resolve,reject}))
+   if(!compile(false,{signal,resolve,reject}))
     reject(Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览'));
   });
  },
- async startArchive(header,inputs,loadPack,signal,beforeLaunch){
+ async startArchive(header,inputs,loadPack,signal,beforeLaunch,isolated,viewport){
   signal.throwIfAborted();
   const preview=nativePreview;
   if(!preview)throw Error('试玩归档需要支持受控步进的 Direct 预览');
@@ -603,11 +653,12 @@ const playtestPanel=createPlaytestPanel({
    if(nativePreview!==preview)throw Error('预览环境已切换');
    await beforeLaunch();
    if(nativePreview!==preview)throw Error('预览环境已切换');
-   invalidatePlay();
-  });
+   if(!isolated)invalidatePlay();
+  },isolated,viewport);
   const identity={runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash};
   return {runId:run.runId,identity,transport,stop,
-   probe:(input,signal)=>transport.gameProbe({...input,runId:run.runId},signal)};
+   probe:(input,signal,parkedStep)=>transport.gameProbe({...input,runId:run.runId},signal,parkedStep),
+   viewport:()=>transport.previewViewport(run.runId)};
  },
 
 });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
@@ -20,21 +20,61 @@ const recorded = JSON.parse(execFileSync(process.execPath, [cli, 'record', path.
   '--site', site, '--input', inputFile, '--out', source, '--feedback', 'Render evidence fixture'],
   {encoding: 'utf8', timeout: 120_000}));
 assert.equal(recorded.committedThrough, 42);
+const checkpointSource = path.join(out, 'checkpoint-source.godotrecord');
+const checkpointClip = path.join(out, 'checkpoint-clip.godotrecord');
+const checkpointInput = path.join(out, 'checkpoint-input.json');
+const checkpointProject = path.join(out, 'checkpoint-project.json');
+const nativeProject = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+const markerPath = '/root/PlaygroundEngineBootstrap/EvidenceCounter/Marker';
+// The marker moves after the first paused draw, without advancing the Store.
+nativeProject.files['/src/Counter.ts'] = nativeProject.files['/src/Counter.ts']
+  .replace('Key, Node }', 'Key, Label, Node, Node2D, Vector2 }')
+  .replace('  readonly reader = this.store.reader;', `  readonly reader = this.store.reader;
+  private marker: Node2D | undefined;
+  private parkedDraw = -1;`)
+  .replace("actions: ['increment'],", `actions: ['increment'],
+      probes: [{ path: '${markerPath}', property: 'position' }],`)
+  .replace('pause: paused => { this.get_tree()!.paused = paused; },', `pause: paused => {
+      this.get_tree()!.paused = paused;
+      this.parkedDraw = -1;
+      if (paused && this.store.step > 0 && this.marker) {
+        this.parkedDraw = Number(Engine.get_frames_drawn());
+        this.marker.position = new Vector2(10, 60);
+      }
+    },`)
+  .replace('  _ready() {', `  _process(_delta: number) {
+    if (this.marker && this.parkedDraw >= 0 && Number(Engine.get_frames_drawn()) > this.parkedDraw)
+      this.marker.position = new Vector2(40, 60);
+  }
+
+  _ready() {
+    this.set_name('EvidenceCounter');
+    const marker = this.marker = new Node2D();
+    marker.set_name('Marker');
+    marker.position = new Vector2(10, 60);
+    const label = new Label();
+    label.text = 'Render evidence marker';
+    marker.add_child(label);
+    this.add_child(marker);`);
+await writeFile(checkpointProject, JSON.stringify(nativeProject));
+await writeFile(checkpointInput, JSON.stringify({steps: [
+  {steps: 1, input: [{action: 'increment', pressed: true}]},
+  {steps: 1, input: [{action: 'increment', pressed: false}]}, {steps: 10},
+]}));
+execFileSync(process.execPath, [cli, 'record', checkpointProject,
+  '--site', site, '--input', checkpointInput, '--out', checkpointSource], {timeout: 120_000});
+execFileSync(process.execPath, [cli, 'extract', checkpointSource, '--from', '4', '--to', '10', '--out', checkpointClip], {timeout: 120_000});
 
 const editor = createStaticServer(site), preview = createStaticServer(site);
 const origin = server => 'http://127.0.0.1:' + server.address().port;
-const serve = editor.listeners('request')[0];
-editor.removeAllListeners('request');
-editor.on('request', (request, response) => {
-  if (request.url !== '/preview-config.json') return serve(request, response);
-  response.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({previewOrigin: origin(preview)}));
-});
 await Promise.all([editor, preview].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
+const editorUrl = origin(editor) + '/?presentationBackend=direct&previewOrigin=' + encodeURIComponent(origin(preview));
+const browserArgs = ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
 
 let browser;
 try {
-  browser = await launchBrowser({headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
-  const page = await browser.newPage({viewport: {width: 1440, height: 960}});
+  browser = await launchBrowser({headless: true, args: browserArgs});
+  let page = await browser.newPage({viewport: {width: 1440, height: 960}});
   await page.addInitScript(() => {
     const post = Worker.prototype.postMessage;
     Worker.prototype.postMessage = function (message, ...transfer) {
@@ -45,6 +85,15 @@ try {
       }
       return post.call(this, message, ...transfer);
     };
+    const postPort = MessagePort.prototype.postMessage;
+    MessagePort.prototype.postMessage = function (message, ...transfer) {
+      // Keep the first-draw slot occupied long enough to expose a second probe.
+      if (message?.type === 'game-probe-result' && message.firstParkedDraw?.step === 8 && location.pathname.startsWith('/preview')) {
+        setTimeout(() => postPort.call(this, message, ...transfer), 1200);
+        return;
+      }
+      return postPort.call(this, message, ...transfer);
+    };
   });
   const control = name => page.locator('#playtest-' + name);
   const call = (method, input) => page.evaluate(({method, input}) => globalThis.godotPlayground[method](input), {method, input});
@@ -52,20 +101,29 @@ try {
     assert.equal(response.ok, true, JSON.stringify(response));
     return response.result;
   };
-  const status = (text, id = 'playtest-status') => page.waitForFunction(({text, id}) => document.getElementById(id).textContent.includes(text), {text, id});
+  async function status(text, id = 'playtest-status') {
+    try {
+      await page.waitForFunction(({text, id}) => document.getElementById(id).textContent.includes(text), {text, id}, {timeout: 90_000});
+    } catch (error) {
+      const actual = await page.locator('#' + id).textContent();
+      throw Error(`Expected ${text}; ${id} showed ${actual}`, {cause: error});
+    }
+  }
 
-  await page.goto(origin(editor));
+  await page.goto(editorUrl);
   await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
-  await control('toggle').click();
   await control('file').setInputFiles(source);
-  await control('open').click();
-  await status('归档已打开');
+  unwrap(await control('file').evaluate(file => globalThis.godotPlayground.open_playtest_archive({file: file.files[0]})));
+  await control('toggle').click();
   const {archiveId, build} = unwrap(await call('get_playtest_archive'));
   const address = {archiveId, timeline: 'original'};
   const first = unwrap(await call('seek_playtest_frame', {...address, step: 8}));
   assert.equal(first.verification.outcome, 'verified');
-  const {frameId, runId} = first.parked;
-  assert(frameId);
+  const withoutCapture = await call('read_playtest_render_evidence', {...address, ...first.parked, source:'first-parked'});
+  assert.equal(withoutCapture.error?.code, 'not_ready');
+  const captured = unwrap(await call('seek_playtest_frame', {...address, step: 8, captureFirstDraw: true}));
+  const {frameId, runId} = captured.parked;
+  assert.equal(frameId, first.parked.frameId);
   const input = {...address, frameId, runId};
   const rendered = await page.evaluate(async input => {
     const reply = await globalThis.godotPlayground.read_playtest_render_evidence(input);
@@ -74,7 +132,9 @@ try {
     const bitmap = await createImageBitmap(new Blob([bytes], {type: image.mimeType}));
     try { return {data, image, decoded: {width: bitmap.width, height: bitmap.height}, byteLength: bytes.byteLength}; }
     finally { bitmap.close(); }
-  }, input);
+  }, {...input, source:'first-parked'});
+  assert.equal(rendered.data.provenance.render, 'first-parked-draw');
+  assert.equal(rendered.data.frame.renderSerial, rendered.data.provenance.presentation.renderSerial);
   assert.equal(rendered.data.schema, 'godotai.playtest.render-evidence/1');
   assert.equal(rendered.data.step, 8);
   assert.equal(rendered.data.frameId, frameId);
@@ -90,6 +150,19 @@ try {
   const property = playerPosition(rendered.data);
   assert.equal(property.instanceId, player.instanceId);
   assert.equal(property.status, 'value');
+  const comparison = unwrap(await call('compare_playtest_render_evidence', {...input, source:'first-parked'}));
+  assert.equal(comparison.frameId, frameId);
+  assert.equal(comparison.runId, runId);
+  assert.notEqual(comparison.remountedRunId, runId);
+  assert.equal(comparison.status, 'unavailable', JSON.stringify(comparison));
+  assert.equal(comparison.reason, 'property-coverage');
+  assert.equal(comparison.treeDepth, 4);
+  const {results: [recordedEvidence]} = unwrap(await call('read_playtest_store_plan', {archiveId, tasks: [
+    {op: 'evidence', at: {timeline: address.timeline, frameId}},
+  ]}));
+  const observation = recordedEvidence.observations.find(note => note.kind === 'native-probe' && note.data.runId === runId);
+  assert.equal(observation?.data.sample.status, 'observed', JSON.stringify(observation));
+  assert.equal(observation.data.sample.receipt.requestId, rendered.data.requestId);
   assert.equal((await call('read_playtest_render_evidence', {...input, runId: 'stale'})).error.code, 'not_ready');
   assert.equal((await call('read_playtest_render_evidence', {...input, step: 9})).error.code, 'not_ready');
   assert.equal((await call('read_playtest_render_evidence', {...input, archiveId: 'other'})).error.code, 'not_found');
@@ -122,7 +195,69 @@ try {
   await control('replay-attach').click();
   await status('已附带当前核验步的画面');
   assert(await control('replay-download').isVisible());
-  await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale}, null, 2) + '\n');
+
+  await control('file').setInputFiles(checkpointClip);
+  const checkpoint = unwrap(await control('file').evaluate(file => globalThis.godotPlayground.open_playtest_capture_clip({file: file.files[0]})));
+  const checkpointAddress = {archiveId: checkpoint.archiveId, timeline: checkpoint.timeline};
+  const suffix = unwrap(await call('seek_playtest_frame', {...checkpointAddress, step: 6, captureFirstDraw: true}));
+  assert.equal(suffix.verification.outcome, 'suffix-verified');
+  const checkpointFrame = {...checkpointAddress, ...suffix.parked};
+  const markerPosition = input => page.evaluate(async ({input, markerPath}) => {
+    const result = await globalThis.godotPlayground.read_playtest_render_evidence(input);
+    if (!result.ok) throw Error(JSON.stringify(result));
+    return result.result.properties.find(item => item.path === markerPath && item.property === 'position')?.value;
+  }, {input, markerPath});
+  const firstMarker = await markerPosition({...checkpointFrame, source: 'first-parked'});
+  const currentMarker = await markerPosition(checkpointFrame);
+  assert.deepEqual(firstMarker, {x: 10, y: 60});
+  assert.deepEqual(currentMarker, {x: 40, y: 60});
+  const firstParkedComparison = unwrap(await call('compare_playtest_render_evidence', {...checkpointFrame, source: 'first-parked'}));
+  assert.equal(firstParkedComparison.status, 'match', JSON.stringify(firstParkedComparison));
+  const checkpointComparison = unwrap(await call('compare_playtest_render_evidence', checkpointFrame));
+  assert.equal(checkpointComparison.status, 'match', JSON.stringify(checkpointComparison));
+  assert.notEqual(checkpointComparison.runId, checkpointComparison.remountedRunId);
+
+  await browser.close();
+  browser = await launchBrowser({headless: true, args: [...browserArgs, '--force-device-scale-factor=1.5', '--window-size=2160,1440']});
+  page = await browser.newPage({viewport: null});
+  await page.goto(editorUrl);
+  await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  const deviceScaleFactor = await page.evaluate(() => devicePixelRatio);
+  assert.equal(deviceScaleFactor, 1.5);
+  const counterPath = '/src/Counter.ts';
+  const counter = nativeProject.files[counterPath].replace('native: {},',
+    'native: { viewportWidth: this.get_viewport()!.get_visible_rect().size.x },');
+  assert.notEqual(counter, nativeProject.files[counterPath]);
+  nativeProject.files[counterPath] = counter;
+  await page.locator('#import').setInputFiles({name: 'viewport-project.json', mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(nativeProject))});
+  await page.waitForFunction(({counterPath, counter}) => globalThis.__playgroundWorkbench.inspect().project.files[counterPath] === counter
+    && globalThis.godotPlayground.get_project_context().result.capabilities.play === 'available', {counterPath, counter});
+  await control('toggle').click();
+  await control('record').click();
+  await status('正在录制。');
+  const viewportFrame = page.locator('#preview iframe');
+  await viewportFrame.contentFrame().locator('canvas').focus();
+  await page.keyboard.press('Space', {delay: 70});
+  await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.some(event =>
+    event.kind === 'frame' && event.frame?.step >= 3 && event.frame.store.count > 0));
+  const viewportWidth = await viewportFrame.evaluate(frame => frame.clientWidth);
+  await control('toggle').click();
+  await control('finish').click();
+  await status('录制结束 · 已写入');
+  const viewportArchive = unwrap(await call('get_playtest_archive'));
+  const viewportAddress = {archiveId: viewportArchive.archiveId, timeline: 'original'};
+  const step = viewportArchive.paths.find(item => item.id === viewportAddress.timeline).through;
+  const viewportObservation = unwrap(await call('read_playtest_frame', {...viewportAddress, step}));
+  assert.equal(viewportObservation.frame.native.viewportWidth, Math.round(viewportWidth * deviceScaleFactor));
+  await control('close').click();
+  await page.locator('#stop').click();
+  await viewportFrame.waitFor({state: 'detached'});
+  const candidate = unwrap(await call('verify_playtest_candidate', {...viewportAddress,
+    assertion: 'counted', preserveThrough: 0, mode: 'regression'}));
+  assert.equal(candidate.outcome, 'verified', JSON.stringify(candidate));
+  await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale, comparison, checkpointComparison,
+    firstParkedComparison, firstMarker, currentMarker, viewportWidth, deviceScaleFactor, candidate}, null, 2) + '\n');
   console.log(JSON.stringify({frame: first.parked.step, target: current.step, png: rendered.decoded, nodes: rendered.data.tree.nodes.length,
     stale: stale.error.code, feedbackImage: true}));
 } finally {

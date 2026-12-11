@@ -5,8 +5,8 @@ export type {WorkerXRHostOptions} from './worker-xr-protocol.js';
 /** Window owns the actual browser session and its compositor GL context. The
  * engine stays in its Worker; received pixels are GPU-uploaded into the next
  * real XR animation callback, never drawn outside that callback's lifetime. */
-export function createWorkerXRHost(port:WorkerXRPort,options:WorkerXRHostOptions){
- const limits=workerXRLimits(options.limits),xr=(navigator as any).xr;
+export function createWorkerXRHost(port:WorkerXRPort,options:WorkerXRHostOptions&{allowSessions?:boolean}){
+ const limits=workerXRLimits(options.limits),xr=options.allowSessions===false?undefined:(navigator as any).xr;
  let closed=false,active=false,epoch=0,generation=0,frameSerial=0,session:any,space:any,layer:any,gl:WebGL2RenderingContext|undefined;
  let pending:WorkerXRSessionOptions|undefined,button:HTMLButtonElement|undefined,raf:number|undefined,setupTimer:ReturnType<typeof setTimeout>|undefined;
  let last:WorkerXRInputFrame|undefined,ticket:{epoch:number;frameId:number;kind:'render'|'tick'}|undefined,bitmap:ImageBitmap|undefined,bitmapFrame=0;
