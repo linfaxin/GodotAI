@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
@@ -23,11 +23,45 @@ assert.equal(recorded.committedThrough, 42);
 const checkpointSource = path.join(out, 'checkpoint-source.godotrecord');
 const checkpointClip = path.join(out, 'checkpoint-clip.godotrecord');
 const checkpointInput = path.join(out, 'checkpoint-input.json');
+const checkpointProject = path.join(out, 'checkpoint-project.json');
+const nativeProject = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+const markerPath = '/root/PlaygroundEngineBootstrap/EvidenceCounter/Marker';
+// The marker moves after the first paused draw, without advancing the Store.
+nativeProject.files['/src/Counter.ts'] = nativeProject.files['/src/Counter.ts']
+  .replace('Key, Node }', 'Key, Label, Node, Node2D, Vector2 }')
+  .replace('  readonly reader = this.store.reader;', `  readonly reader = this.store.reader;
+  private marker: Node2D | undefined;
+  private parkedDraw = -1;`)
+  .replace("actions: ['increment'],", `actions: ['increment'],
+      probes: [{ path: '${markerPath}', property: 'position' }],`)
+  .replace('pause: paused => { this.get_tree()!.paused = paused; },', `pause: paused => {
+      this.get_tree()!.paused = paused;
+      this.parkedDraw = -1;
+      if (paused && this.store.step > 0 && this.marker) {
+        this.parkedDraw = Number(Engine.get_frames_drawn());
+        this.marker.position = new Vector2(10, 60);
+      }
+    },`)
+  .replace('  _ready() {', `  _process(_delta: number) {
+    if (this.marker && this.parkedDraw >= 0 && Number(Engine.get_frames_drawn()) > this.parkedDraw)
+      this.marker.position = new Vector2(40, 60);
+  }
+
+  _ready() {
+    this.set_name('EvidenceCounter');
+    const marker = this.marker = new Node2D();
+    marker.set_name('Marker');
+    marker.position = new Vector2(10, 60);
+    const label = new Label();
+    label.text = 'Render evidence marker';
+    marker.add_child(label);
+    this.add_child(marker);`);
+await writeFile(checkpointProject, JSON.stringify(nativeProject));
 await writeFile(checkpointInput, JSON.stringify({steps: [
   {steps: 1, input: [{action: 'increment', pressed: true}]},
   {steps: 1, input: [{action: 'increment', pressed: false}]}, {steps: 10},
 ]}));
-execFileSync(process.execPath, [cli, 'record', path.join(site, 'playtest/native-template.json'),
+execFileSync(process.execPath, [cli, 'record', checkpointProject,
   '--site', site, '--input', checkpointInput, '--out', checkpointSource], {timeout: 120_000});
 execFileSync(process.execPath, [cli, 'extract', checkpointSource, '--from', '4', '--to', '10', '--out', checkpointClip], {timeout: 120_000});
 
@@ -163,12 +197,25 @@ try {
   await control('file').setInputFiles(checkpointClip);
   const checkpoint = unwrap(await control('file').evaluate(file => globalThis.godotPlayground.open_playtest_capture_clip({file: file.files[0]})));
   const checkpointAddress = {archiveId: checkpoint.archiveId, timeline: checkpoint.timeline};
-  const suffix = unwrap(await call('seek_playtest_frame', {...checkpointAddress, step: 6}));
+  const suffix = unwrap(await call('seek_playtest_frame', {...checkpointAddress, step: 6, captureFirstDraw: true}));
   assert.equal(suffix.verification.outcome, 'suffix-verified');
-  const checkpointComparison = unwrap(await call('compare_playtest_render_evidence', {...checkpointAddress, ...suffix.parked}));
+  const checkpointFrame = {...checkpointAddress, ...suffix.parked};
+  const markerPosition = input => page.evaluate(async ({input, markerPath}) => {
+    const result = await globalThis.godotPlayground.read_playtest_render_evidence(input);
+    if (!result.ok) throw Error(JSON.stringify(result));
+    return result.result.properties.find(item => item.path === markerPath && item.property === 'position')?.value;
+  }, {input, markerPath});
+  const firstMarker = await markerPosition({...checkpointFrame, source: 'first-parked'});
+  const currentMarker = await markerPosition(checkpointFrame);
+  assert.deepEqual(firstMarker, {x: 10, y: 60});
+  assert.deepEqual(currentMarker, {x: 40, y: 60});
+  const firstParkedComparison = unwrap(await call('compare_playtest_render_evidence', {...checkpointFrame, source: 'first-parked'}));
+  assert.equal(firstParkedComparison.status, 'match', JSON.stringify(firstParkedComparison));
+  const checkpointComparison = unwrap(await call('compare_playtest_render_evidence', checkpointFrame));
   assert.equal(checkpointComparison.status, 'match', JSON.stringify(checkpointComparison));
   assert.notEqual(checkpointComparison.runId, checkpointComparison.remountedRunId);
-  await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale, comparison, checkpointComparison}, null, 2) + '\n');
+  await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale, comparison, checkpointComparison,
+    firstParkedComparison, firstMarker, currentMarker}, null, 2) + '\n');
   console.log(JSON.stringify({frame: first.parked.step, target: current.step, png: rendered.decoded, nodes: rendered.data.tree.nodes.length,
     stale: stale.error.code, feedbackImage: true}));
 } finally {

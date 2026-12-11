@@ -1688,6 +1688,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     return result.kind === 'parked' ? { ...result, sourceEnd: result.step === item.through } : result;
   }
 
+  function captureFirstParkedDraw(source: PlaytestArchiveSummary, run: PlaytestRun, step: number, signal: AbortSignal) {
+    return run.probe({ props: source.header.contract.probes, tree: playtestSceneTree, screenshot: true,
+      maxDimension: 960, timeoutMs: 30_000 }, signal, step)
+      .then(evidence => evidence.ok && evidence.result.mode === 'rendered' ? evidence.result : undefined, () => undefined);
+  }
+
   async function seekArchive(source: PlaytestArchiveSummary, item: { id: string; through: number }, anchor: FrameAnchor, signal: AbortSignal,
     phase: ReplayPhase = 'seek', control?: ReplayControl, restore?: { checkpoint?: PlaytestFrame },
     captureFirstDraw = false): Promise<ReplayResult> {
@@ -1703,9 +1709,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let firstDraw: Promise<RenderedProbe | undefined> | undefined;
     const armFirstDraw = () => {
       if (!captureLifetime || !run) return;
-      firstDraw = run.probe({ props: source.header.contract.probes, tree: playtestSceneTree, screenshot: true,
-        maxDimension: 960, timeoutMs: 30_000 }, AbortSignal.any([signal, captureLifetime.signal]), target)
-        .then(evidence => evidence.ok && evidence.result.mode === 'rendered' ? evidence.result : undefined, () => undefined);
+      firstDraw = captureFirstParkedDraw(source, run, target, AbortSignal.any([signal, captureLifetime.signal]));
     };
     let result: PlaytestSessionEvent;
     try {
@@ -1954,7 +1958,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   async function withIsolatedSource<T>(source: PlaytestArchiveSummary, item: PlaytestPath, anchor: FrameAnchor, signal: AbortSignal,
-    use: (run: PlaytestRun, owner: PlaytestSession, signal: AbortSignal) => T | Promise<T>, viewport?: { width: number; height: number }) {
+    use: (run: PlaytestRun, owner: PlaytestSession, signal: AbortSignal) => T | Promise<T>, { viewport, beforePark }: {
+      viewport?: { width: number; height: number }; beforePark?: (run: PlaytestRun, signal: AbortSignal) => void;
+    } = {}) {
     const storage = archive(), lifetime = new AbortController();
     const operationSignal = AbortSignal.any([signal, lifetime.signal]);
     const assertSource = () => {
@@ -1973,7 +1979,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     try {
       await checkArchiveRun(source, owner, operationSignal);
       const { checkpoint } = await archiveReplayCheckpoint(storage, source, item.id, anchor.step, operationSignal);
-      const result = await replayArchiveFrame(storage, source, item, anchor, owner, operationSignal, checkpoint);
+      const result = await replayArchiveFrame(storage, source, item, anchor, owner, operationSignal, checkpoint, {
+        beforePark: beforePark && (() => beforePark(run, operationSignal)),
+      });
       assertSource();
       if (!playtestParkedFrame(result, anchor.step)) throw terminalError(result);
       return await use(run, owner, operationSignal);
@@ -2389,7 +2397,17 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
       const mounted = frozen ? { ...frozen, viewport: frozen.image.geometry } : await sampleScene(mountedRun, mountedOwner, operationSignal);
       const { width, height } = mounted.viewport;
-      const remounted = await withIsolatedSource(source, item, anchor, operationSignal, sampleScene, { width, height });
+      let firstDraw: Promise<RenderedProbe | undefined> | undefined;
+      const remounted = await withIsolatedSource(source, item, anchor, operationSignal, async (run, owner, signal) => {
+        if (!frozen) return sampleScene(run, owner, signal);
+        const draw = await firstDraw;
+        signal.throwIfAborted();
+        if (!draw) throw new PlaytestArchiveError('not_ready', '未能取得隔离重放的首次停帧证据');
+        return { ...draw, viewport: draw.image.geometry };
+      }, {
+        viewport: { width, height },
+        beforePark: frozen ? (run, signal) => { firstDraw = captureFirstParkedDraw(source, run, step, signal); } : undefined,
+      });
       if (expectReplayPosition(input).anchor !== anchor)
         throw new PlaytestArchiveError('not_ready', '指定的回放停帧已不可用');
       await readTarget(source, { timeline, step, frameId }, operationSignal);
