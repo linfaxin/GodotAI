@@ -594,6 +594,7 @@ async function importDocument(document:unknown,{shared=false,convert=false}:{sha
 }
 const playtestPanel=createPlaytestPanel({
  captureHistoryEnabled:()=>nativePreview?.captureHistoryEnabled===true,
+ checkpointSeekEnabled:()=>nativePreview?.checkpointSeekEnabled===true,
  async newProject(document){
   const project=parseProject(document);
   if(project.engineProfile!==siteEngineProfile)throw Error(`项目需要 ${project.engineProfile}，本站使用 ${siteEngineProfile}`);

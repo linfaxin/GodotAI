@@ -98,7 +98,7 @@ async function importFile(filename) {
   await status('归档已打开');
 }
 try {
-  await page.goto(origin(editor) + '/?project=native');
+  await page.goto(origin(editor) + '/?project=native&playtestCheckpointSeek=1');
   await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
   await panel();
   await press('store-template');
@@ -135,6 +135,7 @@ try {
       assert.equal(archive.schemaVersion, 7);
       assert(through >= 617);
       assert.equal(archive.header.contract.checkpointVersion, 1);
+      assert.equal(archive.header.contract.checkpointTakeover, true);
       assert.equal(archive.header.contract.stateVersion, 'store-jump-v2');
       const frames = [];
       for (let first = 1; first <= through; first += 32)
@@ -150,6 +151,16 @@ try {
     } finally { close(); }
   }
   check('真实按键录制和检查点', { through, recordingElapsedMs, archiveBytes: (await stat(original)).size });
+  const floorPosition = await page.evaluate(async step => {
+    const api = globalThis.godotPlayground;
+    const { archiveId } = api.get_playtest_archive().result;
+    return api.seek_playtest_frame({ archiveId, timeline: 'original', step });
+  }, floorContact.step);
+  assert.equal(floorPosition.ok, true, JSON.stringify(floorPosition));
+  assert.equal(floorPosition.result.parked?.step, floorContact.step);
+  assert.equal(floorPosition.result.verification.recoveryEvidence.targetReadback.kind, 'checkpoint');
+  assert.equal(floorPosition.result.verification.recoveryEvidence.replayed, null);
+  check('普通定位直接恢复原生接地检查点', { step: floorContact.step });
   if (storeDelta) {
     const db = new DatabaseSync(original, { readOnly: true });
     try {
@@ -177,6 +188,7 @@ try {
   await press('view');
   await status('正在浏览第 0 步');
   const baseline = await evidence();
+  assert.equal(await input('view-slider').inputValue(), '0');
   const baselineImage = await canvas.screenshot();
   await input('view-slider').evaluate(slider => {
     for (const step of [8, 20, 4, 32, 96, 15, 50]) {
@@ -231,8 +243,7 @@ try {
   assert.match(await caption.textContent(), new RegExp('^第 ' + anchor + ' 步停驻后采集'));
   await input('replay-preview').locator('summary').click();
   check('直接恢复的附图使用停驻描述');
-  await press('compare');
-  await status('请先把原构建核验到所选路径末尾');
+  await clearCommands();
   await press('resume');
   await status('已核验第 ' + (anchor + 1) + '–' + through);
   const windows = (await commands()).filter(command => command.command === 'source');
@@ -240,8 +251,14 @@ try {
   assert.equal(windows.at(-1).last, through);
   assert(windows.length >= 3);
   await panel();
+  await clearCommands();
   await press('compare');
-  await status('请先把原构建核验到所选路径末尾');
+  await page.waitForFunction(() => globalThis.playtestCommands.some(command => command.command === 'source')
+    || !document.querySelector('#playtest-compare').disabled);
+  const firstSource = (await commands()).find(command => command.command === 'source');
+  assert.equal(firstSource?.first, 1, await input('status').textContent());
+  await press('cancel');
+  await status('候选证据不足 · cancelled');
   check('冷恢复直接绘制，续跑只读取后缀，候选仍要求从头核验', { windows });
 
   await setStep(anchor);
@@ -283,10 +300,12 @@ try {
       ]);
       assert.equal(archive.feedbackAt(branch, anchor, null).items[0].text, text);
       const observations = archive.observations('original', 0);
-      assert(observations.some(entry => entry.kind === 'replay-result' && entry.data.outcome === 'suffix-verified'));
-      const preparation = observations.find(entry => entry.kind === 'replay-result' && entry.data.phase === 'takeover');
-      assert.equal(preparation?.data.outcome, 'verified');
+      const origin = archive.observations(branch, 0).find(entry => entry.kind === 'branch-origin');
+      assert.equal(origin?.data.restoredFrom, anchor);
+      const preparation = observations.find(entry => entry.kind === 'replay-result' && entry.data.run?.runId === origin.data.run.runId);
+      assert.equal(preparation?.data.outcome, 'suffix-verified');
       assert.equal(preparation.data.verifiedThrough, anchor);
+      assert.equal(preparation.data.recoveryEvidence.replayed, null);
       assert(!observations.some(entry => entry.kind === 'replay-result' && entry.data.outcome === 'verified' && entry.data.verifiedThrough === through));
     } finally { close(); }
   }
@@ -352,7 +371,7 @@ try {
   assert(await input('takeover').isEnabled());
   await clearCommands();
   await press('resume');
-  await status('原记录已核验到末尾');
+  await status('已核验第 ' + (anchor + 1) + '–' + through);
   assert((await commands()).every(({ command }) => ['resume', 'source', 'source-ready', 'source-failed'].includes(command)));
   assert.equal((await commands()).find(command => command.command === 'source').first, anchor + 1);
   check('未收到接管输入便结束录制时，可直接继续原输入');
@@ -501,6 +520,7 @@ try {
   const nativeProject = JSON.parse(await readFile(path.join(site, 'playtest', 'store-template.json'), 'utf8'));
   const filename = '/src/Player.ts';
   for (const [before, after] of [
+    ['      checkpointTakeover: true,\n', ''],
     ['      rebuild: state => this.rebuildBody(state.body),\n', ''],
     ['      const floorNormal = body.grounded ? this.body.get_floor_normal() : null;\n', ''],
     ['body: { ...body, floorNormal: floorNormal ? { x: floorNormal.x, y: floorNormal.y } : null },', 'body: { x: body.x, y: body.y },'],
@@ -548,7 +568,13 @@ try {
   await status('已恢复第 ' + nativeCut);
   assert.equal((await evidence()).restoredFrom, nativeCut);
   await clearCommands();
-  await press('resume');
+  await page.waitForFunction(() => !document.querySelector('#playtest-resume').disabled);
+  const nativeResume = await page.evaluate(() => {
+    const api = globalThis.godotPlayground;
+    const { archiveId } = api.get_playtest_archive().result;
+    return api.resume_playtest_replay({ archiveId, timeline: 'original' });
+  });
+  assert.equal(nativeResume.ok, true, JSON.stringify(nativeResume));
   await status('检查点续跑不一致 · 已从起点重新核验至第 ' + nativeThrough + ' 步', 90_000);
   assert((await commands()).some(command => command.command === 'resume'));
   assert((await commands()).some(command => command.command === 'source' && command.first === 1));
@@ -561,6 +587,21 @@ try {
   await status('分支已就绪');
   const rebuild = (await commands()).map(command => command.command);
   assert(rebuild.indexOf('seek') >= 0 && rebuild.indexOf('seek') < rebuild.indexOf('takeover'));
+  const { finished, state } = await page.evaluate(async () => {
+    const api = globalThis.godotPlayground;
+    const { archiveId, capture } = api.get_playtest_archive().result;
+    const finished = await api.finish_playtest_capture({ archiveId, ...capture });
+    return { finished, state: api.get_playtest_replay_state({ archiveId }).result };
+  });
+  assert.equal(finished.ok, true, JSON.stringify(finished));
+  assert.equal(state.status, 'paused');
+  assert.equal(state.parked.step, nativeCut);
+  assert.deepEqual(state.parked, finished.result.parked);
+  check('未输入就结束接管时，宿主停帧指向重跑后的预览');
+
+  await panel();
+  await press('takeover');
+  await status('分支已就绪');
   await canvas.focus();
   await page.keyboard.press('ArrowLeft', { delay: 100 });
   await page.waitForFunction(cut => globalThis.__playgroundWorkbench.inspect().events.some(event =>

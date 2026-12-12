@@ -55,6 +55,7 @@
     "test:browser:playtest-native": "node scripts/browser-playtest-react-test.mjs --native",
     "test:browser:playtest-replay": "node scripts/browser-playtest-replay-test.mjs",
     "test:browser:playtest-replay-control": "node scripts/browser-playtest-replay-control-test.mjs",
+    "test:browser:playtest-checkpoint-seek": "node scripts/browser-playtest-checkpoint-seek-test.mjs",
     "test:browser:playtest-replay-rate": "node scripts/browser-playtest-replay-rate-test.mjs",
     "test:browser:playtest-render-evidence": "node scripts/browser-playtest-render-evidence-test.mjs",
     "test:browser:playtest-archive-snapshot": "node scripts/browser-playtest-archive-snapshot-test.mjs",

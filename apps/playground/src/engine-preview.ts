@@ -22,12 +22,14 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  let configured:string|undefined;
  let archivePreviewBase:unknown;
  let captureHistoryEnabled=true;
+ let checkpointSeekEnabled=false;
  const config=await fetch('./preview-config.json',{cache:'no-cache'});
- if(config.ok){const value=await config.json();configured=value.previewOrigin;archivePreviewBase=value.playtestArchivePreviewBase;captureHistoryEnabled=value.playtestCaptureHistory!==false;}
+ if(config.ok){const value=await config.json();configured=value.previewOrigin;archivePreviewBase=value.playtestArchivePreviewBase;captureHistoryEnabled=value.playtestCaptureHistory!==false;checkpointSeekEnabled=value.playtestCheckpointSeek===true;}
  const search=new URL(location.href).searchParams;
  const override=search.get('previewOrigin');
  if(override)configured=override;
  captureHistoryEnabled &&= search.get('playtestCaptureHistory')!=='0';
+ if(search.has('playtestCheckpointSeek'))checkpointSeekEnabled=search.get('playtestCheckpointSeek')==='1';
  if(!configured&&['localhost','127.0.0.1','[::1]'].includes(location.hostname)){
   const local=new URL(context.releaseRoot);local.hostname=location.hostname==='localhost'?'127.0.0.1':'localhost';configured=local.href;
  }
@@ -137,7 +139,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  const supportsScriptDiagnostics=release.runtimeAbi?.scriptDiagnostics===1&&configuration?.presentationBackend==='direct';
  const supportsInputExample=release.runtimeAbi?.gameProbe===1&&supportsInputScript(release,configuration?.presentationBackend,globalThis.navigator?.userAgent??'');
  const supportsArchivePlaytest=supportsInputExample||release.runtimeAbi?.playtest===1&&configuration?.presentationBackend==='direct';
- return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsArchivePlaytest,supportsScriptDiagnostics,captureHistoryEnabled,previewSize,
+ return {manifest,context,runner,configuration,supportsPlaytest,supportsObservation,supportsRuntimeWrite,supportsRuntimeProperties,supportsInputExample,supportsArchivePlaytest,supportsScriptDiagnostics,captureHistoryEnabled,checkpointSeekEnabled,previewSize,
  get state(){return archivedRunner?.state??runner.state;},
  async run(pack:Uint8Array|undefined,revision:number,details:unknown,artifactSet?:ArtifactSet,registerDebug?:(generation:string|number)=>()=>void,signal?:AbortSignal,playtestPurpose?:'capture'|'verify'){
   if(disposed)throw Error('E_RUNNER_DISPOSED');

@@ -17,6 +17,41 @@ const header = { buildKey: hash, artifactId: hash, releaseId: hash, descriptorHa
   recordingRun: { runId: 'fixture-run', workerId: 'fixture-worker', runConfigurationHash: hash },
   sourceRevision: 0, compiled: {}, packs: [hash], contract, initial: state(0) };
 
+test('publishing a checkpoint retains its replay source after the seek request ends', async () => {
+  for (const published of [false, true]) {
+    const request = new AbortController();
+    const commands = [], reads = [], progress = [];
+    const runId = 'source-lifetime';
+    let listener;
+    const emit = data => listener?.({ type: 'project', runId, data: { channel: PLAYTEST_CHANNEL, ...data } });
+    const session = new PlaytestSession({
+      command(packet) {
+        commands.push(packet.command);
+        const step = packet.command === 'source' ? packet.frames.at(-1).step : 7;
+        emit({ kind: 'ack', request: packet.request, step, renderSerial: 1, geometryEpoch: 1 });
+        return true;
+      },
+      subscribe(observe) { listener = observe; return () => { listener = undefined; }; },
+    }, runId);
+    const checkpoint = { ...frame(7), checkpoint: { timers: [], pending: [], heldOrder: [] } };
+    try {
+      await session.restore(checkpoint, 9, async (first, last) => {
+        reads.push([first, last]);
+        return Array.from({ length: last - first + 1 }, (_, index) => frame(first + index));
+      }, { signal: request.signal, progress: (...position) => progress.push(position) });
+      if (published) session.retainReplaySource();
+      request.abort();
+      emit({ kind: 'source-needed', step: 7, through: 8 });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(commands, published ? ['restore-checkpoint', 'source', 'source-ready'] : ['restore-checkpoint', 'source-failed']);
+      assert.deepEqual(reads, published ? [[8, 8]] : []);
+      assert.deepEqual(progress, published ? [] : [[7, 9]]);
+    } finally { session.close(); }
+    emit({ kind: 'source-needed', step: 8, through: 9 });
+    assert.deepEqual(reads, published ? [[8, 8]] : []);
+  }
+});
+
 test('a live starter without the native post-step hook accepts input and refuses recording', () => {
   const store = new ControlledPlaytestStore(contract.stateVersion, { step: 0 }, contract.seed);
   const messages = [];

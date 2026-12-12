@@ -575,11 +575,12 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
   function summarizeImage<T extends {bytes: ArrayBuffer}>({bytes, ...metadata}: T) {
     return {...metadata, byteLength: bytes.byteLength};
   }
-  async function archivedEvidence<T>(read: () => Promise<T | undefined> | undefined, signal?: AbortSignal) {
+  async function archivedEvidence<T>(read: () => Promise<T | undefined> | undefined, signal?: AbortSignal,
+    committed?: (result: T) => boolean) {
     try {
       signal?.throwIfAborted();
       const result = await read();
-      signal?.throwIfAborted();
+      if (result === undefined || !committed?.(result)) signal?.throwIfAborted();
       return result === undefined ? fail('not_found', '请先打开指定的试玩归档') : ok(result);
     } catch (error) {
       const archiveError = error instanceof PlaytestArchiveError ? error.code : undefined;
@@ -713,19 +714,19 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
         : input.captureFirstDraw !== undefined || input.replayId !== undefined || !validCaptureIdentity(input.capture)))
         return fail('invalid_input', '需要归档、时间线及录制帧地址。续播 ID 和录制身份只能选用一个');
       if (signal?.aborted) return fail('cancelled', '操作已取消');
-      return archivedEvidence(() => actions.playtestArchive?.()?.seekFrame(input, signal), input.capture ? undefined : signal);
+      return archivedEvidence(() => actions.playtestArchive?.()?.seekFrame(input, signal), input.capture ? undefined : signal, result => !!result.parked);
     }),
     restore_playtest_checkpoint: tool('restore_playtest_checkpoint',
       (input: {archiveId: string} & PlaytestFrameSelector, signal?: AbortSignal) =>
         !isId(input?.archiveId) || !validRecordedPosition(input)
           ? fail('invalid_input', '需要归档 ID、时间线及录制帧地址')
-          : archivedEvidence(() => actions.playtestArchive?.()?.restoreCheckpoint(input, signal), signal)),
+          : archivedEvidence(() => actions.playtestArchive?.()?.restoreCheckpoint(input, signal), signal, result => !!result.parked)),
     scrub_playtest_replay: tool('scrub_playtest_replay', async (input: PlaytestScrubInput, signal?: AbortSignal) => {
       if (!isId(input?.archiveId) || !isId(input.timeline) || !Number.isFinite(input.step)
         || input.capture !== undefined && !validCaptureIdentity(input.capture))
         return fail('invalid_input', '需要归档、时间线及有限步号。提供的录制身份必须有效');
       if (signal?.aborted) return fail('cancelled', '操作已取消');
-      return archivedEvidence(() => actions.playtestArchive?.()?.scrubReplay(input, signal), input.capture ? undefined : signal);
+      return archivedEvidence(() => actions.playtestArchive?.()?.scrubReplay(input, signal), input.capture ? undefined : signal, result => !!result.parked);
     }),
     resume_playtest_replay: tool('resume_playtest_replay', async (input: PlaytestResumeReplayInput, signal?: AbortSignal) =>
       !(validCurrentReplayPosition(input) || validRecordedPosition(input) && isId(input.runId))
@@ -743,13 +744,13 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
         : !validCaptureIdentity(input.capture) || input.timeline !== undefined || input.replayId !== undefined))
         return fail('invalid_input', '需要归档 ID 及有效的时间线或录制身份');
       if (signal?.aborted) return fail('cancelled', '操作已取消');
-      return archivedEvidence(() => actions.playtestArchive?.()?.stopReplay(input, signal), input.capture ? undefined : signal);
+      return archivedEvidence(() => actions.playtestArchive?.()?.stopReplay(input, signal), input.capture ? undefined : signal, result => !!result.parked);
     }),
     step_playtest_replay: tool('step_playtest_replay', async (input: PlaytestStepReplayInput, signal?: AbortSignal) => {
       if (!validReplayStepOrigin(input) || !Number.isSafeInteger(input.delta) || input.delta === 0)
         return fail('invalid_input', '需要归档、非零整数步数及有效的停帧、续播或录制身份');
       if (signal?.aborted) return fail('cancelled', '操作已取消');
-      return archivedEvidence(() => actions.playtestArchive?.()?.stepReplay(input, signal), input.capture ? undefined : signal);
+      return archivedEvidence(() => actions.playtestArchive?.()?.stepReplay(input, signal), input.capture ? undefined : signal, result => !!result.parked);
     }),
     continue_playtest_from_frame: tool('continue_playtest_from_frame', async (input: PlaytestContinuationInput, signal?: AbortSignal) => {
       if (!validRecordedPosition(input)

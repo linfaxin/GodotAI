@@ -158,7 +158,7 @@ export class PlaytestSession {
   private readonly unbind: () => void;
   private readonly pending = new Map<number, { finish: (message?: PlaytestSessionEvent) => void }>();
   private readonly listeners = new Set<(event: PlaytestSessionEvent) => void>();
-  private releaseSource?: () => void;
+  private source?: { release(): void; retain(): void };
 
   constructor(private readonly runner: PlaytestTransport, private readonly runId: string) {
     this.unbind = runner.subscribe(event => {
@@ -179,7 +179,8 @@ export class PlaytestSession {
   close() {
     if (this.cancelled) return;
     this.cancelled = true;
-    this.releaseSource?.();
+    this.source?.release();
+    this.source = undefined;
     this.unbind();
     for (const call of this.pending.values()) call.finish();
     this.listeners.clear();
@@ -188,6 +189,11 @@ export class PlaytestSession {
   subscribe(listener: (event: PlaytestSessionEvent) => void) {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  /** Once the host publishes the parked run, its source belongs to this session. */
+  retainReplaySource() {
+    this.source?.retain();
   }
 
   send(command: string, payload: Record<string, unknown> = {}, timeout = 3000): Promise<PlaytestSessionEvent> {
@@ -291,11 +297,14 @@ export class PlaytestSession {
   }
 
   private attachSource(start: number, steps: number, target: number, read: ReadFrames, options: SourceOptions) {
-    this.releaseSource?.();
+    this.source?.release();
     let current = true;
     let sent = start;
+    let preparation: Pick<SourceOptions, 'signal' | 'progress'> | undefined = {
+      signal: options.signal, progress: options.progress,
+    };
     const check = () => {
-      options.signal?.throwIfAborted();
+      preparation?.signal?.throwIfAborted();
       if (!current) throw Error('Playtest source replaced');
     };
     const load = async (through: number) => {
@@ -333,12 +342,15 @@ export class PlaytestSession {
         void this.send('source-failed').catch(() => {});
         return;
       }
-      options.progress?.(sent, sent >= target ? steps : target);
+      preparation?.progress?.(sent, sent >= target ? steps : target);
       void load(through!).then(async () => { if (current) await this.send('source-ready'); }).catch(error => {
         if (current) void this.send('source-failed', { reason: error instanceof Error ? error.message.slice(0, 256) : 'source-unavailable' }).catch(() => {});
       });
     });
-    this.releaseSource = () => { current = false; unsubscribe(); };
+    this.source = {
+      retain() { preparation = undefined; },
+      release() { current = false; unsubscribe(); },
+    };
     return load;
   }
 }

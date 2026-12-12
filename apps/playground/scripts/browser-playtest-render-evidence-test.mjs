@@ -75,6 +75,8 @@ let browser;
 try {
   browser = await launchBrowser({headless: true, args: browserArgs});
   let page = await browser.newPage({viewport: {width: 1440, height: 960}});
+  const firstDraw = Promise.withResolvers();
+  await page.exposeFunction('holdFirstDraw', () => firstDraw.promise);
   await page.addInitScript(() => {
     const post = Worker.prototype.postMessage;
     Worker.prototype.postMessage = function (message, ...transfer) {
@@ -87,9 +89,9 @@ try {
     };
     const postPort = MessagePort.prototype.postMessage;
     MessagePort.prototype.postMessage = function (message, ...transfer) {
-      // Keep the first-draw slot occupied long enough to expose a second probe.
+      // Hold the screenshot until the host publishes the parked frame.
       if (message?.type === 'game-probe-result' && message.firstParkedDraw?.step === 8 && location.pathname.startsWith('/preview')) {
-        setTimeout(() => postPort.call(this, message, ...transfer), 1200);
+        void globalThis.holdFirstDraw().then(() => postPort.call(this, message, ...transfer));
         return;
       }
       return postPort.call(this, message, ...transfer);
@@ -121,7 +123,14 @@ try {
   assert.equal(first.verification.outcome, 'verified');
   const withoutCapture = await call('read_playtest_render_evidence', {...address, ...first.parked, source:'first-parked'});
   assert.equal(withoutCapture.error?.code, 'not_ready');
-  const captured = unwrap(await call('seek_playtest_frame', {...address, step: 8, captureFirstDraw: true}));
+  const resumed = unwrap(await call('resume_playtest_replay', {...address, ...first.parked}));
+  assert.equal(resumed.parked.step, 42);
+  await control('toggle').click();
+  const capturing = call('seek_playtest_frame', {...address, step: 8, captureFirstDraw: true});
+  await page.waitForFunction(address => globalThis.godotPlayground.get_playtest_replay_state(address).result?.parked?.step === 8
+    && document.querySelector('#playtest-status').textContent.includes('第 8 步'), address, {timeout: 90_000});
+  firstDraw.resolve();
+  const captured = unwrap(await capturing);
   const {frameId, runId} = captured.parked;
   assert.equal(frameId, first.parked.frameId);
   const input = {...address, frameId, runId};

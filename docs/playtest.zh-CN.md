@@ -95,7 +95,19 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 回放核验结果、宿主 `restore_playtest_checkpoint` 的停帧回执以及 CLI 的核验结果包含 `godotai.playtest.recovery/1`。其中 `targetReadback` 说明目标帧的读回来源，`replayed` 记录本次实际核验过的输入区间，`visual` 记录绘制或截图，`takeover` 标记新输入接管资格。精确恢复目标检查点可以有读回和绘制证据，此时 `replayed` 为空。需要证明从开局输入可达时，使用完整前缀核验。
 
-拖动进度条时，宿主可连续调用 `scrub_playtest_replay({archiveId, timeline, step}, signal?)`。`step` 使用录制时的绝对步号，四舍五入到整数，再限制在所选时间线当前保留的录制帧范围内。正在核验的目标可以完成，排队中的目标合并为最新请求。同一批次未取消的调用收到最终目标的 `godotai.playtest.replay-seek/1` 回执，可用其中的 `parked` 继续回放或单步。取消单次调用会从这一批次移除该请求。正在续播时，先停下宿主续播再定位。
+工作台可用 `?playtestCheckpointSeek=1` 试验普通定位直接恢复目标检查点，或由站点在 `preview-config.json` 中设 `"playtestCheckpointSeek": true`。当前完整 v7 归档中，具备稳定帧 ID 和有效目标检查点、运行构建匹配且项目声明 `checkpointTakeover: true` 时，跳帧、拖动、单步和复位优先恢复检查点。项目拒绝恢复或读回偏离且源帧仍有效时，从可执行起点重跑。回执用 `checkpointFailure` 标明发生过的恢复失败。原路线的候选核验和要求完整前缀的接管仍执行原输入。定位提交后，调用返回该次停帧的回执，后续续播由已发布的运行持有。
+
+工作台使用单个回放预览。开启定位试验后，在停帧上拖动滑条时只更新步号，松手后再定位。「浏览原画面」仍随拖动实时绘制。已确认的停帧会先展示，再附加可选的首画截图。
+
+面板快进、滑条定位和显式恢复检查点都会同步更新同一时间线已有的宿主续播状态。定位到新预览后，倍率回到 `1×`。旧预览退出后，定位核验失败会将状态更新为 `failed` 并清空 `parked`。如果在新停帧发布前取消，状态会更新为 `cancelled`，同时清空 `parked` 和 `runId`。这两种情况都需要重新定位。
+
+在面板中继续播放时，宿主状态暂时为 `null`，原订阅仍然有效。面板续播无法通过旧 `replayId` 暂停或调速。播放结束后，已有的宿主续播记录会同步最终结果。仅选择其他时间线会保留原停帧。其他时间线的预览替换原预览或接管开始消费新输入时，旧续播状态清空。
+
+接管后尚未输入时，正常结束录制会停在接管步。如果接管前重跑了原输入，宿主停帧使用新预览的 `runId`。此时若调用 `stop_playtest_replay` 停录并复位，已有的宿主续播状态会更新为 `stopped`，停帧与停止回执一致。
+
+在 Playground 目录运行 `pnpm test:browser:playtest-checkpoint-seek --benchmark`，可对照输入重放与检查点恢复从发起请求到面板展示停帧的耗时。基准脚本将结果写入 `benchmark.json`。
+
+拖动进度条时，宿主可连续调用 `scrub_playtest_replay({archiveId, timeline, step}, signal?)`。`step` 使用录制时的绝对步号，四舍五入到整数，再限制在所选时间线当前保留的录制帧范围内。同一批次只发布最后一个仍有效的目标，未取消的调用收到该目标的 `godotai.playtest.replay-seek/1` 回执，可用其中的 `parked` 继续回放或单步。提交前取消单次调用会从这一批次移除该请求。正在续播时，先停下宿主续播再定位。
 
 宿主按调用顺序结算精确寻帧、跳步、播放、暂停和停止。相邻的拖动请求可合并到最后选中的帧。紧接定位发起播放时，播放会等目标帧核验并绘制后再启动。切换归档、恢复检查点或接管录制仍需要当前回放控制完成。
 
@@ -202,7 +214,7 @@ const hp = useGameStore(health.reader, stats => stats?.hp);
 
 项目可实现同步的 `restore.rebuild(store, native)`，在暂停的新运行中用归档原生观测重建检查点。回调返回 `false` 时，Playground 从起点核验到目标步。浏览原画面只调用 `restore.present(store, native)`，两个回调拿到的原生数据都是只读副本。关节 Store 模板通过空格键连接两个冻结的 `RigidBody2D`，再用右方向键释放并推动其中一个刚体。冻结阶段可以直接恢复姿态和 `PinJoint2D`，运动阶段的恢复走输入重跑。
 
-Store 试玩模板的状态版本 `store-jump-v2` 会在 `restore.rebuild` 中恢复落体的位置和速度。归档标记已接地时，模板用 Godot 的 `apply_floor_snap()` 重建固定地面接触。恢复时核对接地标记和姿态，随后还会校验归档中的原生速度和地面法线。匹配的检查点可以从非零步直接导出可执行片段。此前的录制继续使用归档中的构建。
+Store 试玩模板的状态版本 `store-jump-v2` 会在 `restore.rebuild` 中恢复落体的位置和速度。归档标记已接地时，模板用 Godot 的 `apply_floor_snap()` 重建固定地面接触。恢复时核对接地标记和姿态，随后还会校验归档中的原生速度和地面法线。用当前模板新录制的归档声明 `checkpointTakeover: true`，工作台接管和 CLI 分支都可使用已恢复的检查点。普通跳帧直接恢复检查点需开启定位试验。匹配的检查点可以从非零步直接导出可执行片段。此前的录制继续使用归档中的构建。
 
 「移动平台 Store 模板」演示单个水平往复的 `AnimatableBody2D` 和一个 `CharacterBody2D`。求解后，平台和角色各自回写位置与速度。接触记录包含平台的场景路径、法线和角色缓存的接触速度。平台掉头时，接触缓存仍保留掉头前的速度。检查点用缓存速度和 `apply_floor_snap()` 重建接触，以 Godot 运动查询核对实际接触体，再恢复平台求解后的速度供角色下一步使用。之后由平台位移重新求解速度。可从角色位于平台上的一步直接导出可执行片段，逐步核验随平台位移、掉头和跳离时的速度继承。
 
