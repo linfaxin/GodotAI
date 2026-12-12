@@ -19,8 +19,8 @@ export class PlaytestWriteUnconfirmedError extends Error {
 export interface PlaytestFrameWriter {
   append(path: string, frames: readonly PlaytestFrame[]): Promise<{ through: number }>;
   finish(path: string, state: string, through: number): Promise<void | { state: string; through: number }>;
-  /** Commit the first capture frame and any timeline changes in one transaction. */
-  appendInitial?(path: string, cut: number, frame: PlaytestFrame): Promise<{ through: number }>;
+  /** After an uncertain first write, only look up the receipt. Never repeat the timeline edit. */
+  appendInitial?(path: string, cut: number, frame: PlaytestFrame, receiptOnly: boolean): Promise<{ through: number }>;
   /** Reopen the same archive so a write with an unknown outcome can be retried once. */
   reopen?(): Promise<void>;
 }
@@ -108,12 +108,11 @@ export class PlaytestRecording {
     const through = batch.at(-1)!.step;
     // A retry sends the same admitted frames even if the first writer held on to them.
     const frames = () => batch.map(item => JSON.parse(item.json) as PlaytestFrame);
-    const append = initial
-      ? () => this.writer.appendInitial!(this.path, this.cut, frames()[0])
-      : () => this.writer.append(this.path, frames());
     try {
-      const receipt = await this.commit(async () => {
-        const receipt = await append();
+      const receipt = await this.commit(async retry => {
+        const receipt = initial
+          ? await this.writer.appendInitial!(this.path, this.cut, frames()[0], retry)
+          : await this.writer.append(this.path, frames());
         if (!Number.isSafeInteger(receipt?.through) || receipt.through < through)
           throw new PlaytestWriteUnconfirmedError('Unexpected playtest commit acknowledgement');
         return receipt;
@@ -145,12 +144,12 @@ export class PlaytestRecording {
     this.queue.length = 0;
   }
 
-  private async commit<T>(write: () => Promise<T>): Promise<T> {
-    try { return await write(); }
+  private async commit<T>(write: (retry: boolean) => Promise<T>): Promise<T> {
+    try { return await write(false); }
     catch (error) {
       if (!this.writer.reopen || !(error instanceof PlaytestWriteUnconfirmedError)) throw error;
       await this.writer.reopen();
-      return write();
+      return write(true);
     }
   }
 

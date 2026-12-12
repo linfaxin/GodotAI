@@ -654,7 +654,7 @@ const playtestPanel=createPlaytestPanel({
     reject(Error('当前预览未准备好，试玩归档需要支持受控步进的 Direct 预览'));
   });
  },
- async startArchive(header,inputs,loadPack,signal,beforeLaunch,isolated,viewport){
+ async startArchive(header,inputs,loadPack,signal,beforeLaunch,isolated,viewport,captureInitial){
   signal.throwIfAborted();
   const preview=nativePreview;
   if(!preview)throw Error('试玩归档需要支持受控步进的 Direct 预览');
@@ -663,7 +663,7 @@ const playtestPanel=createPlaytestPanel({
    await beforeLaunch();
    if(nativePreview!==preview)throw Error('预览环境已切换');
    if(!isolated)invalidatePlay();
-  },isolated,viewport);
+  },isolated,viewport,captureInitial);
   const identity={runId:run.runId,workerId:run.workerId,runConfigurationHash:run.runConfigurationHash};
   return {runId:run.runId,identity,transport,stop,
    probe:(input,signal,parkedStep)=>transport.gameProbe({...input,runId:run.runId},signal,parkedStep),

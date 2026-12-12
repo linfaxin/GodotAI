@@ -74,8 +74,10 @@ export async function runPlaytestSuite(filename, { site, out, execute, verify, w
           const { feedback } = await addFeedback(accepted.archive, { timeline, step, frameId }, round.feedback);
           run.feedbackId = feedback.feedbackId;
           run.frameId = feedback.frameId;
+          // Verification reads the private snapshot made before the durable feedback write.
+          archive.addFeedback(timeline, step, feedback.text, frameId, feedback.feedbackId);
           return verify(snapshot, { site, entry, timeline, step, frameId, candidate: run.candidate,
-            assertion: round.assertion, candidateMode: round.mode ?? 'repair',
+            feedbackId: feedback.feedbackId, assertion: round.assertion, candidateMode: round.mode ?? 'repair',
             preserveThrough: round.preserveThrough ?? 0, candidateOutput });
         });
         await save(round.id + '-verify', verification);
@@ -83,6 +85,13 @@ export async function runPlaytestSuite(filename, { site, out, execute, verify, w
         const version = await verifyVersion(round.id, candidateOutput, run.candidate, round.id + '-replay');
         if (!version || version.buildKey !== verification.candidate.buildKey
           || version.artifactId !== verification.candidate.artifactId || version.through !== verification.through) break;
+        await withSnapshot(accepted.archive, async (_filename, archive) => {
+          const {timeline, through: step, frameId, sourceTimelineSha256} = accepted;
+          if (archive.paths().find(branch => branch.id === timeline)?.through !== step
+            || archive.feedbackById(timeline, run.feedbackId, {step, frameId}).text !== round.feedback
+            || await archive.timelineDigest(timeline, step) !== sourceTimelineSha256)
+            throw Error('Accepted suite version or feedback changed during verification');
+        });
         await link(candidateOutput, version.archive);
         run.ok = true;
         accepted = version;

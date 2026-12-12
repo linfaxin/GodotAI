@@ -753,7 +753,9 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       return archivedEvidence(() => actions.playtestArchive?.()?.stepReplay(input, signal), input.capture ? undefined : signal, result => !!result.parked);
     }),
     continue_playtest_from_frame: tool('continue_playtest_from_frame', async (input: PlaytestContinuationInput, signal?: AbortSignal) => {
-      if (!validRecordedPosition(input)
+      const initialFork = input?.mode === 'fork' && validPosition(input) && isId(input.archiveId)
+        && (input.step === 0 || input.step === undefined) && (input.frameId === undefined || input.frameId.startsWith('initial:'));
+      if (!initialFork && !validRecordedPosition(input)
         || input.mode !== 'fork' && input.mode !== 'replace'
         || input.checkpointPolicy !== undefined && input.checkpointPolicy !== 'declared' && input.checkpointPolicy !== 'replay-required'
         || input.retentionSeconds !== undefined && ![0, 10, 30, 60].includes(input.retentionSeconds))
@@ -843,19 +845,30 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
         return archivedEvidence(() => actions.playtestArchive?.()?.truncateBranch(input.archiveId, plan, signal), signal);
       }),
     verify_playtest_candidate: tool('verify_playtest_candidate',
-      async (input: {archiveId: string; timeline: string; assertion: string; preserveThrough: number; mode: 'repair' | 'regression'},
+      async (input: {archiveId: string; timeline: string; assertion: string; preserveThrough: number; mode: 'repair' | 'regression';
+        targetStep?: number; feedbackId?: string; feedbackStep?: number},
         signal?: AbortSignal) => {
         if (!isId(input?.archiveId) || !isId(input.timeline) || !isId(input.assertion) || !isRevision(input.preserveThrough)
+          || input.targetStep !== undefined && (!isRevision(input.targetStep) || !input.targetStep)
+          || input.feedbackId !== undefined && !isPlaytestFeedbackId(input.feedbackId)
+          || input.feedbackStep !== undefined && (!input.feedbackId || !isRevision(input.feedbackStep) || !input.feedbackStep)
           || input.mode !== 'repair' && input.mode !== 'regression')
           return fail('invalid_input', '需要归档、时间线、目标断言、保持不变的步数和候选模式');
-        return archivedEvidence(() => actions.playtestArchive?.()?.verifyCandidate(input.archiveId, input.timeline, input, signal), signal);
+        const reply = await archivedEvidence(() => actions.playtestArchive?.()?.verifyCandidate(input.archiveId, input.timeline, input, signal), signal);
+        // The archived report describes the run. Eligibility can change while the evidence is being written.
+        return reply.ok ? {...ok(reply.result.result), ...reply.result.eligibility} : reply;
       }),
     adopt_playtest_candidate: tool('adopt_playtest_candidate',
-      async (input: {archiveId: string; artifactId: string; runId: string}, signal?: AbortSignal) => {
-        if (!isId(input?.archiveId) || !isId(input.artifactId) || !isId(input.runId))
+      async (input: {archiveId: string; artifactId: string; runId: string; planSha256?: string; rollbackArchiveId?: string;
+        inbox?: PlaytestInbox; requireRollback?: boolean}, signal?: AbortSignal) => {
+        if (!isId(input?.archiveId) || !isId(input.artifactId) || !isId(input.runId)
+          || input.planSha256 !== undefined && (typeof input.planSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(input.planSha256))
+          || input.rollbackArchiveId !== undefined && !isId(input.rollbackArchiveId)
+          || input.inbox !== undefined && (!validInbox(input.inbox) || input.rollbackArchiveId !== undefined)
+          || input.requireRollback !== undefined && typeof input.requireRollback !== 'boolean')
           return fail('invalid_input', '需要原归档 ID、已验证的候选产物 ID 和运行 ID');
-        return archivedEvidence(() => actions.playtestArchive?.()?.adoptCandidate(input, signal));
-      }),
+        return archivedEvidence(() => actions.playtestArchive?.()?.adoptCandidate(input, signal), signal, receipt => receipt.adopted);
+      }, undefined, summarizeInboxInput),
     rollback_playtest_candidate: tool('rollback_playtest_candidate',
       async (input: {archiveId: string; rollbackArchiveId?: string; inbox?: PlaytestInbox}, signal?: AbortSignal) => {
         if (!isId(input?.archiveId) || input.rollbackArchiveId !== undefined && !isId(input.rollbackArchiveId)
@@ -895,6 +908,7 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     export_playtest_feedback_clip: tool('export_playtest_feedback_clip',
       async (input: {archiveId: string} & PlaytestFeedbackShareSelection, signal?: AbortSignal) => {
         if (!isId(input?.archiveId) || !isId(input.timeline) || !isPlaytestFeedbackId(input.feedbackId)
+          || input.endAtFeedback !== undefined && (input.endAtFeedback !== true || input.after !== 0)
           || ![input.before, input.after].every(size => isRevision(size) && size < MAX_PLAYTEST_EXCERPT_POSITIONS)
           || input.step !== undefined && (!isRevision(input.step) || input.step === 0)
           || input.frameId !== undefined && (!isPlaytestFrameId(input.frameId) || input.frameId.startsWith('initial:'))

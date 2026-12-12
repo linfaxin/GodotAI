@@ -124,6 +124,7 @@ assert.deepEqual(cut.clip.owners, [{ path: 'original', first: 2, last: 2 }, { pa
 const prefixExecutable = path.join(directory, 'prefix.godotrecord');
 const prefix = check('extract', main, ...range, '--replay-prefix', '--out', prefixExecutable);
 assert.equal(prefix.clip.replayPrefix, true);
+const derivedFile = path.join(directory, 'derived.godotrecord');
 const replay = check('verify', executable);
 assert.equal(replay.original.restoredFrom, 2);
 assert.equal(replay.through, 6);
@@ -286,6 +287,23 @@ try {
   assert.equal((await fromStart.evidence()).step, feedbackFrame.step);
   assert.equal((await fromStart.evidence()).restoredFrom, undefined);
   assert.equal(await fromStart.get('step').getAttribute('min'), '2');
+  await fromStart.get('derive-clip').click();
+  await fromStart.status('正在浏览第 4 步');
+  const derived = prefixPage.waitForEvent('download');
+  await fromStart.get('export').click();
+  await (await derived).saveAs(derivedFile);
+  await fromStart.get('takeover').click();
+  await fromStart.status('分支已就绪');
+  await prefixPage.frameLocator('#preview iframe').locator('canvas').focus();
+  await prefixPage.keyboard.press('Space');
+  await prefixPage.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.some(e => e.kind === 'started-branch'));
+  const finished = await prefixPage.evaluate(() => {
+    const api = globalThis.godotPlayground;
+    const { archiveId, capture } = api.get_playtest_archive().result;
+    return api.finish_playtest_capture({ archiveId, ...capture });
+  });
+  assert.equal(finished.ok, true, JSON.stringify(finished));
+  assert.equal(finished.result.range.first, 2);
   clipPlayback = { feedbackId: selectedFeedback.feedbackId, sourceTimeline: 'candidate', restoredFrom: 2, feedbackStep: feedbackFrame.step,
     continuedThrough: 6, openedCheckpointDirectly: true, replayedHiddenPrefix: true, unmatchedImportPreservedPreview: true };
 
@@ -336,8 +354,9 @@ try {
   assert.equal(host.filename, 'playtest-2-5.godotrecord');
   assert.deepEqual(host.initialExports, host.exportsAfter);
   assert.deepEqual(host.errors, ['not_found', 'not_found', 'cancelled', 'busy']);
+  assert.match(host.receipt.updatedAt, /Z$/);
   assert.deepEqual(host.receipt, {
-    schema: 'godotai.playtest.feedback-share/1', recordingRunId: sourceHeader.recordingRun.runId, timeline: 'candidate',
+    updatedAt: host.receipt.updatedAt, schema: 'godotai.playtest.feedback-share/1', recordingRunId: sourceHeader.recordingRun.runId, timeline: 'candidate',
     feedback: { step: feedbackFrame.step, frameId: feedbackFrame.frameId, feedbackId: selectedFeedback.feedbackId, text: selectedFeedback.text },
     range: { first: 2, last: 5 }, replayPrefix: false,
   });
@@ -368,12 +387,14 @@ try {
   }, {archiveId: sourceId, timeline: 'candidate', from: {frameId: startId}, to: {step: 3}});
   assert.deepEqual(capture.errors, ['not_found', 'invalid_input']);
   const captureEndId = listed[1].frameId;
-  assert.deepEqual(capture.receipt, {schema: 'godotai.playtest.capture-share/1', recordingRunId: sourceHeader.recordingRun.runId,
+  assert.match(capture.receipt.updatedAt, /Z$/);
+  assert.deepEqual(capture.receipt, {updatedAt: capture.receipt.updatedAt, schema: 'godotai.playtest.capture-share/1', recordingRunId: sourceHeader.recordingRun.runId,
     timeline: 'candidate', range: {first: 2, last: 3, firstFrameId: startId, lastFrameId: captureEndId}, replayPrefix: false});
   const captureFile = path.join(directory, 'host-capture.godotrecord');
   await saveHostFile(capture, captureFile);
   const captureInfo = check('inspect', captureFile);
   assert.equal(captureInfo.schemaVersion, 7);
+  assert.equal(captureInfo.updatedAt, capture.receipt.updatedAt);
   assert.deepEqual(captureInfo.header.clip, {timeline: 'candidate', first: 2, last: 3,
     owners: [{path: 'original', first: 2, last: 2}, {path: 'candidate', first: 3, last: 3}]});
   for (const step of [2, 3]) assert.equal(check('feedback', 'list', captureFile, '--step', String(step)).items.length, 0);
@@ -409,8 +430,10 @@ try {
   assert.deepEqual(sharedArchive.header.clip, { timeline: 'candidate', first: 2, last: 5,
     feedbackTarget: { step: feedbackFrame.step, frameId: feedbackFrame.frameId, feedbackId: selectedFeedback.feedbackId },
     owners: [{ path: 'original', first: 2, last: 2 }, { path: 'candidate', first: 3, last: 5 }] });
-  assert.deepEqual(check('inspect', hostedFile).header.clip, sharedArchive.header.clip);
-  assert.equal(await hash(hostedFile), await hash(sharedClip));
+  // Separate exports have independent modification times. Compare the archived content.
+  assert.deepEqual(check('inspect', hostedFile), { ...sharedArchive, updatedAt: host.receipt.updatedAt });
+  for (const [op, ...args] of [['frames', 'original', '2', '5'], ['observations', 'original']])
+    assert.deepEqual(check(op, hostedFile, ...args), check(op, sharedClip, ...args));
   const sharedFeedback = check('feedback', 'list', sharedClip, '--frame-id', feedbackFrame.frameId);
   assert.equal(sharedFeedback.items.find(item => item.feedbackId === selectedFeedback.feedbackId)?.text, selectedFeedback.text);
   const verifiedShare = check('verify', sharedClip);
@@ -439,9 +462,17 @@ try {
 
   // Retire the existing game workers before opening a fresh recipient.
   await Promise.all([page.close(), prefixPage.close(), senderPage.close()]);
+  const continued = check('step', derivedFile, '--replay-prefix', '--input', input);
+  assert.equal(continued.committedThrough, 8);
+  assert.deepEqual(continued.recoveryEvidence.replayed, { first: 1, last: 6 });
+  reject('frame_unavailable', 'frame', 'evidence', derivedFile, '--step', '1');
   const recipientPage = await clipBrowser.newPage();
   const recipient = controls(recipientPage);
   await recipientPage.goto(origin(editorServer));
+  await recipient.get('toggle').click();
+  await recipient.get('native-template').click();
+  await recipient.status('模板已打开');
+  await recipient.get('close').click();
   async function receiveClip(file, checkConcurrency = false) {
     await recipient.get('file').setInputFiles(file);
     return recipientPage.evaluate(async checkConcurrency => {
@@ -519,6 +550,43 @@ try {
   assert.deepEqual(prefixReplay.result.parked, receipt.parked);
   assert.equal(prefixReplay.result.verification.outcome, 'verified');
   assert.equal(prefixReplay.result.verification.restoredFrom, undefined);
+  // Rebuilding the picker must keep the verified note even when a newer note sorts first.
+  if (!await recipient.get('dialog').evaluate(dialog => dialog.open)) await recipient.get('toggle').click();
+  await recipient.get('assertion').fill('counted');
+  await recipient.get('candidate-target').fill(String(prefixReplay.result.range.last));
+  await recipient.get('compare').click();
+  await recipient.status('候选验证通过');
+  assert.equal((await recipient.evidence()).plan.feedback.feedbackId, selectedFeedback.feedbackId);
+  assert(await recipient.get('save-candidate').isEnabled());
+  await recipient.get('replay-open').click();
+  await recipient.status('回放页面已准备好');
+  assert.equal(await recipient.get('replay-summary').textContent(), expectedShareSummary);
+  assert(await recipient.get('save-candidate').isEnabled());
+
+  // Leaving the frame clears the picker. Selecting the newest note automatically must invalidate adoption.
+  await recipient.get('step').fill('3');
+  await recipient.get('step').fill('4');
+  await recipient.get('replay-open').click();
+  await recipient.get('replay-summary').filter({ hasText: newerFeedback.text }).waitFor();
+  await recipientPage.waitForFunction(() => !document.getElementById('playtest-compare').disabled);
+  assert(await recipient.get('save-candidate').isDisabled());
+  assert.match(await recipient.get('candidate-status').textContent(), /请重新验证/);
+  await recipient.get('compare').click();
+  await recipient.status('候选验证反馈编号不匹配');
+  assert(await recipient.get('save-candidate').isDisabled());
+
+  // A host verification for the pinned note must not enable saving under a different selection.
+  const hostCandidate = await recipientPage.evaluate(input => globalThis.godotPlayground.verify_playtest_candidate(input), {
+    archiveId: prefixReplay.result.archiveId, timeline: prefixReplay.result.localTimeline,
+    assertion: 'counted', mode: 'regression', preserveThrough: 0, targetStep: prefixReplay.result.range.last,
+    feedbackId: selectedFeedback.feedbackId, feedbackStep: feedbackFrame.step,
+  });
+  assert.equal(hostCandidate.canAdopt, true, JSON.stringify(hostCandidate));
+  assert.equal(hostCandidate.result.plan.feedback.feedbackId, selectedFeedback.feedbackId);
+  assert.match(await recipient.get('replay-feedback').locator('option:checked').textContent(), /Newer feedback/);
+  assert(await recipient.get('save-candidate').isDisabled());
+  assert.match(await recipient.get('candidate-status').textContent(), /请重新验证/);
+
   const divergentShare = path.join(directory, 'host-shared-diverged.godotrecord');
   await copyFile(hostedFile, divergentShare);
   const divergentDb = new DatabaseSync(divergentShare);

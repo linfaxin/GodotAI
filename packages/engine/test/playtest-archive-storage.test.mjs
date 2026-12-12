@@ -6,8 +6,10 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { PLAYTEST_SCHEMA_VERSION, PLAYTEST_BRANCH_RETENTION_VERSION, PLAYTEST_OPTIONAL_RETENTION_VERSION, PLAYTEST_ROLLING_VERSION,
   PLAYTEST_STORE_DELTA_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
-import { MAX_PLAYTEST_STEPS } from '../dist/playtest/game.js';
+import { ControlledPlaytestStore, MAX_FRAME_BYTES, MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, PlaytestController } from '../dist/playtest/game.js';
 import { PlaytestCandidateComparison } from '../dist/playtest/session.js';
+import { servePlaytestArchive } from '../dist/playtest/archive-worker.js';
+import { BrowserPlaytestStore } from '../dist/playtest/browser-store.js';
 
 const hash = '1'.repeat(64);
 const contract = { version: 1, stateVersion: 'fixture-v1', tickRate: 60, actions: ['right'],
@@ -123,6 +125,274 @@ test('archive modification time follows committed recording edits and survives s
     clipDb.close();
     sqlite.close();
   }
+});
+
+test('clip extraction reads frame identities by owner and page, preserving hidden replay prefixes', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  const clip = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite);
+    const archive = await createPortableFixture(db, PLAYTEST_SCHEMA_VERSION);
+    archive.append('original', Array.from({ length: 64 }, (_, index) => frame(index + 1)));
+    archive.fork('branch', 'original', 48);
+    archive.append('branch', Array.from({ length: 48 }, (_, index) => frame(index + 49)));
+    const expected = archive.frameList('branch', { from: 1, to: 96, limit: 96 }).items;
+    const identities = [];
+    const { one, all } = db;
+    db.one = (sql, ...args) => {
+      assert.doesNotMatch(sql, /SELECT frame_id FROM frame_ids/);
+      return one(sql, ...args);
+    };
+    db.all = (sql, ...args) => {
+      if (sql.includes('LEFT JOIN frame_ids')) identities.push(args.slice(0, 3));
+      return all(sql, ...args);
+    };
+    await archive.extractClip(adapt(clip), 'branch', 75, 96, { replayPrefix: true });
+    assert.deepEqual(identities, [
+      ['original', 1, 32], ['original', 33, 48], ['branch', 49, 64], ['branch', 65, 96],
+    ]);
+    const copy = PlaytestArchive.open(adapt(clip));
+    await copy.validatePortable();
+    assert.throws(() => copy.frameList('original', { from: 1 }));
+    assert.deepEqual(copy.replayFrames('original', 1, 96), archive.frames('branch', 1, 96));
+    assert.deepEqual(clip.prepare('SELECT frame_id FROM frame_ids ORDER BY step').all().map(row => row.frame_id),
+      expected.map(item => item.frameId));
+  } finally {
+    clip.close();
+    sqlite.close();
+  }
+});
+
+test('detailed Store recordings carry 100 commits through controller, SQLite, history and a replayable clip', async () => {
+  const capture = (detailed, count) => {
+    const state = { count: 0 };
+    const store = new ControlledPlaytestStore(contract.stateVersion, state, undefined, { recordOperations: true });
+    const events = [];
+    const project = { ...contract, ...(detailed && { storeHistoryMode: 'detailed' }) };
+    const controller = new PlaytestController({
+      contract: project, store, staged: {}, pause() {},
+      observe: snapshot => ({ native: {}, assertions: { reached: snapshot.count >= 5 } }),
+      advance() { for (let i = 1; i <= count; ++i) store.commitChange('write-' + i, draft => { draft.count++; }); },
+      publish(event) { events.push(event); return true; },
+      restore: { validate: () => true, rebuild: () => true, present() {} },
+    });
+    const clock = n => ({ physicsFrame: n, iteration: n, rendersBeforeStep: 0 });
+    controller.ready();
+    controller.postStep(clock(0));
+    controller.command({ channel: PLAYTEST_CHANNEL, command: 'record', request: 1, manual: true });
+    controller.command({ channel: PLAYTEST_CHANNEL, command: 'capture-step', request: 2, advance: { steps: 1 } });
+    controller.advance(1 / 60);
+    controller.postStep(clock(1));
+    const recorded = events.find(event => event.kind === 'frame').frame;
+    assert.equal(recorded.store.count, count);
+    return { project, recorded, initial: { ...playing(0), store: state } };
+  };
+  const { project, recorded, initial } = capture(true, 100);
+  assert.equal(recorded.storeCommits.length, 100);
+  assert(Buffer.byteLength(JSON.stringify(recorded)) <= MAX_FRAME_BYTES);
+  assert.equal(capture(false, 64).recorded.storeCommits.length, 64);
+  assert.equal(capture(false, 65).recorded.storeCommits, undefined);
+  assert.equal(capture(true, 129).recorded.storeCommits, undefined);
+  const db = new DatabaseSync(':memory:'), clip = new DatabaseSync(':memory:');
+  try {
+    const connection = adapt(db);
+    const archive = await createPortableFixture(connection, undefined, { contract: project, initial });
+    assert.equal(archive.schemaVersion, 8);
+    archive.append('original', [recorded]);
+    archive.finish('original', 'complete');
+    assert.equal(JSON.parse(connection.one('SELECT json FROM frames').json).storeCommits.length, 100);
+    const reopened = PlaytestArchive.open(connection);
+    await reopened.validatePortable();
+    const detailed = reopened.frameStoreHistory('original', 1);
+    assert.equal(detailed.status, 'complete');
+    assert.equal(detailed.mode, 'detailed');
+    assert.deepEqual(detailed.commits.map(c => c.store.count), Array.from({ length: 100 }, (_, i) => i + 1));
+    assert.deepEqual(detailed.commits.at(-1).operations, [{ kind: 'set', path: ['count'], value: 100 }]);
+    const receipt = reopened.checkpointStoreHistoryReceipt('original', 1);
+    assert.equal(receipt.coverage.status, 'complete');
+    assert.equal(receipt.coverage.entries, 101);
+    assert.equal(receipt.coverage.bytes, Buffer.byteLength(receipt.history));
+    assert.equal(JSON.parse(receipt.history).frames.at(-1).reason, 'write-100');
+    await reopened.extractClip(adapt(clip), 'original', 0, 1);
+    const copy = PlaytestArchive.open(adapt(clip));
+    await copy.validatePortable();
+    assert.equal(copy.schemaVersion, 8);
+    assert.deepEqual(copy.frameStoreHistory('original', 1).commits, detailed.commits);
+    const digest = await reopened.timelineDigest('original', 1);
+    connection.exec("UPDATE frames SET json=json_set(json,'$.storeCommits[1].reason','edited')");
+    assert.notEqual(await reopened.timelineDigest('original', 1), digest);
+    connection.exec("UPDATE frames SET json=json_set(json,'$.storeCommits','invalid')");
+    assert.throws(() => reopened.frameStoreHistory('original', 1));
+    connection.exec('CREATE TABLE store_history (path TEXT, step INTEGER, json TEXT)');
+    assert.throws(() => PlaytestArchive.open(connection), { code: 'invalid_archive' });
+  } finally { db.close(); clip.close(); }
+});
+
+test('history pages yield, cancel, and preserve the synchronous dump and coverage in both schemas', async () => {
+  for (const detailed of [false, true]) {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const options = { ...header, contract: { ...contract, ...(detailed && { storeHistoryMode: 'detailed' }) } };
+      assert.throws(() => PlaytestArchive.create(adapt(db), options, detailed ? 7 : 8), /history mode/);
+      const archive = PlaytestArchive.create(adapt(db), options);
+      assert.equal(archive.schemaVersion, detailed ? 8 : 7);
+      const row = step => ({ ...frame(step), ...(step !== 12 && {storeCommits: [{ timestamp: step, reason: 'advance' }]}) });
+      archive.append('original', Array.from({length: 64}, (_, i) => row(i + 1)));
+      archive.append('original', [row(65)]);
+      const read = pause => archive.readCheckpointHistory('original', 65, undefined, pause);
+      let count = 0;
+      const receipt = await read(async () => { count++; });
+      assert(count >= 3);
+      assert.equal(receipt.history, archive.checkpointStoreHistory('original', 65));
+      assert.deepEqual(receipt.coverage.gaps, [12]);
+      assert.equal(receipt.coverage.bytes, Buffer.byteLength(receipt.history));
+      assert.equal(receipt.coverage.status, 'partial');
+      assert.equal(receipt.coverage.fromStep, 12);
+      assert.equal(archive.checkpointStoreHistoryReceipt('original', 12).coverage.status, 'unavailable');
+      assert.equal(archive.frameStoreHistory('original', 12).available, false);
+      let interrupted = 0;
+      await assert.rejects(read(async () => { if (++interrupted === 2) throw Error('cancel'); }), /cancel/);
+      assert.equal(interrupted, 2);
+      assert.deepEqual(archive.checkpointStoreHistoryReceipt('original', 65), receipt);
+    } finally { db.close(); }
+  }
+});
+
+test('bounded checkpoint receipts report UTF-8 byte trimming and keep an independent base entry', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const payload = '帧'.repeat(9000);
+    const archive = PlaytestArchive.create(adapt(db), {
+      ...header, initial: { ...playing(0), store: { count: 0, payload } },
+      contract: { ...contract, storeHistoryMode: 'detailed' },
+    });
+    for (let first = 1; first <= 320; first += 32) {
+      archive.append('original', Array.from({ length: 32 }, (_, index) => {
+        const step = first + index;
+        return { ...frame(step, { count: step, payload }), storeCommits: [{
+          reason: '前进', timestamp: step, operations: [{ kind: 'set', path: ['count'], value: step }],
+        }] };
+      }));
+    }
+    const { history, coverage } = archive.checkpointStoreHistoryReceipt('original', 320);
+    const dump = JSON.parse(history);
+    assert.equal(coverage.status, 'partial');
+    assert.deepEqual(coverage.reasons, ['byte_limit']);
+    assert.equal(coverage.bytes, Buffer.byteLength(history));
+    assert(coverage.bytes <= 8 * 1024 * 1024);
+    assert(coverage.fromStep > 0);
+    assert.equal(dump.frames[0].state.count, coverage.fromStep);
+    assert.equal(dump.frames[0].operations, undefined);
+    assert.equal(dump.frames.at(-1).state.count, 320);
+    assert.equal(dump.frames.at(-1).operations[0].value, 320);
+  } finally { db.close(); }
+});
+
+test('Worker serializes history, preview and writes, and can cancel between history pages', async () => {
+  // Use the production message handlers and a Node SQLite connection in place of the OPFS binding.
+  const db = new DatabaseSync(':memory:');
+  const navigatorProperty = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const directory = { values: () => [], getDirectoryHandle: async () => directory };
+  Object.defineProperty(globalThis, 'navigator', { value: { storage: { getDirectory: async () => directory } }, configurable: true });
+  let storage;
+  try {
+    const archive = PlaytestArchive.create(adapt(db), header);
+    archive.append('original', Array.from({ length: 64 }, (_, i) => ({
+      ...frame(i + 1), storeCommits: [{ timestamp: i, reason: 'write' }],
+    })));
+    archive.finish('original', 'complete');
+    const name = '/' + crypto.randomUUID() + '.godotrecord';
+    const ref = archive.frameTarget('original', 9);
+    const history = archive.checkpointStoreHistory('original', 64);
+    const order = [];
+    const ops = new Map();
+    let interrupt;
+    class Db {
+      transaction(read) {
+        db.exec('BEGIN');
+        try { return read(); } finally { db.exec('END'); }
+      }
+      exec(query) {
+        if (typeof query === 'string') db.exec(query);
+        else db.prepare(query.sql).run(...query.bind);
+      }
+      selectValue(sql) { return Object.values(db.prepare(sql).get())[0]; }
+      selectObject(sql, args = []) { return db.prepare(sql).get(...args); }
+      selectObjects(sql, args = []) {
+        if (interrupt && sql.includes('FROM frames WHERE path=? AND step BETWEEN')) {
+          const next = interrupt;
+          interrupt = undefined;
+          queueMicrotask(next);
+        }
+        return db.prepare(sql).all(...args);
+      }
+    }
+    let listener;
+    const scope = { postMessage(data) {
+      order.push(ops.get(data.id) + (data.error ? ':error' : ''));
+      listener({ data });
+    } };
+    servePlaytestArchive(scope, '', async () => ({
+      installOpfsSAHPoolVfs: async () => ({ OpfsSAHPoolDb: Db, getFileNames: () => [name] }),
+    }));
+    storage = new BrowserPlaytestStore({
+      addEventListener(type, callback) { if (type === 'message') listener = callback; },
+      postMessage(data) { ops.set(data.id, data.op); scope.onmessage({ data: structuredClone(data) }); },
+      terminate() {},
+    });
+    await storage.reopen(name);
+    const preview = step => storage.frameTarget(name, { timeline: 'original', step });
+    const checkpoint = signal => storage.checkpointStoreHistoryReceipt(name, { timeline: 'original', step: 64 }, signal);
+    order.length = 0;
+    let reads;
+    interrupt = () => { reads = preview(9); };
+    assert.equal((await checkpoint()).history, history);
+    const target = await reads;
+    assert.equal(target.step, 9);
+    assert.equal(target.frameId, ref.frameId);
+    assert.equal(target.ownerPath, 'original');
+    assert.deepEqual(order, ['checkpoint-store-history', 'frame-target']);
+
+    order.length = 0;
+    interrupt = () => { reads = Promise.all([storage.createBranch(name, 'saved', { timeline: 'original', step: 9 }), preview(10)]); };
+    await checkpoint();
+    await reads;
+    assert.deepEqual(order, ['checkpoint-store-history', 'create-branch', 'frame-target']);
+
+    const controller = new AbortController();
+    interrupt = () => { controller.abort(); reads = preview(11); };
+    await assert.rejects(checkpoint(controller.signal), /cancelled/);
+    assert.equal((await reads).step, 11);
+    assert.equal((await checkpoint()).history, history);
+  } finally {
+    storage?.close();
+    db.close();
+    if (navigatorProperty) Object.defineProperty(globalThis, 'navigator', navigatorProperty);
+    else delete globalThis.navigator;
+  }
+});
+
+test('v8 rolling retention only evicts detailed history after the final branch releases it', async () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const connection = adapt(db);
+    const archive = await createPortableFixture(connection, undefined, {
+      contract: { ...contract, checkpointTakeover: true, checkpointRetention: true, storeHistoryMode: 'detailed' }, retentionSteps: 64,
+    });
+    const row = step => ({ ...frame(step), storeCommits: [{ timestamp: step, reason: 'write' }] });
+    archive.append('original', Array.from({length: 64}, (_, i) => row(i + 1)), 64);
+    archive.createBranch('bookmark', { timeline: 'original', step: 2 });
+    archive.append('original', [row(65), row(66)], 64);
+    archive.finish('original', 'complete');
+    assert.equal(archive.frameStoreHistory('bookmark', 1).commits[0].reason, 'write');
+    assert.equal(connection.one("SELECT count(*) AS n FROM frames WHERE json_array_length(json,'$.storeCommits')=1").n, 66);
+    archive.deleteBranch(archive.planBranchDeletion('bookmark'));
+    assert.equal(connection.one("SELECT count(*) AS n FROM frames WHERE json_array_length(json,'$.storeCommits')=1").n, 64);
+    const reopened = PlaytestArchive.open(connection);
+    await reopened.validatePortable();
+    assert.equal(reopened.visibleStartFor('original'), 3);
+    assert.deepEqual(reopened.checkpointStoreHistoryReceipt('original', 66).coverage.reasons, ['retention']);
+  } finally { db.close(); }
 });
 
 test('checkpoint history uses the recorded duration and keeps the last commit before it', () => {
@@ -1310,11 +1580,12 @@ test('branch checkout persists, repairs a missing reference and protects branch 
   } finally { sqlite.close(); }
 });
 
-test('deleting a non-leaf moves the shared prefix once and keeps the surviving frames and commits addressable', async () => {
+for (const version of [PLAYTEST_SCHEMA_VERSION, 8]) test('deleting a non-leaf moves the shared prefix once and keeps the surviving frames and commits addressable (v' + version + ')', async () => {
   const sqlite = new DatabaseSync(':memory:');
   try {
     const db = adapt(sqlite);
-    const archive = await createPortableFixture(db, PLAYTEST_SCHEMA_VERSION);
+    const archive = await createPortableFixture(db, version,
+      version === 8 ? { contract: { ...contract, storeHistoryMode: 'detailed' } } : {});
     archive.append('original', [frame(1), frame(2)]);
     archive.finish('original', 'complete');
     const heal = [{ kind: 'set', path: ['count'], value: 2 }];
@@ -1363,6 +1634,7 @@ test('deleting a non-leaf moves the shared prefix once and keeps the surviving f
     const truncation = reopened.planBranchTruncation('longer', 3);
     const removedFrame = reopened.frameTarget('longer', 4);
     assert.equal(reopened.truncateBranch(truncation).removed, 1);
+    assert.throws(() => reopened.frameStoreHistory('longer', 4));
     assert.throws(() => reopened.frameTarget('longer', undefined, removedFrame.frameId));
     assert.equal(reopened.frameTarget('shorter', 2).frameId, target.frameId);
     await reopened.validatePortable();
@@ -1398,4 +1670,266 @@ test('reparenting rolling branches retains each independent window and its Store
     assert.equal(db.one('SELECT path FROM frame_ids WHERE frame_id=?', unshared.frameId), undefined);
     await reopened.validatePortable();
   } finally { sqlite.close(); }
+});
+
+test('a prepared continuation binds the branch generation and can only downgrade to a fork', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite), archive = PlaytestArchive.create(db, header);
+    const origin = { run: header.recordingRun, captureId: 1 };
+    archive.append('original', [1, 2, 3, 4, 5].map(i => frame(i)));
+    archive.finish('original', 'complete');
+    const note = archive.addFeedback('original', 5, 'keep this feedback');
+    const branch = () => archive.createBranch('keeper', { timeline: 'original', step: 4 });
+    branch();
+    const expected = archive.continuationExpectation('original', 2);
+    assert.equal(expected.intent, 'fork');
+    const stale = archive.continuationExpectation('keeper', 4);
+    const fork = archive.prepareFork('keeper', 3);
+    const deletion = archive.planBranchDeletion('keeper', true);
+    archive.deleteBranch(archive.planBranchDeletion('keeper'));
+    assert.throws(() => archive.continueAndAppendFirst({ ...expected, intent: 'replace' }, 'tampered', frame(3), origin),
+      { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    assert.deepEqual(archive.continueAndAppendFirst(expected, 'kept', frame(3), origin), { path: 'kept', through: 3 });
+    assert.equal(archive.feedbackById('original', note.feedbackId).text, note.text);
+    branch();
+    assert.equal(archive.frameTarget('keeper', 4).frameId, stale.headFrameId);
+    assert.throws(() => archive.deleteBranch(deletion), { code: 'not_ready' });
+    assert.throws(() => archive.continueAndAppendFirst(stale, 'stale', frame(5), origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    assert.throws(() => archive.forkAndAppendFirst('stale', 'keeper', 3, frame(4), origin, fork.source.frameId, 0, fork),
+      { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    const replace = archive.continuationExpectation('original', 4);
+    assert.equal(replace.intent, 'replace');
+    assert.equal(replace.suffixFeedbackCount, 1);
+    const truncation = archive.planBranchTruncation('original', 4, true);
+    archive.updateFeedback('original', 5, 'updated note', note.feedbackId);
+    assert.throws(() => archive.truncateBranch(truncation), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    archive.createBranch('later', { timeline: 'original', step: 5 });
+    assert.deepEqual(archive.continueAndAppendFirst(replace, 'safe', frame(5), origin), { path: 'safe', through: 5 });
+    assert.equal(archive.feedbackById('original', note.feedbackId).text, 'updated note');
+    assert.throws(() => PlaytestArchive.open(db).continueAndAppendFirst(stale, 'different', frame(5), origin),
+      { code: 'E_PLAYTEST_HEAD_CHANGED' });
+  } finally { sqlite.close(); }
+});
+
+test('another SQLite connection recreating a branch with identical inherited IDs invalidates pending writes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'playtest-generation-'));
+  const file = join(dir, 'test.godotrecord');
+  const a = new DatabaseSync(file), b = new DatabaseSync(file);
+  try {
+    const first = PlaytestArchive.create(adapt(a), header);
+    first.append('original', [frame(1), frame(2)]);
+    first.finish('original', 'complete');
+    first.createBranch('branch', { timeline: 'original', step: 2 });
+    const expected = first.continuationExpectation('branch', 2);
+    const second = PlaytestArchive.open(adapt(b));
+    second.deleteBranch(second.planBranchDeletion('branch'));
+    second.createBranch('branch', { timeline: 'original', step: 2 });
+    assert.equal(first.frameTarget('branch', 2).frameId, expected.source.frameId);
+    assert.throws(() => first.continueAndAppendFirst(expected, 'unused', frame(3), { run: header.recordingRun, captureId: 1 }),
+      { code: 'E_PLAYTEST_HEAD_CHANGED' });
+    assert.equal(first.paths().find(item => item.id === 'branch').through, 2);
+  } finally { a.close(); b.close(); await rm(dir, { recursive: true }); }
+});
+
+test('initial takeover commits frame one and its branch together without a synthetic checkpoint', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    let fail = false;
+    const db = adapt(sqlite, sql => { if (fail && sql.startsWith('INSERT INTO frames')) throw Error('initial write failed'); });
+    const archive = await createPortableFixture(db, PLAYTEST_SCHEMA_VERSION);
+    archive.append('original', [frame(1), frame(2)]);
+    archive.finish('original', 'complete');
+    const at = archive.prepareFork('original', 0);
+    const origin = { run: header.recordingRun, captureId: 1 };
+    const send = () => archive.forkAndAppendFirst('restart', 'original', 0, frame(1), origin, at.source.frameId, 0, at);
+    fail = true;
+    assert.throws(send, /initial write failed/);
+    assert.equal(archive.paths().length, 1);
+    fail = false;
+    assert.deepEqual(send(), { through: 1 });
+    archive.finish('restart', 'complete');
+    assert.deepEqual(archive.frameTarget('restart', 0).frame, { ...header.initial, step: 0 });
+    assert.notEqual(archive.frameTarget('restart', 1).frameId, archive.frameTarget('original', 1).frameId);
+    const planned = archive.continuationExpectation('original', 0);
+    assert.equal(planned.intent, 'fork');
+    assert.deepEqual(archive.continueAndAppendFirst(planned, 'restart2', frame(1), origin), { path: 'restart2', through: 1 });
+    archive.finish('restart2', 'complete');
+    const opened = PlaytestArchive.open(db);
+    assert.equal(opened.frames('original', 1, 2).length, 2);
+    await opened.validatePortable();
+  } finally { sqlite.close(); }
+});
+
+for (const mode of ['fork', 'replace']) test(mode + ' first receipt recovery never recreates a removed or closed destination', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = adapt(sqlite), archive = PlaytestArchive.create(db, header);
+    const origin = { run: header.recordingRun, captureId: 1 };
+    archive.append('original', [frame(1), frame(2), frame(3)]);
+    archive.finish('original', 'complete');
+    const expected = archive.prepareFork('original', 1);
+    const path = mode === 'fork' ? 'retry' : 'original';
+    const request = mode === 'fork'
+      ? { mode, origin, frame: frame(2), expected, parent: 'original', cut: 1, id: path, frameId: expected.source.frameId }
+      : { mode, origin, frame: frame(2), expected: archive.continuationExpectation('original', 1), fallback: 'retry' };
+    assert.equal(archive.recoverFirstContinuation(request), undefined);
+    if (mode === 'fork') archive.forkAndAppendFirst(path, 'original', 1, frame(2), origin, request.frameId, 0, expected);
+    else archive.continueAndAppendFirst(request.expected, 'retry', frame(2), origin);
+    const reopened = PlaytestArchive.open(db);
+    const writes = () => db.one('SELECT total_changes() AS n').n;
+    const before = writes();
+    assert.deepEqual(reopened.recoverFirstContinuation(request), { path, through: 2 });
+    assert.throws(() => reopened.recoverFirstContinuation({ ...request, origin: { ...origin, captureId: 2 } }),
+      { code: 'E_PLAYTEST_WRITE_CONFLICT' });
+    assert.equal(writes(), before);
+    reopened.finish(path, 'complete');
+    assert.throws(() => reopened.recoverFirstContinuation(request), { code: 'E_PLAYTEST_WRITE_CONFLICT' });
+    if (mode === 'fork') {
+      reopened.deleteBranch(reopened.planBranchDeletion(path));
+      assert.equal(reopened.recoverFirstContinuation(request), undefined);
+      assert.equal(reopened.paths().length, 1);
+    }
+  } finally { sqlite.close(); }
+});
+
+test('imported feedback keeps exact clip endpoints until the time window is edited', async () => {
+  const db = new DatabaseSync(':memory:'), clip = new DatabaseSync(':memory:');
+  try {
+    const source = await createPortableFixture(adapt(db), PLAYTEST_SCHEMA_VERSION, {
+      contract: { ...contract, inputFrames: true, variableDelta: true },
+    });
+    source.append('original', [1, 2, 3, 4].map(step => ({ ...frame(step), kind: 'tick', simulationStep: step,
+      simulationTimeMs: step * 12, deltaMs: 12, inputTimeMs: step * 12 })));
+    source.finish('original', 'complete');
+    const { feedbackId, frameId, step } = source.addFeedback('original', 4, 'variable duration');
+    await source.extractClip(adapt(clip), 'original', 1, 4, { replayPrefix: true, feedbackTarget: { feedbackId, frameId, step } });
+    const archive = PlaytestArchive.open(adapt(clip));
+    const selection = { path: 'original', feedback: archive.feedbackById('original', feedbackId) };
+    await assert.rejects(archive.excerpt({ ...selection, before: -1, after: 0 }), /前后步数/);
+    const imported = await archive.excerpt({ ...selection, useClipRange: true });
+    assert.deepEqual(imported.frames.map(frame => frame.step), [1, 2, 3, 4]);
+    const edited = await archive.excerpt({ ...selection, before: 2, after: 0 });
+    assert.equal(edited.range.first, 2);
+  } finally { db.close(); clip.close(); }
+});
+
+test('a derived recording keeps hidden inputs, selected feedback and a distinct writable identity', async () => {
+  const handles = Array.from({ length: 4 }, () => new DatabaseSync(':memory:'));
+  try {
+    const [sourceDb, clipDb, copyDb, recutDb] = handles.map(db => adapt(db));
+    const source = await createPortableFixture(sourceDb, PLAYTEST_SCHEMA_VERSION, {
+      contract: { ...contract, checkpointTakeover: true, checkpointRetention: true },
+    });
+    source.append('original', [1, 2, 3, 4, 5].map(i => frame(i)));
+    source.finish('original', 'complete');
+    const note = source.addFeedback('original', 4, 'derived feedback');
+    const feedbackTarget = { frameId: note.frameId, step: note.step, feedbackId: note.feedbackId };
+    await source.extractClip(clipDb, 'original', 3, 5, { replayPrefix: true, feedbackTarget });
+    const clip = PlaytestArchive.open(clipDb);
+    const before = clipDb.one('SELECT total_changes() AS n').n;
+    const copy = await clip.deriveClip(copyDb);
+    assert.notEqual(copy.header.recordingRun.runId, clip.header.recordingRun.runId);
+    assert.equal(copy.header.derivedFrom.recordingRunId, clip.header.recordingRun.runId);
+    assert.equal(copy.header.derivedFrom.timelineDigest, await clip.timelineDigest('original', 5));
+    assert.equal(copy.visibleStart, 3);
+    assert.equal(copy.replayStart, 0);
+    assert.deepEqual(copy.frameList('original').items.map(row => row.step), [3, 4, 5]);
+    assert.deepEqual(copy.replayFrames('original', 1, 5), clip.replayFrames('original', 1, 5));
+    assert.equal(copy.feedbackById('original', note.feedbackId).frameId, note.frameId);
+    assert.throws(() => copy.prepareFork('original', 0));
+    assert.throws(() => copy.frameTarget('original', 2));
+    assert.throws(() => clip.prepareFork('original', 4), { code: 'clip_read_only' });
+    const expected = copy.prepareFork('original', 4);
+    copy.forkAndAppendFirst('from-copy', 'original', 4, frame(5), { run: header.recordingRun, captureId: 1 }, note.frameId, 64, expected);
+    copy.append('from-copy', Array.from({ length: 64 }, (_, i) => frame(i + 6)), 64);
+    copy.finish('from-copy', 'complete', 64);
+    assert.equal(copy.visibleStartFor('from-copy'), 6);
+    assert.equal(copy.visibleStartFor('original'), 3);
+    await copy.extractClip(recutDb, 'original', 4, 5, { replayPrefix: true });
+    assert.equal(PlaytestArchive.open(recutDb).visibleStart, 4);
+    const reopened = PlaytestArchive.open(copyDb);
+    assert.equal(reopened.replayStart, 0);
+    await reopened.validatePortable();
+    assert.equal(clipDb.one('SELECT total_changes() AS n').n, before);
+    assert.deepEqual(clip.paths().map(item => item.id), ['original']);
+  } finally { for (const db of handles) db.close(); }
+});
+
+test('derivation refuses clips lacking a prefix or execution assets and releases the source transaction on failure', async () => {
+  const handles = Array.from({ length: 5 }, () => new DatabaseSync(':memory:'));
+  try {
+    const [sourceDb, partialDb, referenceDb, outputDb, cancelledDb] = handles.map(db => adapt(db));
+    const source = await createPortableFixture(sourceDb, PLAYTEST_SCHEMA_VERSION);
+    source.append('original', [frame(1), frame(2), frame(3)]);
+    source.finish('original', 'complete');
+    await source.extractClip(partialDb, 'original', 2, 3);
+    await assert.rejects(PlaytestArchive.open(partialDb).deriveClip(outputDb), { code: 'prefix_unavailable' });
+    await source.extractClip(referenceDb, 'original', 2, 3, { replayPrefix: true, referenceAssets: true });
+    const reference = PlaytestArchive.open(referenceDb);
+    await assert.rejects(reference.deriveClip(outputDb), { code: 'missing_asset' });
+    await assert.rejects(reference.deriveClip(cancelledDb, { yieldPage() { throw Error('cancelled'); } }), /cancelled/);
+    referenceDb.exec('BEGIN');
+    referenceDb.exec('ROLLBACK');
+    assert.throws(() => reference.requireContinuable(), { code: 'clip_read_only' });
+  } finally { for (const db of handles) db.close(); }
+});
+
+test('a checkpoint-only derivative retains the absolute root and cannot advertise a full input prefix', async () => {
+  const handles = Array.from({ length: 4 }, () => new DatabaseSync(':memory:'));
+  try {
+    const [sourceDb, clipDb, copyDb, extraDb] = handles.map(db => adapt(db));
+    const source = await createPortableFixture(sourceDb, PLAYTEST_SCHEMA_VERSION, {
+      contract: { ...contract, checkpointTakeover: true, checkpointRetention: true },
+    });
+    source.append('original', [1, 2, 3, 4, 5].map(i => frame(i)));
+    source.finish('original', 'complete');
+    await source.extractClip(clipDb, 'original', 3, 5);
+    const clip = PlaytestArchive.open(clipDb);
+    const copy = await clip.deriveClip(copyDb);
+    assert.equal(copy.visibleStart, 3);
+    assert.equal(copy.replayStart, 3);
+    assert.equal(copy.paths()[0].retainedFrom, 3);
+    assert.deepEqual(copy.clipCheckpoint(), clip.clipCheckpoint());
+    assert.throws(() => copy.replayFrames('original', 2, 3), { code: 'frame_unavailable' });
+    await assert.rejects(copy.extractClip(extraDb, 'original', 4, 5, { replayPrefix: true }), { code: 'prefix_unavailable' });
+    const at = copy.prepareFork('original', 3);
+    copy.forkAndAppendFirst('resume', 'original', 3, frame(4),
+      { run: header.recordingRun, captureId: 1, restoredFrom: 3 }, at.source.frameId, 0, at);
+    copy.finish('resume', 'complete');
+    const reopened = PlaytestArchive.open(copyDb);
+    assert.equal(reopened.replayStartFor('resume'), 3);
+    assert.equal(reopened.frameTarget('resume', 3).frameId, clip.frameTarget('original', 3).frameId);
+    await reopened.validatePortable();
+    clipDb.exec("UPDATE frames SET json=json_remove(json,'$.checkpoint') WHERE step=3");
+    await assert.rejects(clip.deriveClip(extraDb), { code: 'checkpoint_unavailable' });
+  } finally { for (const db of handles) db.close(); }
+});
+
+test('feedback-bounded shares stop at the selected input, even with 600 inputs on one simulation tick', async () => {
+  const sqlite = new DatabaseSync(':memory:'), clip = new DatabaseSync(':memory:');
+  try {
+    const source = await createPortableFixture(adapt(sqlite), PLAYTEST_SCHEMA_VERSION, { contract: { ...contract, inputFrames: true } });
+    for (let first = 1; first <= 610; first += 64) {
+      const batch = Array.from({ length: Math.min(64, 611 - first) }, (_, i) => {
+        const step = first + i;
+        return { ...frame(step), kind: step === 1 ? 'tick' : 'input-only', simulationStep: 1, inputTimeMs: step };
+      });
+      source.append('original', batch);
+    }
+    source.finish('original', 'complete');
+    const note = source.addFeedback('original', 605, 'selected input');
+    assert.deepEqual(source.feedbackRange('original', 605, 0, 0), { first: 1, last: 610 });
+    assert.throws(() => source.feedbackRange('original', 605, 1, 1, true), /later frames/);
+    const { first, last } = source.feedbackRange('original', 605, 0, 0, true);
+    assert.deepEqual({ first, last }, { first: 6, last: 605 });
+    await source.extractClip(adapt(clip), 'original', first, last, { replayPrefix: true,
+      feedbackTarget: { step: note.step, frameId: note.frameId, feedbackId: note.feedbackId } });
+    const opened = PlaytestArchive.open(adapt(clip));
+    assert.equal(opened.replayStart, 0);
+    assert.deepEqual(opened.feedbackRange('original', 10, 100, 0, true), { first: 6, last: 10 });
+    assert.equal(opened.paths()[0].through, 605);
+    assert.equal(source.paths()[0].through, 610);
+    assert.equal(opened.feedbackById('original', note.feedbackId).frameId, note.frameId);
+  } finally { sqlite.close(); clip.close(); }
 });

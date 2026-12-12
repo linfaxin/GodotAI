@@ -258,7 +258,7 @@ On a matching Full/debug site, set `PLAYGROUND_INPUT_SCRIPT_CASE=supported` and 
 
 ### Playtest archives
 
-Open **试玩归档** in the preview status bar on the Chromium Full/debug Direct path. New capture requires a ready gameplay Store binding. The native Godot counter and React 2D templates cover recording, SQLite export and import, seeking, and taking over a timeline. The 2D level also supports candidate comparison. The reader supports both full-frame v1 and incremental v2 archives. See the [usage and independent consumer guide](../../docs/playtest.zh-CN.md).
+Open **试玩归档** in the preview status bar on the Chromium Full/debug Direct path. New capture requires a ready gameplay Store binding. The native Godot counter and React 2D templates cover recording, SQLite export and import, seeking, and taking over a timeline. The 2D level also supports candidate comparison. Read-only playback supports frame stepping, scrubbing and 0.25× to 4× speed. To continue, pause at a drawn frame and choose the original input or a new branch. Use a writable copy to continue an executable clip. New archives default to v7. Opt in to v8 detailed commit history with `storeHistoryMode: 'detailed'`. See the [usage and independent consumer guide](../../docs/playtest.zh-CN.md).
 
 ### Game probe
 

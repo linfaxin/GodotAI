@@ -6,12 +6,12 @@ import type {ParkedDrawProof} from './worker-parked-probe.js';
 
 type Packet=Record<string,unknown>;
 type CaptureCommand='record'|'takeover';
-type DrawCommand='view-frame'|'restore-checkpoint'|'present-parked';
+type DrawCommand='view-frame'|'restore-checkpoint'|'present-parked'|'rollback-checkpoint';
 type Operation={command:CaptureCommand|DrawCommand;request:number;owner:object|undefined};
 type ParkedProbe={step:number;owner:object;after?:number;proof?:ParkedDrawProof};
 const captureCommand=(value:unknown):value is CaptureCommand=>value==='record'||value==='takeover';
 const captureSessionCommand=(value:unknown)=>value==='capture-state'||value==='pause-capture'||value==='resume-capture'||value==='capture-input-frame'||value==='capture-storage';
-const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||value==='restore-checkpoint'||value==='present-parked';
+const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||value==='restore-checkpoint'||value==='present-parked'||value==='rollback-checkpoint';
 
 export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,options:{
   status():RuntimePlaytestStatus|undefined;
@@ -20,7 +20,8 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
   postLive?(request:number, owner:number, result:unknown):boolean;
   now?():number;
 }) {
-  let capture:Operation|undefined,draw:(Operation&{step:number})|undefined;
+  let capture:Operation|undefined,draw:(Operation&{step:number;positionId?:number})|undefined;
+  let prepared:{owner:object;id:number}|undefined;
   let activeCapture:{id:number;owner:object;manual:boolean}|undefined;
   let inputGeneration=purpose?0:undefined;
   let renderSerial=0,iteration=0;
@@ -97,13 +98,17 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       if((draw||capture)&&(drawCommand(command)||captureCommand(command)||command==='resume'||command==='prepare'||command==='seek')){
         reject(command,request,'playtest-operation-pending');return false;
       }
-      if(presentationUnconfirmed&&(command==='resume'||command==='takeover')){
+      if(command==='commit-checkpoint'&&(!prepared||prepared.owner!==owner||prepared.id!==value.positionId||presentationUnconfirmed)){
+        reject(command,request,'presentation-unconfirmed');return false;
+      }
+      if((presentationUnconfirmed||prepared)&&(command==='resume'||command==='takeover')){
         reject(command,request,'presentation-unconfirmed');return false;
       }
       if(command==='capture-step'&&(!activeCapture?.manual||activeCapture.owner!==owner)){
         reject(command,request,'playtest-manual-capture-unavailable');return false;
       }
-      if(captureSessionCommand(command)&&(!activeCapture||activeCapture.owner!==owner||activeCapture.manual||value.captureId!==activeCapture.id)){
+      if((captureSessionCommand(command)||command==='end-recording'&&value.captureId!==undefined)
+        &&(!activeCapture||activeCapture.owner!==owner||activeCapture.manual||value.captureId!==activeCapture.id)){
         reject(command,request,'capture-not-active');return false;
       }
       if(captureCommand(command)){
@@ -114,10 +119,17 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         capture={command,request,owner};
       }
       if(drawCommand(command)){
-        const step=command==='view-frame'||command==='present-parked'?value.step:
+        const step=command!=='restore-checkpoint'?value.step:
           value.frame&&typeof value.frame==='object'&&'step' in value.frame?value.frame.step:undefined;
         if(typeof step!=='number'||!Number.isSafeInteger(step)||step<0){reject(command,request,'invalid-presentation-target');return false;}
-        draw={command,request,owner,step};
+        const positionId=value.positionId;
+        if(positionId!==undefined&&(typeof positionId!=='number'||!Number.isSafeInteger(positionId)||positionId<1)){
+          reject(command,request,'invalid-presentation-target');return false;
+        }
+        if(activeCapture||prepared&&command!=='rollback-checkpoint'){
+          reject(command,request,'playtest-operation-pending');return false;
+        }
+        draw={command,request,owner,step,positionId};
         presentationUnconfirmed=true;
       }
       if(deliver(owner,value))return true;
@@ -159,7 +171,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         const operation=draw;
         if(!operation||!matches(operation,value,owner)||painted)return false;
         if(value.kind==='rejected'){draw=undefined;return options.post(value,serialized);}
-        if(value.afterDraw!==true||value.step!==operation.step){
+        if(value.afterDraw!==true||value.step!==operation.step||value.positionId!==operation.positionId){
           draw=undefined;
           reject(value.command,value.request,'presentation-unconfirmed');
           return false;
@@ -177,9 +189,14 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       if(value.kind==='capture-state-changed'||value.kind==='ack'&&captureSessionCommand(value.command))
         return !!activeCapture&&activeCapture.owner===owner&&options.post({...value,captureId:activeCapture.id});
       if(response&&value.command==='end-recording'&&value.kind==='ack')activeCapture=undefined;
+      if(response&&value.command==='commit-checkpoint'&&value.kind==='ack'){
+        if(!prepared||prepared.id!==value.positionId||prepared.owner!==owner)return false;
+        prepared=undefined;
+      }
       if(value.kind==='ack'&&value.command==='describe'){
         const status=options.status();
-        return options.post({...value,recording:status?(status.ready?'eligible':'pending'):'unsupported'});
+        return options.post({...value,recording:status?(status.ready?'eligible':'pending'):'unsupported',
+          ...(value.checkpointInPlace===true&&purpose!=='verify'&&{checkpointDrawCommit:true})});
       }
       const frame=value.frame;
       if(frame&&typeof frame==='object'&&!Array.isArray(frame)&&'clock' in frame&&frame.clock&&typeof frame.clock==='object'){
@@ -196,6 +213,8 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       renderSerial=serial;
       if(!draw||!painted||serial<=painted.after||!isCurrent(draw.owner))return;
       if(!options.post({...painted.value,step:painted.step,iteration:atIteration,renderSerial:serial,geometryEpoch}))return;
+      if(draw.command==='restore-checkpoint'&&draw.owner&&draw.positionId)prepared={owner:draw.owner,id:draw.positionId};
+      if(draw.command==='rollback-checkpoint')prepared=undefined;
       draw=undefined;painted=undefined;presentationUnconfirmed=false;
     },
     acceptsInput(generation:unknown) {
@@ -204,6 +223,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     },
     acceptsScriptedInput() { return !draw&&!capture&&!activeCapture&&inputGeneration!==0; },
     withdraw(owner:object) {
+      if(prepared?.owner===owner)prepared=undefined;
       if (liveBinding?.owner === owner) liveBinding = undefined;
       if (parkedProbe?.owner === owner) parkedProbe = undefined;
       for (const [request, pending] of livePending)

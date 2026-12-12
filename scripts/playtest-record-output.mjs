@@ -1,7 +1,7 @@
 import { link, lstat, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
-import { MAX_PLAYTEST_FILE_BYTES, PLAYTEST_SCHEMA_VERSION, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
+import { MAX_PLAYTEST_FILE_BYTES, PlaytestArchive } from '../packages/engine/dist/playtest/archive.js';
 import { assertNoPlaytestSwap } from './playtest-dry-run.mjs';
 import { adaptPlaytestDatabase, openExistingPlaytestDatabase } from './playtest-sqlite.mjs';
 
@@ -45,7 +45,7 @@ export async function publishPlaytestArtifact(output, bytes) {
 }
 
 export async function publishPlaytestClip(output, prepare, verify) {
-  let clip, verification, updatedAt;
+  let clip, verification, updatedAt, schemaVersion;
   await stageOutput(output, async temporary => {
     const db = new DatabaseSync(temporary);
     try {
@@ -53,6 +53,7 @@ export async function publishPlaytestClip(output, prepare, verify) {
       const database = adaptPlaytestDatabase(db);
       clip = await prepare(database);
       const archive = PlaytestArchive.open(database);
+      schemaVersion = archive.schemaVersion;
       await archive.validatePortable({ assetsAlreadyVerified: true });
       updatedAt = archive.updatedAt;
     } finally { db.close(); }
@@ -64,7 +65,7 @@ export async function publishPlaytestClip(output, prepare, verify) {
       });
     }
   });
-  return { ok: true, out: output, schemaVersion: PLAYTEST_SCHEMA_VERSION, clip,
+  return { ok: true, out: output, schemaVersion, clip,
     verifiedThrough: verification.through, ...(verification.original.restoredFrom !== undefined && { restoredFrom: verification.original.restoredFrom }),
     ...(verification.execution && { execution: verification.execution }),
     ...(updatedAt !== undefined && { updatedAt }),

@@ -166,12 +166,22 @@ try {
   try {
     assert.deepEqual(archive.frames(branch, second.step, second.step), archive.frames('original', second.step, second.step));
     assert.deepEqual(archive.frames(branch, resumed.step, resumed.step)[0].store, resumed.store);
+    const origin = archive.observations(branch).find(entry => entry.kind === 'branch-origin');
+    assert(origin);
+    assert.equal(origin.data.restoredFrom, undefined);
+    const observations = archive.observations('original');
+    const checkpoint = observations.find(entry => entry.kind === 'checkpoint-restored' && entry.step === second.step);
+    assert(checkpoint?.data.run.runId);
+    assert.notEqual(origin.data.run.runId, checkpoint.data.run.runId);
+    const proof = observations.find(entry => entry.kind === 'replay-result'
+      && entry.data.phase === 'takeover' && entry.data.run.runId === origin.data.run.runId);
+    assert.deepEqual(proof?.data.recoveryEvidence.replayed, {first: 1, last: second.step});
   } finally { close(); }
   const report = { browser: browser.version(), first: first.step, rebind: second.step, branchStart: resumed.step,
     drag: dragged.step, dragCancelledAt: rebound.step,
     before: second.native.offset, after: resumed.native.offset, readonlyIgnoredWheel: true, branch, filename };
   await writeFile(path.join(out, 'result.json'), JSON.stringify(report, null, 2));
-  console.log('滚轮从检查点接管', report);
+  console.log('核验原输入后通过滚轮接管', report);
 } finally {
   await browser?.close();
   await Promise.all([editor, preview].map(server => new Promise(resolve => server.close(resolve))));

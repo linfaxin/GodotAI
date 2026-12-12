@@ -133,7 +133,19 @@ try {
   browser = await launchBrowser({ headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
   const player = await browser.newPage();
   await open(player, seed);
+  // Confirm that a declined replacement does not disturb the retained tail.
+  await seek(player, seededThrough - 1);
+  const decline = player.waitForEvent('dialog', { timeout: 15_000 }).then(async dialog => {
+    const prompt = dialog.message();
+    await dialog.dismiss();
+    assert.equal(dialog.type(), 'confirm');
+    assert(prompt.includes('第 ' + seededThrough + ' 步起替换 1 帧，删除 0 条后续反馈'), prompt);
+  });
+  await Promise.all([decline, control(player, 'continue-here').click()]);
+  await status(player, '已取消替换，原记录保留');
+  assert.equal(await player.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.paths[0].through), seededThrough);
   await seek(player, seededThrough);
+  // Appending directly at HEAD discards no frames, so no confirmation is needed.
   await control(player, 'continue-here').click();
   await status(player, '续玩已就绪');
   await pressSpace(player);

@@ -19,10 +19,11 @@ function validPose(value: unknown): value is Pose {
   const pose = value as Partial<Pose>;
   return [pose.x, pose.y, pose.angle, pose.vx, pose.vy, pose.spin].every(finite) && typeof pose.frozen === 'boolean';
 }
-function validSample(value: PlaytestNativeSnapshot | undefined): value is RigSample {
+function validSample(phase: Phase, value: PlaytestNativeSnapshot | undefined): value is RigSample {
   if (!value || !validPose(value.left) || !validPose(value.right) || !validPose(value.block)
     || value.solver !== undefined && typeof value.solver !== 'string') return false;
-  if (value.pin === null) return true;
+  if ([value.left, value.right, value.block].some(pose => pose.frozen !== (phase !== 'moving'))) return false;
+  if (phase === 'ready' || value.pin === null) return phase === 'ready' && value.pin === null;
   const point = value.pin as Partial<NonNullable<RigSample['pin']>> | undefined;
   return finite(point?.x) && finite(point?.y);
 }
@@ -54,13 +55,13 @@ export default class JointRig extends Node2D {
     publish: message => this.publish(message as PlaytestObject),
     restore: {
       validate: state => state.phase === 'ready' || state.phase === 'latched' || state.phase === 'moving',
-      present: (_state, native) => {
-        if (!validSample(native)) throw Error('Missing joint rig observation');
+      present: (state, native) => {
+        if (!validSample(state.phase, native)) throw Error('Missing joint rig observation');
         this.shown = native;
         this.queue_redraw();
       },
       rebuild: (state, native) => {
-        if (!validSample(native) || (state.phase === 'ready') !== (native.pin === null)) return false;
+        if (!validSample(state.phase, native)) return false;
         if (this.activeCheckpoints && native.solver) {
           this.left.freeze = native.left.frozen;
           this.right.freeze = native.right.frozen;

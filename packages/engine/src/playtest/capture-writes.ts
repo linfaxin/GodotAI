@@ -18,7 +18,14 @@ export class PlaytestCaptureWrites {
   private generation = 0;
 
   private require(lease: PlaytestCaptureWriteLease) {
-    if (this.owner && this.owner.generation === lease?.generation) return this.owner;
+    if (this.owner && this.owner.generation === lease?.generation) {
+      const owner = this.owner;
+      if (owner.runId !== lease.runId || owner.captureId !== lease.captureId || owner.cut !== lease.cut
+        || owner.parent !== lease.parent || owner.requestedPath !== lease.requestedPath
+        || lease.destination !== undefined && lease.destination !== owner.destination)
+        throw new PlaytestCaptureChangedError('The playtest capture identity changed within one generation');
+      return owner;
+    }
     // Keep the high-water mark when a capture ends or the archive changes.
     if (this.owner || !Number.isSafeInteger(lease?.generation) || lease.generation <= this.generation
       || typeof lease.runId !== 'string' || !lease.runId

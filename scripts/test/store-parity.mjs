@@ -9,11 +9,12 @@ import { parseArgs } from 'node:util';
 import { sealSiteAcceptance } from '../../apps/playground/scripts/seal-site-acceptance.mjs';
 import { digest, siteIdentity } from '../../apps/playground/scripts/site-evidence.mjs';
 import { requirePlaytestDependency } from '../playtest-browser-build.mjs';
+import { requireFullResults, storeBrowserPlan, validateStorePayloads, validateStoreTarget } from './store-parity-plan.mjs';
 import { resolveBrowserExecutable } from './browser-launch.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const node = process.execPath;
-const usage = 'pnpm test:store-parity <full|packed|2d|2d-playtest> --site DIRECTORY --out NEW_DIRECTORY [--full-results DIRECTORY]';
+const usage = 'pnpm test:store-parity <full|packed|2d|2d-playtest> --site DIRECTORY --out NEW_DIRECTORY [--full-results DIRECTORY] [--suite release|physics|performance]';
 const readJson = async filename => JSON.parse(await readFile(filename, 'utf8'));
 const writeJson = (filename, value) => writeFile(filename, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
 const inside = (directory, filename) => {
@@ -24,6 +25,7 @@ const inside = (directory, filename) => {
 async function runCheck(result, out, name, command, args, options = {}) {
   process.stderr.write(`[${result.lane}] ${name}\n`);
   const log = path.join(out, name + '.log');
+  const started = performance.now();
   const child = spawnSync(command, args, {
     cwd: options.cwd ?? root,
     env: { ...process.env, BROWSER: 'chromium', PLAYGROUND_PRESENTATION_BACKEND: 'direct',
@@ -33,7 +35,7 @@ async function runCheck(result, out, name, command, args, options = {}) {
   });
   await writeFile(log, `${child.stdout ?? ''}${child.stderr ?? ''}${child.error ? '\n' + child.error.message : ''}`);
   const ok = child.status === (options.exitCode ?? 0) && !child.error;
-  result.checks.push({ name, ok, exitCode: child.status, signal: child.signal, log: path.basename(log) });
+  result.checks.push({ name, ok, durationMs: Math.round(performance.now() - started), exitCode: child.status, signal: child.signal, log: path.basename(log) });
   if (!ok) throw Error(`${name} failed. See ${log}`);
   return child.stdout || child.stderr;
 }
@@ -63,9 +65,7 @@ async function checkArchiveMismatch({ archive, cli, consumer, isolated, run }) {
 
 async function checkPackedConsumer({ site, out, fullResults, release, run }) {
   const full = await readJson(path.join(fullResults, 'result.json'));
-  assert.equal(full.status, 'passed', 'Full/debug checks must pass before exporting archives');
-  assert.equal(full.lane, 'full');
-  assert.deepEqual(full.release, release, 'Full/debug archives must use this candidate');
+  requireFullResults(full, release);
   await run('sdk-pack-consumers', node, ['--test', 'packages/engine/test/packed-consumer.test.mjs',
     'packages/project-tools/test/packed-consumer.test.mjs']);
   const kit = path.join(out, 'kit');
@@ -120,7 +120,7 @@ async function checkPackedConsumer({ site, out, fullResults, release, run }) {
 
 async function main() {
   const { positionals, values } = parseArgs({ allowPositionals: true, options: {
-    site: { type: 'string' }, out: { type: 'string' }, 'full-results': { type: 'string' }, help: { type: 'boolean' },
+    suite: { type: 'string', default: 'release' }, site: { type: 'string' }, out: { type: 'string' }, 'full-results': { type: 'string' }, help: { type: 'boolean' },
   } });
   if (values.help) return console.log(usage);
   const [lane] = positionals;
@@ -130,7 +130,8 @@ async function main() {
   const out = path.join(await realpath(path.dirname(path.resolve(values.out))), path.basename(values.out));
   if (inside(site, out)) throw Error('Output must be outside the immutable candidate site');
   await mkdir(out);
-  const result = { schemaVersion: 1, lane, status: 'failed', node: process.version, checks: [] };
+  const suite = values.suite;
+  const result = { schemaVersion: 1, lane, suite, status: 'failed', node: process.version, checks: [] };
   const run = (...args) => runCheck(result, out, ...args);
   const browserEnv = { PLAYGROUND_ACCEPTANCE_CONTEXT: path.join(out, 'site-preflight', 'site-start.json') };
   const browser = (name, script, ...args) => run(name, node,
@@ -138,22 +139,14 @@ async function main() {
     { env: browserEnv });
   try {
     const manifest = await readJson(path.join(site, 'manifest.json'));
-    const full = lane === 'full' || lane === 'packed';
-    assert.equal(manifest.runtimeProfile, full ? 'full-engine-v1' : 'engine-2d-v1');
-    assert.equal(manifest.engineTarget, full ? 'template_debug' : 'template_release');
-    assert.equal(manifest.runtime?.executionBackend, 'worker');
-    assert.equal(manifest.runtime.defaultPresentationBackend, 'direct');
-    if (full) {
-      assert.equal(manifest.runtime.abi.gameProbe, 1, 'Full/debug GameProbe is required');
-      assert.equal(manifest.runtime.abi.inputScript, 1, 'Full/debug Input Script is required');
-    } else {
-      assert.equal(manifest.runtime.abi.playtest, lane === '2d-playtest' ? 1 : undefined,
-        'Use distinct default 2D and --playtest build reports');
-    }
+    result.target = validateStoreTarget(lane, suite, manifest, await readJson(path.join(site, 'engine-release.json')));
+    result.plan = storeBrowserPlan(lane, suite, result.target);
     const candidate = await sealSiteAcceptance(site, path.join(out, 'site-preflight'), { begin: true });
     const { payloads, ...release } = await siteIdentity(site);
-    for (const file of ['preview-playtest.html', 'preview-playtest.js']) {
-      assert.equal(Object.hasOwn(payloads, file), lane !== '2d', `Unexpected candidate asset ${file}`);
+    result.templates = validateStorePayloads(result.target, manifest.payloads, payloads);
+    for (const name of result.templates) {
+      const project = await readJson(path.join(site, 'playtest', name + '.json'));
+      assert.equal(project.engineProfile, result.target.profile, 'Wrong profile for ' + name);
     }
     assert.equal(release.siteHash, candidate.siteHash);
     result.release = release;
@@ -162,15 +155,22 @@ async function main() {
     const version = await run('chromium-version', executablePath, ['--version']);
     result.browser = { name: 'chromium', executablePath, version: version.trim() };
 
-    if (lane === 'full') {
-      await browser('live-store', 'browser-playtest-live.mjs');
-      const live = await readJson(path.join(out, 'live-store', 'result.json'));
-      assert.equal(live.status, 'passed');
-      assert.equal(live.candidateId, release.candidateId);
-      await browser('native', 'browser-playtest-react-test.mjs', '--native');
-      await browser('react', 'browser-playtest-react-test.mjs');
-      await browser('render-evidence', 'browser-playtest-render-evidence-test.mjs');
-    } else if (lane === 'packed') {
+    // Run each independent renderer/fixture even when one misses its budget.
+    const failures = [];
+    for (const { name, script, args } of result.plan) {
+      try {
+        await browser(name, script, ...args);
+        if (name === 'live-store') {
+          const live = await readJson(path.join(out, name, 'result.json'));
+          assert.equal(live.status, 'passed');
+          assert.equal(live.candidateId, release.candidateId);
+        }
+      } catch (error) {
+        failures.push(error.message);
+      }
+    }
+    if (failures.length) throw Error(failures.join('\n'));
+    if (lane === 'packed') {
       result.package = await checkPackedConsumer({ site, out, fullResults: path.resolve(values['full-results']), release, run });
     } else if (lane === '2d') {
       const filename = path.join(out, '2d-demos.json');
@@ -180,8 +180,7 @@ async function main() {
       const demos = await readJson(filename);
       assert.equal(demos.status, 'passed');
       assert.equal(demos.candidateId, release.candidateId);
-    } else {
-      await browser('2d-playtest', 'browser-playtest-online-test.mjs', '--project-versions');
+    } else if (lane === '2d-playtest' && suite === 'release') {
       const online = await readJson(path.join(out, '2d-playtest', 'result.json'));
       assert.equal(online.independent.source.releaseId, release.releaseId);
       assert.equal(online.independent.outcome, 'verified');

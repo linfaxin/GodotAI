@@ -10,12 +10,14 @@ import { createStaticServer } from './serve.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const jolt = process.argv.includes('--jolt');
+const withoutSolver = process.argv.includes('--without-solver');
+assert(!jolt || !withoutSolver, 'Jolt requires the solver patch');
 const godot = option('--godot');
 const site = path.resolve(option('--site', 'apps/playground/dist'));
 const release = JSON.parse(await readFile(path.join(site, 'engine-release.json'), 'utf8'));
 const solverPatch = jolt ? 'godotjs-playtest-jolt-v1' : 'godotjs-playtest-physics-2d-v1';
-assert(release.build?.engineRecipe?.patches?.some(patch => patch.patchId === solverPatch),
-  'Build this test site with --experimental-playtest-physics');
+assert.equal(release.build?.engineRecipe?.patches?.some(patch => patch.patchId === solverPatch) ?? false, !withoutSolver,
+  withoutSolver ? 'Use an ordinary build to test input replay fallback' : 'Build this test site with --experimental-playtest-physics');
 const output = path.resolve(option('--out', jolt ? '.artifacts/playtest-jolt' : '.artifacts/playtest-joints'));
 await mkdir(output, { recursive: true });
 const editor = createStaticServer(site), preview = createStaticServer(site);
@@ -28,7 +30,7 @@ editor.on('request', (request, response) => {
   } else serve(request, response);
 });
 await Promise.all([editor, preview].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
-const report = { checks: [], errors: [] };
+const report = { releaseId: release.id, solver: withoutSolver ? null : solverPatch, checks: [], errors: [] };
 const execute = promisify(execFile);
 const cli = async (...args) => JSON.parse((await execute(process.execPath,
   [fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url)), ...args])).stdout);
@@ -119,8 +121,11 @@ try {
     assert.equal(archive.header.initial.native.pin, null);
     if (!jolt) assert.notEqual(latched.native.left.x, archive.header.initial.native.left.x);
     cut = latched.step;
+    assert.equal(archive.header.contract.checkpointTakeover === true, !withoutSolver);
+    if (withoutSolver) assert(frames.every(frame => frame.native.solver === undefined));
     pushed = frames.find(frame => frame.store.phase === 'moving');
     moving = frames.find(frame => {
+      if (withoutSolver) return frame.assertions.driven;
       if (!frame.assertions.driven || !frame.native.solver) return false;
       if (jolt) {
         if (!/^jolt-v1:[0-9a-f]{64}:1:/.test(frame.native.solver)) return false;
@@ -171,122 +176,133 @@ try {
   assert(!(await commands()).some(item => item.command === 'restore-checkpoint'));
   await clearCommands();
   await press('restore');
-  await status('已恢复第 ' + moving.step + ' 步');
-  const restored = await commands();
-  assert(restored.some(item => item.command === 'restore-checkpoint'));
-  assert(!restored.some(item => item.command === 'prepare' || item.command === 'source'));
-  assert.deepEqual((await evidence()).native, moving.native);
-  check('fresh run restores a warm joint and contact directly', { step: moving.step });
+  if (withoutSolver) {
+    await status('已核验并停在第 ' + moving.step + ' 步');
+    const fallback = await commands();
+    assert(fallback.some(item => item.command === 'prepare'));
+    assert.equal(fallback.find(item => item.command === 'source')?.first, 1);
+    const readback = await evidence();
+    assert.equal(readback.restoredFrom, undefined);
+    assert.deepEqual(readback.native, moving.native);
+    check('moving rig replays original input when the solver is unavailable', { step: moving.step });
+  } else {
+    await status('已恢复第 ' + moving.step + ' 步');
+    const restored = await commands();
+    assert(restored.some(item => item.command === 'restore-checkpoint'));
+    assert(!restored.some(item => item.command === 'prepare' || item.command === 'source'));
+    assert.deepEqual((await evidence()).native, moving.native);
+    check('fresh run restores a warm joint and contact directly', { step: moving.step });
 
-  await page.waitForFunction(() => !document.querySelector('#playtest-restore').disabled);
-  const archiveId = await page.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);
-  const previousFrame = await page.locator('#preview iframe').elementHandle();
-  await clearCommands();
-  const failed = await page.evaluate(async ({ archiveId, badStep }) => {
-    globalThis.corruptJointFrame = badStep;
-    try { return await globalThis.godotPlayground.restore_playtest_checkpoint({ archiveId, timeline: 'original', step: badStep }); }
-    finally { globalThis.corruptJointFrame = undefined; }
-  }, { archiveId, badStep: following.step });
-  assert.equal(failed.ok, true, JSON.stringify(failed));
-  assert.equal(failed.result.restoredFrom, null);
-  assert.equal(failed.result.parked.step, following.step);
-  const failedCommands = await commands();
-  assert(failedCommands.some(command => command.command === 'restore-checkpoint'));
-  assert(failedCommands.some(command => command.command === 'prepare'));
-  assert(!await previousFrame.evaluate(frame => frame.isConnected));
-  assert.deepEqual((await evidence()).native, following.native);
-  check('failed native restore falls back to verified input replay', { step: following.step });
-
-  if (jolt) {
-    const malformed = await page.evaluate(async ({ archiveId, badStep }) => {
-      globalThis.corruptJoltLayout = true;
+    await page.waitForFunction(() => !document.querySelector('#playtest-restore').disabled);
+    const archiveId = await page.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);
+    const previousFrame = await page.locator('#preview iframe').elementHandle();
+    await clearCommands();
+    const failed = await page.evaluate(async ({ archiveId, badStep }) => {
       globalThis.corruptJointFrame = badStep;
       try { return await globalThis.godotPlayground.restore_playtest_checkpoint({ archiveId, timeline: 'original', step: badStep }); }
-      finally { globalThis.corruptJoltLayout = globalThis.corruptJointFrame = undefined; }
+      finally { globalThis.corruptJointFrame = undefined; }
     }, { archiveId, badStep: following.step });
-    assert.equal(malformed.ok, true, JSON.stringify(malformed));
-    assert.equal(malformed.result.restoredFrom, null);
-    assert.equal(malformed.result.parked.step, following.step);
+    assert.equal(failed.ok, true, JSON.stringify(failed));
+    assert.equal(failed.result.restoredFrom, null);
+    assert.equal(failed.result.parked.step, following.step);
+    const failedCommands = await commands();
+    assert(failedCommands.some(command => command.command === 'restore-checkpoint'));
+    assert(failedCommands.some(command => command.command === 'prepare'));
+    assert(!await previousFrame.evaluate(frame => frame.isConnected));
     assert.deepEqual((await evidence()).native, following.native);
-    check('invalid Jolt layout is recovered by input replay', { step: following.step });
+    check('failed native restore falls back to verified input replay', { step: following.step });
+
+    if (jolt) {
+      const malformed = await page.evaluate(async ({ archiveId, badStep }) => {
+        globalThis.corruptJoltLayout = true;
+        globalThis.corruptJointFrame = badStep;
+        try { return await globalThis.godotPlayground.restore_playtest_checkpoint({ archiveId, timeline: 'original', step: badStep }); }
+        finally { globalThis.corruptJoltLayout = globalThis.corruptJointFrame = undefined; }
+      }, { archiveId, badStep: following.step });
+      assert.equal(malformed.ok, true, JSON.stringify(malformed));
+      assert.equal(malformed.result.restoredFrom, null);
+      assert.equal(malformed.result.parked.step, following.step);
+      assert.deepEqual((await evidence()).native, following.native);
+      check('invalid Jolt layout is recovered by input replay', { step: following.step });
+    }
+
+    const replayFrame = await page.locator('#preview iframe').elementHandle();
+    const recovered = await page.evaluate(({ archiveId, target }) =>
+      globalThis.godotPlayground.restore_playtest_checkpoint({ archiveId, timeline: 'original', step: target }),
+    { archiveId, target: following.step });
+    assert.equal(recovered.ok, true, JSON.stringify(recovered));
+    assert.equal(recovered.result.restoredFrom, following.step);
+    assert(!await replayFrame.evaluate(frame => frame.isConnected));
+    assert.deepEqual((await evidence()).native, following.native);
+    check('active joint and contact restore in a fresh Worker', { step: following.step });
+
+    const continued = await page.evaluate(({ archiveId, parked }) => globalThis.godotPlayground.resume_playtest_replay({
+      archiveId, timeline: 'original', ...parked,
+    }), { archiveId, parked: recovered.result.parked });
+    assert.equal(continued.ok, true, JSON.stringify(continued));
+    assert.equal(continued.result.verification.verifiedThrough, through);
+    check('restoration verifies the remaining solver steps', { through });
+
+    const compact = path.join(output, 'active-joint-and-contact.godotrecord');
+    const excerpt = await cli('extract', original, '--from', String(moving.step), '--to', String(through), '--out', compact);
+    assert.equal(excerpt.restoredFrom, moving.step);
+    assert.equal(excerpt.verifiedThrough, through);
+    assert.equal(excerpt.clip.replayPrefix, undefined);
+    const verified = await cli('verify', compact, '--step', String(through));
+    assert.equal(verified.original?.restoredFrom, moving.step);
+    assert.equal(verified.through, through);
+    check('trimmed archive verifies its suffix from an active native checkpoint', { first: moving.step, through });
+    if (godot) {
+      const [full, cold] = await Promise.all([
+        cli('verify', original, '--godot', godot, '--step', String(through), '--restore-from', String(moving.step)),
+        cli('verify', compact, '--godot', godot, '--step', String(through)),
+      ]);
+      assert.equal(full.execution.backend, 'native');
+      assert.equal(full.checkpoint.from, moving.step);
+      assert.equal(full.checkpoint.matched, true);
+      assert.equal(cold.execution.backend, 'native');
+      assert.equal(cold.original.restoredFrom, moving.step);
+      assert.equal(cold.through, through);
+      check('native Godot exactly verifies the Web archive and its prefix-free clip', { first: moving.step, through });
+    }
+
+    await panel();
+    await step(moving.step);
+    await clearCommands();
+    await press('restore');
+    await status('已恢复第 ' + moving.step + ' 步');
+    await press('takeover');
+    await status('分支已就绪');
+    assert(!(await commands()).some(item => item.command === 'source' || item.command === 'prepare'));
+    await page.waitForFunction(() => document.querySelectorAll('#preview iframe').length === 1);
+    await canvas.focus();
+    await page.keyboard.press('ArrowRight', { delay: 75 });
+    await page.waitForFunction(step => globalThis.__playgroundWorkbench.inspect().events.some(event =>
+      event.kind === 'started-branch' && event.step === step), moving.step);
+    await panel();
+    await press('finish');
+    await status('录制结束');
+    const branchFile = path.join(output, 'joint-branch.godotrecord');
+    await exportTo(branchFile);
+    const branched = await readPlaytestArchive(branchFile);
+    try {
+      const { archive } = branched;
+      const branch = archive.paths().find(timeline => timeline.parent === 'original');
+      assert.equal(branch.cut, moving.step);
+      const [first] = archive.frames(branch.id, following.step, following.step);
+      assert.equal(first.store.phase, 'moving');
+      assert(first.input.some(edge => edge.action === 'push' && edge.pressed));
+      assert.deepEqual(first.native, following.native);
+      const reports = archive.observations('original', 0).filter(entry => entry.kind === 'replay-result').map(entry => entry.data);
+      assert(reports.some(entry => entry.outcome === 'suffix-verified' && entry.verifiedThrough === through));
+      const prepared = reports.findLast(entry => entry.phase === 'seek' && entry.restoredFrom === moving.step);
+      assert.equal(prepared?.verifiedThrough, moving.step);
+      const origin = archive.observations(branch.id, 0).find(entry => entry.kind === 'branch-origin');
+      assert.equal(origin.data.restoredFrom, moving.step);
+      assert.equal(origin.data.run.runId, prepared.run.runId);
+      check('takeover continues solving the active joint and contact from the restored Worker', { branch: branch.id, first: first.step });
+    } finally { branched.close(); }
   }
-
-  const replayFrame = await page.locator('#preview iframe').elementHandle();
-  const recovered = await page.evaluate(({ archiveId, target }) =>
-    globalThis.godotPlayground.restore_playtest_checkpoint({ archiveId, timeline: 'original', step: target }),
-  { archiveId, target: following.step });
-  assert.equal(recovered.ok, true, JSON.stringify(recovered));
-  assert.equal(recovered.result.restoredFrom, following.step);
-  assert(!await replayFrame.evaluate(frame => frame.isConnected));
-  assert.deepEqual((await evidence()).native, following.native);
-  check('active joint and contact restore in a fresh Worker', { step: following.step });
-
-  const continued = await page.evaluate(({ archiveId, parked }) => globalThis.godotPlayground.resume_playtest_replay({
-    archiveId, timeline: 'original', ...parked,
-  }), { archiveId, parked: recovered.result.parked });
-  assert.equal(continued.ok, true, JSON.stringify(continued));
-  assert.equal(continued.result.verification.verifiedThrough, through);
-  check('restoration verifies the remaining solver steps', { through });
-
-  const compact = path.join(output, 'active-joint-and-contact.godotrecord');
-  const excerpt = await cli('extract', original, '--from', String(moving.step), '--to', String(through), '--out', compact);
-  assert.equal(excerpt.restoredFrom, moving.step);
-  assert.equal(excerpt.verifiedThrough, through);
-  assert.equal(excerpt.clip.replayPrefix, undefined);
-  const verified = await cli('verify', compact, '--step', String(through));
-  assert.equal(verified.original?.restoredFrom, moving.step);
-  assert.equal(verified.through, through);
-  check('trimmed archive verifies its suffix from an active native checkpoint', { first: moving.step, through });
-  if (godot) {
-    const [full, cold] = await Promise.all([
-      cli('verify', original, '--godot', godot, '--step', String(through), '--restore-from', String(moving.step)),
-      cli('verify', compact, '--godot', godot, '--step', String(through)),
-    ]);
-    assert.equal(full.execution.backend, 'native');
-    assert.equal(full.checkpoint.from, moving.step);
-    assert.equal(full.checkpoint.matched, true);
-    assert.equal(cold.execution.backend, 'native');
-    assert.equal(cold.original.restoredFrom, moving.step);
-    assert.equal(cold.through, through);
-    check('native Godot exactly verifies the Web archive and its prefix-free clip', { first: moving.step, through });
-  }
-
-  await panel();
-  await step(moving.step);
-  await clearCommands();
-  await press('restore');
-  await status('已恢复第 ' + moving.step + ' 步');
-  await press('takeover');
-  await status('分支已就绪');
-  assert(!(await commands()).some(item => item.command === 'source' || item.command === 'prepare'));
-  await page.waitForFunction(() => document.querySelectorAll('#preview iframe').length === 1);
-  await canvas.focus();
-  await page.keyboard.press('ArrowRight', { delay: 75 });
-  await page.waitForFunction(step => globalThis.__playgroundWorkbench.inspect().events.some(event =>
-    event.kind === 'started-branch' && event.step === step), moving.step);
-  await panel();
-  await press('finish');
-  await status('录制结束');
-  const branchFile = path.join(output, 'joint-branch.godotrecord');
-  await exportTo(branchFile);
-  const branched = await readPlaytestArchive(branchFile);
-  try {
-    const { archive } = branched;
-    const branch = archive.paths().find(timeline => timeline.parent === 'original');
-    assert.equal(branch.cut, moving.step);
-    const [first] = archive.frames(branch.id, following.step, following.step);
-    assert.equal(first.store.phase, 'moving');
-    assert(first.input.some(edge => edge.action === 'push' && edge.pressed));
-    assert.deepEqual(first.native, following.native);
-    const reports = archive.observations('original', 0).filter(entry => entry.kind === 'replay-result').map(entry => entry.data);
-    assert(reports.some(entry => entry.outcome === 'suffix-verified' && entry.verifiedThrough === through));
-    const prepared = reports.findLast(entry => entry.phase === 'seek' && entry.restoredFrom === moving.step);
-    assert.equal(prepared?.verifiedThrough, moving.step);
-    const origin = archive.observations(branch.id, 0).find(entry => entry.kind === 'branch-origin');
-    assert.equal(origin.data.restoredFrom, moving.step);
-    assert.equal(origin.data.run.runId, prepared.run.runId);
-    check('takeover continues solving the active joint and contact from the restored Worker', { branch: branch.id, first: first.step });
-  } finally { branched.close(); }
   assert.deepEqual(report.errors, []);
 } catch (error) {
   report.failure = String(error.stack ?? error);

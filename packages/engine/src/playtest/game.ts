@@ -6,7 +6,7 @@ import { playtestBytes, playtestJSON, type PlaytestObject, type PlaytestValue } 
 import { LIVE_STORE_CHANNEL, MAX_LIVE_STORE_BYTES, liveStoreError, liveStoreJSON, liveStorePredicateJSON, liveStoreSequence, readLiveStoreCommand,
   type LiveStoreCapabilities, type LiveStoreCommand, type LiveStoreHistoryWireEntry, type LiveStoreOperation, type LiveStoreWireResult } from './live.js';
 import { decodePlaytestStore, encodePlaytestStore } from './archive-store-codec.js';
-import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_BYTES, MAX_STORE_COMMITS_PER_STEP, StoreHistory, type StoreCommit, type StoreHistoryDump } from './store-history.js';
+import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_BYTES, MAX_DETAILED_STORE_COMMITS_PER_STEP, MAX_STORE_COMMITS_PER_STEP, StoreHistory, type StoreCommit, type StoreHistoryDump } from './store-history.js';
 export { MAX_PLAYTEST_DATA_DEPTH, playtestBytes, playtestJSON, type PlaytestObject, type PlaytestValue } from './playtest-data.js';
 export type { StoreHistoryDump, StoreHistoryFrame, StoreHistorySlice } from './store-history.js';
 export { selectStoreValue as readPlaytestStoreField } from './store.js';
@@ -17,6 +17,8 @@ export const PLAYTEST_GROUP = '__godotai_playtest_v1';
 export const PLAYTEST_TICK_RATE = 60;
 const defaultDeltaMs = 1000 / PLAYTEST_TICK_RATE;
 const MAX_PENDING_INPUTS = 48;
+// Only the controller can stage a replacement of an already committed Store.
+const replaceParkedCheckpoint = Symbol('replaceParkedCheckpoint');
 export const MAX_PLAYTEST_DELTA_MS = 1000;
 const validPlaytestDelta = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
   && value > 0 && value <= MAX_PLAYTEST_DELTA_MS;
@@ -177,10 +179,11 @@ export function readPlaytestStoreCommits(frame: PlaytestFrame) {
   }));
 }
 
-function validStoreCommits(frame: PlaytestFrame) {
+function validStoreCommits(frame: PlaytestFrame, contract: PlaytestContract) {
   const commits = frame.storeCommits;
   if (commits === undefined) return true;
-  if (!Array.isArray(commits) || commits.length > MAX_STORE_COMMITS_PER_STEP) return false;
+  const limit = contract.storeHistoryMode === 'detailed' ? MAX_DETAILED_STORE_COMMITS_PER_STEP : MAX_STORE_COMMITS_PER_STEP;
+  if (!Array.isArray(commits) || commits.length > limit) return false;
   if (!commits.length) return true;
   try {
     const final = JSON.stringify(frame.store);
@@ -211,6 +214,8 @@ export interface PlaytestContract {
   inputFrames?: true;
   variableDelta?: true;
   checkpointVersion?: number;
+  /** Opt in to v8 Store history, including up to 128 small commits per settled step. */
+  storeHistoryMode?: 'detailed';
   /** The project can accept new input immediately after rebuilding a checkpoint. */
   checkpointTakeover?: true;
   /** Every recorded checkpoint can rebuild the simulation without earlier inputs. */
@@ -293,6 +298,7 @@ export function validPlaytestContract(value: unknown): value is PlaytestContract
     && (value.pointers === undefined || value.pointers === true)
     && (value.inputFrames === undefined || value.inputFrames === true)
     && (value.variableDelta === undefined || value.variableDelta === true && value.inputFrames === true)
+    && (value.storeHistoryMode === undefined || value.storeHistoryMode === 'detailed')
     && (value.checkpointVersion === undefined || typeof value.checkpointVersion === 'number'
       && Number.isSafeInteger(value.checkpointVersion) && value.checkpointVersion > 0)
     && (value.checkpointTakeover === undefined || value.checkpointTakeover === true && value.checkpointVersion === 1)
@@ -349,7 +355,7 @@ export function validPlaytestFrame(value: unknown, contract: PlaytestContract, s
       && (input.cause === undefined || !input.pressed && (input.cause === 'focus-lost' || input.cause === 'takeover')))
     && Array.isArray(frame.held) && new Set(frame.held).size === frame.held.length
     && frame.held.every(action => contract.actions.includes(action))
-    && validClock(frame.clock) && validStoreCommits(frame) && Array.isArray(frame.effects)
+    && validClock(frame.clock) && validStoreCommits(frame, contract) && Array.isArray(frame.effects)
       && frame.effects.length <= 64 && frame.effects.every(effect => isObject(effect)
         && ['timer', 'random', 'native', 'external'].includes(effect.kind) && typeof effect.name === 'string'
         && idPattern.test(effect.name) && effect.value !== undefined
@@ -456,6 +462,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     | 'dumpRange' | 'onSeek' | 'travelToIndex' | 'restoreFromDump' | 'mergeFrom' | 'retentionMs'>;
   #history: StoreHistory<State>;
   #recordOperations: boolean;
+  #detailedHistory = false;
   #lastCommits: StoreCommit<State>[] | undefined = [];
   #canSeekLocally?: () => boolean;
 
@@ -488,7 +495,10 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   }
 
   /** @internal The controller owns full-state positioning once gameplay is bound. */
-  bindController(canSeekLocally: () => boolean) { this.#canSeekLocally = canSeekLocally; }
+  bindController(canSeekLocally: () => boolean, historyMode?: PlaytestContract['storeHistoryMode']) {
+    this.#canSeekLocally = canSeekLocally;
+    this.#detailedHistory = historyMode === 'detailed';
+  }
 
   /** @internal History is optional when the complete step cannot fit in the frame. */
   frameStoreCommits(settled: StoreSnapshot<State>, draft = false, budget = MAX_FRAME_BYTES): PlaytestStoreCommit[] | undefined {
@@ -496,8 +506,8 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     if (!commits || budget < 2) return;
     const encoded: PlaytestStoreCommit[] = [];
     let size = 2; // Array delimiters.
-    for (const { reason, timestamp, state } of commits) {
-      const commit = { reason, timestamp, ...(encoded.length === commits.length - 1 ? {} : {
+    for (const { reason, timestamp, state, operations } of commits) {
+      const commit = { reason, timestamp, ...(this.#detailedHistory && operations && { operations }), ...(encoded.length === commits.length - 1 ? {} : {
         state: encodePlaytestStore(state as PlaytestObject, settled as PlaytestObject),
       }) };
       size += playtestBytes(JSON.stringify(commit)) + (encoded.length ? 1 : 0);
@@ -717,6 +727,13 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   restoreCheckpoint(step: number, state: State, checkpoint: PlaytestCheckpoint, native?: PlaytestObject,
     storage?: PlaytestObject, pointers?: PlaytestPointer[], history?: unknown, time = step * defaultDeltaMs) {
     if (this.#draft || this.#step !== 0 || this.#restoredCheckpoint) throw Error('Checkpoint needs a fresh Store');
+    this[replaceParkedCheckpoint](step, state, checkpoint, native, storage, pointers, history, time)();
+  }
+
+  /** Validate and own the complete target before projecting it. No authoritative writes until commit. */
+  [replaceParkedCheckpoint](step: number, state: State, checkpoint: PlaytestCheckpoint, native: PlaytestObject | undefined,
+    storage: PlaytestObject | undefined, pointers: PlaytestPointer[] | undefined, history: unknown, time: number) {
+    if (this.#draft || this.#observing || this.#publishing) throw Error('Checkpoint requires a settled Store');
     const value = snapshotStore(state, this.reader.getSnapshot());
     let preparedHistory: ReturnType<StoreHistory<State>['prepareRestore']> | undefined;
     if (history !== undefined) {
@@ -740,21 +757,25 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     const restored = { ...(checkpoint.rng === undefined ? {} : { rng: checkpoint.rng }),
       pending, timers: [...timers], heldOrder: [...checkpoint.heldOrder] };
     if (playtestJSON(restored) !== playtestJSON(checkpoint)) throw Error('Checkpoint readback differs');
-    this.applyStorage(nextStorage);
-    this.#pending = pending;
-    this.#pointers = pointers?.map(pointer => ({ ...pointer }));
-    this.installValue(value);
-    this.#step = step;
-    this.#restoredCheckpoint = true;
-    this.#rng = checkpoint.rng;
-    this.#timers = timers;
-    if (observation) this.#native = observation;
-    this.#lastCommits = [];
-    if (preparedHistory) {
-      this.#history.install(preparedHistory);
-      this.#history.settle([], 0);
-    } else this.#history.reset(value, time);
-    this.publish(value);
+    const nextPointers = pointers?.map(pointer => ({ ...pointer }));
+    return () => {
+      // Host storage replacement is synchronous and must compare against the previous snapshot.
+      this.applyStorage(nextStorage);
+      this.#pending = pending;
+      this.#pointers = nextPointers;
+      this.installValue(value);
+      this.#step = step;
+      this.#restoredCheckpoint = true;
+      this.#rng = restored.rng;
+      this.#timers = timers;
+      if (observation) this.#native = observation;
+      this.#lastCommits = [];
+      if (preparedHistory) {
+        this.#history.install(preparedHistory);
+        this.#history.settle([], 0);
+      } else this.#history.reset(value, time);
+      this.publish(value);
+    };
   }
 
   restorePendingEvents(pending: readonly PlaytestEffect[]) {
@@ -845,7 +866,8 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   private trackCommit(next: StoreSnapshot<State>, reason: string, explicit?: readonly StoreOperation[]) {
     const draft = this.#draft!;
     if (!draft.commits || next === draft.value) return;
-    if (draft.commits.length >= MAX_STORE_COMMITS_PER_STEP || typeof reason !== 'string' || !reason.length || reason.length > 128) {
+    const limit = this.#detailedHistory ? MAX_DETAILED_STORE_COMMITS_PER_STEP : MAX_STORE_COMMITS_PER_STEP;
+    if (draft.commits.length >= limit || typeof reason !== 'string' || !reason.length || reason.length > 128) {
       draft.commits = undefined;
       return;
     }
@@ -1069,6 +1091,13 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private pauseReplay = false;
   private checkpointHistoryParts: string[] = [];
   private checkpointHistorySize = 0;
+  private checkpointHistoryPosition?: number;
+  private positionId = 0;
+  private lastPositionRequest = 0;
+  private replacement?: {
+    id: number; origin: PlaytestFrame; frame: PlaytestFrame; steps: number;
+    install(): void; endProjection(): void; ready: boolean;
+  };
   private playbackRate = 1;
   private replayAnchor = { ms: 0, step: 0, simulationTimeMs: 0 };
   private replayGate = false;
@@ -1107,7 +1136,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     if (game.contract.checkpointTakeover && typeof game.restore?.rebuild !== 'function')
       throw Error('Checkpoint takeover requires a simulation rebuild');
     if (game.contract.pointers) game.store.enablePointers();
-    game.store.bindController(() => (this.mode === 'idle' || this.mode === 'live') && !this.settling);
+    game.store.bindController(() => (this.mode === 'idle' || this.mode === 'live') && !this.settling, game.contract.storeHistoryMode);
     game.store.observePendingEffects(() => this.notifyCaptureState());
   }
 
@@ -1123,7 +1152,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   private emit(kind: string, fields: object = {}) {
-    return this.game.publish({ channel: PLAYTEST_CHANNEL, kind, ...fields });
+    const scoped = this.positionId && ['source-needed', 'parked', 'replay-ended', 'replay-progress'].includes(kind);
+    return this.game.publish({ channel: PLAYTEST_CHANNEL, kind, ...(scoped && { positionId: this.positionId }), ...fields });
   }
 
   /** Capture the initial state. Ordinary project previews may keep running. */
@@ -1380,10 +1410,33 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   private takeCheckpointHistory(message: PlaytestObject) {
-    const history = message.stagedHistory === true ? this.checkpointHistoryParts.join('') : message.history;
+    const history = message.stagedHistory === true
+      ? this.checkpointHistoryPosition === message.positionId ? this.checkpointHistoryParts.join('') : null
+      : message.history;
     this.checkpointHistoryParts = [];
     this.checkpointHistorySize = 0;
+    this.checkpointHistoryPosition = undefined;
     return history;
+  }
+
+  private get canReplaceCheckpoint() {
+    return this.game.contract.checkpointInPlace === true && !!this.game.staged && !!this.game.restore?.rebuild;
+  }
+
+  // Hold projection feedback closed across the asynchronous React commit and the Worker's draw fence.
+  // The old Store, action state and replay window remain authoritative until the host commits.
+  private async projectReplacement(frame: PlaytestFrame) {
+    const state = snapshotStore(frame.store as State, this.game.store.value);
+    const native = clone(frame.native);
+    const presenter = this.game.restore!;
+    const rebuilt = presenter.rebuild!(state, native);
+    requireSynchronous(rebuilt, 'Playtest checkpoint rebuild');
+    if (rebuilt === false) throw Error('Playtest checkpoint declined');
+    this.game.store.viewSnapshot(state as State);
+    await presenter.present(state, native);
+    const observed = this.observe(state, false);
+    if (playtestJSON([observed.store, observed.native, observed.assertions])
+      !== playtestJSON([frame.store, frame.native, frame.assertions])) throw Error('Checkpoint readback differs');
   }
 
   command(message: unknown): boolean {
@@ -1400,6 +1453,12 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     const acknowledge = (fields: object = {}) => this.emit('ack', { command, request: message.request ?? null, ...fields });
     if (!this.initial) { reject('baseline-unavailable'); return true; }
     if (this.mode === 'presenting' && command !== 'describe') { reject('presentation-pending'); return true; }
+    if (this.replacement && !['describe', 'commit-checkpoint', 'rollback-checkpoint'].includes(String(command))) {
+      reject('checkpoint-pending'); return true;
+    }
+    if (['source', 'source-ready', 'source-failed'].includes(String(command)) && (message.positionId ?? 0) !== this.positionId) {
+      reject('source-replaced'); return true;
+    }
     if ((this.pendingStep || this.settling) && command !== 'describe' && command !== 'pause-replay' && command !== 'pause-capture'
       && command !== 'capture-state' && command !== 'capture-storage'
       && command !== 'set-replay-rate') { reject('step-settling'); return true; }
@@ -1410,6 +1469,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         acknowledge({ contract: this.game.contract, initial: this.initial, step: this.step, mode: this.mode,
           controlled: this.configured, playbackRate: this.playbackRate, captureSeek: true, capturePause: true,
           capturePaused: this.capturePaused, captureStorage: true, parkedDraw: true, checkpointHistory: true,
+          ...(this.canReplaceCheckpoint && { checkpointInPlace: true, positionId: this.positionId,
+            ...(this.replacement && { pendingPosition: this.replacement.id }) }),
           storeHistoryLength: this.game.store.storeHistory.getHistoryLength(),
           storeHistoryDurationMs: this.game.store.storeHistory.retentionMs, ...(rollingCapture && { rollingCapture: true }) });
         break;
@@ -1449,28 +1510,118 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         acknowledge({ step: this.step, afterDraw: true });
         break;
       case 'checkpoint-history-chunk': {
-        const { chunk, index } = message;
+        const { chunk, index, positionId } = message;
         if (!['idle', 'parked'].includes(this.mode) || typeof chunk !== 'string' || !chunk.length
+          || positionId !== undefined && (typeof positionId !== 'number' || !Number.isSafeInteger(positionId)
+            || positionId <= this.lastPositionRequest || !this.canReplaceCheckpoint)
           || chunk.length > CHECKPOINT_HISTORY_CHUNK_CHARS || !Number.isSafeInteger(index)) {
           reject('checkpoint-history-unavailable'); break;
         }
         if (index === 0) {
+          this.checkpointHistoryPosition = positionId;
           this.checkpointHistoryParts = [];
           this.checkpointHistorySize = 0;
         }
         const size = playtestBytes(chunk);
-        if (index !== this.checkpointHistoryParts.length || size + this.checkpointHistorySize > MAX_CHECKPOINT_HISTORY_BYTES) {
+        if (positionId !== this.checkpointHistoryPosition || index !== this.checkpointHistoryParts.length
+          || size + this.checkpointHistorySize > MAX_CHECKPOINT_HISTORY_BYTES) {
           reject('invalid-checkpoint-history'); break;
         }
         this.checkpointHistoryParts.push(chunk);
         this.checkpointHistorySize += size;
-        acknowledge();
+        acknowledge(positionId === undefined ? {} : { positionId });
+        break;
+      }
+      case 'rollback-checkpoint': {
+        const previous = this.replacement;
+        if (!previous || previous.id !== message.positionId || previous.origin.step !== message.step) {
+          reject('checkpoint-unavailable'); break;
+        }
+        this.mode = 'presenting';
+        void this.projectReplacement(previous.origin).then(() => {
+          previous.endProjection();
+          this.replacement = undefined;
+          this.mode = 'parked';
+          acknowledge({ step: this.step, afterDraw: true, positionId: previous.id });
+        }, () => {
+          previous.endProjection();
+          this.replacement = undefined;
+          this.mode = 'failed';
+          reject('checkpoint-rollback-failed');
+        });
+        break;
+      }
+      case 'commit-checkpoint': {
+        const replacement = this.replacement;
+        if (!replacement?.ready || replacement.id !== message.positionId || !this.configured) {
+          reject('checkpoint-unavailable'); break;
+        }
+        const { frame, steps, id } = replacement;
+        // A failed external KV commit can leave the host in an unknown state. Retire this run.
+        try {
+          replacement.install();
+          this.held = new Set(frame.checkpoint!.heldOrder);
+          this.physicalHeld.clear();
+          this.source = [];
+          this.sourceEnd = steps;
+          this.inputTimeMs = frame.inputTimeMs ?? 0;
+          this.simulationTimeMs = playtestSimulationTimeMs(frame);
+          this.step = this.settled = this.sourceThrough = this.target = frame.step;
+          this.verifiedThrough = 0;
+          this.fast = this.single = this.pauseReplay = this.replayGate = this.transfer = false;
+          this.playbackRate = 1;
+          this.applied = [];
+          this.effects = [];
+          this.parkedFrame = frame;
+          this.positionId = id;
+          this.mode = 'parked';
+        } catch {
+          this.mode = 'failed';
+          reject('checkpoint-commit-failed'); break;
+        } finally {
+          this.replacement = undefined;
+          replacement.endProjection();
+        }
+        acknowledge({ step: frame.step, positionId: id });
         break;
       }
       case 'restore-checkpoint': {
         const presenter = this.game.restore;
         const { frame, steps } = message;
         const history = this.takeCheckpointHistory(message);
+        if (message.positionId !== undefined) {
+          const id = message.positionId, origin = this.parkedFrame;
+          if (!this.canReplaceCheckpoint || !this.configured || !presenter || this.mode !== 'parked'
+            || this.compareModel || this.captureStep || this.storageWrite || this.inputs.length || this.inputEffects.size
+            || this.activeLiveOperation || this.step !== this.settled || !origin || origin.step !== this.step
+            || message.fromStep !== this.step || message.previousPosition !== this.positionId
+            || typeof id !== 'number' || !Number.isSafeInteger(id) || id <= this.lastPositionRequest
+            || !isObject(frame) || typeof frame.step !== 'number' || typeof steps !== 'number' || !Number.isSafeInteger(steps)
+            || steps < frame.step || !validPlaytestFrame(frame, this.game.contract, frame.step)
+            || !validPlaytestCheckpoint(frame, this.game.contract) || !validPlaytestCheckpoint(origin, this.game.contract)) {
+            reject('checkpoint-unavailable'); break;
+          }
+          this.lastPositionRequest = id;
+          try {
+            const next = clone(frame);
+            if (!presenter.validate(next.store)) { reject('checkpoint-unavailable'); break; }
+            const install = this.game.store[replaceParkedCheckpoint](playtestSimulationStep(next), next.store as State,
+              next.checkpoint!, next.native, next.storage, next.pointers, history, playtestSimulationTimeMs(next));
+            this.game.pause(true);
+            const endProjection = this.game.store.beginProjection();
+            this.replacement = { id, origin, frame: next, steps, install, endProjection, ready: false };
+            this.mode = 'presenting';
+            void this.projectReplacement(next).then(() => {
+              this.replacement!.ready = true;
+              this.mode = 'parked';
+              acknowledge({ step: next.step, afterDraw: true, positionId: id });
+            }, () => {
+              this.mode = 'parked';
+              reject('checkpoint-failed');
+            });
+          } catch { reject('checkpoint-unavailable'); }
+          break;
+        }
         if (this.game.contract.checkpointVersion !== 1 || !presenter || !this.configured
           || this.mode !== 'idle' || this.step || this.inputs.length || this.inputEffects.size
           || !isObject(frame) || typeof frame.step !== 'number' || typeof steps !== 'number'

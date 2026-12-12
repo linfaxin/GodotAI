@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createStaticServer } from '../apps/playground/scripts/serve.mjs';
+import { candidateFeedback, candidatePlan, candidateTarget } from '../apps/playground/src/playtest-candidate.ts';
 import { PlaytestArchive, PlaytestHeadChangedError, playtestDigest, playtestObservationJSON, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS, playtestDifferences, playtestJSON, validPlaytestCheckpoint, validPlaytestStorage } from '../packages/engine/dist/playtest/game.js';
 import { choosePlaytestCheckpoint, createPlaytestRecoveryEvidence, playtestParkedFrame } from '../packages/engine/dist/playtest/recovery.js';
@@ -447,7 +448,7 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
     const preview = path.join(scratch, 'preview');
     await materializePlaytest(archive, preview, false, signal);
     const captureFrom = checkpoint => withPreview(preview, { header, archived: true, capture: true,
-      readFrames: (first, last) => archive.frames(parent.id, first, last),
+      readFrames: (first, last) => archive.replayFrames(parent.id, first, last),
       loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')),
     }, async (page, run) => {
       const rolling = checkpointBacked && run.rollingCapture === true;
@@ -619,7 +620,7 @@ export async function stepPlaytest(source, { timeline: requestedTimeline, from, 
 }
 
 export async function verifyPlaytest(archive, preview, { timeline: requestedTimeline, step, frameId, single, timeout = 90_000,
-  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', browser, restoreFrom, candidateOutput, screenshot, hit, expectedFrame }) {
+  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', feedbackId, browser, restoreFrom, candidateOutput, screenshot, hit, expectedFrame }) {
   const { header } = archive;
   const timeline = archive.resolveTimeline(requestedTimeline);
   const first = archive.visibleStartFor(timeline);
@@ -635,6 +636,18 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     || !Number.isSafeInteger(preserveThrough) || preserveThrough < 0 || preserveThrough > through))
     throw Error('Candidate verification requires the full source timeline, a declared target assertion and a valid preserved prefix');
   if (candidateMode !== 'regression' && candidateMode !== 'repair') throw Error('Candidate mode must be regression or repair');
+  // readPlaytestArchive holds one read-only snapshot for both replays.
+  let plan;
+  if (candidate) {
+    const criteria = { assertion, preserveThrough, mode: candidateMode, feedbackId,
+      feedbackStep: feedbackId ? archive.feedbackById(timeline, feedbackId).step : undefined,
+      targetStep: step ?? (frameId ? through : undefined) };
+    const id = candidateTarget(header, through, criteria);
+    const target = archive.frameTarget(timeline, through, frameId);
+    const feedbackStep = header.clip?.feedbackTarget?.step ?? criteria.feedbackStep ?? through;
+    const note = id && await candidateFeedback(cursor => archive.feedbackAt(timeline, feedbackStep, cursor), id);
+    plan = await candidatePlan(header, timeline, through, target.frameId, await archive.timelineDigest(timeline, through), criteria, note);
+  }
   const retainedCheckpoint = archive.clipCheckpoint(timeline);
   let qualification;
   if (restoreFrom !== undefined) {
@@ -698,7 +711,8 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
   const digestThrough = header.clip || replayStart
     ? (verified ? through : Math.max(replayStart, Math.min(through, original.event.verifiedThrough ?? 0)))
     : Math.min(through, original.event.step ?? original.event.verifiedThrough ?? 0);
-  const sourceTimelineSha256 = await archive.timelineDigest(timeline, digestThrough);
+  const sourceTimelineSha256 = plan && digestThrough === through
+    ? plan.sourceTimelineSha256 : await archive.timelineDigest(timeline, digestThrough);
   const source = { schemaVersion: archive.schemaVersion, path: timeline, digestThrough, sha256: sourceTimelineSha256,
     buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, recordingRun: header.recordingRun,
     ...((header.clip || replayStart) && { digestFrom: replayStart }), ...(header.clip && { clip: header.clip }) };
@@ -707,6 +721,8 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     checkpointReadback: result.restoredFrom, takeover: header.clip ? 'ineligible' : 'unconfirmed',
     visual: result.image ? { kind: 'browser-image', renderSerial: result.image.renderSerial } : undefined });
   const report = { ok: verified, sourceTimelineSha256, timeline, through, source, original,
+    ...(plan && { plan, verification: 'insufficient-evidence', evidenceSaved: false, canAdopt: false,
+      adopted: false, canRollback: false, rollback: { status: 'not-checked' } }),
     recoveryEvidence: evidence(retainedCheckpoint?.step, original),
     ...(hit ? { frameId: archive.frameTarget(timeline, through, frameId).frameId } : frameId === undefined ? {} : { frameId }) };
   if (!verified) return report;
@@ -727,5 +743,7 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
   const compared = await execute(site, { ...build, initialStorage: header.initial.storage }, {
     candidate: { assertion, preserveThrough, mode: candidateMode }, output: candidateOutput,
   });
-  return { ...report, ok: compared.comparison?.passed === true, candidate: compared };
+  return { ...report, ok: compared.comparison?.passed === true, candidate: compared,
+    verification: compared.comparison?.outcome ?? 'insufficient-evidence',
+    candidateArchiveSaved: !!candidateOutput && compared.comparison?.passed === true };
 }

@@ -377,6 +377,21 @@ try {
     assert.equal((await readCaptureState()).runId, before.runId);
     assert.equal((await readCaptureState()).captureId, before.captureId);
     assert(await previewFrame.evaluate(frame => frame === document.querySelector('#preview iframe')));
+    if (rolling) {
+      // Keep the dialog open while the selected frame rolls out of the retained window.
+      await control(player, 'toggle').click();
+      const finishView = control(player, 'finish-view');
+      assert(await finishView.isEnabled());
+      await waitForCommit(windowSteps + 12);
+      assert.match(await control(player, 'capture-history-status').textContent(), /超出录制保留范围/);
+      assert(await finishView.isDisabled());
+      await control(player, 'close').click();
+      const slider = control(player, 'capture-history-step');
+      const recent = await slider.getAttribute('max');
+      await slider.fill(recent);
+      await player.waitForFunction(step => document.getElementById('playtest-capture-history-status').textContent.endsWith('第 ' + step + ' 帧'), recent);
+      assert(await finishView.isEnabled());
+    }
     await inspector.locator('summary').click();
     await player.locator('#preview iframe').contentFrame().locator('canvas').focus();
     captureHistory = { frameId: data.frameId, stepsReadThrough: 12, advancedBeyond: after.committedThrough };
@@ -526,7 +541,16 @@ try {
     assert.equal(playerRange.last - playerRange.first + 1, windowSteps);
     assert.equal(sharedDownload.suggestedFilename(), 'playtest-' + playerRange.first + '-' + playerRange.last + '.godotrecord');
   } finally { openedByPlayer.close(); }
-  assert.equal(await control(player, 'live-share-status').textContent(), '已下载第 ' + playerRange.first + '–' + playerRange.last + ' 步');
+  const downloaded = '已下载第 ' + playerRange.first + '–' + playerRange.last + ' 步';
+  const shareStatus = await control(player, 'live-share-status').textContent();
+  if (shareStatus !== downloaded) {
+    const detail = await player.evaluate(() => ({
+      status: document.getElementById('playtest-status').textContent,
+      capture: globalThis.godotPlayground.get_playtest_archive().result?.capture,
+      recent: globalThis.liveCaptureWire.slice(-10),
+    }));
+    assert.equal(shareStatus, downloaded, JSON.stringify(detail));
+  }
   assert(await previewFrame.evaluate(frame => frame === document.querySelector('#preview iframe')));
   await waitForCommit(playerRange.last + 12);
   const stale = await player.evaluate(archiveId =>
