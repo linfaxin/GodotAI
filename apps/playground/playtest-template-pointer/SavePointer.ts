@@ -13,7 +13,7 @@ export default class SavePointer extends Node2D {
 
   readonly playtest = new PlaytestController({
     contract: { version: 1, tickRate: 60, stateVersion: this.store.stateVersion, storage: true, pointers: true,
-      checkpointVersion: 1, checkpointRetention: true, checkpointTakeover: true,
+      checkpointVersion: 1, checkpointRetention: true, checkpointTakeover: true, checkpointInPlace: true,
       actions: ['inspect'], assertions: { saved: 'target' } },
     store: this.store,
     staged: { apply: state => this.present(state) },
@@ -32,11 +32,21 @@ export default class SavePointer extends Node2D {
     },
     publish: value => this.publish(value as PlaytestObject),
     restore: {
-      validate: state => typeof state.count === 'number' && typeof state.x === 'number' && typeof state.y === 'number',
-      rebuild: () => true,
-      present: state => this.present(state),
+      validate: state => typeof state.count === 'number' && Number.isSafeInteger(state.count) && state.count >= 0
+        && typeof state.x === 'number' && state.x >= 0 && state.x <= 1
+        && typeof state.y === 'number' && state.y >= 0 && state.y <= 1,
+      rebuild: (state, native) => this.matchesMarker(state, native.marker),
+      present: (state, native) => {
+        if (!this.matchesMarker(state, native?.marker)) throw Error('Pointer checkpoint marker differs');
+        this.present(state);
+      },
     },
   });
+
+  private matchesMarker(state: Readonly<State>, marker: unknown) {
+    return !!marker && typeof marker === 'object' && 'x' in marker && 'y' in marker
+      && marker.x === state.x && marker.y === state.y;
+  }
 
   private present(state: Readonly<State>) {
     this.shown = state;

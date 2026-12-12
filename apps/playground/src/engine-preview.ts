@@ -203,7 +203,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  },
  async runArchive(header:PlaytestHeader,inputs:PlaytestReleaseInputs,
   loadPack:(sha256:string)=>Promise<Uint8Array>,signal:AbortSignal,beforeLaunch:()=>Promise<void>,isolated=false,
-  viewport?:PreviewSize){
+  viewport?:PreviewSize,captureInitial=false){
   if(disposed)throw Error('E_RUNNER_DISPOSED');
   signal.throwIfAborted();
   if(!supportsArchivePlaytest)throw Error('试玩归档需要支持受控步进的 Direct 预览');
@@ -246,7 +246,7 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
   const abort=()=>{void stop();};
   signal.addEventListener('abort',abort,{once:true});
   try{
-   const run=await playback.run({...artifact,manifest:compiled},{signal});
+   const run=await playback.run({...artifact,manifest:compiled},{signal,...(captureInitial&&{playtestPurpose:'capture' as const})});
    assertLaunch(operation,signal);
    return {run,transport:playback,stop};
   }catch(error){await stop();throw error;}

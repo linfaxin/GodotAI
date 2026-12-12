@@ -4,15 +4,31 @@
 
 1. 打开「试玩归档 → 打开试玩模板」，开始录制。使用方向键移动，空格键跳跃。也可打开「原生 Store 试玩模板」，按空格增加计数，观察原生 Godot Label 更新。准备期间关闭面板会取消本次录制。录制就绪后，首个试玩键开始推进。
 2. 离开预览并结束录制。按物理步查看输入、Store、原生观测、玩法断言和已保存的反馈。也可在录制时填写反馈，用「结束录制并标记最后提交步」把它绑定到归档的固定构建和时间线。可导出 `.godotrecord`，或只分享反馈选段。
-3. 在运行资产匹配的站点打开文件，选择时间线和目标步。原生 Store 计数和 Store 试玩模板创建的归档可直接「浏览原画面」，在同一预览中拖动进度或切换时间线。第 0 步显示起始场景。从第 1 步起，可以点「恢复到该步」。继续原输入出现差异时，Playground 会从起点重跑至原记录末尾，并保存两次结果。移动平台模板恢复后可在同一个 Worker 中「接管分支」。其他模板和缺少有效检查点的帧会从起点核验到分叉点，重建原生物理现场。也可以直接使用「快进到该步」。
+3. 在运行资产匹配的站点打开文件，选择时间线和目标步。原生 Store 计数和 Store 试玩模板创建的归档可直接「浏览原画面」，在同一预览中拖动进度或切换时间线。第 0 步显示起始场景。从第 1 步起，可以点「恢复到该步」。继续原输入出现差异时，Playground 会从起点重跑至原记录末尾，并保存两次结果。移动平台模板恢复后可在同一个 Worker 中「从这里继续玩（新分支）」。其他模板和缺少有效检查点的帧会从起点核验到分叉点，重建原生物理现场。也可以直接使用「快进到该步」。
 4. 候选验证要求从起点核验原路径至末尾。可用「快进到该步」，或使用检查点续跑失败后完整重跑的结果。检查点续跑成功时记录实际核验的后缀。保留原归档，打开项目副本并修改代码。选「验证修复」要求原版在末步的目标断言为 `false`，候选为 `true`。选「回归检查」可确认两个版本都保持的目标。连续物理模板可开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。保持范围总是包含第 0 步。
 5. 浏览器中断后可从「列出本地录制」恢复。显示的末尾步取自 SQLite 已提交的数据。未正常结束的档仍可查询或重跑到最后确认步。可以删除列表中所选的浏览器本地副本。
 
-恢复或快进到历史步后，可选「从这里继续（替换独占后续）」并输入新操作。首个新帧与当前时间线独占的旧后续帧和反馈的替换一起提交。如果其他分支引用了这些帧，或所选步位于当前分支继承的前缀，Playground 会保留原路线并新建分支。开始输入前，可以重新打开面板并点击「取消操作」。想明确保留原路线时，可以选「接管分支」。
+恢复或快进到历史步后，可选「从这里继续（替换独占后续）」并输入新操作。首个新帧与当前时间线独占的旧后续帧和反馈的替换一起提交。如果其他分支引用了这些帧，或所选步位于当前分支继承的前缀，Playground 会保留原路线并新建分支。开始输入前，可以重新打开面板并点击「取消操作」。想明确保留原路线时，可以选「从这里继续玩（新分支）」。
 
 选择时间线后，可在「帧 ID」粘贴稳定 ID，再查看、恢复或快进到该帧。编辑物理步或拖动滑块会恢复按步号定位。恢复或快进成功后，接管会复核已停驻的帧。旧的本地链接仍可定位到对应浏览器中的归档和帧。
 
 有稳定 ID 的反馈可用「复制反馈分享链接」。将链接和包含该反馈的完整归档或可执行片段一起交给接收方。接收方打开链接后，如果已有匹配的本地副本，Playground 会核对录制身份、来源时间线、帧 ID 和反馈 ID，快进到原帧并打开指定反馈。需要选择文件时，在面板中选取 `.godotrecord` 并点击「打开」。如果当前归档和链接提示的副本均不可用，而且浏览器保存了多个匹配副本，面板会请接收方选择共享的文件。导入文件匹配失败，或目标帧和反馈已失效时，Playground 会保留当前归档和预览。
+
+## 从回看进入续玩
+
+- **录制中**可展开已提交帧记录。手动选帧后，只有读取成功才能点「结束录制并回看」。读取失败或所选帧已超出滚动保留范围时，请重新选帧，或收起历史后回看末帧。运行时先处理已接收的输入，队列落盘后才定位。如果还有输入待消费，按提示恢复录制或稍后重试。尚未保存第一帧的接管可取消，返回来源帧。
+- **浏览原画面**支持播放、暂停、停止、前后单帧与 0.25× 到 4× 变速。停止回到可见起点。播放按模拟时间推进，输入帧可能与相邻帧同刻。要区分它们，请单步或按帧 ID 定位。拖动时可看到已绘制帧和目标帧，暂停并等两者一致后才能为该画面写反馈、建分支或续玩。
+- **继续原输入**从选定位置执行已保存的后续输入。末帧没有可续播的原输入。选择「从这里继续玩（新分支）」可保留原路线并录制新输入。具备完整起始状态和稳定帧 ID 时，第 0 步也支持新建分支。执行前按契约恢复并读回游戏，必要时从可执行起点重放。只读画面的绘制成功不能证明执行时的状态一致。
+- **替换独占后续**会先显示预计删除的帧和反馈数。确认后到首帧落盘前，归档仍保留原后缀。尾部接管会续写，存在共享引用时会新建分支。接管前后的归档代次或受影响内容发生变化时需要重新定位。
+- **创建可续玩副本**适用于可执行的只读片段。工作台先用原构建独立恢复到选中帧，然后另存为可写归档。副本保留来源、绝对步号、反馈和可见范围。工作台和 CLI 可以重放可见起点之前的输入。续玩和结束录制返回的范围均从可见首帧开始。若片段从中段开始且缺少输入前缀，必须具备可独立恢复并接管的起始检查点，且声明 `checkpointTakeover` 和 `checkpointRetention`。这类副本不能用于从开局验证候选。
+
+### 玩家反馈和验证
+
+玩家可直接提交末帧，也可点「结束录制并选帧」拖动或逐帧定位。达到步数或输入容量上限时，玩家仍可为已保存部分选帧和提交反馈。接收步号、结束步号与落盘步号必须一致，且归档结束写入已确认。无可用的原画面时页面会明确标明仅显示 Store。在线提交会发送输入、状态和反馈文本，保留从开局到选中帧的执行前缀。24 MiB 以上请使用便携下载。重试使用同一条反馈的原始文件，上传前先保存到当前浏览器，刷新回同一发布版本后可手动重试或移除。若浏览器无法保存待提交记录，请留在原页重试或下载。提交成功需要服务端回执的反馈 ID、帧 ID、步号和字节数都匹配。
+
+作者可选「下载截至反馈帧的核验片段」。选区最多保留 600 个可见位置，末步精确等于反馈步。普通分享仍可包含后续画面。导入反馈后生成的 HTML 沿用片段的首尾帧。编辑前后时长后才按模拟时间重算选区。宿主调用 `export_playtest_feedback_clip` 时传 `endAtFeedback: true`、`after: 0` 和 `replayPrefix: true` 可生成相同用途的片段。
+
+验证时会固定来源时间线、反馈及其内容摘要、验证末步、目标断言、验证方式与保护范围。重新打开同一帧的反馈列表时，会保留仍在列表中的选择。切换反馈后，须重新验证才能采纳。片段已指定反馈时，所选反馈的编号必须与之相同。要验证同一帧的另一条反馈，请为它重新导出核验片段。反馈在末步之前时，需要显式确认验证末步。若要在反馈帧直接判定修复，请使用上述核验片段。验证通过后查看是否允许另存候选，以及是否有可回退的原项目。采纳前会复核归档与项目身份，原项目不可用时需另行提供匹配的完整归档。
 
 ## 导出独立回放页面
 
@@ -65,13 +81,13 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 在暂停的时间线设置「续录保留」，接管分支和从这里继续都可以沿用归档默认、保留全部后续，或选择最近 10、30、60 秒。选择只作用于本次录制。扩大窗口或改为保留全部后续时，从当前最早保留步继续积累新帧。
 
-宿主可调用 `continue_playtest_from_frame({archiveId, timeline, step?, frameId?, mode, retentionSeconds?}, signal?)`，在已打开的源归档定位并接管。`step` 为原时间线步号，也可用 `frameId` 定位，两者同时传入时必须指向同一帧。`mode: 'fork'` 创建分支。`mode: 'replace'` 优先续写指定时间线，遇到其他时间线仍在引用的后缀或继承的历史时建立分支。`retentionSeconds` 省略时沿用归档默认，传 `0` 保留全部后续，也可选 `10`、`30`、`60`。
+宿主可调用 `continue_playtest_from_frame({archiveId, timeline, step?, frameId?, mode, retentionSeconds?}, signal?)`，在已打开的源归档定位并接管。`step` 为原时间线步号，也可用 `frameId` 定位，两者同时传入时必须指向同一帧。`mode: 'fork'` 创建分支，也支持完整时间线的第 0 步。`mode: 'replace'` 优先续写指定时间线，遇到其他时间线仍在引用的后缀或继承的历史时建立分支。`retentionSeconds` 省略时沿用归档默认，传 `0` 保留全部后续，也可选 `10`、`30`、`60`。
 
 传 `checkpointPolicy: 'replay-required'` 要求从起点重放并核验到接管帧。输入前缀不完整或重放不匹配时，操作返回错误，未写入新分支。成功回执的 `recovery.basis` 说明使用了完整输入重放还是项目声明的检查点。候选核验启动时读取普通预览的视口尺寸，原构建和候选共用该尺寸进行隔离核验。当前活局的输入和画面继续归原运行所有。
 
 替换请求在接管前记录起点、末帧身份和后缀反馈。首个新帧提交时会再次核对起点和末帧。实际替换后缀时还会核对后缀反馈，期间增改反馈会中止写入，需要重新选择起点。自动建立分支时，原后缀及其反馈会保留。旧版归档缺少稳定帧身份时，可用新分支继续。
 
-预览提示接管就绪后可输入新操作。首个新帧写入归档后，调用返回 `godotai.playtest.continuation/1` 回执，包含 `source`、`runId`、实际写入的 `timeline`、`keptBranch`、生效的 `retentionSeconds` 和首笔写入时的 `range`。`range.first` 是当时实际保留的最早步，`range.last` 是首个新帧的绝对步号。后续仍可录制，范围随写入和裁剪变化。首帧进入录制队列前可用 `AbortSignal` 取消。首帧进入队列后，调用会等待写入结果。若重开归档并重试后仍无法确认，返回 `write_unconfirmed`，可以重开归档检查已提交的帧。
+预览提示接管就绪后可输入新操作。首个新帧写入归档后，调用返回 `godotai.playtest.continuation/1` 回执，包含 `source`、`runId`、实际写入的 `timeline`、`keptBranch`、生效的 `retentionSeconds` 和首笔写入时的 `range`。`range.first` 是当时实际保留的最早步，`range.last` 是首个新帧的绝对步号。后续仍可录制，范围随写入和裁剪变化。首帧进入录制队列前可用 `AbortSignal` 取消。首帧进入队列后，调用会等待写入结果。若重开归档并核对后仍无法确认，返回 `write_unconfirmed`，可以重开归档检查已提交的帧。
 
 宿主可用 `finish_playtest_capture({archiveId, runId, captureId}, signal?)` 结束指定录制。`runId` 和 `captureId` 从 `get_playtest_archive().result.capture` 取得。同一预览可以多次接管，每次接管使用新的 `captureId`。调用等待队列中的帧提交并完成归档裁剪，返回 `godotai.playtest.capture-finish/1`。`timeline` 和 `range` 给出最终写入的路线和保留范围，`recording` 给出结束原因以及已接收和已提交的末步。`parked` 给出可回放的步号、帧 ID 和停帧预览的运行 ID。停帧可能在同一归档的新预览里完成，此时回执同时提供两个运行 ID。
 
@@ -95,7 +111,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 回放核验结果、宿主 `restore_playtest_checkpoint` 的停帧回执以及 CLI 的核验结果包含 `godotai.playtest.recovery/1`。其中 `targetReadback` 说明目标帧的读回来源，`replayed` 记录本次实际核验过的输入区间，`visual` 记录绘制或截图，`takeover` 标记新输入接管资格。精确恢复目标检查点可以有读回和绘制证据，此时 `replayed` 为空。需要证明从开局输入可达时，使用完整前缀核验。
 
-工作台可用 `?playtestCheckpointSeek=1` 试验普通定位直接恢复目标检查点，或由站点在 `preview-config.json` 中设 `"playtestCheckpointSeek": true`。当前完整 v7 归档中，具备稳定帧 ID 和有效目标检查点、运行构建匹配且项目声明 `checkpointTakeover: true` 时，跳帧、拖动、单步和复位优先恢复检查点。项目拒绝恢复或读回偏离且源帧仍有效时，从可执行起点重跑。回执用 `checkpointFailure` 标明发生过的恢复失败。原路线的候选核验和要求完整前缀的接管仍执行原输入。定位提交后，调用返回该次停帧的回执，后续续播由已发布的运行持有。
+工作台可用 `?playtestCheckpointSeek=1` 试验普通定位直接恢复目标检查点，或由站点在 `preview-config.json` 中设 `"playtestCheckpointSeek": true`。当前完整 v7 和 v8 归档中，具备稳定帧 ID 和有效目标检查点、运行构建匹配且项目声明 `checkpointTakeover: true` 时，跳帧、拖动、单步和复位优先恢复检查点。项目拒绝恢复或读回偏离且源帧仍有效时，从可执行起点重跑。回执用 `checkpointFailure` 标明发生过的恢复失败。原路线的候选核验和要求完整前缀的接管仍执行原输入。定位提交后，调用返回该次停帧的回执，后续续播由已发布的运行持有。
 
 工作台使用单个回放预览。开启定位试验后，在停帧上拖动滑条时只更新步号，松手后再定位。「浏览原画面」仍随拖动实时绘制。已确认的停帧会先展示，再附加可选的首画截图。
 
@@ -104,6 +120,8 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 在面板中继续播放时，宿主状态暂时为 `null`，原订阅仍然有效。面板续播无法通过旧 `replayId` 暂停或调速。播放结束后，已有的宿主续播记录会同步最终结果。仅选择其他时间线会保留原停帧。其他时间线的预览替换原预览或接管开始消费新输入时，旧续播状态清空。
 
 接管后尚未输入时，正常结束录制会停在接管步。如果接管前重跑了原输入，宿主停帧使用新预览的 `runId`。此时若调用 `stop_playtest_replay` 停录并复位，已有的宿主续播状态会更新为 `stopped`，停帧与停止回执一致。
+
+同一运行中反复定位还要求契约声明 `checkpointInPlace: true` 并且驱动支持原地恢复。此优化受上述检查点定位开关控制。原地恢复时核对停帧、原生状态和绘制回执，待验证通过才提交。失败后回滚或重建预览。首次绘制取证和独立候选验证继续使用隔离运行。
 
 在 Playground 目录运行 `pnpm test:browser:playtest-checkpoint-seek --benchmark`，可对照输入重放与检查点恢复从发起请求到面板展示停帧的耗时。基准脚本将结果写入 `benchmark.json`。
 
@@ -179,7 +197,9 @@ Playground 的「新建 React 项目」从受控 Store 计数示例起步。预�
 
 项目声明状态版本、动作和断言目录。每个固定 60 Hz 逻辑步内，`store.update(draft => …)` 可以执行多次，同一步的作用域写入归入同一个事务。采用 `staged` 驱动时，原生求解前可投影暂存状态，求解后校验观测再发布一次。等值提交保留原快照引用，逻辑步照常产生。计时使用 `schedule`，同步信号与外部结果使用 `enqueue`。延迟回调在排队前捕获 `store.bindEffect('native')`（外部结果用 `'external'`），使回调保留来源阶段。恢复和只读浏览重建场景时产生的信号不进入玩法。重跑重新观测真实原生信号，外部结果使用原归档值。
 
-可用 `store.commitChange(reason, recipe)` 给一次写入命名。结算成功后，`store.storeHistory` 保留同一步内各次有效写入的原因、中间状态、逻辑时间和诊断墙钟。读者每步仍收到一次最终快照。`getFrameInfoAt` 按提交下标查询，`dump` 导出整个窗口，`dumpRange` 按下标读取增量切片。若 `pruneEpoch` 变化，消费端需要重新取完整窗口。窗口时长可用 `maxHistoryDuration` 配置，默认 10 秒。本地历史每步最多保留 64 次写入。超额时，该步使用最终状态作为本地历史基线。帧内空间不足或中间状态无法归档时，仍保存正常结算帧，此时 `frame history` 的 `available` 为 `false`。
+可用 `store.commitChange(reason, recipe)` 给一次写入命名。结算成功后，`store.storeHistory` 保留同一步内各次有效写入的原因、中间状态、逻辑时间和诊断墙钟。读者每步仍收到一次最终快照。`getFrameInfoAt` 按提交下标查询，`dump` 导出整个窗口，`dumpRange` 按下标读取增量切片。若 `pruneEpoch` 变化，消费端需要重新取完整窗口。窗口时长可用 `maxHistoryDuration` 配置，默认 10 秒。默认历史每步最多保留 64 次写入。超额时，该步使用最终状态作为本地历史基线。帧内空间不足或中间状态无法归档时，仍保存正常结算帧，此时 `frame history` 的 `available` 为 `false`。
+
+需要更高的单步提交上限时，在试玩契约中显式声明 `storeHistoryMode: 'detailed'`。新录制使用 v8，单步最多 128 次提交，沿用 v7 的帧内编码保存提交及可选操作。单帧仍受 32 KiB 的限制。缺失历史的步骤只保留可用的结算状态。工作台「查看 Store 历史」按需读取恢复窗口，显示覆盖范围、最近 10 条记录、缺口和裁剪原因。SDK 的 `checkpointStoreHistoryReceipt` 返回 `coverage` 和可用的 `history`，覆盖状态分 `complete`、`partial`、`unavailable`，原因包括缺失、保留窗口、条数和字节上限。请勿把回退到结算快照的记录计为完整提交历史。
 
 在试玩捕获或回放之外，可使用 `onSeek`、`travelToIndex`、`restoreFromDump` 和 `mergeFrom` 操作本地 Store。定位后的新写入会替换本地历史后缀。`mergeFrom` 将兼容的初始字段变更带入已有历史，提交过的字段保留记录值。试玩中的完整运行恢复通过宿主检查点接口执行。
 
@@ -336,7 +356,7 @@ node scripts/playtest-archive.mjs verify grounded.godotrecord
 
 ### 从命令行录制和验证
 
-完整录制、滚动录制和回放片段统一写为 v7，同一套增量编码保存 Store 与项目声明的键值状态。录制定期写入完整状态，滚动裁剪会重建保留区间的第一帧。旧归档仍可读取和按原格式继续。CLI 仍接受旧脚本中的 `--store-delta`。
+完整录制、滚动录制和回放片段默认写为 v7，显式详细历史使用 v8，同一套增量编码保存 Store 与项目声明的键值状态。录制定期写入完整状态，滚动裁剪会重建保留区间的第一帧。旧归档仍可读取和按原格式继续。CLI 仍接受旧脚本中的 `--store-delta`。
 
 需要已构建的 SDK、Chromium 和匹配的本地 Direct 站点。可以使用 Full/debug 或下文启用试玩的 2D release。项目输入可以是 schema 4 JSON 或 Godot 工程目录。录制目录项目时，用 `--entry` 指定绑定受控玩法 Store 的 `start` 脚本。
 
@@ -424,7 +444,7 @@ CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。�
 
 进程被强制结束时，将输出文件和同名的 `-wal` 文件保留在一起。CLI 可以读取其中已提交的前缀。使用 `node scripts/playtest-archive.mjs recover run.godotrecord --out recovered.godotrecord` 导出可从其他环境或浏览器打开的独立文件。恢复命令保留原文件，输出需要使用新文件名。若原记录未能写入结束原因，回执显示 `unfinalized-recording`。
 
-Playground 和 CLI 都以 v7 写入新归档。分支和首帧在同一事务落盘。Playground 失去写入回执时，重开原归档并重投一次相同数据。事务核对已提交的内容，重复且一致的帧只保存一份。
+分支和首帧在同一事务落盘。首帧写入回执丢失时，Playground 重开原归档并核对是否已提交，无法确认时报告写入状态未知，避免重新创建用户已删除的分支。
 
 ## 验收
 
@@ -471,7 +491,9 @@ node scripts/playtest-archive.mjs suite suite.json --site /path/to/full-debug-si
 
 每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选归档来自通过核验的同一次运行，独立重跑通过后才发布归档并写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode})`，核验所选归档和调用时的编辑器修订。验证结论在写入归档前确定。写入期间若修改项目，结论仍对应原先核验的构建，采纳需要重新验证当前修订。
 
-验证通过后，调用 `adopt_playtest_candidate({archiveId, artifactId, runId})`，分别传入原归档 ID 与验证回执中的候选产物 ID、运行 ID。采纳会重新比对原时间线的末步与摘要，并返回可打开的候选归档 ID。调用 `rollback_playtest_candidate({archiveId, rollbackArchiveId})` 时，`archiveId` 是采纳回执中的候选归档 ID。若验证来源是在线反馈片段，需要先用 `open_playtest_archive({file})` 导入同一构建的完整原档并取得 `rollbackArchiveId`。先导入完整原档，再打开反馈和采纳候选，能在同一工作台完成回退。
+宿主可传入 `feedbackId`、`feedbackStep` 与 `targetStep` 固定反馈和本次验证末步。选择的末步必须对应当前归档的时间线末尾。CLI 的 `verify` 可传 `--feedback-id`，非末步反馈还要传末帧的 `--step` 或 `--frame-id`。可用核验片段将原反馈步作为独立时间线的末步。回执中的 `plan.planSha256` 标识验证计划，`verification`、`evidenceSaved`、`canAdopt`、`adopted`、`canRollback` 分别报告核验结论、证据保存、采纳资格、是否已采纳及回退能力。
+
+验证通过后，调用 `adopt_playtest_candidate({archiveId, artifactId, runId})`，分别传入原归档 ID 与验证回执中的候选产物 ID、运行 ID。可以同时提交 `planSha256` 绑定刚核验的计划，要求原项目可回退时传 `requireRollback: true`，并用 `rollbackArchiveId` 或 `inbox` 提供一种来源。采纳会重新比对原时间线的末步与摘要，并返回可打开的候选归档 ID。调用 `rollback_playtest_candidate({archiveId, rollbackArchiveId})` 时，`archiveId` 是采纳回执中的候选归档 ID。若验证来源是在线反馈片段，需要先用 `open_playtest_archive({file})` 导入同一构建的完整原档并取得 `rollbackArchiveId`。先导入完整原档，再打开反馈和采纳候选，能在同一工作台完成回退。
 
 ### 发布固定构建供玩家试玩
 
@@ -497,6 +519,8 @@ node scripts/playtest-archive.mjs serve-player --player player-release/player \
 玩家提交时发送输入、帧状态、反馈文字和构建引用。玩家页在试玩时准备构建固定的运行资产。资产准备完成后，即使预览源断开，也可下载包含运行资产的便携片段。作者在「在线反馈收件箱」填写服务地址和密钥，读取反馈并打开指定原帧。服务读取时补齐资产并提供可独立执行的归档。工作台必须使用匹配的当前预览，或配置下文的历史预览地址。
 
 Agent 可通过 `list_online_playtest_feedback({origin, authorToken, before})` 分页读取，后续页使用返回的 `nextBefore`。通过 `open_online_playtest_feedback({origin, authorToken, feedbackId})` 打开反馈并取得归档 ID 与停帧回执。编辑器载入候选后，可用同一输入前缀执行验证、采纳和回退。
+
+在本机复跑离线选帧流程时可运行 `node apps/playground/scripts/browser-playtest-player-test.mjs --site /path/to/full-debug-site --archive /path/to/platform.godotrecord --review`。该用例校验绘制回执、断网导出、独立重放及创建可续玩副本。
 
 在本机复跑在线流程时可使用 `pnpm --filter @godot-js/playground test:browser:playtest-online --site /path/to/full-debug-site --long-prefix`。测试启动独立的玩家、编辑器和预览源，并用指针存档模板验证提交重试、原帧、修复和回退。
 
@@ -578,7 +602,7 @@ pnpm exec godotai-playtest test playtest.json --site /path/to/full-debug-site --
 
 ### 本地交付验证
 
-先按仓库工具版本构建工作区包，并用匹配的源码认证报告组装站点。每次使用新的输出子目录。四组验证都将站点身份、退出状态和测试日志写到输出目录。
+先按仓库工具版本构建工作区包，并用匹配的源码认证报告组装站点。每次使用新的输出子目录。每次验证都将站点身份、测试计划、退出状态和测试日志写到输出目录。
 
 ```sh
 mkdir -p /tmp/godotai-store-checks
@@ -586,12 +610,21 @@ pnpm test:store-parity full --site /path/to/full-debug-site --out /tmp/godotai-s
 pnpm test:store-parity packed --site /path/to/full-debug-site --full-results /tmp/godotai-store-checks/full --out /tmp/godotai-store-checks/packed
 pnpm test:store-parity 2d --site /path/to/default-2d-release-site --out /tmp/godotai-store-checks/2d
 pnpm test:store-parity 2d-playtest --site /path/to/opt-in-2d-release-site --out /tmp/godotai-store-checks/2d-playtest
+pnpm test:store-parity full --suite physics --site /path/to/full-debug-site --out /tmp/godotai-store-checks/physics
+pnpm test:store-parity full --suite performance --site /path/to/full-debug-site --out /tmp/godotai-store-checks/performance
 ```
 
 - `full` 用 Chromium Direct 验证 Native 和 React 的实时 Store、试玩归档、分支接管和同帧画面。
 - `packed` 使用 `full` 产出的归档，在独立目录实际安装引擎、项目工具和试玩包。试玩包独立重放两份归档，提取可编辑工程并从提取的源码重新构建、运行和断言。
-- `2d` 验证默认 2D release 的真实运行，检查站点未启用试玩发布 ABI 或试玩预览宿主。
+- `2d` 验证默认 2D release 的真实运行，检查站点未启用试玩发布 ABI 或试玩预览宿主，并打开 Pointer 模板确认录制请求被拒绝。
 - `2d-playtest` 验证显式采用 `--playtest` 的 2D release，覆盖固定版本试玩、反馈、原帧复现、候选核验和跨会话回退。默认与显式启用的 2D 候选使用不同的引擎报告和站点目录。
+
+`full` 和 `2d-playtest` 的默认验收都检查 Native、React 和 Pointer 模板，覆盖只读浏览、接管、检查点定位默认关闭和显式开启、录制历史默认开启和显式关闭。另有两组专项可独立执行，使用相应站点和单独的结果目录。
+
+- `--suite physics` 检查 Store Jump、移动平台、滚动容器和双刚体。无求解器补丁时检查二维关节在冻结时恢复、运动中按原输入重放。启用实验补丁后按引擎构建报告检查对应的二维求解器或 Jolt 恢复。Jolt 仅适用于 Full。模板文件存在不代表具备求解器恢复能力。
+- `--suite performance` 分别在 Native 和 React 运行 1,000 次随机定位，以及 60 Hz、120 Hz 两组各 20 次连续拖动。按页面时钟测到目标帧的绘制回执，实验目标为热定位 P95 ≤50 ms、松手后 P95 ≤100 ms。每次拖动的实际事件频率须在目标的 ±10% 以内。错帧、过期目标发布和浏览中新增 Worker 均须为零。结果目录保存样本、浏览器版本、帧 ID 对照结果和单独采集的截图。运行时应避免并发编译或其他浏览器负载。默认验收中的少量交互仅验证功能。
+
+在没有 GPU 的 Linux 主机上，若拖动事件频率偏低，可将 `BROWSER_EXECUTABLE` 指向执行 `exec /usr/bin/chromium --disable-gpu-compositing "$@"` 的脚本，使用另一个结果目录复测。这个对照保留 WebGL 和相同的判定门槛。请分别报告默认配置和软件合成的结果。
 
 这些回执记录本地 Chromium 覆盖。正式浏览器和设备支持按发布目标采集证据。外部接入方使用自己的工程、宿主配置和存储，并与另一接入方交换可编辑工程，在匹配发行产物上重建并试玩。 [接入验收标准](engine-next-stage.zh-CN.md#阶段完成标准)
 

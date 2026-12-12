@@ -10,7 +10,7 @@ export default class Counter extends Node {
   readonly playtest = new PlaytestController({
     contract: {
       version: 1, stateVersion: this.store.stateVersion, tickRate: 60, checkpointVersion: 1, checkpointTakeover: true,
-      checkpointRetention: true, inputFrames: true,
+      checkpointRetention: true, checkpointInPlace: true, inputFrames: true,
       actions: ['increment'], assertions: { counted: 'target', validCount: 'invariant' },
     },
     store: this.store,

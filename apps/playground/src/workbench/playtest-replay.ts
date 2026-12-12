@@ -1,4 +1,5 @@
 import { MAX_PLAYTEST_EXCERPT_BYTES, playtestExcerptJSON, type PlaytestRangeExcerpt } from '@godot-js/engine/playtest/archive';
+import { createViewTimeline, lastDueStep, viewTimeMs } from './playtest-view-timeline.ts';
 
 export interface PlaytestReplayImage {
   step: number;
@@ -19,7 +20,7 @@ p{margin:.25rem 0 .75rem} #feedback{white-space:pre-wrap;overflow-wrap:anywhere;
 header p,figcaption,summary{overflow-wrap:anywhere}
 section,details{border:1px solid GrayText;border-radius:.5rem;padding:.75rem;margin:.75rem 0}
 .controls{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
-button{font:inherit;padding:.35rem .65rem} input[type=range]{width:100%;margin:.5rem 0}
+button,select{font:inherit;padding:.35rem .65rem} input[type=range]{width:100%;margin:.5rem 0}
 figure{margin:0} img{max-width:100%;height:auto;border-radius:.25rem}
 pre{font: .875rem/1.45 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:.2rem 0}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.75rem}
@@ -30,6 +31,9 @@ dd{margin:0;overflow-wrap:anywhere} [hidden]{display:none!important}
 // Keep the player independent of the editor, SQLite and the game runtime.
 const player = String.raw`
 (() => {
+  const timeMs = ${viewTimeMs};
+  const lastDue = ${lastDueStep};
+  const createTimeline = ${createViewTimeline};
   const el = id => document.getElementById(id);
   try {
     const clip = JSON.parse(el('record').textContent);
@@ -57,18 +61,18 @@ const player = String.raw`
     slider.min = first;
     slider.max = last;
     let step = anchor;
-    let timer = 0;
-    let playing = false;
     const show = (id, value) => { el(id).textContent = value === undefined ? '—' : JSON.stringify(value, null, 2); };
     const simulationTimeAt = step => {
       if (step === 0) return 0;
       const frame = clip.frames[step - Math.max(first, 1)];
-      return frame.simulationTimeMs ?? (frame.simulationStep ?? step) * (1000 / tickRate);
+      return timeMs(frame, tickRate);
     };
     function render(next) {
       step = next;
       slider.value = step;
       el('step-number').textContent = step === 0 ? '初始状态 · 第 0 步' : '第 ' + step + ' 步';
+      const seconds = at => ((simulationTimeAt(at) - simulationTimeAt(first)) / 1000).toFixed(3);
+      el('time').textContent = seconds(step) + ' / ' + seconds(last) + ' 秒';
       el('previous').disabled = step === first;
       el('next').disabled = step === last;
       const frame = step === 0 ? clip.baseline : clip.frames[step - Math.max(first, 1)];
@@ -91,45 +95,36 @@ const player = String.raw`
         el('probe-details').hidden = true;
       }
     }
-    function stop() {
-      clearTimeout(timer);
-      playing = false;
-      el('play').textContent = '播放';
-    }
-    function seek(next) {
-      stop();
-      render(next);
-    }
+    let playing = false;
+    const timeline = createTimeline({
+      first, last, tickRate,
+      dueStep: (from, due) => lastDue(from, last, due, simulationTimeAt),
+      draw: async ({step}) => {
+        render(step);
+        return {step, timeMs: simulationTimeAt(step)};
+      },
+      changed(state) {
+        playing = state.playing;
+        el('play').textContent = playing ? '暂停' : '播放';
+        if (state.status === 'failed') el('notice').textContent = '无法显示所选帧。';
+      },
+    });
     function navigate() {
       const fragment = location.hash;
       const match = /^#step=(\d+)$/.exec(fragment);
       const requested = match ? Number(match[1]) : anchor;
       const valid = !fragment || !!match && Number.isSafeInteger(requested) && requested >= first && requested <= last;
       el('notice').textContent = valid ? '' : '此步不在导出范围，已返回' + (clip.feedback ? '反馈位置。' : '片段起点。');
-      seek(valid ? requested : anchor);
+      timeline.seek(valid ? requested : anchor);
     }
-    el('previous').onclick = () => seek(Math.max(first, step - 1));
-    el('next').onclick = () => seek(Math.min(last, step + 1));
-    el('feedback-step').onclick = () => seek(anchor);
-    slider.oninput = () => seek(Number(slider.value));
+    el('previous').onclick = () => timeline.step(-1);
+    el('next').onclick = () => timeline.step(1);
+    el('feedback-step').onclick = () => timeline.seek(anchor);
+    slider.oninput = () => timeline.seek(Number(slider.value));
+    el('stop').onclick = () => timeline.stop();
+    el('rate').onchange = () => timeline.setRate(Number(el('rate').value));
     el('play').disabled = first === last;
-    el('play').onclick = () => {
-      if (playing) { stop(); return; }
-      if (step === last) render(first);
-      const initialTime = simulationTimeAt(step), start = performance.now();
-      playing = true;
-      el('play').textContent = '暂停';
-      function advance() {
-        const now = performance.now();
-        const due = initialTime + (now - start);
-        let next = step;
-        while (next < last && simulationTimeAt(next + 1) <= due) next++;
-        if (next !== step) render(next);
-        if (next === last) stop();
-        else timer = setTimeout(advance, 1000 / tickRate);
-      }
-      timer = setTimeout(advance, 1000 / tickRate);
-    };
+    el('play').onclick = () => playing ? timeline.pause() : timeline.play();
     window.addEventListener('hashchange', navigate);
     navigate();
     el('viewer').hidden = false;
@@ -182,7 +177,11 @@ export async function createPlaytestReplayHtml(clip: PlaytestRangeExcerpt, image
   <section id="feedback-panel" hidden><h2>反馈</h2><p id="feedback"></p><p id="feedback-location"></p><button id="feedback-step">回到反馈</button></section>
   <section aria-label="时间线">
     <div class="controls"><button id="previous">上一步</button><button id="play">播放</button><button id="next">下一步</button>
-    <output id="step-number" for="step-slider"></output></div>
+    <button id="stop" title="停止并回到可见起点">停止</button><select id="rate" aria-label="播放速度">
+      <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+      <option value="2">2×</option><option value="4">4×</option>
+    </select>
+    <output id="step-number" for="step-slider"></output><output id="time" for="step-slider"></output></div>
     <input type="range" id="step-slider" aria-label="逻辑步">
     <p id="frame-owner"></p>
     <figure id="screen" hidden><img id="png" alt="反馈步截图"><figcaption id="screen-caption"></figcaption></figure>

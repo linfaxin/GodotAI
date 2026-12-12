@@ -75,7 +75,7 @@ test('feedback clip export forwards a stable selection and keeps binary bytes ou
   });
   subscribe(call => trace.push(call));
   for (const invalid of [undefined, {...input, before: -1}, {...input, after: 600}, {...input, feedbackId: 'bad id'},
-    {...input, step: 0}, {...input, replayPrefix: 'true'}])
+    {...input, step: 0}, {...input, replayPrefix: 'true'}, {...input, endAtFeedback: true}, {...input, endAtFeedback: 1, after: 0}])
     assert.equal((await api.export_playtest_feedback_clip(invalid)).error.code, 'invalid_input');
   assert.equal((await api.export_playtest_feedback_clip(input, AbortSignal.abort())).error.code, 'cancelled');
   assert.equal(calls.length, 0);
@@ -84,6 +84,9 @@ test('feedback clip export forwards a stable selection and keeps binary bytes ou
   assert.equal(unwrap(await api.export_playtest_feedback_clip(input, signal)).file, file);
   assert.deepEqual(calls.at(-1), {selection: input, signal});
   assert.deepEqual(unwrap(trace.at(-1).result), {...receipt, file: {name: file.name, byteLength: file.size}});
+  const exact = {...input, after: 0, endAtFeedback: true, replayPrefix: true};
+  assert.equal(unwrap(await api.export_playtest_feedback_clip(exact, signal)).file, file);
+  assert.deepEqual(calls.at(-1), {selection: exact, signal});
 });
 
 test('opening a feedback clip forwards its File while recording only file metadata', async () => {
@@ -246,6 +249,9 @@ test('Store continuation validates the source and preserves the durable receipt 
   assert.equal((await api.continue_playtest_from_frame({...input, archiveId: 'unconfirmed'})).error.code, 'write_unconfirmed');
   assert.deepEqual(unwrap(await api.continue_playtest_from_frame(input, controller.signal)), receipt);
   assert.deepEqual(calls.at(-1), {input, signal: controller.signal});
+  const initial = {...input, mode: 'fork', step: 0};
+  assert.deepEqual(unwrap(await api.continue_playtest_from_frame(initial)), receipt);
+  assert.deepEqual(calls.at(-1).input, initial);
 });
 
 test('Store replay controls validate coordinates and preserve verification outcomes', async () => {

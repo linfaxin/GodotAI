@@ -135,6 +135,8 @@ test('capture ownership rejects delayed first writes, appends and finalization f
   const owner = writes.initial(lease, 'branch', 'original', 4, 'runtime', 1);
   owner.destination = 'original';
   assert.equal(writes.path(lease, 'original'), owner);
+  for (const change of [{ runId: 'other' }, { captureId: 99 }, { cut: 3 }, { requestedPath: 'different' }, { destination: 'branch' }])
+    assert.throws(() => writes.path({ ...lease, ...change }, 'original'), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
   owner.finished = true;
   assert.throws(() => writes.path(lease, 'original'), { code: 'E_PLAYTEST_CAPTURE_CHANGED' });
   assert.equal(writes.path(lease, 'original', true), owner);
@@ -196,14 +198,50 @@ test('losing the first archive write response reopens and retries the same captu
   assert.deepEqual(ops, ['append', 'reopen', 'append', 'finish']);
 });
 
-test('an absent first commit gets one exact retry and can finish', async () => {
+for (const mode of ['fork', 'replace']) test(mode + ' first write after Worker loss is a receipt lookup, not a new mutation', async () => {
+  const sent = [];
+  class ArchiveWorker extends EventTarget {
+    terminate() {}
+    postMessage(message) {
+      sent.push(structuredClone(message));
+      queueMicrotask(() => {
+        if (sent.length === 1) this.dispatchEvent(new Event('messageerror'));
+        else this.dispatchEvent(new MessageEvent('message', { data: { id: message.id, unconfirmed: true, error: 'missing receipt' } }));
+      });
+    }
+  }
+  const lease = { generation: BrowserPlaytestStore.nextCaptureGeneration(), runId: 'runtime', captureId: 1,
+    cut: 4, parent: 'original', requestedPath: 'branch' };
+  const expected = { generation: 'scope', source: { timeline: 'original', step: 4 } };
+  const origin = { run: { runId: 'runtime' }, captureId: 1 };
+  let store = new BrowserPlaytestStore(new ArchiveWorker());
+  const recorder = initialRecorder({
+    appendInitial(_path, cut, first, receiptOnly) {
+      // A reopened writer can reconstruct the lease from its fields.
+      const current = { ...lease };
+      return mode === 'fork'
+        ? store.forkAndAppendFirst('archive', 'branch', 'original', cut, first, origin, undefined, 0, current, expected, receiptOnly)
+        : store.continueAndAppendFirst('archive', expected, 'branch', first, origin, 0, current, receiptOnly);
+    },
+    async reopen() { store = new BrowserPlaytestStore(new ArchiveWorker()); },
+  });
+  recorder.frame(frame(5));
+  const result = await recorder.end();
+  assert.equal(result.reason, 'write-unconfirmed');
+  assert.equal(result.committedThrough, 4);
+  assert.deepEqual(sent.map(message => message.receiptOnly), [false, true]);
+  assert.deepEqual(sent[1].lease, sent[0].lease);
+  store.close();
+});
+
+test('a lost first commit response gets one receipt lookup and can finish', async () => {
   const events = [];
   const recorder = initialRecorder({
-    async appendInitial(_path, cut, first) {
-      events.push('append');
+    async appendInitial(_path, cut, first, receiptOnly) {
+      events.push(receiptOnly ? 'lookup' : 'append');
       assert.equal(cut, 4);
       assert.deepEqual(first, frame(5));
-      if (events.length === 3) return { through: first.step };
+      if (receiptOnly) return { through: first.step };
       first.store.count = 100;
       throw new PlaytestWriteUnconfirmedError('Connection interrupted');
     },
@@ -212,7 +250,7 @@ test('an absent first commit gets one exact retry and can finish', async () => {
   });
   recorder.frame(frame(5));
   assert.equal((await recorder.end()).committedThrough, 5);
-  assert.deepEqual(events, ['append', 'reopen', 'append', 'finish']);
+  assert.deepEqual(events, ['append', 'reopen', 'lookup', 'finish']);
 });
 
 test('a second lost acknowledgement stops without a third write', async () => {

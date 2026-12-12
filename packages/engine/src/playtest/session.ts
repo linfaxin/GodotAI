@@ -1,4 +1,4 @@
-import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_INLINE_BYTES } from './store-history.js';
+import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_BYTES, MAX_CHECKPOINT_HISTORY_INLINE_BYTES } from './store-history.js';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON, validPlaytestCheckpoint, type PlaytestCaptureStatus, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
 import type { PlaytestHeader } from './archive.js';
 import { diffStoreValues } from './frame-selection.js';
@@ -6,6 +6,10 @@ import { diffStoreValues } from './frame-selection.js';
 export interface PlaytestSessionEvent {
   channel: typeof PLAYTEST_CHANNEL;
   checkpointHistory?: true;
+  checkpointInPlace?: true;
+  checkpointDrawCommit?: true;
+  positionId?: number;
+  pendingPosition?: number;
   afterDraw?: true;
   captureStorage?: true;
   storeHistoryLength?: number;
@@ -152,13 +156,24 @@ export class PlaytestCandidateComparison {
   }
 }
 
+export class PlaytestCheckpointRolledBack extends Error {
+  constructor(readonly receipt: PlaytestSessionEvent, cause: unknown) {
+    super('checkpoint-rolled-back', { cause });
+  }
+}
+
 export class PlaytestSession {
   private nextRequest = 0;
   private cancelled = false;
   private readonly unbind: () => void;
   private readonly pending = new Map<number, { finish: (message?: PlaytestSessionEvent) => void }>();
   private readonly listeners = new Set<(event: PlaytestSessionEvent) => void>();
-  private source?: { release(): void; retain(): void };
+  private source?: { end: number; release(): void; retain(): void };
+  private positionId = 0;
+  private nextPosition = 0;
+  private replacing = false;
+
+  get replaySourceEnd() { return this.source?.end; }
 
   constructor(private readonly runner: PlaytestTransport, private readonly runId: string) {
     this.unbind = runner.subscribe(event => {
@@ -170,6 +185,8 @@ export class PlaytestSession {
       }
       const message = event.data as PlaytestSessionEvent | null;
       if (event.type !== 'project' || message?.channel !== PLAYTEST_CHANNEL || typeof message.kind !== 'string') return;
+      if (['source-needed', 'parked', 'replay-ended', 'replay-progress'].includes(message.kind)
+        && (message.positionId ?? 0) !== this.positionId) return;
       if (typeof message.request === 'number' && ['ack', 'rejected'].includes(message.kind))
         this.pending.get(message.request)?.finish(message);
       for (const observe of this.listeners) observe(message);
@@ -238,9 +255,9 @@ export class PlaytestSession {
     return { step: receipt.step, matched: receipt.matched };
   }
 
-  private async show(command: 'view-frame' | 'restore-checkpoint' | 'present-parked', step: number, payload: Record<string, unknown>) {
+  private async show(command: 'view-frame' | 'restore-checkpoint' | 'present-parked' | 'rollback-checkpoint', step: number, payload: Record<string, unknown>) {
     const receipt = await this.send(command, payload, 8000);
-    if (receipt.step !== step || !Number.isSafeInteger(receipt.renderSerial) || receipt.renderSerial! < 1
+    if (receipt.step !== step || receipt.positionId !== payload.positionId || !Number.isSafeInteger(receipt.renderSerial) || receipt.renderSerial! < 1
       || !Number.isSafeInteger(receipt.geometryEpoch) || receipt.geometryEpoch! < 0) throw Error('Playtest frame was not drawn');
     return receipt;
   }
@@ -253,18 +270,25 @@ export class PlaytestSession {
     return this.show('view-frame', step, { step, store, ...(native === undefined ? {} : { native }) });
   }
 
-  private async checkpointHistoryPayload(history?: string, signal?: AbortSignal) {
+  private async checkpointHistoryPayload(history?: string, signal?: AbortSignal, positionId?: number) {
     if (history === undefined) return {};
-    if (playtestBytes(JSON.stringify(history)) <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES) return { history };
+    if (history.length > MAX_CHECKPOINT_HISTORY_BYTES) throw Error('Invalid checkpoint Store history');
+    if (history.length <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES &&
+      playtestBytes(JSON.stringify(history)) <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES) return { history };
     const capabilities = await this.send('describe');
     if (capabilities.checkpointHistory !== true) return {};
-    let index = 0;
+    let index = 0, bytes = 0;
     for (let start = 0; start < history.length;) {
       signal?.throwIfAborted();
       let end = Math.min(start + CHECKPOINT_HISTORY_CHUNK_CHARS, history.length);
       // Keep surrogate pairs in one message so the payload's UTF-8 length stays exact.
       if (end < history.length && /[\uD800-\uDBFF]/.test(history[end - 1])) end--;
-      await this.send('checkpoint-history-chunk', { index, chunk: history.slice(start, end) });
+      const chunk = history.slice(start, end);
+      bytes += playtestBytes(chunk);
+      if (bytes > MAX_CHECKPOINT_HISTORY_BYTES) throw Error('Invalid checkpoint Store history');
+      const ack = await this.send('checkpoint-history-chunk', { index, chunk,
+        ...(positionId !== undefined && { positionId }) });
+      if (ack.positionId !== positionId) throw Error('Checkpoint history belongs to another position');
       start = end;
       index++;
     }
@@ -273,6 +297,51 @@ export class PlaytestSession {
 
   restore(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions = {}) {
     return this.installCheckpoint(frame, steps, read, options, true);
+  }
+
+  /** Stage projection, confirm its draw, then swap simulation state and the replay source exactly once. */
+  async restoreInPlace(fromStep: number, frame: PlaytestFrame, steps: number, read: ReadFrames,
+    options: SourceOptions & { beforeCommit?: () => Promise<void> } = {}) {
+    if (this.replacing || !this.source || !validPlaytestCheckpoint(frame) || !Number.isSafeInteger(frame.step)
+      || frame.step < 1 || !Number.isSafeInteger(steps) || steps < frame.step) throw Error('checkpoint-unavailable');
+    this.replacing = true;
+    try {
+      options.signal?.throwIfAborted();
+      const driver = await this.send('describe');
+      if (driver.mode !== 'parked' || driver.step !== fromStep || driver.pendingPosition !== undefined ||
+        !driver.checkpointInPlace || !driver.checkpointDrawCommit || driver.positionId !== this.positionId ||
+        !driver.contract?.checkpointInPlace || driver.controlled !== true) throw Error('checkpoint-unavailable');
+      const positionId = ++this.nextPosition;
+      const history = await this.checkpointHistoryPayload(options.history, options.signal, positionId);
+      options.signal?.throwIfAborted();
+      let drawn: PlaytestSessionEvent;
+      try {
+        drawn = await this.show('restore-checkpoint', frame.step, { frame, steps, ...history,
+          fromStep, previousPosition: this.positionId, positionId });
+        options.signal?.throwIfAborted();
+        await options.beforeCommit?.();
+        options.signal?.throwIfAborted();
+      } catch (error) {
+        let previous: PlaytestSessionEvent;
+        try { previous = await this.show('rollback-checkpoint', fromStep, { step: fromStep, positionId }); }
+        catch {
+          this.close();
+          throw Error('checkpoint-rollback-unconfirmed', { cause: error });
+        }
+        throw new PlaytestCheckpointRolledBack(previous, error);
+      }
+      // Once submitted, finish the source swap even if the caller cancels during the acknowledgement.
+      try {
+        const committed = await this.send('commit-checkpoint', { positionId });
+        if (committed.positionId !== positionId || committed.step !== frame.step) throw Error('checkpoint-commit-unconfirmed');
+        this.positionId = positionId;
+        this.attachSource(frame.step, steps, frame.step, read, options);
+      } catch (error) {
+        this.close();
+        throw error;
+      }
+      return drawn;
+    } finally { this.replacing = false; }
   }
 
   /** Native logic hosts confirm the settled state even when no display is available. */
@@ -298,6 +367,7 @@ export class PlaytestSession {
 
   private attachSource(start: number, steps: number, target: number, read: ReadFrames, options: SourceOptions) {
     this.source?.release();
+    const position = this.positionId ? { positionId: this.positionId } : {};
     let current = true;
     let sent = start;
     let preparation: Pick<SourceOptions, 'signal' | 'progress'> | undefined = {
@@ -319,7 +389,7 @@ export class PlaytestSession {
         let size = 0;
         const flush = async () => {
           check();
-          const receipt = await this.send('source', { frames: packet });
+          const receipt = await this.send('source', { frames: packet, ...position });
           sent += packet.length;
           if (receipt.step !== sent) throw Error('Unexpected playtest source acknowledgement');
           packet = [];
@@ -339,15 +409,16 @@ export class PlaytestSession {
       if (event.kind !== 'source-needed') return;
       const through = event.through;
       if (event.step !== sent || !Number.isSafeInteger(through) || through! <= sent || through! > Math.min(steps, sent + 32)) {
-        void this.send('source-failed').catch(() => {});
+        void this.send('source-failed', position).catch(() => {});
         return;
       }
       preparation?.progress?.(sent, sent >= target ? steps : target);
-      void load(through!).then(async () => { if (current) await this.send('source-ready'); }).catch(error => {
-        if (current) void this.send('source-failed', { reason: error instanceof Error ? error.message.slice(0, 256) : 'source-unavailable' }).catch(() => {});
+      void load(through!).then(async () => { if (current) await this.send('source-ready', position); }).catch(error => {
+        if (current) void this.send('source-failed', { ...position, reason: error instanceof Error ? error.message.slice(0, 256) : 'source-unavailable' }).catch(() => {});
       });
     });
     this.source = {
+      end: steps,
       retain() { preparation = undefined; },
       release() { current = false; unsubscribe(); },
     };

@@ -54,13 +54,14 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: origin(editor) });
   await page.addInitScript(() => {
-    globalThis.continuations = { requests: [], dropNext: false, lost: 0 };
+    globalThis.continuations = { requests: [], receiptOnly: [], dropNext: false, lost: 0 };
     const drops = new WeakMap();
     const post = Worker.prototype.postMessage;
     const listen = Worker.prototype.addEventListener;
     Worker.prototype.postMessage = function (message, ...rest) {
       if (message?.op === 'continue-and-append-first') {
         globalThis.continuations.requests.push({ archive: message.expectedArchiveId, fallback: message.fallback, frameId: message.head.source.frameId });
+        globalThis.continuations.receiptOnly.push(message.receiptOnly);
         if (globalThis.continuations.dropNext) {
           drops.set(this, message.id);
           globalThis.continuationWorker = this;
@@ -85,7 +86,7 @@ try {
   const click = name => control(name).click();
   const panel = async () => { if (!(await control('dialog').evaluate(dialog => dialog.open))) await click('toggle'); };
   const status = text => page.waitForFunction(expected => document.querySelector('#playtest-status').textContent.includes(expected),
-    text, { timeout: 60_000 }).catch(async error => {
+    text, { polling: 100, timeout: 120_000 }).catch(async error => {
     throw Error(await control('status').textContent() + '\n' + (await page.locator('#logs').textContent()).slice(-3000), { cause: error });
   });
   const workbenchReady = () => page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
@@ -101,12 +102,29 @@ try {
     await status('已复制');
     return page.evaluate(() => navigator.clipboard.readText());
   };
-  const continueHere = async () => {
+  const confirmReplacement = async accept => {
+    const answer = page.waitForEvent('dialog', { timeout: 15_000 }).then(async dialog => {
+      const prompt = dialog.message();
+      if (accept) await dialog.accept();
+      else await dialog.dismiss();
+      assert.equal(dialog.type(), 'confirm');
+      assert(prompt.includes('时间线「original」将从第 ' + (cut + 1) + ' 步起替换 ' + (previousHead - cut) + ' 帧'), prompt);
+      assert(prompt.includes('删除 1 条后续反馈'), prompt);
+    });
+    await Promise.all([answer, click('continue-here')]);
+  };
+  const continueHere = async ({ occupied = false, declineFirst = false } = {}) => {
     await panel();
     await control('step').fill(String(cut));
     await click('restore');
     await status('已恢复第 ' + cut + ' 步');
-    await click('continue-here');
+    if (declineFirst) {
+      await confirmReplacement(false);
+      await status('已取消替换，原记录保留');
+      assert.deepEqual(await page.evaluate(() => globalThis.continuations.requests), []);
+    }
+    if (occupied) await click('continue-here');
+    else await confirmReplacement(true);
     await status('续玩已就绪');
   };
   const download = async name => {
@@ -153,7 +171,7 @@ try {
   await status('回放页面已准备好');
   const retiredLink = await copyLink();
   assert.equal(new URLSearchParams(new URL(retiredLink).hash.slice(1)).get('frameId'), replacedId);
-  await continueHere();
+  await continueHere({ declineFirst: true });
   await panel();
   await click('cancel');
   await status('接管已取消，预览已停止');
@@ -265,7 +283,7 @@ try {
   console.log('Rejected retired playback targets and reopened the live feedback target', { step: cut + 1 });
 
   await open(shared);
-  await continueHere();
+  await continueHere({ occupied: true });
   const branched = await play('已保留原路线并建立分支');
   assert.equal(branched.keptBranch, true);
   assert.notEqual(branched.timeline, 'original');
@@ -273,6 +291,7 @@ try {
   const traces = await page.evaluate(() => globalThis.continuations);
   assert.equal(traces.lost, 2);
   assert.equal(traces.requests.length, 4);
+  assert.deepEqual(traces.receiptOnly, [false, true, false, true]);
   assert.deepEqual(traces.requests[0], traces.requests[1]);
   assert.deepEqual(traces.requests[2], traces.requests[3]);
   assert(traces.requests.every(request => request.frameId === retained));
@@ -323,8 +342,10 @@ try {
   try {
     const sharedPage = await recipient.newPage();
     const sharedControl = name => sharedPage.locator('#playtest-' + name);
+    // A recipient may be importing a complete build in a background browser context.
+    // Poll the status independently of the preview's animation frames.
     const sharedStatus = message => sharedPage.waitForFunction(expected =>
-      document.querySelector('#playtest-status').textContent.includes(expected), message, { timeout: 60_000 }).catch(async error => {
+      document.querySelector('#playtest-status').textContent.includes(expected), message, { polling: 100, timeout: 120_000 }).catch(async error => {
       throw Error('Expected ' + message + ', received ' + await sharedControl('status').textContent(), { cause: error });
     });
     const archiveId = () => sharedPage.evaluate(() => globalThis.godotPlayground?.get_playtest_archive().result?.archiveId ?? null);
@@ -382,11 +403,11 @@ try {
       .then(reply => { pending.reply = reply; });
     return archiveId;
   }, input);
-  const hostReply = async () => (await page.waitForFunction(() => globalThis.hostTakeover.reply, undefined, { timeout: 60_000 })).jsonValue();
+  const hostReply = async () => (await page.waitForFunction(() => globalThis.hostTakeover.reply, undefined, { polling: 100, timeout: 120_000 })).jsonValue();
   const hostReady = async text => {
     const observed = await page.waitForFunction(text => globalThis.hostTakeover.reply
       || !document.getElementById('playtest-dialog').open && document.getElementById('playtest-status').textContent.includes(text),
-    text, { timeout: 60_000 });
+    text, { polling: 100, timeout: 120_000 });
     const ready = await observed.jsonValue();
     assert.equal(ready, true, JSON.stringify(ready));
   };
@@ -430,6 +451,7 @@ try {
   assert.equal(fallback.ok, true, JSON.stringify(fallback));
   assert.deepEqual(fallback.result, { schema: 'godotai.playtest.continuation/1', archiveId: hostArchiveId,
     runId: fallback.result.runId, source: { timeline: 'original', step: cut, frameId: retained }, mode: 'replace',
+    recovery: { basis: 'declared-checkpoint', coverage: 'declared-runtime-state', step: cut, restoredFrom: cut },
     timeline: fallback.result.timeline, keptBranch: true, retentionSeconds: 0, range: { first: 0, last: cut + 1 } });
   assert.equal(typeof fallback.result.runId, 'string');
   assert.notEqual(fallback.result.timeline, 'original');

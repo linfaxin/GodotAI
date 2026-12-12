@@ -78,6 +78,20 @@ try {
   await press('finish');
   await status('录制结束');
 
+  // Store.right is stale by design here. Project native.right, including after a backward seek.
+  const screenshot = label => canvas.screenshot({ path: path.join(output, label + '.png'),
+    style: '#playtest-dialog, #playtest-dialog::backdrop { visibility: hidden }' });
+  await input('step').fill(String(detached.step));
+  await press('view');
+  await status('正在浏览第 ' + detached.step + ' 步');
+  const earlier = await screenshot('detached');
+  await input('view-slider').fill(String(afterDetach.step));
+  await status('正在浏览第 ' + afterDetach.step + ' 步');
+  assert(!earlier.equals(await screenshot('detached-later')));
+  await input('view-slider').fill(String(detached.step));
+  await status('正在浏览第 ' + detached.step + ' 步');
+  assert(earlier.equals(await screenshot('detached-again')));
+
   await input('step').fill(String(armed.step));
   await press('restore');
   await status('已恢复第 ' + armed.step);

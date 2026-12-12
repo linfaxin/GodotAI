@@ -14,14 +14,29 @@
   textarea { width: min(100%, 40rem); box-sizing: border-box; margin: .3rem 0 .6rem; }
   textarea, button { font: inherit; }
   button { padding: .25rem .75rem; }
+  #player-review-step { width: min(100%, 28rem); }
+  #player-review-store { max-height: 14rem; overflow: auto; }
   a { color: #99d2ff; }
 </style>
 <main>
   <h1>游戏试玩</h1>
   <div id="viewport" hidden></div>
   <p id="status" role="status">开始后，输入和游戏状态会保存在本机。你可以下载试玩片段并发送给游戏作者。</p>
+  <section id="player-pending" hidden>
+    <h2>本机待提交的反馈</h2>
+    <div id="player-outbox"></div>
+  </section>
   <button id="start-capture" type="button">开始试玩</button>
   <form id="player-feedback" hidden>
+    <button type="button" id="player-finish">结束录制并选帧</button>
+    <fieldset id="player-review" hidden>
+      <legend>选择反馈位置</legend>
+      <button type="button" id="player-previous">上一帧</button>
+      <input id="player-review-step" type="range" aria-label="反馈步数" step="1">
+      <button type="button" id="player-next">下一帧</button>
+      <output id="player-position" for="player-review-step"></output>
+      <details><summary>查看选中帧的 Store</summary><pre id="player-review-store"></pre></details>
+    </fieldset>
     <label for="player-message">反馈</label>
     <textarea id="player-message" rows="3" maxlength="1000" required></textarea>
     <button id="player-submit" type="submit">保存反馈</button>

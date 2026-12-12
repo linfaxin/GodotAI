@@ -176,19 +176,17 @@ try {
   browser = await launchBrowser({ browser: 'chromium',
     args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
   const detached = await browser.newPage();
+  // Exercise the real playback scheduler. Timed input-only and tick frames can
+  // share a simulation timestamp, even when an animation callback arrives late.
+  await detached.clock.install({ time: new Date('2025-01-01T00:00:00Z') });
+  await detached.clock.pauseAt(new Date('2025-01-01T00:00:01Z'));
   await detached.setContent(html);
-  const played = await detached.evaluate(() => {
-    let elapsed = 0;
-    const scheduled = [];
-    Object.defineProperty(performance, 'now', { value: () => elapsed });
-    window.setTimeout = callback => scheduled.push(callback);
-    document.getElementById('play').click();
-    return [20, 44].map(time => {
-      elapsed = time;
-      scheduled.shift()();
-      return Number(document.getElementById('step-slider').value);
-    });
-  });
+  await detached.evaluate(() => document.getElementById('play').click());
+  const played = [];
+  for (const delta of [20, 24]) {
+    await detached.clock.fastForward(delta);
+    played.push(Number(await detached.locator('#step-slider').inputValue()));
+  }
   assert.deepEqual(played, [3, 4]);
   await detached.close();
   const page = await browser.newPage();

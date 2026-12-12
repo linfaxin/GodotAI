@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { recordPlaytest } from '../../../scripts/playtest-run.mjs';
+import { defaultTestDirectory } from './browser-harness.mjs';
+import { runStoreCase } from './playtest-acceptance.mjs';
+
+const {values} = parseArgs({options:{site:{type:'string'},out:{type:'string'},'expect-unavailable':{type:'boolean'}}});
+const site = path.resolve(values.site ?? defaultTestDirectory());
+const out = path.resolve(values.out ?? '.artifacts/playtest-pointer');
+await runStoreCase({site, out, name:'pointer'}, async ({page, start, report, panel, press, status, call, open, canvas, pixels, download, control, checkArchive}) => {
+  await start('?playtestCheckpointSeek=1');
+  if (values['expect-unavailable']) {
+    await panel();
+    await press('pointer-template');
+    await status('模板已打开');
+    await press('record');
+    await status('试玩归档需要支持受控步进的 Direct 预览');
+    assert.equal(await control('path').locator('option').count(), 0);
+    report.capture = 'unsupported';
+    return;
+  }
+
+  const input = path.join(out, 'pointer.json');
+  const point = (phase, x) => ({steps:1, pointers:[{device:'mouse',id:0,phase,x,y:0.5}]});
+  await writeFile(input, JSON.stringify({steps:[point('down',0.25),point('up',0.25),point('down',0.75),point('up',0.75)]}));
+  const original = path.join(out, 'pointer.godotrecord');
+  const recorded = await recordPlaytest(path.join(site, 'playtest/pointer-template.json'), {site, input, out:original});
+  assert.equal(recorded.ok, true, JSON.stringify(recorded));
+  const address = await open(original);
+  const frame = async step => (await call('read_playtest_frame', {...address,step})).frame;
+  const anchor = await frame(3);
+  assert.deepEqual(anchor.storage, {slot:2});
+  assert.deepEqual(anchor.pointers, point('down',0.75).pointers);
+  assert.deepEqual(anchor.native.marker, {x:0.75,y:0.5});
+  await control('step').fill('2');
+  await press('view');
+  await status('正在浏览第 2 步');
+  const first = await pixels('left');
+  await control('view-slider').fill('3');
+  await status('正在浏览第 3 步');
+  const second = await pixels('right');
+  assert.notEqual(first, second);
+  await control('view-slider').fill('2');
+  await status('正在浏览第 2 步');
+  assert.equal(await pixels('left-again'), first);
+  const initial = await call('seek_playtest_frame',{...address,step:2});
+  const parked = await call('seek_playtest_frame',{...address,step:3});
+  assert.equal(parked.parked.runId, initial.parked.runId);
+  assert.equal(parked.verification.inPlace, true);
+  assert.equal(parked.verification.restoredFrom, 3);
+  assert.equal(await pixels('restored'), second);
+  await panel();
+  await press('takeover');
+  await status('分支已就绪');
+  const box = await canvas.boundingBox();
+  await page.mouse.click(box.x + box.width / 4, box.y + box.height / 2, {delay:75});
+  await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.some(event =>
+    event.kind === 'frame' && event.frame.store.count === 4));
+  await panel();
+  await press('finish');
+  await status('录制结束');
+  const branched = path.join(out,'pointer-branch.godotrecord');
+  await download(branched);
+  const {archive,close} = await readPlaytestArchive(branched);
+  try {
+    checkArchive(archive);
+    const branch = archive.paths().find(item => item.parent === 'original');
+    assert.equal(branch.cut,3);
+    const frames = archive.frames(branch.id,4,Math.min(branch.through,131));
+    const phases = frames.flatMap(frame => frame.effects.map(effect => effect.value?.phase).filter(Boolean));
+    assert.deepEqual(phases.filter(phase => phase !== 'move'), ['cancel','down','up']);
+    assert.equal(frames.at(-1).storage.slot,4);
+    assert.equal(frames.at(-1).store.count,4);
+    assert.deepEqual(archive.frames('original',3,3)[0],anchor);
+    assert.equal(archive.frames('original',4,4)[0].storage.slot,3);
+    report.branch = {cut:branch.cut, phases, slot:frames.at(-1).storage.slot, parked:parked.parked, pixels:[first,second]};
+  } finally {close();}
+});

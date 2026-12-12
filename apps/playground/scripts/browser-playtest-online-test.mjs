@@ -37,7 +37,7 @@ editor.on('request', (request, response) => {
   response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(preview),
     ...(historical && {playtestArchivePreviewBase: origin(historical) + '/releases/'}) }));
 });
-let browser, feedbackServer;
+let browser, feedbackServer, firstUpload;
 const projectMode = values['project-versions'];
 
 async function submitFeedback({ url, endpoint, artifactId, message, slot, retry = false, settle = 0 }) {
@@ -64,17 +64,26 @@ async function submitFeedback({ url, endpoint, artifactId, message, slot, retry 
     assert.deepEqual(saved, { slot });
     await page.locator('#player-message').fill(message);
     if (retry) {
-      await page.route(endpoint + '/*', route => route.fulfill({ status: 503 }), { times: 1 });
+      await page.route(endpoint + '/*', route => {
+        firstUpload = route.request().postDataBuffer();
+        return route.fulfill({ status: 503 });
+      }, { times: 1 });
       await page.locator('#player-submit').click();
       await page.getByText('无法提交反馈', { exact: false }).waitFor({ timeout: 90_000 });
       assert(await page.locator('#player-portable').isVisible());
+      assert.match(await status.textContent(), /本机保存/);
+      await page.reload();
+      await page.getByRole('button', {name:'重试提交'}).waitFor();
     }
     const response = page.waitForResponse(response => response.request().method() === 'PUT' && response.url().startsWith(endpoint));
-    await page.locator('#player-submit').click();
+    if (retry) await page.getByRole('button', {name:'重试提交'}).click();
+    else await page.locator('#player-submit').click();
     const submitted = await response;
     const receipt = await submitted.json();
     assert.equal(submitted.status(), 201, JSON.stringify(receipt));
-    await page.waitForFunction(() => document.getElementById('status').dataset.state === 'submitted');
+    if (retry) {
+      await page.locator('#player-outbox').getByText('反馈已送达').waitFor();
+    } else await page.waitForFunction(() => document.getElementById('status').dataset.state === 'submitted');
     return receipt;
   } finally { await page.close(); }
 }
@@ -148,6 +157,9 @@ try {
   let stored;
   try { stored = db.prepare('SELECT clip FROM feedback WHERE id=?').get(receipt.feedbackId).clip; }
   finally { db.close(); }
+  // Chromium can omit the body of a File restored from IndexedDB in the network inspector.
+  assert(firstUpload?.length);
+  assert(firstUpload.equals(stored), 'Retry must preserve the original bytes');
   const uploadUrl = inboxUrl + '/' + receipt.feedbackId;
   const uploadHeaders = { Origin: origin(player), 'Content-Type': 'application/octet-stream' };
   assert.equal((await fetch(endpoint + '/' + receipt.feedbackId,
@@ -203,6 +215,8 @@ try {
   assert.equal(opened.result.parked?.step, receipt.step, JSON.stringify(opened));
   assert.equal(opened.result.parked?.frameId, receipt.frameId);
   assert.equal(opened.result.feedback.text, message);
+  assert.equal(opened.result.localTimeline, 'original');
+  assert.equal(opened.result.replayStart, 0);
   if (values['long-prefix']) assert(opened.result.range.first > 0 && opened.result.replayPrefix);
   const source = { archiveId: opened.result.archiveId, timeline: opened.result.timeline };
   const archived = await author.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input),
@@ -224,6 +238,14 @@ try {
   assert.equal(verification.ok, true, JSON.stringify(verification));
   const report = verification.result;
   assert.equal(report.outcome, 'verified', JSON.stringify(report));
+  assert.equal(verification.evidenceSaved, true);
+  assert.equal(verification.canAdopt, true);
+  assert.equal(verification.canRollback, false, 'the imported player clip has no editable project');
+  assert.equal(report.plan.feedback.feedbackId, receipt.feedbackId);
+  assert.equal(report.plan.feedback.frameId, receipt.frameId);
+  assert.equal(report.plan.targetStep, receipt.step);
+  assert.equal(report.plan.localTimeline, opened.result.localTimeline);
+  assert.equal(report.plan.sourceTimeline, opened.result.timeline);
   if (historical) {
     assert.equal(report.source.releaseId, originalBuild.releaseId);
     assert.notEqual(report.releaseId, report.source.releaseId);
@@ -232,8 +254,18 @@ try {
   const rejected = await author.evaluate(input => globalThis.godotPlayground.adopt_playtest_candidate(input),
     { ...adoptInput, runId: randomUUID() });
   assert.equal(rejected.error.code, 'not_ready', JSON.stringify(rejected));
+  const wrongPlan = await author.evaluate(input => globalThis.godotPlayground.adopt_playtest_candidate(input),
+    { ...adoptInput, planSha256: '0'.repeat(64) });
+  assert.equal(wrongPlan.error?.code, 'not_ready', JSON.stringify(wrongPlan));
+  const missingProject = await author.evaluate(input => globalThis.godotPlayground.adopt_playtest_candidate(input),
+    { ...adoptInput, requireRollback: true });
+  assert.equal(missingProject.error?.code, 'not_ready', JSON.stringify(missingProject));
+  Object.assign(adoptInput, { planSha256: report.plan.planSha256, rollbackArchiveId: original.result.archiveId, requireRollback: true });
   const adoption = await author.evaluate(input => globalThis.godotPlayground.adopt_playtest_candidate(input), adoptInput);
   assert.equal(adoption.ok, true, JSON.stringify(adoption));
+  assert.equal(adoption.result.adopted, true);
+  assert.equal(adoption.result.canRollback, true);
+  assert.equal(adoption.result.rollback.archiveId, original.result.archiveId);
   assert.equal(adoption.result.source.sha256, report.sourceTimelineSha256);
   if (projectMode) {
     const adoptedFile = path.join(scratch, 'adopted.godotrecord');

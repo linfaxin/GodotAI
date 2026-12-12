@@ -226,7 +226,7 @@ node scripts/playtest-archive.mjs step FILE (--input SCRIPT.json | --ms MS [--re
 node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
-node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair]
+node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair] [--feedback-id ID] [--step TARGET]
 node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--include-runtime] [--online-feedback]
 node scripts/playtest-archive.mjs serve-player (--player DIR --preview DIR | --project PROJECT.json) --inbox DIR --origin URL [--editor-origin URL] [--host HOST] [--port PORT]
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline ID] [--before 180] [--after 120] [--include-runtime] [--dry-run]
@@ -298,17 +298,18 @@ async function executePlaytest(operation, filename, args) {
     timeline: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' },
     single: { type: 'boolean' }, 'restore-from': { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' },
     candidate: { type: 'string' }, site: { type: 'string' }, entry: { type: 'string' }, godot: { type: 'string' },
-    assertion: { type: 'string' }, 'preserve-through': { type: 'string' }, 'candidate-mode': { type: 'string' },
+    assertion: { type: 'string' }, 'preserve-through': { type: 'string' }, 'candidate-mode': { type: 'string' }, 'feedback-id': { type: 'string' },
   } });
   if (values['restore-from'] !== undefined && values.candidate) throw Error('Choose a checkpoint or candidate verification');
   if (values.godot !== undefined && (!values.godot || values.candidate))
     throw Error('--godot requires an executable and applies to archived replay verification');
   if (values.candidate ? !values.site || !values.assertion :
-    values.site || values.entry || values.assertion || values['preserve-through'] !== undefined || values['candidate-mode'] !== undefined)
+    values.site || values.entry || values.assertion || values['preserve-through'] !== undefined || values['candidate-mode'] !== undefined
+      || values['feedback-id'] !== undefined)
     throw Error('Candidate options require --candidate, --site and --assertion');
   return verifyPlaytestArchive(filename, { ...values, dryRun: values['dry-run'], step: integerOption(values, 'step'),
     frameId: values['frame-id'], timeout: timeoutOption(values), preserveThrough: integerOption(values, 'preserve-through'),
-    candidateMode: values['candidate-mode'], restoreFrom: integerOption(values, 'restore-from') });
+    candidateMode: values['candidate-mode'], feedbackId: values['feedback-id'], restoreFrom: integerOption(values, 'restore-from') });
 }
 
 export async function verifyPlaytestArchive(filename, options = {}) {

@@ -63,7 +63,11 @@ export default class MovingPlatform extends Node2D {
     restore: {
       validate: state => isMotion(state.platform) && isRider(state.rider),
       rebuild: state => this.rebuild(state),
-      present: state => { this.shown = state; this.queue_redraw(); },
+      present: (state, native) => {
+        if (!native || playtestJSON(native) !== playtestJSON(state)) throw Error('Moving platform pose differs from Store');
+        this.shown = state;
+        this.queue_redraw();
+      },
     },
   });
 

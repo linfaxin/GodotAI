@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { launchBrowser } from './browser-harness.mjs';
+import { waitForStarterPreview } from './playtest-acceptance.mjs';
 import { createStaticServer } from './serve.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
@@ -13,6 +14,7 @@ const native = process.argv.includes('--native');
 const renderer = native ? 'native' : 'react';
 const site = path.resolve(option('--site', fileURLToPath(new URL('../dist', import.meta.url))));
 const output = path.resolve(option('--out', '.artifacts/playtest-' + renderer));
+const hasInputScript = JSON.parse(await readFile(path.join(site, 'manifest.json'), 'utf8')).runtime.abi.inputScript === 1;
 const dropBranchReceipt = process.argv.includes('--drop-branch-receipt');
 await mkdir(output, { recursive: true });
 const original = path.join(output, renderer + '.godotrecord');
@@ -116,6 +118,7 @@ try {
       ? !files['/src/App.tsx'] && files['/src/start.ts']?.includes('entry?.bindPlaytest')
       : files['/src/App.tsx']?.includes('count'));
   }, { id: previous, native });
+  if (!native) await waitForStarterPreview(page);
 
   await openPanel();
   await press('record');
@@ -128,12 +131,14 @@ try {
   await openPanel();
   await press('finish');
   await status('录制结束');
-  const scripted = await page.evaluate(async () => {
-    const api = globalThis.godotPlayground;
-    const { activeRunId: runId } = api.get_project_context().result;
-    return api.run_game_input_script({ runId, physical: true, keycode: 32, pressOffset: 0, releaseOffset: 3 });
-  });
-  assert.equal(scripted.result?.kind, 'completed', JSON.stringify(scripted));
+  if (hasInputScript) {
+    const scripted = await page.evaluate(async () => {
+      const api = globalThis.godotPlayground;
+      const { activeRunId: runId } = api.get_project_context().result;
+      return api.run_game_input_script({ runId, physical: true, keycode: 32, pressOffset: 0, releaseOffset: 3 });
+    });
+    assert.equal(scripted.result?.kind, 'completed', JSON.stringify(scripted));
+  }
   await download(original);
 
   let cut, second, through, source;
@@ -246,7 +251,9 @@ try {
   } else {
     await writeFile(project, JSON.stringify(delayedProject));
   }
-  await writeFile(input, JSON.stringify({ actions: [{ key: 'Space', holdSteps: 3, waitSteps: 5 }] }));
+  await writeFile(input, JSON.stringify(hasInputScript ? { actions: [{ key: 'Space', holdSteps: 3, waitSteps: 5 }] }
+    : { steps: [ { steps: 3, input: [{ action: 'increment', pressed: true }] },
+      { steps: 5, input: [{ action: 'increment', pressed: false }] } ] }));
   const args = ['record', project, '--site', site, '--input', input, '--out', independent];
   if (native) args.push('--entry', 'src/start.ts');
   const captured = command(...args);

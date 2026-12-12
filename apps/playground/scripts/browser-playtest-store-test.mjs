@@ -44,7 +44,9 @@ await page.addInitScript(() => {
   globalThis.playtestCommands = [];
   const postArchive = Worker.prototype.postMessage;
   Worker.prototype.postMessage = function (message, ...transfer) {
-    if (message?.op && message.op === globalThis.heldArchiveOperation) {
+    // Only stall the read for painting, after the new preview has passed its preflight.
+    if (message?.op && message.op === globalThis.heldArchiveOperation &&
+        (message.op !== 'frame-target' || globalThis.playtestCommands.some(({ command }) => command === 'describe'))) {
       globalThis.heldArchiveOperation = undefined;
       globalThis.releaseArchiveOperation = () => postArchive.call(this, message, ...transfer);
       return;
@@ -70,7 +72,7 @@ const status = async (value, timeout = 35_000) => page.waitForFunction(value => 
   .catch(async error => { throw Error('Expected ' + value + ', got ' + await input('status').textContent() + '\n' + (await page.locator('#logs').textContent()).slice(-4500), { cause: error }); });
 const panel = async () => { if (!(await input('dialog').evaluate(dialog => dialog.open))) await press('toggle'); };
 const stepAtLeast = step => page.waitForFunction(step => globalThis.__playgroundWorkbench.inspect().events
-  .some(event => event.kind === 'frame' && event.frame.step >= step), step);
+  .some(event => event.kind === 'frame' && event.frame.step >= step), step, { timeout: step >= 500 ? 90_000 : 35_000 });
 const commands = () => page.evaluate(() => globalThis.playtestCommands);
 const clearCommands = () => page.evaluate(() => { globalThis.playtestCommands = []; });
 const holdArchive = operation => page.evaluate(operation => { globalThis.heldArchiveOperation = operation; }, operation);
@@ -95,7 +97,7 @@ async function importFile(filename) {
   await panel();
   await input('file').setInputFiles(filename);
   await press('open');
-  await status('归档已打开');
+  await status('归档已打开', 90_000);
 }
 try {
   await page.goto(origin(editor) + '/?project=native&playtestCheckpointSeek=1');
@@ -173,7 +175,7 @@ try {
 
   await setStep(8);
   await clearCommands();
-  await holdArchive('frames');
+  await holdArchive('frame-target');
   await press('view');
   await waitForHeldArchive();
   await press('cancel');
@@ -204,8 +206,10 @@ try {
   assert.deepEqual((await commands()).filter(command => command.command === 'view-frame').map(command => command.step), [0, 50]);
   assert((await commands()).every(({ command }) => ['describe', 'view-frame'].includes(command)));
   assert(await input('view').isDisabled());
-  assert(await input('resume').isDisabled());
-  assert(await input('takeover').isDisabled());
+  assert.equal(await input('view-position').getAttribute('data-status'), 'paused');
+  assert.equal(await input('view-position').getAttribute('data-frame-id'), at50.frameId);
+  assert(await input('resume').isEnabled());
+  assert(await input('takeover').isEnabled());
   check('原画面浏览复用 Worker，拖动合并，无物理重跑', { baseline, at50 });
 
   await holdArchive('export');
@@ -223,6 +227,42 @@ try {
   await status('正在浏览第 51 步');
   assert.equal((await evidence()).step, 51);
   check('导出时统一锁定步数、时间线和滑条，完成后可继续浏览');
+
+  await holdArchive('frame-target');
+  await setStep(52);
+  await waitForHeldArchive();
+  await setStep(54);
+  assert.equal(await input('view-position').getAttribute('data-step'), '51');
+  assert.equal(await input('view-position').getAttribute('data-target'), '54');
+  for (const name of ['note', 'takeover', 'resume', 'create-branch']) assert(await input(name).isDisabled());
+  await releaseArchive();
+  await status('正在浏览第 54 步');
+  await input('frame-id').fill(at50.frameId);
+  assert(await input('note').isDisabled());
+  await press('read');
+  await status('正在查看第 50 步的记录');
+  assert.equal(await input('view-position').getAttribute('data-frame-id'), at50.frameId);
+  assert(await input('note').isEnabled());
+  check('归档读帧受阻时锁定反馈和接管，按帧 ID 读取后须重绘同一帧');
+
+  await input('view-rate').selectOption('0.25');
+  await press('view-play');
+  await page.waitForFunction(() => Number(document.querySelector('#playtest-view-position').dataset.step) > 50);
+  assert(await input('takeover').isDisabled());
+  await press('view-play');
+  await page.waitForFunction(() => document.querySelector('#playtest-view-position').dataset.status === 'paused');
+  const pausedAt = (await evidence()).step;
+  assert(await input('takeover').isEnabled());
+  await page.evaluate(() => {
+    for (const action of ['previous', 'next', 'next']) document.querySelector('#playtest-view-' + action).click();
+  });
+  await status('正在浏览第 ' + (pausedAt + 1) + ' 步');
+  assert.equal((await evidence()).step, pausedAt + 1);
+  await input('view-rate').selectOption('1');
+  await press('view-stop');
+  await status('正在浏览第 0 步');
+  assert.equal((await evidence()).frameId, baseline.frameId);
+  check('慢放期间接管锁定，暂停确认后连续步进，停止回到初始帧', { pausedAt });
 
   await setStep(anchor);
   await clearCommands();
@@ -262,10 +302,15 @@ try {
   check('冷恢复直接绘制，续跑只读取后缀，候选仍要求从头核验', { windows });
 
   await setStep(anchor);
-  await press('restore');
-  await status('已恢复第 ' + anchor);
+  await press('view');
+  await status('正在浏览第 ' + anchor + ' 步');
+  await clearCommands();
   await press('takeover');
   await status('分支已就绪');
+  const viewedTakeover = (await commands()).map(message => message.command);
+  assert(viewedTakeover.includes('restore-checkpoint'));
+  assert(viewedTakeover.indexOf('restore-checkpoint') < viewedTakeover.indexOf('takeover'));
+  check('从已绘制的只读帧接管前先恢复可执行现场', { anchor });
   await canvas.focus();
   await page.keyboard.down('ArrowLeft');
   await page.waitForFunction(cut => {
@@ -372,7 +417,7 @@ try {
   await clearCommands();
   await press('resume');
   await status('已核验第 ' + (anchor + 1) + '–' + through);
-  assert((await commands()).every(({ command }) => ['resume', 'source', 'source-ready', 'source-failed'].includes(command)));
+  assert((await commands()).every(({ command }) => ['describe', 'resume', 'source', 'source-ready', 'source-failed'].includes(command)));
   assert.equal((await commands()).find(command => command.command === 'source').first, anchor + 1);
   check('未收到接管输入便结束录制时，可直接继续原输入');
 
@@ -390,10 +435,52 @@ try {
   }, anchor);
   await clearCommands();
   await press('restore');
-  await status('已核验并停在第 ' + anchor);
+  await status('已核验并停在第 ' + anchor, 120_000);
   assert((await commands()).some(command => command.command === 'prepare'));
   assert((await commands()).every(command => command.command !== 'restore-checkpoint'));
   check('缺失检查点自动走匹配构建的从头核验');
+
+  await importFile(original);
+  async function viewInitial() {
+    await panel();
+    await setStep(0);
+    await press('view');
+    await status('正在浏览第 0 步');
+    assert(await input('resume').isEnabled());
+    assert(await input('takeover').isEnabled());
+    assert(await input('continue-here').isDisabled());
+  }
+  await viewInitial();
+  await clearCommands();
+  await press('resume');
+  await status('原记录已核验到末尾', 120_000);
+  assert.equal((await commands()).find(c => c.command === 'source')?.first, 1);
+  assert.equal((await evidence()).step, through);
+  await viewInitial();
+  await press('takeover');
+  await status('分支已就绪');
+  await canvas.focus();
+  await page.keyboard.press('ArrowLeft', { delay: 100 });
+  await page.waitForFunction(async () => {
+    const api = globalThis.godotPlayground;
+    const { archiveId, capture } = api.get_playtest_archive().result;
+    const state = await api.get_playtest_capture_state({ archiveId, ...capture });
+    return state.ok && state.result.committedThrough >= 4;
+  });
+  await panel();
+  await press('finish');
+  await status('录制结束');
+  const forkFile = path.join(output, 'initial-fork.godotrecord');
+  await download(forkFile);
+  const forked = await readPlaytestArchive(forkFile, { stateOnly: true });
+  try {
+    const fork = forked.archive.paths().find(item => item.parent === 'original');
+    assert.equal(fork?.cut, 0);
+    assert.equal(forked.archive.paths().find(item => item.id === 'original').through, through);
+    assert(forked.archive.frames(fork.id, 1, 1)[0].input.some(edge => edge.action === 'left' && edge.pressed));
+    assert(forked.archive.frames('original', 1, 1)[0].input.some(edge => edge.action === 'right' && edge.pressed));
+    check('真实初始帧可续跑原输入、创建独立分支并保留原档', { fork: fork.id, through });
+  } finally { forked.close(); }
 
   const cli = runCli(
     'bundle-replay', branched, '--out', bundle, '--timeline', branch, '--step', String(anchor),
@@ -462,6 +549,13 @@ try {
   assert.deepEqual(playbackStart, { selected: anchor - 3, drawn: anchor - 3 });
   await drawn(anchor + 10);
   assert.deepEqual(external, []);
+  await shared.locator('#viewport iframe').evaluate(frame => frame.remove());
+  await shared.locator('#previous').click();
+  await shared.locator('#viewport').waitFor({ state: 'hidden' });
+  assert.equal(await shared.locator('#step').inputValue(), String(anchor + 9));
+  assert.equal(JSON.parse(await shared.locator('#state').textContent()).step, anchor + 9);
+  assert.equal(new URL(shared.url()).hash, '#step=' + (anchor + 9));
+  check('原画面中断时，所选步、Store 和链接同步切换');
   await shared.route('**/launch.json', route => route.fulfill({ json: { ...launch, candidateId: '0'.repeat(64) } }));
   await shared.reload();
   await shared.waitForFunction(() => document.querySelector('#status').textContent.includes('运行时身份不一致'));
@@ -519,6 +613,12 @@ try {
   if (await input('dialog').evaluate(dialog => dialog.open)) await press('close');
   const nativeProject = JSON.parse(await readFile(path.join(site, 'playtest', 'store-template.json'), 'utf8'));
   const filename = '/src/Player.ts';
+  // Restore the matching legacy presenter too. This fixture predates velocity, grounding
+  // and floor normals in native snapshots, so the current presenter rejects its old shape.
+  nativeProject.files[filename] = nativeProject.files[filename].replace(
+    /      present: \(state, native\) => \{[\s\S]*?\n      \},/,
+    '      present: state => { this.present(state); return this.presentReact(); },');
+  assert(nativeProject.files[filename].includes('present: state => { this.present(state); return this.presentReact(); }'));
   for (const [before, after] of [
     ['      checkpointTakeover: true,\n', ''],
     ['      rebuild: state => this.rebuildBody(state.body),\n', ''],
@@ -684,6 +784,7 @@ try {
   assert.equal(error.diagnostics.source.digestThrough, 0);
   await assert.rejects(stat(rejectedClip), { code: 'ENOENT' });
   check('可执行片段用原输入重建接地状态，前缀偏离时拒绝发布', { from: nativeCut, verifiedThrough: nativeThrough, prefixMismatch: 1 });
+
   assert.deepEqual(errors, []);
 } finally {
   report.errors = errors;

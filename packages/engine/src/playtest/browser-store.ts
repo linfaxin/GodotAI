@@ -1,5 +1,6 @@
 import { PlaytestArchiveError, PlaytestContinuationError, PlaytestHeadChangedError, PlaytestWriteConflictError,
   type PlaytestArchive, type PlaytestArchiveVersion, type PlaytestAsset, type PlaytestAssetBlob, type PlaytestContinuationExpectation,
+  type PlaytestForkExpectation,
   type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection, type PlaytestFeedback, type PlaytestFrameTarget,
   type PlaytestFeedbackClipSelection, type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
   type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestLiveCaptureShareSelection,
@@ -135,6 +136,10 @@ export class BrowserPlaytestStore {
         clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);
         this.pending.delete(id);
+        if (signal?.aborted && (op === 'checkpoint-store-history' || op === 'frames' || op === 'frame-target') && !message.error) {
+          reject(signal.reason);
+          return;
+        }
         if (message.error) reject(message.unconfirmed && durableReceipt ? new PlaytestWriteUnconfirmedError(message.error)
           : archiveError(message.error, message.code));
         else resolve(message.value as T);
@@ -252,23 +257,26 @@ export class BrowserPlaytestStore {
   }
 
   forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame,
-    origin: PlaytestBranchOrigin, frameId: string | undefined, window: number, lease: PlaytestCaptureWriteLease) {
+    origin: PlaytestBranchOrigin, frameId: string | undefined, window: number, lease: PlaytestCaptureWriteLease,
+    expected: PlaytestForkExpectation, receiptOnly: boolean) {
     return this.request<{ through: number; retainedFrom: number }>('fork-and-append-first',
-      { expectedArchiveId, path, parent, cut, frame, origin, frameId, window, lease });
+      { expectedArchiveId, path, parent, cut, frame, origin, frameId, window, lease, expected, receiptOnly });
   }
 
   continueAndAppendFirst(expectedArchiveId: string, head: PlaytestContinuationExpectation, fallback: string,
-    frame: PlaytestFrame, origin: PlaytestBranchOrigin, window: number, lease: PlaytestCaptureWriteLease) {
+    frame: PlaytestFrame, origin: PlaytestBranchOrigin, window: number, lease: PlaytestCaptureWriteLease, receiptOnly: boolean) {
     return this.request<{ path: string; through: number; retainedFrom: number }>('continue-and-append-first',
-      { expectedArchiveId, head, fallback, frame, origin, window, lease });
+      { expectedArchiveId, head, fallback, frame, origin, window, lease, receiptOnly });
   }
 
   timelineDigest(path: string, through: number, selection?: { expectedArchiveId: string; from?: number }) {
     return this.request<string>('timeline-digest', { path, through, ...selection });
   }
 
-  frames(path: string, first: number, last: number, selection?: { expectedArchiveId: string; anchor: { step: number; frameId?: string } }) {
-    return this.request<PlaytestFrame[]>('frames', { path, first, last, ...selection });
+  frames(path: string, first: number, last: number, selection?: { expectedArchiveId: string;
+    anchor: { step: number; frameId?: string }; signal?: AbortSignal }) {
+    const { signal, ...fields } = selection ?? {};
+    return this.request<PlaytestFrame[]>('frames', { path, first, last, ...fields }, signal);
   }
 
   replayFrames(path: string, first: number, last: number, selection: { expectedArchiveId: string; anchor: { step: number; frameId?: string } }) {
@@ -283,6 +291,11 @@ export class BrowserPlaytestStore {
     return this.request<string | undefined>('checkpoint-store-history', { expectedArchiveId, ...at }, signal);
   }
 
+  checkpointStoreHistoryReceipt(expectedArchiveId: string, at: PlaytestFrameSelector, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['checkpointStoreHistoryReceipt']>>('checkpoint-store-history',
+      { expectedArchiveId, ...at, receipt: true }, signal);
+  }
+
   frameTarget(expectedArchiveId: string, position: PlaytestFrameSelector, signal?: AbortSignal) {
     return this.request<PlaytestFrameTarget>('frame-target', { expectedArchiveId, ...position }, signal);
   }
@@ -293,6 +306,14 @@ export class BrowserPlaytestStore {
 
   continuationExpectation(expectedArchiveId: string, position: PlaytestFrameSelector, signal?: AbortSignal) {
     return this.request<PlaytestContinuationExpectation>('continuation-expectation', { expectedArchiveId, ...position }, signal);
+  }
+
+  prepareFork(expectedArchiveId: string, position: PlaytestFrameSelector, signal?: AbortSignal) {
+    return this.request<PlaytestForkExpectation>('prepare-fork', { expectedArchiveId, ...position }, signal);
+  }
+
+  deriveClip(expectedArchiveId: string, signal?: AbortSignal) {
+    return this.request<PlaytestArchiveSummary>('derive-clip', { expectedArchiveId }, signal);
   }
 
   frameEvidence(expectedArchiveId: string, timeline: string, step: number | undefined, signal?: AbortSignal, frameId?: string) {

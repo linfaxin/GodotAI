@@ -9,6 +9,7 @@ const option = (name, fallback) => process.argv.includes(name) ? process.argv[pr
 const sourceFile = option('--archive');
 const suiteResult = option('--suite-result');
 const pointer = process.argv.includes('--pointer');
+const review = process.argv.includes('--review');
 const output = path.resolve(option('--out', '.artifacts/playtest-player'));
 const site = path.resolve(option('--site', defaultTestDirectory()));
 if (!sourceFile) throw Error('Pass --archive with the native or platform playtest template recording');
@@ -100,6 +101,20 @@ try {
     // Let the physical game consume the input and durably write frames.
     await page.waitForTimeout(500);
   }
+  let chosen;
+  if (review) {
+    await page.waitForTimeout(250);
+    await page.locator('#player-finish').click();
+    await page.waitForFunction(() => document.querySelector('#player-position').dataset.renderSerial
+      || document.querySelector('#status').textContent.includes('不可用'), undefined, { timeout: 90_000 });
+    const last = await page.locator('#player-position').evaluate(el => Number(el.dataset.step));
+    assert(last > 1, await status.textContent());
+    await page.locator('#player-previous').click();
+    await page.waitForFunction(step => Number(document.querySelector('#player-position').dataset.step) === step, last - 1);
+    chosen = await page.locator('#player-position').evaluate(el => ({ ...el.dataset }));
+    assert(chosen.frameId && Number(chosen.renderSerial) > 0 && Number(chosen.geometryEpoch) >= 0);
+    assert.equal(await page.locator('#viewport').evaluate(viewport => viewport.inert), true);
+  }
   const note = '固定构建试玩反馈';
   let previewRequests = 0;
   await page.route(origin(servePreview) + '/**', route => {
@@ -139,6 +154,11 @@ try {
   assert(verification.through > 0);
   const feedback = verification.source.clip.feedbackTarget;
   assert(feedback.feedbackId);
+  if (review) {
+    assert.equal(feedback.step, Number(chosen.step));
+    assert.equal(feedback.frameId, chosen.frameId);
+    assert.equal(verification.source.clip.last, feedback.step);
+  }
   const editorPage = await browser.newPage();
   await editorPage.goto(origin(editor));
   await editorPage.waitForFunction(() => !!globalThis.godotPlayground?.open_playtest_feedback_clip);
@@ -152,6 +172,21 @@ try {
   assert.equal(imported.result.parked?.step, feedback.step, JSON.stringify(imported));
   assert.equal(imported.result.feedback.text, note);
   assert.equal(imported.result.feedback.frameId, feedback.frameId);
+  if (review) {
+    if (!await editorPage.locator('#playtest-dialog').evaluate(element => element.open))
+      await editorPage.locator('#playtest-toggle').click();
+    const derive = editorPage.locator('#playtest-derive-clip');
+    await derive.click();
+    await editorPage.waitForFunction(() => document.querySelector('#playtest-derive-clip').hidden
+      && !document.querySelector('#playtest-takeover').disabled, undefined, { timeout: 90_000 })
+      .catch(error => editorPage.locator('#playtest-status').textContent().then(text => { throw Error(text, { cause: error }); }));
+    const source = await editorPage.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result);
+    assert.notEqual(source.archiveId, imported.result.archiveId);
+    assert.equal(source.clip, undefined);
+    assert.equal(source.paths[0].through, feedback.step);
+    assert.equal(await editorPage.locator('#playtest-view-position').getAttribute('data-step'), String(feedback.step));
+    await editorPage.locator('#playtest-close').click();
+  }
   let candidate;
   if (suiteResult) {
     const suite = JSON.parse(await readFile(suiteResult, 'utf8'));

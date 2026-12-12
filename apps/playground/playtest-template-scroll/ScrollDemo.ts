@@ -45,7 +45,18 @@ export default class ScrollDemo extends Control {
       this.scroll.advance();
     },
     publish: message => this.publish(message as PlaytestObject),
-    restore: { validate: validState, present: state => this.present(state) },
+    restore: {
+      validate: validState,
+      present: (state, native) => {
+        const offset = native?.offset;
+        const expected = state[state.active];
+        if (!isPlaytestScrollOffset(offset) || offset.x !== expected.x || offset.y !== expected.y)
+          throw Error('Scroll offset differs from active pane');
+        this.present(state);
+        const actual = this.readOffset();
+        if (actual.x !== offset.x || actual.y !== offset.y) throw Error('Scroll viewport clamped the recorded offset');
+      },
+    },
   });
 
   _ready() {

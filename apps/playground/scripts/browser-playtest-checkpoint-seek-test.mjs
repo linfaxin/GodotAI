@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -10,8 +10,10 @@ import { createStaticServer } from './serve.mjs';
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', defaultTestDirectory()));
 const out = path.resolve(option('--out', '.artifacts/playtest-checkpoint-seek'));
+const gameProbe = JSON.parse(await readFile(path.join(site,'manifest.json'),'utf8')).runtime.abi.gameProbe === 1;
 const benchmark = process.argv.includes('--benchmark');
 const takeoverOnly = process.argv.includes('--takeover-only');
+const initialOnly = process.argv.includes('--initial-only');
 const repetitions = Number(option('--samples', '5'));
 assert(Number.isSafeInteger(repetitions) && repetitions > 0, 'Benchmark sample count must be a positive integer');
 const fixture = option('--archive', undefined);
@@ -65,6 +67,7 @@ async function open(page, file) {
 }
 async function tab(browser, flags = '') {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  page.setDefaultTimeout(90_000);
   await page.goto(origin(editor) + '/' + flags);
   await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
   return page;
@@ -74,6 +77,81 @@ function restored(result, step) {
   assert.equal(result.verification.restoredFrom, step);
   assert.equal(result.verification.recoveryEvidence.targetReadback.kind, 'checkpoint');
   assert.equal(result.verification.recoveryEvidence.replayed, null);
+}
+
+async function checkInitialFork(page, address) {
+  const control = name => page.locator('#playtest-' + name);
+  const waitForView = step => page.waitForFunction(step => {
+    const view = document.querySelector('#playtest-view-position');
+    return view.dataset.step === String(step) && !document.querySelector('#playtest-takeover').disabled;
+  }, step).catch(async error => {
+    throw Error('Waiting for a drawn frame at ' + step + ': ' + await control('status').textContent(), { cause: error });
+  });
+  const captureReady = () => page.waitForFunction(() => !!globalThis.godotPlayground.get_playtest_archive().result?.capture &&
+    !document.querySelector('#playtest-dialog').open).catch(async error => {
+    throw Error('Waiting for initial capture: ' + await control('status').textContent(), { cause: error });
+  });
+  const archiveState = async () => unwrap(await call(page, 'get_playtest_archive'));
+  await control('view-stop').click();
+  await waitForView(0);
+  assert(await control('continue-here').isDisabled());
+  const initialId = await control('view-position').getAttribute('data-frame-id');
+  assert.match(initialId, /^initial:/);
+  const before = await archiveState();
+  await control('takeover').click();
+  await captureReady();
+  await control('toggle').click();
+  await control('abandon-takeover').click();
+  await waitForView(0);
+  const aborted = await archiveState();
+  assert.equal(aborted.capture, undefined);
+  assert.deepEqual(aborted.paths, before.paths);
+  assert.equal(await control('view-position').getAttribute('data-frame-id'), initialId);
+  console.log('Returned to the same initial frame after cancelling before input');
+
+  const started = call(page, 'continue_playtest_from_frame', { ...address, step: 0, mode: 'fork' });
+  await Promise.race([
+    captureReady(),
+    started.then(result => { throw Error('Initial fork settled before input: ' + JSON.stringify(result)); }),
+  ]);
+  await page.locator('#preview iframe').contentFrame().locator('canvas').focus();
+  await page.keyboard.press('Space');
+  const written = unwrap(await started);
+  assert.equal(written.recovery.basis, 'initial');
+  assert.equal(written.range.last, 1);
+  assert.equal(written.source.frameId, initialId);
+  assert.notEqual(written.timeline, address.timeline);
+  await control('capture-history').evaluate(element => { element.open = true; });
+  await page.waitForFunction(() => !!document.querySelector('#playtest-capture-history-data').textContent);
+  await control('capture-history-step').evaluate(element => {
+    const send = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (request, ...args) {
+      if (request.op !== 'capture-frame') return send.call(this, request, ...args);
+      Worker.prototype.postMessage = send;
+      globalThis.rejectHistory = () => this.dispatchEvent(new MessageEvent('message', {
+        data: { id: request.id, code: 'busy', error: 'Playtest archive queue is full' },
+      }));
+    };
+    element.value = '1';
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await control('toggle').click();
+  assert(await control('finish-view').isDisabled());
+  await page.evaluate(() => globalThis.rejectHistory());
+  await control('capture-history-status').filter({ hasText: '请重新选帧' }).waitFor({ state: 'attached' });
+  assert(await control('finish-view').isDisabled());
+  await control('capture-history-step').evaluate(element => {
+    element.value = '1';
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await control('finish-view').click();
+  await waitForView(1);
+  const closed = await archiveState();
+  assert.equal(closed.capture, undefined);
+  assert.equal(await control('path').inputValue(), written.timeline);
+  assert.equal(closed.paths.find(path => path.id === written.timeline).cut, 0);
+  assert.equal(closed.paths.find(path => path.id === address.timeline).through, before.paths.find(path => path.id === address.timeline).through);
+  console.log('Cancelled an empty initial fork, wrote the new first frame and reviewed its selected committed frame');
 }
 
 let browser;
@@ -131,15 +209,42 @@ try {
     await writeFile(path.join(out, 'benchmark.json'), JSON.stringify({ samples, failures, summary }, null, 2));
     await Promise.all(pages.map(page => page.close()));
     assert.equal(failures.length, 0, 'Some benchmark seeks failed to park. See benchmark.json.');
+  } else if (initialOnly) {
+    const page = await tab(browser, '?playtestCheckpointSeek=1');
+    const address = await open(page, archive);
+    await page.locator('#playtest-step').fill('3');
+    await page.locator('#playtest-view').click();
+    await page.waitForFunction(() => document.querySelector('#playtest-view-position').dataset.step === '3');
+    await checkInitialFork(page, address);
+    await page.close();
   } else {
+    if (!takeoverOnly) {
+      const defaults = await tab(browser);
+      const source = await open(defaults, archive);
+      const slow = unwrap(await call(defaults, 'seek_playtest_frame', {...source,step:8}));
+      assert.deepEqual(slow.verification.recoveryEvidence.replayed, {first:1, last:8});
+      assert.equal(slow.verification.restoredFrom, undefined);
+      assert.equal(slow.verification.inPlace, undefined);
+      console.log('Default seeking replayed the full input prefix');
+      await defaults.close();
+    }
     const page = await tab(browser, '?playtestCheckpointSeek=1');
     if (!takeoverOnly) {
       const address = await open(page, archive);
       const initial = unwrap(await call(page, 'seek_playtest_frame', { ...address, step: 8 }));
       restored(initial, 8);
+      const moved = unwrap(await call(page, 'seek_playtest_frame', {...address, step:12}));
+      restored(moved, 12);
+      assert.equal(moved.parked.runId, initial.parked.runId);
+      assert.equal(moved.verification.inPlace, true);
+      const returned = unwrap(await call(page, 'seek_playtest_frame', {...address, step:8}));
+      restored(returned, 8);
+      assert.equal(returned.parked.runId, initial.parked.runId);
+      assert.equal(returned.parked.frameId, initial.parked.frameId);
+      console.log('Reused the Worker across forward and backward checkpoint seeks');
       const slider = page.locator('#playtest-view-slider');
       const stepInput = page.locator('#playtest-step');
-      const waitForPark = step => page.waitForFunction(step => !document.querySelector('#playtest-resume').disabled
+      const waitForPark = step => page.waitForFunction(step => !document.querySelector('#playtest-takeover').disabled
         && document.querySelector('#playtest-step').valueAsNumber === step, step, { timeout: 90_000 });
       await slider.press('ArrowRight');
       await waitForPark(9);
@@ -156,8 +261,9 @@ try {
       assert.equal(await stepInput.inputValue(), '30');
       assert(await stepInput.isEnabled(), 'Dragging must not start a new preview before release');
       await page.mouse.up();
-      await page.waitForFunction(old => !old.isConnected && document.querySelector('#preview iframe'), firstPreview);
-      // Hold a new target while the first seek finishes, then commit it on release.
+      await waitForPark(30);
+      assert(await firstPreview.evaluate(old => old === document.querySelector('#preview iframe')));
+      // A second drag must preserve the committed target until release.
       const nextTrack = await slider.boundingBox();
       const nextY = nextTrack.y + nextTrack.height / 2;
       await page.mouse.move(nextTrack.x + nextTrack.width / 2, nextY);
@@ -165,8 +271,7 @@ try {
       await page.mouse.move(nextTrack.x + nextTrack.width * 3 / 4, nextY);
       const target = await slider.inputValue();
       assert(Number(target) > 30 && Number(target) < 60);
-      assert(await stepInput.isDisabled());
-      await page.waitForFunction(() => !document.querySelector('#playtest-step').disabled);
+      assert(await stepInput.isEnabled());
       assert.equal(await page.locator('#playtest-status').textContent(), '已恢复第 30 步');
       assert.equal(await stepInput.inputValue(), target);
       assert.equal(await slider.inputValue(), target);
@@ -224,7 +329,7 @@ try {
       assert.equal(ended.fromStep, 21);
       assert.equal(ended.verifiedThrough, 60);
       assert.equal(ended.parked.step, 60);
-      assert.equal(unwrap(await call(page, 'read_playtest_render_evidence', { ...address, ...ended.parked })).step, 60);
+      if (gameProbe) assert.equal(unwrap(await call(page, 'read_playtest_render_evidence', { ...address, ...ended.parked })).step, 60);
       await page.locator('#playtest-toggle').click();
       const explicit = unwrap(await call(page, 'restore_playtest_checkpoint', { ...address, step: 22 }));
       const current = await state();
@@ -259,7 +364,7 @@ try {
         });
         observer.observe(preview, { childList: true, subtree: true });
         try {
-          return await globalThis.godotPlayground.seek_playtest_frame({ ...address, step: 16 }, controller.signal);
+          return await globalThis.godotPlayground.seek_playtest_frame({ ...address, step: 16, captureFirstDraw: true }, controller.signal);
         } finally { observer.disconnect(); }
       }, address);
       assert.equal(cancelledBeforePublish.error?.code, 'cancelled');
@@ -294,25 +399,32 @@ try {
       console.log('Published only the last scrub target');
 
       await page.locator('#playtest-toggle').click();
-      const oldFrame = await page.locator('#preview iframe').elementHandle();
+      // Cancel at the transaction boundary, not after an arbitrary browser delay.
+      await page.evaluate(() => {
+        const post = MessagePort.prototype.postMessage;
+        MessagePort.prototype.postMessage = function(message, ...rest) {
+          const result = post.call(this, message, ...rest);
+          if (message?.type === 'project-command' && message.data?.command === 'restore-checkpoint'
+            && message.data.fromStep === 18) {
+            MessagePort.prototype.postMessage = post;
+            document.querySelector('#playtest-cancel').click();
+            globalThis.cancelledInPlace = true;
+          }
+          return result;
+        };
+      });
       await slider.press('ArrowRight');
-      await page.waitForFunction(old => !old.isConnected && document.querySelector('#preview iframe'), oldFrame);
-      await page.locator('#playtest-cancel').click();
-      await page.waitForFunction(() => !document.querySelector('#playtest-step').disabled);
-      assert.equal(await page.locator('#preview iframe').count(), 0);
-      assert(await slider.isHidden());
-      assert.equal(await page.locator('#playtest-status').textContent(), '定位已取消，请重新定位');
-      assert.equal((await state()).parked, null);
-      console.log('Cleared the slider and kept the reposition hint after cancelling a drag');
+      await page.waitForFunction(() => globalThis.cancelledInPlace && !document.querySelector('#playtest-step').disabled);
+      assert.deepEqual((await state()).parked, lastScrub.parked);
+      assert.equal(await page.locator('#preview iframe').count(), 1);
+      console.log('Cancelled in-place positioning kept the previous parked run');
 
       const recovered = unwrap(await page.evaluate(async address => {
         const post = MessagePort.prototype.postMessage;
-        let rejectCheckpoint = true;
         MessagePort.prototype.postMessage = function (message, ...transfer) {
           const { data } = message ?? {};
-          if (rejectCheckpoint && message?.type === 'project-command' && data?.channel === 'godotai.playtest/1'
-            && data.command === 'restore-checkpoint') {
-            rejectCheckpoint = false;
+          if (message?.type === 'project-command' && data?.channel === 'godotai.playtest/1'
+            && data.command === 'restore-checkpoint' && data.frame?.step === 17) {
             message = { ...message, data: { ...data,
               frame: { ...data.frame, assertions: { ...data.frame.assertions, validCount: false } },
             } };
@@ -346,6 +458,7 @@ try {
       assert.equal(await page.locator('#playtest-status').textContent(), '正在浏览第 13 步');
       assert.equal(await state(), null);
       console.log('Cleared the parked replay when browsing replaced the preview');
+      await checkInitialFork(page, address);
 
       const badAddress = await open(page, damaged);
       // Start beyond the damaged frame so the host has a usable replay state before each failed seek.

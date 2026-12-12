@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createStaticServer } from '../apps/playground/scripts/serve.mjs';
+import { readCandidateAdoption } from '../apps/playground/src/playtest-candidate.ts';
 import { PlaytestArchive, MAX_PLAYTEST_FILE_BYTES, playtestDigest, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { playtestJSON } from '../packages/engine/dist/playtest/game.js';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
@@ -137,11 +138,8 @@ async function readPublication({ version, player, preview, source }, assetCache)
       const project = JSON.parse(archive.project());
       if (project.schemaVersion !== 4 || !project.files || typeof project.files !== 'object')
         throw Error('Version archive must contain an editable project');
-      const { items } = archive.observationsAt('original', 0, null);
-      const candidate = items.find(item => item.kind === 'saved-candidate')?.data;
-      const original = candidate?.source;
-      return candidate?.outcome === 'verified' && candidate.artifactId === launch.artifactId && candidate.buildKey === launch.buildKey
-        && [original?.sha256, original?.artifactId, original?.buildKey].every(value => typeof value === 'string' && hashPattern.test(value))
+      const original = await readCandidateAdoption(cursor => archive.observationsAt('original', 0, cursor), archive.header);
+      return original && [original.sha256, original.artifactId, original.buildKey].every(value => typeof value === 'string' && hashPattern.test(value))
         ? { buildKey: original.buildKey, artifactId: original.artifactId, sha256: original.sha256,
           ...(typeof original.feedbackId === 'string' && idPattern.test(original.feedbackId) && { feedbackId: original.feedbackId }) } : null;
     });

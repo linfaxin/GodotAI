@@ -58,14 +58,14 @@ export default class JoltRig extends Node3D {
     publish: message => this.publish(message as PlaytestObject),
     restore: {
       validate: state => state.phase === 'ready' || state.phase === 'latched' || state.phase === 'moving',
-      present: (_state, native) => {
-        const sample = this.readSample(native);
+      present: (state, native) => {
+        const sample = this.readSample(state.phase, native);
         if (!sample) throw Error('Missing Jolt rig observation');
         this.visual = sample;
         this.draw(sample);
       },
-      rebuild: (_state, native) => {
-        const sample = this.readSample(native);
+      rebuild: (state, native) => {
+        const sample = this.readSample(state.phase, native);
         const space = this.get_world_3d()?.space;
         if (!sample?.solver || !space || !this.solverAvailable) return false;
         this.left.freeze = sample.left.frozen;
@@ -108,9 +108,13 @@ export default class JoltRig extends Node3D {
     this.draw(this.visual ?? this.sample(this.store.value.phase, false));
   }
 
-  private readSample(native: PlaytestNativeSnapshot | undefined): Sample | undefined {
+  private readSample(phase: Phase, native: PlaytestNativeSnapshot | undefined): Sample | undefined {
     if (!native || !isPose(native.left) || !isPose(native.right) || !isPose(native.block)
       || native.solver !== undefined && typeof native.solver !== 'string') return undefined;
+    if ([native.left, native.right, native.block].some(pose => pose.frozen !== (phase !== 'moving'))) return undefined;
+    // Pin is the recorded phase marker. Only the solver payload can rebuild the actual constraint.
+    const pin = native.pin as Sample['pin'] | undefined;
+    if (phase === 'ready' ? pin !== null : pin?.x !== -1 || pin.y !== 1.3) return undefined;
     return native as Sample;
   }
 

@@ -68,7 +68,19 @@ export default class Player extends CharacterBody2D {
     restore: {
       validate: validState,
       rebuild: state => this.rebuildBody(state.body),
-      present: state => { this.present(state); return this.presentReact(); },
+      present: (state, native) => {
+        const player = native?.player as { x?: number; y?: number } | undefined;
+        const body = native?.body as (Pose & { floorNormal?: { x: number; y: number } | null }) | undefined;
+        // The player integrates in JS, then Godot quantizes the pose to Vector2 precision.
+        const position = new Vector2(state.player.x, state.player.y);
+        if (player?.x !== position.x || player?.y !== position.y || native?.rewardExists !== (state.score > 0)
+          || !validPose(body) || body.x !== state.body.x || body.y !== state.body.y
+          || body.vx !== state.body.vx || body.vy !== state.body.vy || body.grounded !== state.body.grounded
+          || (body.grounded ? !body.floorNormal || ![body.floorNormal.x, body.floorNormal.y].every(Number.isFinite)
+            : body.floorNormal !== null)) throw Error('Jump observation differs from Store');
+        this.present(state);
+        return this.presentReact();
+      },
     },
   });
 

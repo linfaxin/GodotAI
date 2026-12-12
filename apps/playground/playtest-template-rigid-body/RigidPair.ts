@@ -3,7 +3,7 @@ import {
   RigidBody2D, Transform2D, Vector2,
 } from 'godot';
 import {
-  ControlledPlaytestStore, PLAYTEST_GROUP, PlaytestController, type PlaytestInput, type PlaytestNativeSnapshot, type PlaytestObject,
+  ControlledPlaytestStore, PLAYTEST_GROUP, PlaytestController, playtestJSON, type PlaytestInput, type PlaytestNativeSnapshot, type PlaytestObject,
 } from './Playtest';
 import { createPlaytestRigidBody2DWriteback, isPlaytestRigidBody2DPose, type PlaytestRigidBody2DPose as Pose } from './rigid-body';
 
@@ -13,8 +13,13 @@ type PairState = Pair & { phase: Phase; trackRight: boolean };
 const startPose = (x: number, y: number): Pose => ({ x, y, angle: 0, vx: 0, vy: 0, spin: 0, frozen: true });
 const { BODY_STATE_TRANSFORM, BODY_STATE_LINEAR_VELOCITY, BODY_STATE_ANGULAR_VELOCITY } = PhysicsServer2D.BodyState;
 
-function validPair(value: PlaytestNativeSnapshot | undefined): value is Pair {
-  return !!value && isPlaytestRigidBody2DPose(value.left) && isPlaytestRigidBody2DPose(value.right);
+function validPair(state: Readonly<PairState>, value: PlaytestNativeSnapshot | undefined): value is Pair {
+  const frozen = state.phase !== 'moving';
+  // Unbinding stops Store writeback. The second native body continues moving.
+  return !!value && isPlaytestRigidBody2DPose(value.left) && isPlaytestRigidBody2DPose(value.right)
+    && value.left.frozen === frozen && value.right.frozen === frozen
+    && playtestJSON(value.left) === playtestJSON(state.left)
+    && (!state.trackRight || playtestJSON(value.right) === playtestJSON(state.right));
 }
 
 export default class RigidPair extends Node2D {
@@ -43,13 +48,13 @@ export default class RigidPair extends Node2D {
     restore: {
       validate: state => (state.phase === 'ready' || state.phase === 'armed' || state.phase === 'moving')
         && typeof state.trackRight === 'boolean' && isPlaytestRigidBody2DPose(state.left) && isPlaytestRigidBody2DPose(state.right),
-      present: (_state, native) => {
-        if (!validPair(native)) throw Error('Missing rigid-body observations');
+      present: (state, native) => {
+        if (!validPair(state, native)) throw Error('Missing rigid-body observations');
         this.shown = native;
         this.queue_redraw();
       },
       rebuild: (state, native) => {
-        if (!validPair(native)) return false;
+        if (!validPair(state, native)) return false;
         const { left, right } = native;
         const frozen = state.phase !== 'moving' && left.frozen && right.frozen;
         // The demo has only two circles, no gravity, and sleep disabled. Keep a margin

@@ -195,6 +195,9 @@
     </select></label>
     <button id="playtest-record" data-playtest-operation type="button">开始录制试玩</button>
     <button id="playtest-finish" data-playtest-operation type="button">结束录制</button>
+    <button id="playtest-finish-view" data-playtest-operation type="button" hidden>结束录制并回看</button>
+    <button id="playtest-abandon-takeover" data-playtest-operation type="button" hidden
+      title="放弃还没有写入首帧的操作，回到原时间线">取消接管并返回原帧</button>
     <button id="playtest-export" data-playtest-operation type="button">导出归档</button>
   </div>
   <div class="playtest-controls">
@@ -226,17 +229,19 @@
     <button id="playtest-create-branch" data-playtest-operation type="button">在所选帧建分支</button>
     <button id="playtest-checkout" data-playtest-operation type="button">设为活动时间线</button>
     <button id="playtest-delete-branch" data-playtest-operation type="button">预览删除分支</button>
-    <label>物理步 <input id="playtest-step" type="number" value="1" min="0"></label>
+    <label>录制步 <input id="playtest-step" type="number" value="1" min="0"></label>
     <label>帧 ID <input id="playtest-frame-id" type="text" placeholder="可选" maxlength="88" spellcheck="false"></label>
     <button id="playtest-read" data-playtest-operation type="button">查看该步</button>
+    <button id="playtest-store-history" data-playtest-operation type="button">查看 Store 历史</button>
     <button id="playtest-view" data-playtest-operation type="button">浏览原画面</button>
     <button id="playtest-restore" data-playtest-operation type="button" hidden>恢复到该步</button>
     <button id="playtest-seek" data-playtest-operation type="button">快进到该步</button>
     <button id="playtest-resume" data-playtest-operation type="button">继续原输入</button>
-    <button id="playtest-takeover" data-playtest-operation type="button">接管分支</button>
+    <button id="playtest-takeover" data-playtest-operation type="button">从这里继续玩（新分支）</button>
+    <button id="playtest-derive-clip" data-playtest-operation type="button" hidden>创建可续玩副本</button>
     <button id="playtest-continue-here" data-playtest-operation type="button"
       title="新输入会替换独占的后续帧和反馈。共享的后续帧会保留，并建立新分支。">从这里继续（替换独占后续）</button>
-    <span id="playtest-continue-hint" hidden>此帧没有稳定帧 ID，请使用「接管分支」。</span>
+    <span id="playtest-continue-hint" hidden>此帧没有稳定帧 ID，请使用「从这里继续玩（新分支）」。</span>
     <label id="playtest-continuation-retention-label" title="只调整本次接管或续录，缩短窗口会裁剪已过期且未被引用的帧" hidden>
       续录保留 <select id="playtest-continuation-retention">
         <option value="default">沿用归档默认</option><option value="0">保留全部后续</option>
@@ -246,6 +251,17 @@
     <button id="playtest-cancel" type="button">取消操作</button>
   </div>
   <label id="playtest-view-scrubber" hidden>浏览进度 <input id="playtest-view-slider" type="range" min="0" value="0"></label>
+  <div id="playtest-view-controls" class="playtest-controls" role="group" aria-label="只读画面回放" hidden>
+    <button id="playtest-view-previous" type="button">上一帧</button>
+    <button id="playtest-view-play" type="button">播放</button>
+    <button id="playtest-view-next" type="button">下一帧</button>
+    <button id="playtest-view-stop" type="button" title="停止并回到可见起点">停止</button>
+    <select id="playtest-view-rate" aria-label="浏览速度">
+      <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+      <option value="2">2×</option><option value="4">4×</option>
+    </select>
+    <output id="playtest-view-position" for="playtest-view-slider" aria-live="off"></output>
+  </div>
   <div class="playtest-controls">
     <label>Store 字段 <input id="playtest-state-field" placeholder="/player/position/x" maxlength="512"></label>
     <label>比较来源 <select id="playtest-diff-path"></select></label>
@@ -260,11 +276,13 @@
     <button id="playtest-replay-open" data-playtest-operation type="button">导出这条反馈</button>
     <label>候选断言 <input id="playtest-assertion" type="text" value="reachedTarget" maxlength="80"></label>
     <label>验证方式 <select id="playtest-candidate-mode"><option value="regression">回归检查</option><option value="repair">验证修复</option></select></label>
-    <label>从第 0 步保持不变到第 <input id="playtest-preserve-through" type="number" min="0" value="0"> 步</label>
+    <label>保护结算状态至第 <input id="playtest-preserve-through" type="number" min="0" value="0"> 步</label>
+    <label>验证末步 <input id="playtest-candidate-target" type="number" min="1" placeholder="默认验证到末尾"></label>
     <button id="playtest-compare" data-playtest-operation type="button">验证当前候选</button>
     <button id="playtest-save-candidate" data-playtest-operation type="button">采纳并保存候选</button>
     <label>回退用的本地原归档 ID <input id="playtest-rollback-source" placeholder="从在线反馈验证时填写" maxlength="128"></label>
     <button id="playtest-rollback-candidate" data-playtest-operation type="button">回退到原项目副本</button>
+    <span id="playtest-candidate-status" role="status"></span>
   </div>
   <section id="playtest-replay" aria-label="回放导出" hidden>
     <div class="playtest-controls">
@@ -278,6 +296,7 @@
       <a id="playtest-replay-download" download="playtest-replay.html" hidden>下载回放 HTML</a>
       <button id="playtest-feedback-link" data-playtest-operation type="button">复制本地反馈帧链接</button>
       <button id="playtest-replay-share-clip" data-playtest-operation type="button">下载片段并复制链接</button>
+      <button id="playtest-feedback-verification" data-playtest-operation type="button">下载截至反馈帧的核验片段</button>
       <label id="playtest-replay-share-prefix-label" hidden><input id="playtest-replay-share-prefix" type="checkbox"> 包含选区前的帧，从头重放</label>
       <input id="playtest-replay-share-link-text" type="url" aria-label="反馈分享链接" readonly hidden>
       <button id="playtest-replay-attach" data-playtest-operation type="button">附上当前预览截图</button>
