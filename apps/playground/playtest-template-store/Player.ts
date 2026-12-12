@@ -44,6 +44,7 @@ export default class Player extends CharacterBody2D {
   readonly playtest = new PlaytestController({
     contract: {
       version: 1, checkpointVersion: 1, stateVersion: this.store.stateVersion, tickRate: 60, seed: this.store.seed,
+      checkpointTakeover: true,
       actions: ['left', 'right', 'jump'], randomAlgorithm: 'xorshift32-v1',
       assertions: { reachedTarget: 'target', checkpoint: 'checkpoint' },
     },

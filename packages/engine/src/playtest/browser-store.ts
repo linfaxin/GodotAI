@@ -263,8 +263,8 @@ export class BrowserPlaytestStore {
       { expectedArchiveId, head, fallback, frame, origin, window, lease });
   }
 
-  timelineDigest(path: string, through: number, range?: { from: number; expectedArchiveId: string }) {
-    return this.request<string>('timeline-digest', { path, through, ...range });
+  timelineDigest(path: string, through: number, selection?: { expectedArchiveId: string; from?: number }) {
+    return this.request<string>('timeline-digest', { path, through, ...selection });
   }
 
   frames(path: string, first: number, last: number, selection?: { expectedArchiveId: string; anchor: { step: number; frameId?: string } }) {

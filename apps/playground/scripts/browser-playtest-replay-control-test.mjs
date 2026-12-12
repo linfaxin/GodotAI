@@ -262,12 +262,20 @@ try {
 
   const mixed = await page.evaluate(async address => {
     const api = globalThis.godotPlayground;
-    const scrubbed = api.scrub_playtest_replay({ ...address, step: 21 });
-    const exact = api.seek_playtest_frame({ ...address, step: 8 });
-    const played = api.resume_playtest_replay({ ...address, rate: 0.5 });
-    const stopped = api.stop_playtest_replay(address);
-    return { scrubbed: await scrubbed, exact: await exact, played: await played, stopped: await stopped };
+    const controller = new AbortController();
+    const subscription = api.subscribe_playtest_replay_state(address, state => {
+      if (state?.parked?.step === 21) controller.abort();
+    });
+    if (!subscription.ok) throw Error(JSON.stringify(subscription));
+    try {
+      const scrubbed = api.scrub_playtest_replay({ ...address, step: 21 }, controller.signal);
+      const exact = api.seek_playtest_frame({ ...address, step: 8 });
+      const played = api.resume_playtest_replay({ ...address, rate: 0.5 });
+      const stopped = api.stop_playtest_replay(address);
+      return { scrubbed: await scrubbed, aborted: controller.signal.aborted, exact: await exact, played: await played, stopped: await stopped };
+    } finally { subscription.result.unsubscribe(); }
   }, position);
+  assert.equal(mixed.aborted, true);
   assert.equal(unwrap(mixed.scrubbed).parked.step, 21);
   const mixedSeek = unwrap(mixed.exact);
   const mixedPlay = unwrap(mixed.played);

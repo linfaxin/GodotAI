@@ -449,7 +449,8 @@ try {
   await waitForArchiveOperation(page);
   await page.locator('#playtest-cancel').click();
   await releaseArchiveOperation(page);
-  await status(page, /重跑停止 · cancelled/);
+  await status(page, /定位已取消，请重新定位/);
+  assert(await page.locator('#playtest-resume').isDisabled());
   page.off('request', onPreviewNavigation);
   assert.deepEqual(previewNavigations, []);
   record('cancelled-archive-seek-does-not-start-preview');

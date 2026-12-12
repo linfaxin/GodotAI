@@ -429,6 +429,31 @@ test('Store pause and relative stepping validate active and parked playback addr
   assert.deepEqual(calls.slice(1), [playback, ...jumps, active, queued].map(input => ({input, signal})));
 });
 
+test('Store positioning preserves the committed parked receipt when an observer cancels', async () => {
+  const address = {archiveId: 'opened', timeline: 'original', step: 9};
+  const parked = {step: address.step, runId: 'new-run'};
+  const receipt = {parked};
+  for (const method of ['seek_playtest_frame', 'scrub_playtest_replay', 'restore_playtest_checkpoint',
+    'step_playtest_replay', 'stop_playtest_replay']) {
+    for (const committed of [false, true]) {
+      const controller = new AbortController();
+      const position = async () => {
+        controller.abort();
+        return committed ? receipt : {parked: null};
+      };
+      const {api} = createPlaygroundApi(createDebugRecorder(), {
+        playtestArchive: () => ({
+          seekFrame: position, scrubReplay: position, restoreCheckpoint: position, stepReplay: position, stopReplay: position,
+        }),
+      });
+      const input = method === 'step_playtest_replay' ? { ...address, runId: 'old-run', delta: 1 } : address;
+      const result = await api[method](input, controller.signal);
+      if (committed) assert.deepEqual(unwrap(result), receipt, method);
+      else assert.equal(result.error?.code, 'cancelled', method);
+    }
+  }
+});
+
 test('Store capture steps infer the recorded timeline and return the result after a late abort', async () => {
   const abort = new AbortController(), calls = [];
   const receipt = {schema: 'godotai.playtest.replay-step/1', from: {step: 23}, target: {step: 20},

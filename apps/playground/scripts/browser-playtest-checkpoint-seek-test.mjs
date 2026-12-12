@@ -1,0 +1,422 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { copyFile, mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
+import { createStaticServer } from './serve.mjs';
+
+const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
+const site = path.resolve(option('--site', defaultTestDirectory()));
+const out = path.resolve(option('--out', '.artifacts/playtest-checkpoint-seek'));
+const benchmark = process.argv.includes('--benchmark');
+const takeoverOnly = process.argv.includes('--takeover-only');
+const repetitions = Number(option('--samples', '5'));
+assert(Number.isSafeInteger(repetitions) && repetitions > 0, 'Benchmark sample count must be a positive integer');
+const fixture = option('--archive', undefined);
+const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+const command = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 180_000 }));
+await mkdir(out, { recursive: true });
+const input = path.join(out, 'input.json');
+const archive = path.join(out, 'source.godotrecord');
+if (fixture) await copyFile(path.resolve(fixture), archive);
+else {
+  await writeFile(input, JSON.stringify({ steps: [
+    { steps: 8 }, { steps: 1, input: [{ action: 'increment', pressed: true }] },
+    { steps: 1, input: [{ action: 'increment', pressed: false }] }, { steps: 50 },
+  ] }));
+  assert.equal(command('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', archive).committedThrough, 60);
+}
+const damaged = path.join(out, 'mismatch.godotrecord');
+await copyFile(archive, damaged);
+const db = new DatabaseSync(damaged);
+try {
+  assert.equal(db.prepare("UPDATE frames SET json=json_set(json,'$.assertions.validCount',json('false')) WHERE path='original' AND step=17").run().changes, 1);
+} finally { db.close(); }
+if (benchmark && command('inspect', archive).paths.find(timeline => timeline.id === 'original').through === 60) {
+  await writeFile(input, JSON.stringify({ steps: Array.from({ length: 20 }, () => ({ steps: 117 })) }));
+  assert.equal(command('step', archive, '--input', input, '--timeout', '150000').committedThrough, 2400);
+}
+
+const editor = createStaticServer(site), preview = createStaticServer(site);
+const origin = server => 'http://127.0.0.1:' + server.address().port;
+const serve = editor.listeners('request')[0];
+editor.removeAllListeners('request');
+editor.on('request', (request, response) => {
+  if (request.url !== '/preview-config.json') return serve(request, response);
+  response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ previewOrigin: origin(preview) }));
+});
+await Promise.all([editor, preview].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
+
+const unwrap = reply => {
+  assert.equal(reply.ok, true, JSON.stringify(reply));
+  return reply.result;
+};
+const call = (page, method, input) => page.evaluate(({ method, input }) => globalThis.godotPlayground[method](input), { method, input });
+async function open(page, file) {
+  const dialog = page.locator('#playtest-dialog');
+  if (!await dialog.evaluate(value => value.open)) await page.locator('#playtest-toggle').click();
+  const input = page.locator('#playtest-file');
+  await input.setInputFiles(file);
+  unwrap(await input.evaluate(element => globalThis.godotPlayground.open_playtest_archive({ file: element.files[0] })));
+  const { archiveId } = unwrap(await call(page, 'get_playtest_archive'));
+  return { archiveId, timeline: 'original' };
+}
+async function tab(browser, flags = '') {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  await page.goto(origin(editor) + '/' + flags);
+  await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  return page;
+}
+function restored(result, step) {
+  assert.equal(result.parked?.step, step, JSON.stringify(result));
+  assert.equal(result.verification.restoredFrom, step);
+  assert.equal(result.verification.recoveryEvidence.targetReadback.kind, 'checkpoint');
+  assert.equal(result.verification.recoveryEvidence.replayed, null);
+}
+
+let browser;
+try {
+  browser = await launchBrowser({ headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  if (benchmark) {
+    const pages = await Promise.all([tab(browser), tab(browser, '?playtestCheckpointSeek=1')]);
+    const addresses = await Promise.all(pages.map(page => open(page, archive)));
+    const samples = [];
+    const failures = [];
+    for (const step of [12, 1200, 2200]) {
+      for (let repeat = 0; repeat < repetitions; repeat++) {
+        for (const index of repeat % 2 ? [1, 0] : [0, 1]) {
+          const strategy = index ? 'checkpoint' : 'replay';
+          const page = pages[index];
+          await page.bringToFront();
+          const { reply, parkedMs, elapsedMs } = await page.evaluate(async input => {
+            const panel = document.getElementById('playtest-evidence');
+            let parkedMs;
+            const observer = new MutationObserver(() => {
+              if (JSON.parse(panel.textContent).step === input.step) parkedMs ??= performance.now() - start;
+            });
+            observer.observe(panel, { childList: true });
+            const start = performance.now();
+            try {
+              const reply = await globalThis.godotPlayground.seek_playtest_frame(input);
+              return { reply, parkedMs, elapsedMs: performance.now() - start };
+            } finally { observer.disconnect(); }
+          }, { ...addresses[index], step });
+          if (!reply.ok || reply.result.parked?.step !== step) {
+            const logs = (await page.locator('#logs').textContent()).slice(-2000);
+            const failure = { strategy, step, repeat, elapsedMs, reply, logs };
+            failures.push(failure);
+            console.error(failure);
+            continue;
+          }
+          const result = reply.result;
+          if (index) restored(result, step);
+          else assert.deepEqual(result.verification.recoveryEvidence.replayed, { first: 1, last: step });
+          assert(parkedMs > 0 && parkedMs <= elapsedMs, JSON.stringify(result));
+          const sample = { step, strategy, elapsedMs, parkedMs };
+          samples.push(sample);
+          console.log(sample);
+        }
+      }
+    }
+    const summary = [];
+    for (const step of [12, 1200, 2200]) {
+      for (const strategy of ['replay', 'checkpoint']) {
+        const entries = samples.filter(sample => sample.step === step && sample.strategy === strategy).map(sample => sample.parkedMs).sort((a, b) => a - b);
+        summary.push({ step, strategy, samples: entries.length, p50Ms: entries[Math.ceil(entries.length * 0.5) - 1] ?? null,
+          p95Ms: entries[Math.ceil(entries.length * 0.95) - 1] ?? null });
+      }
+    }
+    await writeFile(path.join(out, 'benchmark.json'), JSON.stringify({ samples, failures, summary }, null, 2));
+    await Promise.all(pages.map(page => page.close()));
+    assert.equal(failures.length, 0, 'Some benchmark seeks failed to park. See benchmark.json.');
+  } else {
+    const page = await tab(browser, '?playtestCheckpointSeek=1');
+    if (!takeoverOnly) {
+      const address = await open(page, archive);
+      const initial = unwrap(await call(page, 'seek_playtest_frame', { ...address, step: 8 }));
+      restored(initial, 8);
+      const slider = page.locator('#playtest-view-slider');
+      const stepInput = page.locator('#playtest-step');
+      const waitForPark = step => page.waitForFunction(step => !document.querySelector('#playtest-resume').disabled
+        && document.querySelector('#playtest-step').valueAsNumber === step, step, { timeout: 90_000 });
+      await slider.press('ArrowRight');
+      await waitForPark(9);
+      const dialog = await page.locator('#playtest-dialog').boundingBox();
+      const firstPreview = await page.locator('#preview iframe').elementHandle();
+      const frame = await firstPreview.boundingBox();
+      assert(frame.width > 0 && frame.x >= dialog.x + dialog.width);
+      await slider.scrollIntoViewIfNeeded();
+      const track = await slider.boundingBox();
+      const y = track.y + track.height / 2;
+      await page.mouse.move(track.x + track.width / 4, y);
+      await page.mouse.down();
+      await page.mouse.move(track.x + track.width * 29 / 59, y, { steps: 5 });
+      assert.equal(await stepInput.inputValue(), '30');
+      assert(await stepInput.isEnabled(), 'Dragging must not start a new preview before release');
+      await page.mouse.up();
+      await page.waitForFunction(old => !old.isConnected && document.querySelector('#preview iframe'), firstPreview);
+      // Hold a new target while the first seek finishes, then commit it on release.
+      const nextTrack = await slider.boundingBox();
+      const nextY = nextTrack.y + nextTrack.height / 2;
+      await page.mouse.move(nextTrack.x + nextTrack.width / 2, nextY);
+      await page.mouse.down();
+      await page.mouse.move(nextTrack.x + nextTrack.width * 3 / 4, nextY);
+      const target = await slider.inputValue();
+      assert(Number(target) > 30 && Number(target) < 60);
+      assert(await stepInput.isDisabled());
+      await page.waitForFunction(() => !document.querySelector('#playtest-step').disabled);
+      assert.equal(await page.locator('#playtest-status').textContent(), '已恢复第 30 步');
+      assert.equal(await stepInput.inputValue(), target);
+      assert.equal(await slider.inputValue(), target);
+      await page.mouse.up();
+      await waitForPark(Number(target));
+      assert.equal(unwrap(await call(page, 'resume_playtest_replay', { ...address, rate: 4 })).parked?.step, 60);
+      console.log('Kept the second drag across the first seek and resumed from its target');
+
+      await page.locator('#playtest-toggle').click();
+      const state = async (source = address) => unwrap(await call(page, 'get_playtest_replay_state', source));
+      await stepInput.fill('20');
+      await page.locator('#playtest-seek').click();
+      await waitForPark(20);
+      assert.equal((await state()).parked.step, 20);
+      await page.locator('#playtest-takeover').click();
+      await page.waitForFunction(() => !document.querySelector('#playtest-step').disabled);
+      const { capture } = unwrap(await call(page, 'get_playtest_archive'));
+      assert(capture);
+      const reset = unwrap(await call(page, 'stop_playtest_replay', { archiveId: address.archiveId, capture }));
+      const stopped = await state();
+      assert.equal(stopped.status, 'stopped');
+      assert.equal(reset.parked.step, 1);
+      assert.deepEqual(stopped.parked, reset.parked);
+      assert.equal(unwrap(await call(page, 'resume_playtest_replay', { ...address, ...stopped.parked, rate: 4 })).parked.step, 60);
+      console.log('Resumed from the first frame after stopping a takeover before input');
+
+      await page.locator('#playtest-toggle').click();
+      await stepInput.fill('21');
+      await page.locator('#playtest-restore').click();
+      await waitForPark(21);
+      const beforeResume = await state();
+      assert.equal(beforeResume.parked.step, 21);
+      await page.locator('#playtest-takeover').click();
+      await page.locator('#playtest-toggle').click();
+      await page.locator('#playtest-finish').click();
+      await waitForPark(21);
+      assert.deepEqual(await state(), beforeResume);
+
+      const observed = await page.evaluateHandle(address => {
+        const statuses = [];
+        const subscription = globalThis.godotPlayground.subscribe_playtest_replay_state(address,
+          state => statuses.push(state?.status ?? null));
+        return { statuses, unsubscribe: subscription.result.unsubscribe };
+      }, address);
+      await page.locator('#playtest-resume').click();
+      await waitForPark(60);
+      assert.deepEqual(await observed.evaluate(({ statuses, unsubscribe }) => {
+        unsubscribe();
+        return statuses;
+      }), ['paused', null, 'ended']);
+      const ended = await state();
+      assert.equal(ended.replayId, beforeResume.replayId);
+      assert.equal(ended.status, 'ended');
+      assert.equal(ended.rate, 1);
+      assert.equal(ended.fromStep, 21);
+      assert.equal(ended.verifiedThrough, 60);
+      assert.equal(ended.parked.step, 60);
+      assert.equal(unwrap(await call(page, 'read_playtest_render_evidence', { ...address, ...ended.parked })).step, 60);
+      await page.locator('#playtest-toggle').click();
+      const explicit = unwrap(await call(page, 'restore_playtest_checkpoint', { ...address, step: 22 }));
+      const current = await state();
+      assert.equal(current.status, 'paused');
+      assert.deepEqual(current.parked, explicit.parked);
+      assert.equal(unwrap(await call(page, 'resume_playtest_replay', { ...address, ...current.parked, rate: 4 })).parked?.step, 60);
+      console.log('Resumed from the host state after panel seeks and explicit restoration');
+
+      const publishedAfterAbort = await page.evaluate(async address => {
+        const api = globalThis.godotPlayground, cancel = new AbortController();
+        const subscription = api.subscribe_playtest_replay_state(address, state => {
+          if (state?.parked?.step === 12) cancel.abort();
+        });
+        if (!subscription.ok) throw Error(JSON.stringify(subscription));
+        try {
+          const seek = await api.seek_playtest_frame({ ...address, step: 12 }, cancel.signal);
+          return { seek, aborted: cancel.signal.aborted, state: api.get_playtest_replay_state(address) };
+        } finally { subscription.result.unsubscribe(); }
+      }, address);
+      assert.equal(publishedAfterAbort.aborted, true);
+      const committed = unwrap(publishedAfterAbort.seek);
+      restored(committed, 12);
+      assert.deepEqual(unwrap(publishedAfterAbort.state).parked, committed.parked);
+      assert.equal(unwrap(await call(page, 'resume_playtest_replay', { ...address, ...committed.parked, rate: 4 })).parked?.step, 60);
+      const cancelledBeforePublish = await page.evaluate(async address => {
+        const controller = new AbortController();
+        const preview = document.getElementById('preview');
+        const old = preview.querySelector('iframe');
+        const observer = new MutationObserver(() => {
+          const current = preview.querySelector('iframe');
+          if (current && current !== old) controller.abort();
+        });
+        observer.observe(preview, { childList: true, subtree: true });
+        try {
+          return await globalThis.godotPlayground.seek_playtest_frame({ ...address, step: 16 }, controller.signal);
+        } finally { observer.disconnect(); }
+      }, address);
+      assert.equal(cancelledBeforePublish.error?.code, 'cancelled');
+      assert.equal(await page.locator('#preview iframe').count(), 0);
+      const cancelled = unwrap(await call(page, 'get_playtest_replay_state', address));
+      assert.equal(cancelled.status, 'cancelled');
+      assert.equal(cancelled.parked, null);
+      assert.equal(cancelled.runId, null);
+      console.log('Kept a committed receipt and cleared a cancelled replacement');
+
+      const scrubbed = await page.evaluate(async address => {
+        const api = globalThis.godotPlayground;
+        const preview = document.getElementById('preview');
+        let latest;
+        const observer = new MutationObserver(() => {
+          if (!preview.querySelector('iframe')) return;
+          observer.disconnect();
+          latest = api.scrub_playtest_replay({ ...address, step: 18 });
+        });
+        observer.observe(preview, { childList: true, subtree: true });
+        try { return [await api.scrub_playtest_replay({ ...address, step: 14 }), await latest]; }
+        finally { observer.disconnect(); }
+      }, address);
+      const [firstScrub, lastScrub] = scrubbed.map(unwrap);
+      restored(firstScrub, 18);
+      assert.deepEqual(firstScrub.parked, lastScrub.parked);
+      assert.equal(await page.locator('#preview iframe').count(), 1);
+      const { results: [abandoned] } = unwrap(await call(page, 'read_playtest_store_plan', { archiveId: address.archiveId,
+        tasks: [{ op: 'evidence', at: { timeline: address.timeline, step: 14 } }],
+      }));
+      assert(!abandoned.observations.some(note => note.kind === 'replay-result'));
+      console.log('Published only the last scrub target');
+
+      await page.locator('#playtest-toggle').click();
+      const oldFrame = await page.locator('#preview iframe').elementHandle();
+      await slider.press('ArrowRight');
+      await page.waitForFunction(old => !old.isConnected && document.querySelector('#preview iframe'), oldFrame);
+      await page.locator('#playtest-cancel').click();
+      await page.waitForFunction(() => !document.querySelector('#playtest-step').disabled);
+      assert.equal(await page.locator('#preview iframe').count(), 0);
+      assert(await slider.isHidden());
+      assert.equal(await page.locator('#playtest-status').textContent(), '定位已取消，请重新定位');
+      assert.equal((await state()).parked, null);
+      console.log('Cleared the slider and kept the reposition hint after cancelling a drag');
+
+      const recovered = unwrap(await page.evaluate(async address => {
+        const post = MessagePort.prototype.postMessage;
+        let rejectCheckpoint = true;
+        MessagePort.prototype.postMessage = function (message, ...transfer) {
+          const { data } = message ?? {};
+          if (rejectCheckpoint && message?.type === 'project-command' && data?.channel === 'godotai.playtest/1'
+            && data.command === 'restore-checkpoint') {
+            rejectCheckpoint = false;
+            message = { ...message, data: { ...data,
+              frame: { ...data.frame, assertions: { ...data.frame.assertions, validCount: false } },
+            } };
+          }
+          return post.call(this, message, ...transfer);
+        };
+        try { return await globalThis.godotPlayground.seek_playtest_frame({ ...address, step: 17 }); }
+        finally { MessagePort.prototype.postMessage = post; }
+      }, address));
+      assert.equal(recovered.parked?.step, 17, JSON.stringify(recovered));
+      assert.equal(recovered.verification.checkpointFailure?.step, 17);
+      assert.deepEqual(recovered.verification.recoveryEvidence.replayed, { first: 1, last: 17 });
+      console.log('Recovered a rejected checkpoint with verified original input');
+
+      unwrap(await call(page, 'create_playtest_branch', { ...address, name: 'alternate', step: 13 }));
+      await page.locator('#playtest-path').selectOption('alternate');
+      assert.deepEqual((await state()).parked, recovered.parked);
+      await stepInput.fill('12');
+      await page.locator('#playtest-seek').click();
+      await waitForPark(12);
+      assert.equal(await state(), null);
+      console.log('Cleared the old playback only after the new branch replaced its preview');
+
+      const branchEnd = unwrap(await call(page, 'resume_playtest_replay', { ...address, timeline: 'alternate' }));
+      assert.equal(branchEnd.parked.step, 13);
+      await page.locator('#playtest-toggle').click();
+      await page.locator('#playtest-path').selectOption('original');
+      assert.deepEqual((await state()).parked, branchEnd.parked);
+      await page.locator('#playtest-view').click();
+      await page.waitForFunction(() => !document.querySelector('#playtest-step').disabled);
+      assert.equal(await page.locator('#playtest-status').textContent(), '正在浏览第 13 步');
+      assert.equal(await state(), null);
+      console.log('Cleared the parked replay when browsing replaced the preview');
+
+      const badAddress = await open(page, damaged);
+      // Start beyond the damaged frame so the host has a usable replay state before each failed seek.
+      restored(unwrap(await call(page, 'seek_playtest_frame', { ...badAddress, step: 40 })), 40);
+      assert.equal(unwrap(await call(page, 'resume_playtest_replay', { ...badAddress, rate: 4 })).parked.step, 60);
+      await page.locator('#playtest-toggle').click();
+      for (const method of ['panel', 'restore_playtest_checkpoint']) {
+        restored(unwrap(await call(page, 'seek_playtest_frame', { ...badAddress, step: 8 })), 8);
+        assert.equal((await state(badAddress)).parked.step, 8);
+        if (method === 'panel') {
+          await stepInput.fill('17');
+          await page.locator('#playtest-seek').click();
+          await page.waitForFunction(() => !document.querySelector('#playtest-step').disabled);
+        } else {
+          assert.equal((await call(page, method, { ...badAddress, step: 17 })).error?.code, 'not_ready');
+        }
+        const failedState = await state(badAddress);
+        assert.equal(failedState.status, 'failed');
+        assert.equal(failedState.targetStep, 17);
+        assert.equal(failedState.reason, 'diverged');
+        assert.equal(failedState.parked, null);
+      }
+      const failed = unwrap(await call(page, 'seek_playtest_frame', { ...badAddress, step: 17 }));
+      assert.equal(failed.parked, null);
+      assert.equal(failed.verification.outcome, 'mismatch');
+      assert.equal(failed.verification.checkpointFailure.step, 17);
+      assert.equal(await page.locator('#preview iframe').count(), 0);
+      console.log('Reported a mismatch when the original input also diverged');
+    }
+
+    const goodAddress = await open(page, archive);
+    if (!takeoverOnly) {
+      restored(unwrap(await call(page, 'seek_playtest_frame', { ...goodAddress, step: 40 })), 40);
+      assert.equal(unwrap(await call(page, 'resume_playtest_replay', { ...goodAddress, rate: 4 })).parked.step, 60);
+    }
+    const takeover = unwrap(await call(page, 'seek_playtest_frame', { ...goodAddress, step: 12 }));
+    restored(takeover, 12);
+    assert.equal(await page.locator('#preview iframe').count(), 1);
+    const continuation = call(page, 'continue_playtest_from_frame', { ...goodAddress, step: 12, mode: 'fork' });
+    await Promise.race([
+      page.waitForFunction(runId => globalThis.godotPlayground.get_playtest_archive().result?.capture?.runId === runId,
+        takeover.parked.runId, { timeout: 120_000 }).catch(async error => {
+        throw Error('Waiting for the parked run to accept takeover: ' + await page.locator('#playtest-status').textContent(), { cause: error });
+      }),
+      continuation.then(result => { throw Error('Takeover completed before player input: ' + JSON.stringify(result)); }),
+    ]);
+    if (!takeoverOnly) assert.deepEqual(unwrap(await call(page, 'get_playtest_replay_state', goodAddress)).parked, takeover.parked);
+    await page.locator('#preview iframe').contentFrame().locator('canvas').focus();
+    await page.keyboard.press('Space');
+    const written = unwrap(await continuation);
+    assert.equal(written.runId, takeover.parked.runId);
+    assert.equal(written.range.last, 13);
+    assert.notEqual(written.timeline, 'original');
+    assert.equal(unwrap(await call(page, 'get_playtest_replay_state', goodAddress)), null);
+
+    const recording = unwrap(await call(page, 'get_playtest_archive'));
+    const capture = recording.capture;
+    assert(capture, JSON.stringify(recording));
+    unwrap(await call(page, 'finish_playtest_capture', { archiveId: goodAddress.archiveId, ...capture }));
+    assert.equal(unwrap(await call(page, 'get_playtest_replay_state', goodAddress)), null);
+    const branched = path.join(out, 'branched.godotrecord');
+    const dialog = page.locator('#playtest-dialog');
+    if (!await dialog.evaluate(value => value.open)) await page.locator('#playtest-toggle').click();
+    const download = page.waitForEvent('download', { timeout: 60_000 });
+    await page.locator('#playtest-export').click();
+    await (await download).saveAs(branched);
+    assert.equal(command('verify', branched, '--timeline', written.timeline).ok, true);
+    await page.close();
+  }
+  console.log('Checkpoint seek validation completed', { benchmark });
+} finally {
+  await browser?.close();
+  await Promise.all([editor, preview].map(server => new Promise(resolve => server.close(resolve))));
+}
