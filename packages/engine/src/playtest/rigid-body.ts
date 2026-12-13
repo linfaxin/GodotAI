@@ -10,12 +10,15 @@ export type PlaytestRigidBody2DPose = {
   vy: number;
   spin: number;
   frozen: boolean;
+  /** Omitted by legacy adapters that do not expose native sleep state. */
+  sleeping?: boolean;
 };
 
 export function isPlaytestRigidBody2DPose(value: unknown): value is PlaytestRigidBody2DPose {
   if (!value || typeof value !== 'object') return false;
-  const { x, y, angle, vx, vy, spin, frozen } = value as Partial<PlaytestRigidBody2DPose>;
-  return [x, y, angle, vx, vy, spin].every(Number.isFinite) && typeof frozen === 'boolean';
+  const { x, y, angle, vx, vy, spin, frozen, sleeping } = value as Partial<PlaytestRigidBody2DPose>;
+  return [x, y, angle, vx, vy, spin].every(Number.isFinite) && typeof frozen === 'boolean'
+    && (!('sleeping' in value) || typeof sleeping === 'boolean');
 }
 
 type Binding = {
@@ -44,8 +47,10 @@ export function createPlaytestRigidBody2DWriteback<State extends PlaytestObject>
         const pose = binding.read();
         if (pose === undefined || bodies.get(key) !== binding) continue;
         if (!isPlaytestRigidBody2DPose(pose)) throw Error('Invalid native RigidBody2D pose');
-        const { x, y, angle, vx, vy, spin, frozen } = pose;
-        samples.push({ key, binding, target, pose: { x, y, angle, vx, vy, spin, frozen } });
+        const { x, y, angle, vx, vy, spin, frozen, sleeping } = pose;
+        if ('sleeping' in target && sleeping === undefined) throw Error('Missing native RigidBody2D sleep state');
+        samples.push({ key, binding, target, pose: { x, y, angle, vx, vy, spin, frozen,
+          ...(sleeping !== undefined && { sleeping }) } });
       }
       const receipts: StoreWritebackReceipt[] = [];
       for (const { key, binding, target, pose } of samples) {

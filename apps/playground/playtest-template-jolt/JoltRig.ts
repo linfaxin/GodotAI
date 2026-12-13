@@ -27,6 +27,7 @@ export default class JoltRig extends Node3D {
   publish: (message: PlaytestObject) => boolean = () => false;
 
   readonly playtest = new PlaytestController({
+    inputMap: { keys: { Space: 'latch', ArrowRight: 'push', 'Gamepad0.Button0': 'latch', 'Gamepad0.Button15': 'push' } },
     contract: { version: 1, stateVersion: this.store.stateVersion, tickRate: 60, checkpointVersion: 1,
       ...(this.solverAvailable && { checkpointTakeover: true }),
       actions: ['latch', 'push'], assertions: { connected: 'checkpoint', driven: 'target' } },
@@ -95,7 +96,7 @@ export default class JoltRig extends Node3D {
   }
 
   _notification(what: number) {
-    if (what === Node.NOTIFICATION_APPLICATION_FOCUS_OUT || what === Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT) this.playtest?.releaseInput();
+    if (what === Node.NOTIFICATION_APPLICATION_FOCUS_OUT || what === Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT) this.playtest?.releaseInput('native-focus');
   }
 
   _physics_process(delta: number) { if (!this.get_tree()?.paused) this.playtest.advance(delta); }

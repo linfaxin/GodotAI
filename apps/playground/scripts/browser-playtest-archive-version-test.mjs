@@ -74,7 +74,7 @@ try {
   }, JSON.stringify(match.result.verification));
   assert(historicalRequests > 4);
   await writeFile(path.join(output, 'result.json'), JSON.stringify({ checkedCorruptManifest: true, historicalRequests,
-    releaseId: header.releaseId, parked: match.result.parked }, null, 2));
+    releaseId: header.releaseId, historicalCandidateId: header.candidateId, parked: match.result.parked }, null, 2));
 } finally {
   await browser?.close();
   await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));

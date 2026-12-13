@@ -25,7 +25,13 @@ test('passive recorder sends bounded plain JSON over console metadata with the b
  context.emit('close');assert.equal(context.listenerCount('console'),0);
 });
 test('oversize, cyclic, binary and accessor metadata become explicit recorder failures without invoking getters',async()=>{
- for(const source of ['__record("x".repeat('+PASSIVE_RECORDER_MAX_BYTES+'))','(()=>{const value={};value.self=value;return __record(value);})()','__record(new Uint8Array(8))','__record({get unsafe(){globalThis.getterCalled=true;return 1;}})']){
+ for(const source of [
+  '__record("中".repeat('+PASSIVE_RECORDER_MAX_BYTES+'/2))',
+  '__record("x".repeat('+PASSIVE_RECORDER_MAX_BYTES+'))',
+  '(()=>{const value={};value.self=value;return __record(value);})()',
+  '__record(new Uint8Array(8))',
+  '__record({get unsafe(){globalThis.getterCalled=true;return 1;}})',
+ ]){
   const context=new RecorderContext(),errors=[],records=[];
   const control=await installPassiveRecorder(context,'__record',(_source,value)=>records.push(value),{onError:error=>errors.push(error)});
   await context.run(source);assert.equal(records.length,0);assert.equal(errors.length,1);assert.equal(context.run('globalThis.getterCalled'),undefined);assert.throws(()=>control.assertHealthy(),/E_PASSIVE_RECORDER/);control.dispose();

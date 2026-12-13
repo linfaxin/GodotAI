@@ -127,8 +127,10 @@ async function extractPlaytestRange(filename, args) {
 }
 
 export async function bundlePlaytestReplay(archive, { out, timeline: requestedTimeline, step, frameId, feedbackId,
-  before = 180, after = 120, previewBase, includeRuntime = false, playerCapture = false, onlineFeedback = false }) {
+  before = 180, after = 120, previewBase, includeRuntime = false, playerCapture = false, onlineFeedback = false, initialOnly = false }) {
   if (onlineFeedback && !playerCapture) throw Error('Online feedback requires bundle-player');
+  if (initialOnly && (!playerCapture || onlineFeedback || [requestedTimeline, step, frameId, feedbackId].some(v => v !== undefined)))
+    throw Error('--initial-only requires a local player with no replay selection');
   if (!out || !previewBase) throw Error('Choose --out NEW_DIR and --preview-base URL');
   if (!playerCapture && feedbackId === undefined && frameId === undefined && (!Number.isSafeInteger(step) || step < 0))
     throw Error('bundle-replay requires --feedback-id ID, --frame-id ID or --step N');
@@ -148,10 +150,25 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
     if (!feedback) throw Error('No saved feedback at the selected step and timeline');
     clip = await archive.excerpt({ path: timeline, feedback, before, after });
   } else if (archive.header.clip) throw Error('试玩发布需要完整的构建归档');
+  if (playerCapture && !onlineFeedback && !initialOnly && archive.paths().every(path => path.through === 0))
+    throw Error('仅初始帧请使用 --initial-only，独立启动包将包含项目源码及初始 KV');
   const { releaseId, candidateId, descriptorHash, buildKey, artifactId, sourceRevision, artifactSet, packs, compiled } = archive.header;
+  let start, startAsset;
+  if (initialOnly) {
+    await archive.validatePortable();
+    const project = JSON.parse(archive.project());
+    if (!project.files || typeof project.files !== 'object' || Array.isArray(project.files) || !Object.keys(project.files).length)
+      throw Error('独立启动包需要原始工程快照');
+    const { initial, contract, recordingRun, storeHistoryDurationMs } = archive.header;
+    const frameId = archive.frameTarget('original', 0).frameId;
+    start = new TextEncoder().encode(JSON.stringify({ version: 1, step: 0, frameId, project, recordingRun, initial, contract,
+      storeHistoryDurationMs, releaseId, candidateId, descriptorHash, buildKey, artifactId, sourceRevision }));
+    startAsset = { bytes: start.byteLength, sha256: await playtestDigest(start), frameId };
+    includeRuntime = true;
+  }
   const { releaseRoot: _originalRoot, ...releaseContext } = compiled.releaseContext ?? {};
   const { generation: _originalGeneration, ...manifest } = compiled;
-  const launch = { version: 1, previewBase: root.href,
+  const launch = { version: initialOnly ? 2 : 1, previewBase: root.href, ...(startAsset && { startAsset }),
     releaseId, candidateId, descriptorHash, buildKey, artifactId, sourceRevision, packs,
     ...(artifactSet ? { artifactSet } : {}), ...(onlineFeedback && { onlineFeedback: { contract: archive.header.contract } }), compiled: { ...manifest, releaseContext } };
   const application = playtestApplication;
@@ -163,6 +180,7 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
     const html = playerCapture ? 'scripts/playtest-player.html' : 'scripts/playtest-bundle.html';
     await copyFile(new URL(html, application), path.join(player, 'index.html'));
     await writeFile(path.join(player, 'launch.json'), JSON.stringify(launch));
+    if (start) await writeFile(path.join(player, 'initial.json'), start);
     if (clip) await writeFile(path.join(player, 'clip.json'), JSON.stringify(clip));
     await writeFile(path.join(player, 'player.js'), await buildPlaytestBrowserEntry('player'));
     if (playerCapture) {
@@ -190,6 +208,7 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
       }
     }
     return { directory, player: path.join(directory, 'player'), previewBase: root.href,
+      ...(startAsset && { startAsset, includesProjectAndInitialStorage: true }),
       ...(includeRuntime ? { preview: path.join(directory, 'preview') } : {}),
       ...(clip ? { range: clip.range, feedbackId: clip.feedback.feedbackId } : { buildKey, artifactId }) };
   } catch (error) {
@@ -205,17 +224,19 @@ node scripts/playtest-archive.mjs frame query FILE (--step N | --frame-id ID) [-
 node scripts/playtest-archive.mjs frame hit FILE --point X,Y [--step N | --frame-id ID] [--timeline ID] [--godot EXECUTABLE] [--timeout MS] [--dry-run]
 node scripts/playtest-archive.mjs frame evidence FILE (--step N | --frame-id ID) [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs frame screenshot FILE [--step N | --frame-id ID] --out FRAME.png [--timeline ID] [--godot EXECUTABLE] [--offline] [--cache NEW_FILE.godotrecord]
+node scripts/playtest-archive.mjs migrate FILE --out NEW_FILE
 node scripts/playtest-archive.mjs frame history FILE (--step N | --frame-id ID) [--timeline ID] [--dry-run]
+node scripts/playtest-archive.mjs frame history-page FILE [--timeline ID] [--from N] [--to N] [--direction forward|backward] [--limit N] [--cursor JSON] [--revision ID] [--dry-run]
 node scripts/playtest-archive.mjs frame storage FILE (--step N | --frame-id ID) --scope SCOPE [--key KEY] [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs frame history-dump FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--dry-run]
-node scripts/playtest-archive.mjs frame diff FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
-node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--dry-run]
+node scripts/playtest-archive.mjs frame diff FILE [--compat] [--revision ID] (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
+node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--compat] [--revision ID] [--dry-run]
   Plan ops: query, diff, history, evidence, events.
 node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--feedback-id ID] [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs feedback update FILE (--step N | --frame-id ID) --feedback-id ID --text TEXT [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline ID] [--before-id N] [--dry-run]
 node scripts/playtest-archive.mjs branches FILE
-node scripts/playtest-archive.mjs branches FILE create --name ID [--timeline ID] [--step N | --frame-id ID] [--out NEW_FILE.godotrecord | --dry-run]
+node scripts/playtest-archive.mjs branches FILE create --name ID_OR_LABEL [--compat] [--revision ID] [--timeline ID] [--step N|last | --frame-id ID] [--out NEW_FILE.godotrecord | --dry-run]
 node scripts/playtest-archive.mjs branches FILE checkout --timeline ID --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs branches FILE delete --timeline ID [--out NEW_FILE.godotrecord]
 node scripts/playtest-archive.mjs branches FILE truncate --timeline ID --step N [--out NEW_FILE.godotrecord]
@@ -227,7 +248,8 @@ node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair] [--feedback-id ID] [--step TARGET]
-node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--include-runtime] [--online-feedback]
+node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--include-runtime] [--online-feedback | --initial-only]
+    --initial-only includes project source, initial storage and runtime. No historical input or feedback.
 node scripts/playtest-archive.mjs serve-player (--player DIR --preview DIR | --project PROJECT.json) --inbox DIR --origin URL [--editor-origin URL] [--host HOST] [--port PORT]
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline ID] [--before 180] [--after 120] [--include-runtime] [--dry-run]
 node scripts/playtest-archive.mjs test TESTS.json --site DIRECTORY --out NEW_DIR
@@ -431,18 +453,33 @@ function playtestPngSize(bytes) {
   return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
 }
 
+const planOptions = { compat: { type: 'boolean' }, revision: { type: 'string' } };
+const readOptions = values => ({ compatibility: values.compat ? '1game' : undefined, expectedRevision: values.revision });
 async function framePlan(filename, args) {
-  const { values } = parseArgs({ args, options: { 'plan-file': { type: 'string' }, 'dry-run': { type: 'boolean' } } });
+  const { values } = parseArgs({ args, options: { ...planOptions, 'plan-file': { type: 'string' }, 'dry-run': { type: 'boolean' } } });
   if (!values['plan-file']) throw Error('frame plan requires --plan-file TASKS.json');
   const tasks = JSON.parse(await readFile(values['plan-file'], 'utf8'));
   if (!Array.isArray(tasks) || tasks.length < 1 || tasks.length > MAX_PLAYTEST_STORE_TASKS)
     throw Error('Expected a frame plan with 1–' + MAX_PLAYTEST_STORE_TASKS + ' tasks');
   const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
-  try { return withDryRun(archive.storePlan(tasks, () => archive.resolveTimeline()), trial); }
+  try { return withDryRun(archive.storePlan(tasks, () => archive.resolveTimeline(), readOptions(values)), trial); }
   finally { close(); }
 }
 
 async function readFrameCommand(operation, filename, args) {
+  if (operation === 'history-page' && filename) {
+    const { values } = parseArgs({ args, options: {
+      timeline: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, direction: { type: 'string' },
+      limit: { type: 'string' }, cursor: { type: 'string' }, revision: { type: 'string' }, 'dry-run': { type: 'boolean' },
+    } });
+    const cursor = values.cursor === undefined ? undefined : JSON.parse(values.cursor);
+    const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
+    try {
+      const timeline = archive.resolveTimeline(values.timeline ?? cursor?.timeline);
+      return withDryRun(archive.storeCommitPage(timeline, { from: integerOption(values, 'from'), to: integerOption(values, 'to'),
+        direction: values.direction, limit: integerOption(values, 'limit'), expectedRevision: values.revision, cursor }), trial);
+    } finally { close(); }
+  }
   if (operation === 'screenshot' && filename) return screenshotFrame(filename, args);
   if (operation === 'hit' && filename) return hitFrame(filename, args);
   if (!filename || !['list', 'query', 'diff', 'evidence', 'history', 'storage', 'history-dump', 'plan'].includes(operation)) throw Error(usage);
@@ -482,6 +519,7 @@ async function readFrameCommand(operation, filename, args) {
   const isDiff = operation === 'diff';
   const { values } = parseArgs({ args, options: {
     timeline: { type: 'string' }, 'dry-run': { type: 'boolean' },
+    ...(isDiff && planOptions),
     ...(['query', 'diff'].includes(operation) && { field: { type: 'string', default: '' } }),
     ...(operation === 'storage' && { scope: { type: 'string' }, key: { type: 'string' } }),
     ...(!isDiff ? { step: { type: 'string' }, 'frame-id': { type: 'string' } } : {
@@ -516,7 +554,7 @@ async function readFrameCommand(operation, filename, args) {
     }
     const result = operation === 'evidence' ? archive.frameEvidence(to.timeline, to.step, to.frameId)
       : operation === 'history' ? archive.frameStoreHistory(to.timeline, to.step, to.frameId)
-      : isDiff ? archive.diffFrames(from, to, values.field) : archive.queryFrame(to.timeline, to.step, values.field, to.frameId);
+      : isDiff ? archive.diffFrames(from, to, values.field, readOptions(values)) : archive.queryFrame(to.timeline, to.step, values.field, to.frameId);
     return withDryRun(result, trial);
   } finally { close(); }
 }
@@ -636,12 +674,20 @@ async function main([operation, filename, ...args]) {
   if (operation === 'branches' && filename) {
     const [action, ...flags] = args;
     if (action === 'create') {
-      const { values } = parseArgs({ args: flags, options: { name: { type: 'string' }, timeline: { type: 'string' },
+      const { values } = parseArgs({ args: flags, options: { ...planOptions, name: { type: 'string' }, timeline: { type: 'string' },
         step: { type: 'string' }, 'frame-id': { type: 'string' }, out: { type: 'string' }, 'dry-run': { type: 'boolean' } } });
       if (!values.name || values.out !== undefined && (!values.out.endsWith('.godotrecord') || values['dry-run']))
         throw Error(usage);
-      const step = integerOption(values, 'step');
+      const last = values.compat && values.step === 'last';
+      if (last && values['frame-id'] !== undefined) throw Object.assign(Error('Choose last or an explicit frame ID'), { code: 'CLI_BAD_ARGS' });
+      const step = last ? undefined : integerOption(values, 'step');
       const save = archive => {
+        if (values.compat) {
+          const state = archive.createAndCheckoutBranch(values.name, { timeline: values.timeline, step,
+            frameId: values['frame-id'], expectedRevision: values.revision });
+          return { ok: true, ...state, revision: archive.revision };
+        }
+        if (values.revision !== undefined) throw Error('Use --compat to pin the branch source revision');
         const timeline = archive.resolveTimeline(values.timeline);
         return { ok: true, ...archive.createBranch(values.name, { timeline, step, frameId: values['frame-id'] }) };
       };
@@ -661,13 +707,41 @@ async function main([operation, filename, ...args]) {
     const { archive, close } = await readPlaytestArchive(filename, { stateOnly: true });
     let result;
     try { result = action === 'delete' ? archive.planBranchDeletion(values.timeline)
-      : action === 'truncate' ? archive.planBranchTruncation(values.timeline, step) : archive.branchState(); }
+      : action === 'truncate' ? archive.planBranchTruncation(values.timeline, step) : { ...archive.branchState(), revision: archive.revision }; }
     finally { close(); }
     if (values.out) {
-      result = await publishPlaytestCopy(filename, values.out, copy => action === 'checkout'
-        ? copy.checkoutBranch(values.timeline) : action === 'truncate' ? copy.truncateBranch(result) : copy.deleteBranch(result));
+      // Reopen the staged file on an independent, read-only connection before
+      // it can become visible at --out. State-only recordings need no assets.
+      const verifyDeletion = async temporary => {
+        const staged = await readPlaytestArchive(temporary, { stateOnly: true });
+        try {
+          const state = staged.archive.branchState();
+          if (state.needsRepair || state.branches.some(path => path.id === values.timeline))
+            throw Error('Deleted branch or invalid checkout in the playtest copy');
+          await staged.archive.auditFrames();
+        } finally { staged.close(); }
+      };
+      const edit = copy => action === 'checkout' ? copy.checkoutBranch(values.timeline)
+        : action === 'truncate' ? copy.truncateBranch(result) : copy.deleteBranch(result);
+      result = await publishPlaytestCopy(filename, values.out, edit, undefined, action === 'delete' ? verifyDeletion : undefined);
     }
     console.log(JSON.stringify(result));
+    return;
+  }
+  if (operation === 'migrate' && filename) {
+    const { values } = parseArgs({ args, options: { out: { type: 'string' } } });
+    if (!values.out) throw Error('migrate requires a new --out file');
+    let receipt;
+    await publishPlaytestCopy(filename, values.out, async archive => {
+      receipt = await archive.migrateStagedCopy();
+    }, undefined, async temporary => {
+      const reopened = await readPlaytestArchive(temporary, { stateOnly: true });
+      try {
+        if (reopened.archive.schemaVersion !== 9 || (await reopened.archive.migrationEvidence()).digest !== receipt.digest)
+          throw Error('Migration could not be verified after reopen');
+      } finally { reopened.close(); }
+    });
+    console.log(JSON.stringify(receipt));
     return;
   }
   if (operation === 'extract') {
@@ -690,10 +764,12 @@ async function main([operation, filename, ...args]) {
       out: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' }, 'feedback-id': { type: 'string' },
       timeline: { type: 'string' }, before: { type: 'string' }, after: { type: 'string' },
       'preview-base': { type: 'string' }, 'include-runtime': { type: 'boolean' }, 'online-feedback': { type: 'boolean' }, 'dry-run': { type: 'boolean' },
+      'initial-only': { type: 'boolean' },
     } });
     const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
     try {
       const result = await bundlePlaytestReplay(archive, { out: values.out, timeline: values.timeline,
+        initialOnly: values['initial-only'],
         previewBase: values['preview-base'], includeRuntime: values['include-runtime'], playerCapture: operation === 'bundle-player', onlineFeedback: values['online-feedback'], feedbackId: values['feedback-id'],
         step: integerOption(values, 'step'), frameId: values['frame-id'], before: integerOption(values, 'before'),
         after: integerOption(values, 'after') });
@@ -713,7 +789,7 @@ async function main([operation, filename, ...args]) {
     let result;
     if (operation === 'inspect') {
       const updatedAt = archive.updatedAt;
-      result = { schemaVersion: archive.schemaVersion, header: archive.header, paths: archive.paths(), assets: archive.assetEntries(),
+      result = { schemaVersion: archive.schemaVersion, revision: archive.revision, header: archive.header, paths: archive.branchState().branches, assets: archive.assetEntries(),
         ...(updatedAt !== undefined && { updatedAt }) };
     }
     else if (operation === 'frames') result = archive.frames(timeline, Number(from), Number(to ?? from));
@@ -728,6 +804,6 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
   catch (error) {
     console.error(JSON.stringify({ ok: false, code: error.code ?? 'E_PLAYTEST', error: String(error),
       ...(error.diagnostics ? { diagnostics: error.diagnostics } : {}) }));
-    process.exitCode = 1;
+    process.exitCode = error.code === 'CLI_BAD_ARGS' ? 2 : 1;
   }
 }

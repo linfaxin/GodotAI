@@ -47,9 +47,16 @@ export async function installPassiveRecorder(context,name,callback,{onError}={})
  const browser=context.browser?.(),evidence=browser&&browserEvidence.get(browser);evidence?.recorders.add(control);
  try{await context.addInitScript(({name,prefix,maxBytes})=>{
   const debug=console.debug.bind(console),encoder=new TextEncoder();
+  // Worker snapshots are frequent. ASCII tokens already have their UTF-8 byte length.
+  const nonAscii=/[^\x00-\x7f]/;
   const serialize=value=>{
    const chunks=[],ancestors=new Set();let bytes=0;
-   const append=text=>{if(text.length>maxBytes||(bytes+=encoder.encode(text).byteLength)>maxBytes)throw Error('metadata exceeds 1 MiB');chunks.push(text);};
+   const append=text=>{
+    if(text.length>maxBytes-bytes)throw Error('metadata exceeds 1 MiB');
+    bytes+=nonAscii.test(text)?encoder.encode(text).byteLength:text.length;
+    if(bytes>maxBytes)throw Error('metadata exceeds 1 MiB');
+    chunks.push(text);
+   };
    const string=value=>{if(value.length>maxBytes)throw Error('metadata exceeds 1 MiB');append(JSON.stringify(value));};
    const write=(value,depth)=>{
     if(depth>64)throw Error('metadata nesting exceeds 64');

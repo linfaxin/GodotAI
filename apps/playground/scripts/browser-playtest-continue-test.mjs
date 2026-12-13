@@ -275,7 +275,8 @@ try {
   currentLinkParams.delete('feedbackId');
   currentLinkParams.delete('recordingRunId');
   await page.evaluate(hash => { location.hash = hash; }, currentLinkParams.toString());
-  await status('已核验并停在第 ' + (cut + 1) + ' 步');
+  // Finishing during the first-write barrier can leave exactly one new frame.
+  await status(replaced.committedThrough === cut + 1 ? '原记录已核验到末尾' : '已核验并停在第 ' + (cut + 1) + ' 步');
   assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
   result.selectedFeedback = { feedbackId, bundleAnchor: bundled.range.anchor, localLink: true,
     missingFeedbackRejected: true, frameOnlyLinkStillOpens: true };

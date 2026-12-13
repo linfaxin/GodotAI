@@ -42,3 +42,42 @@ export function diffStoreValues(before: PlaytestValue | undefined, after: Playte
   visit(before, after, field, 0);
   return changes;
 }
+
+/** Immutable visible path, ordered by absolute capture step (not simulated time). */
+export interface PlaytestPathSnapshot {
+  archiveId: string;
+  timeline: string;
+  revision: string;
+  frames: readonly { step: number; frameId: string }[];
+}
+
+/** Prove prefix eviction + tail growth before moving a position across revisions. */
+export function rebasePlaytestPosition(previous: PlaytestPathSnapshot, current: PlaytestPathSnapshot,
+  index: number, mode: 'fixed' | 'exact' | 'slider' = 'fixed') {
+  const validate = (path: PlaytestPathSnapshot) => {
+    const ids = new Set<string>();
+    if (!path.archiveId || !path.revision || !path.timeline || !path.frames.length) throw Error('Missing playtest path identity');
+    for (const [i, frame] of path.frames.entries()) {
+      if (!Number.isSafeInteger(frame.step) || frame.step < 0 || i && frame.step !== path.frames[i - 1].step + 1
+        || !frame.frameId || ids.has(frame.frameId)) throw Error('Invalid playtest path identity');
+      ids.add(frame.frameId);
+    }
+    return ids;
+  };
+  const original = validate(previous);
+  validate(current);
+  const offset = current.frames[0].step - previous.frames[0].step;
+  if (current.timeline !== previous.timeline || current.archiveId !== previous.archiveId
+    || !Number.isSafeInteger(index) || !previous.frames[index] || offset < 0 || offset >= previous.frames.length
+    || current.frames.length < previous.frames.length - offset
+    || (current.revision !== previous.revision ? mode === 'fixed' : offset || current.frames.length !== previous.frames.length))
+    throw Error('Playtest path changed');
+  for (const [i, frame] of current.frames.entries()) {
+    const old = previous.frames[i + offset];
+    if (old ? old.frameId !== frame.frameId : original.has(frame.frameId)) throw Error('Playtest path changed');
+  }
+  if (index < offset && mode !== 'slider') throw Error('Playtest frame expired');
+  const next = Math.max(0, index - offset);
+  return { archiveId: current.archiveId, revision: current.revision, timeline: current.timeline,
+    ...current.frames[next], index: next, clamped: index < offset };
+}

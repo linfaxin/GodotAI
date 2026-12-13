@@ -413,8 +413,19 @@ try {
   await sender.get('replay-prepare').click();
   const expectedShareSummary = '第 2–5 步 · 反馈第 4 步 · ' + selectedFeedback.text;
   await sender.get('replay-summary').filter({ hasText: expectedShareSummary }).waitFor();
-  async function downloadSharedClip(filename) {
-    const [download] = await Promise.all([senderPage.waitForEvent('download', { timeout: 60_000 }), share.click()]);
+  async function downloadSharedClip(filename, wholeWindow = false) {
+    const scope = sender.get('feedback-scope');
+    if (wholeWindow) await scope.selectOption('window');
+    else assert.equal(await scope.inputValue(), 'single');
+    const pending = senderPage.waitForEvent('download', { timeout: 60_000 });
+    await share.click();
+    if (wholeWindow) {
+      const modal = senderPage.locator('dialog:modal').filter({ hasText: '下载包含以上全部反馈的片段' });
+      await modal.getByText(selectedFeedback.text, {exact: false}).waitFor();
+      await modal.getByText(newerFeedback.text, {exact: false}).waitFor();
+      await modal.getByRole('button', {name: '下载包含以上全部反馈的片段'}).click();
+    }
+    const download = await pending;
     assert.equal(download.suggestedFilename(), 'playtest-2-5.godotrecord');
     await download.saveAs(filename);
   }
@@ -430,10 +441,16 @@ try {
   assert.deepEqual(sharedArchive.header.clip, { timeline: 'candidate', first: 2, last: 5,
     feedbackTarget: { step: feedbackFrame.step, frameId: feedbackFrame.frameId, feedbackId: selectedFeedback.feedbackId },
     owners: [{ path: 'original', first: 2, last: 2 }, { path: 'candidate', first: 3, last: 5 }] });
-  // Separate exports have independent modification times. Compare the archived content.
-  assert.deepEqual(check('inspect', hostedFile), { ...sharedArchive, updatedAt: host.receipt.updatedAt });
-  for (const [op, ...args] of [['frames', 'original', '2', '5'], ['observations', 'original']])
-    assert.deepEqual(check(op, hostedFile, ...args), check(op, sharedClip, ...args));
+  // Each independent export owns its revision, even when its content is identical.
+  const hostedArchive = check('inspect', hostedFile);
+  for (const file of [hostedArchive, sharedArchive]) assert.match(file.revision, /^[0-9a-f-]{36}$/);
+  assert.notEqual(hostedArchive.revision, sharedArchive.revision);
+  assert.deepEqual(hostedArchive, { ...sharedArchive, revision: hostedArchive.revision, updatedAt: host.receipt.updatedAt });
+  assert.deepEqual(check('frames', hostedFile, 'original', '2', '5'), check('frames', sharedClip, 'original', '2', '5'));
+  // The legacy host call retains the whole observation window. The UI defaults to the selected note.
+  const allNotes = check('observations', hostedFile, 'original').filter(item => item.kind === 'feedback');
+  assert.deepEqual(allNotes.map(item => item.data.feedbackId), [selectedFeedback.feedbackId, newerFeedback.feedbackId]);
+  assert.deepEqual(check('observations', sharedClip, 'original'), [allNotes[0]]);
   const sharedFeedback = check('feedback', 'list', sharedClip, '--frame-id', feedbackFrame.frameId);
   assert.equal(sharedFeedback.items.find(item => item.feedbackId === selectedFeedback.feedbackId)?.text, selectedFeedback.text);
   const verifiedShare = check('verify', sharedClip);
@@ -446,7 +463,8 @@ try {
   });
   await sender.get('replay-share-prefix').check();
   const sharedPrefix = path.join(directory, 'browser-shared-prefix.godotrecord');
-  await downloadSharedClip(sharedPrefix);
+  await downloadSharedClip(sharedPrefix, true);
+  assert.deepEqual(check('observations', sharedPrefix, 'original'), allNotes);
   await sender.status('已下载回放片段。也可手动复制选中的反馈分享链接。');
   assert.equal(await sender.get('replay-share-link-text').inputValue(), sharedLink);
   assert.deepEqual(check('inspect', sharedPrefix).header.clip, { ...sharedArchive.header.clip, replayPrefix: true });

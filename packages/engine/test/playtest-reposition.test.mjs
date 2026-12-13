@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ControlledPlaytestStore, PlaytestController, PLAYTEST_CHANNEL } from '../dist/playtest/game.js';
+import { playtestSimulationTimeMs, ControlledPlaytestStore, PlaytestController, PLAYTEST_CHANNEL } from '../dist/playtest/game.js';
 import { PlaytestCheckpointRolledBack, PlaytestSession } from '../dist/playtest/session.js';
 import { createWorkerPlaytest } from '../dist/browser/dedicated/worker-playtest.js';
 
@@ -15,7 +15,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 
 // Exercise the actual Session, Worker presentation gate, controller and Store using an in-process port.
 // Only the native ticks, compositor and optional host storage are simulated.
-function harness(t, { staged = true, declared = true, oldWorker = false, asyncPresentation = false, seed } = {}) {
+function harness(t, { staged = true, declared = true, oldWorker = false, asyncPresentation = false, seed, historyRequirement, archiveProtocol } = {}) {
   const owner = {}, runId = 'reposition';
   const events = [], reads = [], commands = [];
   let listener, serial = 0, host = { score: 0 }, shown = 0;
@@ -23,7 +23,7 @@ function harness(t, { staged = true, declared = true, oldWorker = false, asyncPr
   const contract = {
     version: 1, tickRate: 60, stateVersion: 'counter', actions: ['go', 'stop'], storage: true, pointers: true,
     checkpointVersion: 1, checkpointTakeover: true, ...(declared && { checkpointInPlace: true }),
-    ...(seed && { seed, randomAlgorithm: 'xorshift32-v1' }),
+    ...(seed && { seed, randomAlgorithm: 'xorshift32-v1' }), ...(historyRequirement && { historyRequirement }), ...(archiveProtocol && { archiveProtocol }),
     assertions: { valid: 'invariant' },
   };
   const post = data => {
@@ -35,7 +35,7 @@ function harness(t, { staged = true, declared = true, oldWorker = false, asyncPr
   const worker = createWorkerPlaytest('capture', { status: () => ({ identity: owner, ready: true }), startupComplete: () => true, post });
   const store = new ControlledPlaytestStore('counter', { count: 0 }, seed, {
     storageBinding: {
-      snapshot: () => host,
+      snapshot: () => faults.changedHost ? { score: -1 } : host,
       replace(next, previous) {
         assert.deepEqual(host, previous);
         if (faults.storage) throw Error('KV changed');
@@ -51,7 +51,11 @@ function harness(t, { staged = true, declared = true, oldWorker = false, asyncPr
       if (data.afterDraw) queueMicrotask(draw);
       return sent;
     },
-    advance(n) { shown = n; store.commit({ count: n }); store.writeStorage('score', n); },
+    advance(n) {
+      shown = historyRequirement ? store.storeHistory.dump().frames.at(-4).state.count : n;
+      store.commit({ count: shown });
+      store.writeStorage('score', shown);
+    },
     observe() { return { native: { marker: shown }, assertions: { valid: true } }; },
     restore: {
       validate: state => Number.isSafeInteger(state.count), rebuild: () => true,
@@ -254,4 +258,109 @@ test('safe stop rejects unconsumed input and in-flight solves yet permits a sett
     assert.equal(stopped.step, 1);
     await assert.rejects(h.session.confirmParkedDraw(1), /not-parked/);
   }
+});
+
+for (const staged of [true, false]) {
+  for (const fault of ['ack-abort', 'present-error', 'pre-abort']) {
+    test(`first checkpoint candidate cannot escape without a source (${fault}, staged=${staged})`, async t => {
+      const h = harness(t, { asyncPresentation: true, staged });
+      const ac = new AbortController();
+      if (fault === 'pre-abort') ac.abort();
+      if (fault === 'present-error') h.faults.present.add(5);
+      let premature;
+      h.session.subscribe(e => {
+        if (e.command === 'restore-checkpoint' && e.kind === 'ack') {
+          premature = assert.rejects(h.session.send('takeover'), /presentation-unconfirmed/);
+          if (fault === 'ack-abort') ac.abort();
+        }
+      });
+      await assert.rejects(h.session.restore(frame(5), 8, h.read('new'), { signal: ac.signal }),
+        fault === 'present-error' ? /checkpoint-failed/ : { name: 'AbortError' });
+      await premature;
+      assert.equal(h.session.replaySourceEnd, undefined);
+      await assert.rejects(h.session.send('takeover'), fault === 'pre-abort' ? /source-unavailable/ : /ended/);
+      if (fault === 'pre-abort') await h.install();
+    });
+  }
+}
+
+test('explicit fork checks the committed projection under the checkpoint barrier', async t => {
+  const h = harness(t, { asyncPresentation: true });
+  const verify = step => h.session.send('verify-parked-fork', { step });
+  await assert.rejects(verify(1), /fork-unavailable/);
+  await h.install();
+  assert.equal((await verify(2)).mode, 'parked');
+  await assert.rejects(verify(3), /fork-unavailable/);
+  h.faults.changedHost = true;
+  await assert.rejects(verify(2), /fork-state-changed/);
+  h.faults.changedHost = false;
+  await assert.rejects(h.session.restoreInPlace(2, frame(5), 7, h.read('refused'), {
+    async beforeCommit() {
+      await assert.rejects(verify(5), /fork-unavailable/);
+      throw Error('checkout denied');
+    },
+  }), PlaytestCheckpointRolledBack);
+  assert.deepEqual(h.state(), [2, 2, 2, 2, 2]);
+  assert.equal((await verify(2)).step, 2);
+  await h.session.restoreInPlace(2, frame(5), 7, h.read('accepted'), {
+    async beforeCommit() { await assert.rejects(verify(5), /fork-unavailable/); },
+  });
+  assert.deepEqual(h.state(), [5, 5, 5, 5, 5]);
+  assert.equal((await verify(5)).step, 5);
+  await h.session.send('takeover');
+  await assert.rejects(verify(5), /fork-unavailable/);
+});
+
+test('a pending effect blocks explicit fork without consuming the event', async t => {
+  const h = harness(t);
+  const source = frame(2);
+  source.checkpoint.pending = [{ kind: 'native', name: 'score', value: 9 }];
+  await h.install(source);
+  await assert.rejects(h.session.send('verify-parked-fork', { step: 2 }), /fork-unavailable/);
+  assert.deepEqual(h.store.captureCheckpoint(new Set(['go'])).pending, source.checkpoint.pending);
+});
+
+for (const base of [0, 2, 4, null]) {
+  test('first gameplay undo needs three prior commits, retained baseline=' + base, async t => {
+    const h = harness(t, { historyRequirement: { commits: 3 } });
+    const frames = Array.from({ length: 6 }, (_, n) => ({ state: { count: n }, tickedTimeMs: playtestSimulationTimeMs(frame(n)),
+      timestamp: n, reason: n ? 'tick' : 'init' })).slice(base ?? 0);
+    const history = base === null ? undefined : JSON.stringify({ frames, initialState: { count: 0 }, currentFrameIndex: frames.length - 1,
+      tickedTimeMs: frames.at(-1).tickedTimeMs, coverage: { entries: frames.length, fromStep: base, fromIndex: 0,
+        toStep: 5, toIndex: 0, gaps: [] } });
+    const restore = h.session.restore(frame(5), 8, h.read('undo'), { history });
+    if (base === null || base > 2) {
+      await assert.rejects(restore, /checkpoint-history-insufficient/);
+      await assert.rejects(h.session.send('takeover'), /ended/);
+      assert.deepEqual(h.state(), [0, 0, 0, 0, 0]);
+      return;
+    }
+    await restore;
+    await h.session.send('takeover');
+    h.game.input('stop', true);
+    h.game.postStep(clock(6));
+    h.tick(7);
+    assert.equal(h.events.find(event => event.kind === 'frame').frame.store.count, 2);
+    assert.deepEqual(h.state(), [2, 2, 2, 2, 6]);
+  });
+}
+
+test('v9 replay accepts one validated fragmented source frame above the batch limit', async t => {
+  const h = harness(t, { archiveProtocol: 9 });
+  const header = await h.session.send('describe');
+  const large = { ...frame(1), store: { count: 1, blob: 'x'.repeat(600 * 1024) } };
+  await h.session.prepare(header, 1, 1, async () => [large]);
+  assert.ok(h.commands.some(c => c.command === 'source' && c.transferId));
+});
+
+test('v9 large checkpoint crosses the Worker in bounded commands and retains the exact draw target', async t => {
+  const h = harness(t, { archiveProtocol: 9 });
+  const blob = '✓'.repeat(180000);
+  const large = n => ({ ...frame(n), store: { count: n, blob } });
+  await h.session.restore(large(2), 8, h.read('large'));
+  assert.equal(h.store.value.blob, blob);
+  await h.session.restoreInPlace(2, large(5), 8, h.read('large'));
+  assert.deepEqual(h.state(), [5, 5, 5, 5, 5]);
+  assert.ok(h.commands.filter(c => c.command === 'command-payload-part').length >= 16);
+  for (const packet of h.commands) assert.ok(Buffer.byteLength(JSON.stringify(packet)) < 256 * 1024);
 });

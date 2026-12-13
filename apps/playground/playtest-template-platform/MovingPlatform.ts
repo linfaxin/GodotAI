@@ -45,6 +45,7 @@ export default class MovingPlatform extends Node2D {
   publish: (message: PlaytestObject) => boolean = () => false;
 
   readonly playtest = new PlaytestController({
+    inputMap: { keys: { Space: 'jump', 'Gamepad0.Button0': 'jump' } },
     contract: { version: 1, checkpointVersion: 1, checkpointTakeover: true, stateVersion: this.store.stateVersion, tickRate: 60,
       actions: ['jump'], assertions: { inheritsVelocity: 'target' } },
     store: this.store,
@@ -88,7 +89,7 @@ export default class MovingPlatform extends Node2D {
 
   _notification(what: number) {
     if (what === Node.NOTIFICATION_APPLICATION_FOCUS_OUT || what === Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
-      this.playtest?.releaseInput();
+      this.playtest?.releaseInput('native-focus');
   }
 
   _physics_process(delta: number) {

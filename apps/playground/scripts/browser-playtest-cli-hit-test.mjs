@@ -65,6 +65,22 @@ const [first] = check('frame', 'list', recording, '--from', '1', '--to', '1').it
 assert.equal(run('frame', 'hit', recording, '--point', '0.5,1').status, 1);
 
 const backends = godot ? [[], ['--godot', godot]] : [[]];
+let rejected;
+if (process.argv.includes('--expect-unavailable')) {
+  const manifest = JSON.parse(await readFile(path.join(site, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.runtimeProfile, 'engine-2d-v1');
+  assert.equal(manifest.runtime.abi.playtest, 1);
+  assert.equal(manifest.runtime.abi.gameProbe, undefined);
+  const attempt = run('frame', 'hit', recording, '--frame-id', first.frameId, '--point', '0.02,0.02');
+  assert.equal(attempt.status, 1, attempt.error?.message ?? attempt.stdout);
+  const reason = JSON.parse(attempt.stderr);
+  assert.equal(reason.ok, false);
+  assert.equal(reason.code, 'E_PLAYTEST');
+  assert.match(reason.error, /viewport hit support: unsupported(?:\n|$)/);
+  rejected = { backend: 'web', reason: 'unsupported', exitCode: attempt.status };
+  backends.shift();
+}
+const hits = [];
 for (const backend of backends) {
   const before = check('frame', 'hit', recording, '--frame-id', first.frameId, '--point', '0.02,0.02', ...backend);
   assert.equal(before.frameId, first.frameId);
@@ -76,6 +92,8 @@ for (const backend of backends) {
   assert.match(after.target.path, /\/Back$/);
   const miss = check('frame', 'hit', recording, '--point', '0.9,0.9', ...backend);
   assert.equal(miss.target, null);
+  hits.push({ backend:backend.length ? 'native' : 'web', before, after, miss });
   console.log(JSON.stringify({ before, after, miss }));
 }
 assert.equal(await digest(recording), original);
+await writeFile(path.join(output, 'result.json'), JSON.stringify({ hits, rejected, sourceUnchanged:true }, null, 2) + '\n');

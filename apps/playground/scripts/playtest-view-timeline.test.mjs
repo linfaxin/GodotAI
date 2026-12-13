@@ -5,7 +5,7 @@ import { createViewTimeline, lastDueStep, pagedDueStep, viewTimeMs } from '../sr
 
 const receipt = step => ({ step, frameId: 'id-' + step, timeMs: step * 20 });
 
-function player(t, { first = 1, last = 10, draw = async ({ step }) => receipt(step), dueStep } = {}) {
+function player(t, { first = 1, last = 10, draw = async ({ step }) => receipt(step), dueStep, changed } = {}) {
   let now = 0;
   const callbacks = new Set(), events = [], draws = [], starts = [];
   t.mock.method(performance, 'now', () => now);
@@ -19,7 +19,7 @@ function player(t, { first = 1, last = 10, draw = async ({ step }) => receipt(st
     first, last, tickRate: 60,
     dueStep: dueStep ?? ((from, due) => lastDueStep(from, last, due, step => receipt(step).timeMs)),
     async draw(request) { draws.push(request.step); return draw(request); },
-    changed(state) { events.push(state); },
+    changed(state) { events.push(state); changed?.(state); },
   });
   t.after(() => timeline.dispose());
   return { timeline, draws, starts, events, current: () => events.at(-1), tick: async at => {
@@ -88,17 +88,19 @@ test('synchronous drag, repeated steps and play wait for the final clamped frame
   timeline.step(-1);
   timeline.play();
   await flush();
-  assert.deepEqual(draws, [9]);
+  assert.deepEqual(draws, [9, 10, 10, 9]);
   assert.deepEqual(starts, [9], 'the new frame must be visible before playback starts');
   assert.equal(current().status, 'playing');
   await tick(20);
+  assert.equal(current().status, 'playing');
+  await tick(21);
   assert.equal(current().status, 'ended');
   await timeline.stop();
-  assert.deepEqual(draws, [9, 10, 4]);
+  assert.deepEqual(draws, [9, 10, 10, 9, 10, 4]);
   assert.equal(current().status, 'paused');
 });
 
-test('rate changes preserve elapsed time between frames and pause waits for an outstanding draw', async t => {
+test('rate changes restart at the visible frame and pause waits for an outstanding draw', async t => {
   const delayed = Promise.withResolvers();
   const { timeline, current, tick, draws } = player(t, {
     async draw({ step }) {
@@ -111,6 +113,8 @@ test('rate changes preserve elapsed time between frames and pause waits for an o
   await tick(14);
   timeline.setRate(2);
   await tick(17);
+  assert.deepEqual(draws, [1]);
+  await tick(24);
   assert.deepEqual(draws, [1, 2]);
   await tick(80);
   const paused = timeline.pause();
@@ -176,4 +180,63 @@ test('a frame ID mismatch cannot confirm an address with the same step', async t
   await timeline.seek(5, 'stale-id');
   assert.equal(current().status, 'failed');
   assert.equal(current().visible, undefined);
+});
+
+test('1game clock uses the visible anchor and keeps simultaneous and exact-end frames', async t => {
+  const times = [0, 10, 10, 20];
+  const { timeline, current, tick } = player(t, { first: 0, last: 3,
+    draw: async ({ step }) => ({ step, timeMs: times[step] }),
+    dueStep: (from, due) => lastDueStep(from, 3, due, step => times[step]),
+  });
+  await timeline.seek(0);
+  timeline.play();
+  await tick(8);
+  timeline.setRate(2);
+  for (const [at, step] of [[10, 0], [13, 2], [14, 2], [18, 3], [19, 3]]) {
+    await tick(at);
+    assert.equal(current().visible.step, step);
+    assert.equal(current().playing, at < 19);
+  }
+  await timeline.step(-2.9);
+  assert.equal((await timeline.settled()).step, 1);
+  for (const delta of [NaN, Infinity, -0.5, 0]) assert.throws(() => timeline.step(delta));
+  assert.throws(() => timeline.seek(-1, 'unknown'));
+  timeline.play();
+  timeline.setRate(0);
+  await tick(1000);
+  assert.equal(current().visible.step, 1);
+  for (const rate of [-2, NaN, Infinity, 5]) {
+    timeline.setRate(rate);
+    assert.equal(current().rate, rate === 5 ? 5 : 1);
+  }
+});
+
+test('pause during replay reset cancels autoplay and still settles at the start', async t => {
+  const p = player(t, { changed: state => {
+    if (state.target.step === 1 && state.status === 'seeking') p.timeline.pause();
+  } });
+  await p.timeline.seek(10);
+  p.timeline.play();
+  assert.equal((await p.timeline.settled()).step, 1);
+  assert.equal(p.starts.length, 0);
+});
+
+test('compatible steps preserve intermediate positions and broken subscriptions cannot replay stale notifications', async t => {
+  const { timeline, draws } = player(t);
+  let calls = 0;
+  assert.throws(() => timeline.subscribe(() => { calls++; throw Error('first'); }), /first/);
+  const observed = [];
+  const unsubscribe = timeline.subscribe(state => { observed.push(state.status); if (state.visible) throw Error('listener'); });
+  await timeline.seek(1);
+  timeline.step(1);
+  timeline.step(1);
+  timeline.step(-1);
+  timeline.seek(7);
+  await timeline.seek(8);
+  assert.deepEqual(draws, [1, 2, 3, 2, 8]);
+  assert.equal(calls, 1);
+  assert.equal(observed.at(-1), 'paused');
+  unsubscribe();
+  await timeline.dispose();
+  assert.throws(() => timeline.subscribe(() => {}));
 });

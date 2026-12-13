@@ -10,18 +10,7 @@ import { ControlledPlaytestStore, MAX_FRAME_BYTES, MAX_PLAYTEST_STEPS, PLAYTEST_
 import { PlaytestCandidateComparison } from '../dist/playtest/session.js';
 import { servePlaytestArchive } from '../dist/playtest/archive-worker.js';
 import { BrowserPlaytestStore } from '../dist/playtest/browser-store.js';
-
-const hash = '1'.repeat(64);
-const contract = { version: 1, stateVersion: 'fixture-v1', tickRate: 60, actions: ['right'],
-  assertions: { reached: 'target' }, checkpointVersion: 1 };
-const playing = step => ({ store: { count: step, tag: '静'.repeat(100), list: [null, { key: 'value' }] },
-  native: {}, assertions: { reached: step >= 5 } });
-const header = { buildKey: hash, artifactId: hash, releaseId: hash, descriptorHash: hash, candidateId: hash,
-  recordingRun: { runId: 'fixture-run', workerId: 'fixture-worker', runConfigurationHash: hash },
-  sourceRevision: 0, compiled: {}, packs: [hash], contract, initial: playing(0) };
-const frame = (step, store = playing(step).store) => ({ ...playing(step), store, step, input: [], held: [], effects: [],
-  clock: { physicsFrame: step, iteration: step, rendersBeforeStep: step }, checkpoint: { timers: [], pending: [], heldOrder: [] },
-  extension: { step, owner: 'fixture' } });
+import { hash, contract, playing, header, frame, createPortableFixture } from './fixtures/portable-record.mjs';
 
 function adapt(sqlite, beforeExec) {
   return {
@@ -32,28 +21,6 @@ function adapt(sqlite, beforeExec) {
     one(sql, ...args) { return sqlite.prepare(sql).get(...args); },
     all(sql, ...args) { return sqlite.prepare(sql).all(...args); },
   };
-}
-
-async function createPortableFixture(db, version, options = {}) {
-  const encode = new TextEncoder();
-  const asset = encode.encode('fixture');
-  const assetHash = await playtestDigest(asset);
-  const payload = { sha256: assetHash, bytes: asset.length };
-  const release = encode.encode(JSON.stringify({ id: hash, engine: {
-    javascript: { path: 'engine.js', ...payload }, wasm: { path: 'engine.wasm', ...payload },
-  } }));
-  const assetPaths = ['preview.html', 'demo-release.json', 'engine.js', 'engine.wasm'];
-  const manifest = encode.encode(JSON.stringify({ engineReleaseId: hash,
-    payloads: Object.fromEntries(assetPaths.map(path => [path, payload])) }));
-  const descriptorHash = await playtestDigest(release), candidateId = await playtestDigest(manifest);
-  const portable = { ...header, descriptorHash, candidateId, packs: [assetHash],
-    compiled: { buildKey: hash, artifactId: hash, engineReleaseId: hash, packSha256: assetHash } };
-  const archive = PlaytestArchive.create(db, { ...portable, ...options }, version);
-  archive.setProject('{}');
-  await archive.addAsset({ path: 'engine-release.json', sha256: descriptorHash, bytes: release });
-  await archive.addAsset({ path: 'manifest.json', sha256: candidateId, bytes: manifest });
-  for (const path of [...assetPaths, `packs/${assetHash}.pck`]) await archive.addAsset({ path, sha256: assetHash, bytes: asset });
-  return archive;
 }
 
 test('archive modification time follows committed recording edits and survives sharing', async t => {
@@ -590,6 +557,30 @@ test('clips use absolute steps beyond the full capture limit and bound the store
   }
 });
 
+test('rolling cuts reject required Store history before writing, but old rolling archives still open', async () => {
+  const rolling = { ...contract, checkpointTakeover: true, checkpointRetention: true };
+  for (const historyRequirement of ['full', { commits: 2 }, { durationMs: 100 }]) {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = adapt(sqlite);
+      const options = { contract: { ...rolling, historyRequirement } };
+      await assert.rejects(createPortableFixture(db, PLAYTEST_SCHEMA_VERSION, { ...options, retentionSteps: 64 }), /Store history/);
+      const archive = await createPortableFixture(db, PLAYTEST_SCHEMA_VERSION, options);
+      archive.append('original', [frame(1)]);
+      const revision = archive.revision;
+      assert.throws(() => archive.append('original', [frame(2)], 64), /Store history/);
+      assert.equal(archive.revision, revision);
+      // Simulate the header written by a previous release.
+      db.exec('UPDATE header SET json=?', JSON.stringify({ ...archive.header, retentionSteps: 64 }));
+      const reopened = PlaytestArchive.open(db);
+      assert.deepEqual(reopened.frames('original', 1, 1), [frame(1)]);
+      assert.throws(() => reopened.continuationWindow(), /Store history/);
+      reopened.append('original', [frame(2)], 0);
+      assert.equal(reopened.paths()[0].through, 2);
+    } finally { sqlite.close(); }
+  }
+});
+
 test('enabling retention from a full recording preserves its encoding and protects frames on other timelines', async () => {
   for (const version of [1, 2]) {
     const sqlite = new DatabaseSync(':memory:');
@@ -956,6 +947,29 @@ test('a live clip freezes its committed frame and observation bounds while the s
     assert.equal(shared.frameTarget('original', 3).frameId, source.frameTarget('original', 3).frameId);
     assert.deepEqual(shared.feedbackAt('original', 2, null).items.map(note => note.text), ['Already committed']);
   } finally { input.close(); output.close(); }
+});
+
+test('an executable clip must retain the history required by its first checkpoint', async t => {
+  const database = () => {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    return adapt(db);
+  };
+  const source = await createPortableFixture(database(), PLAYTEST_SCHEMA_VERSION,
+    { contract: { ...contract, historyRequirement: 'full' } });
+  source.append('original', [1, 2, 3].map(step => ({ ...frame(step), storeCommits: [{ reason: 'advance', timestamp: step }] })));
+  await assert.rejects(source.extractClip(database(), 'original', 2, 3), { code: 'checkpoint_unavailable' });
+
+  const prefixed = database();
+  await source.extractClip(prefixed, 'original', 2, 3, { replayPrefix: true });
+  assert.deepEqual(PlaytestArchive.open(prefixed).replayFrames('original', 1, 3), source.frames('original', 1, 3));
+
+  const first = database();
+  await source.extractClip(first, 'original', 1, 3);
+  const clip = PlaytestArchive.open(first);
+  const history = JSON.parse(clip.checkpointStoreHistory('original', 1));
+  assert.equal(history.coverage.fromFrameId, source.frameTarget('original', 0).frameId);
+  assert.throws(() => clip.frameTarget('original', 0), /committed prefix/);
 });
 
 test('a clip may retain and verify the input prefix without exposing it as the selected range', async () => {
@@ -1932,4 +1946,121 @@ test('feedback-bounded shares stop at the selected input, even with 600 inputs o
     assert.equal(source.paths()[0].through, 610);
     assert.equal(opened.feedbackById('original', note.feedbackId).frameId, note.frameId);
   } finally { sqlite.close(); clip.close(); }
+});
+
+test('scoped feedback clips verify the preview across pages, preserve prefix and reject stale notes', async () => {
+  const handles = [];
+  function database() {
+    const db = new DatabaseSync(':memory:');
+    handles.push(db);
+    return adapt(db);
+  }
+  try {
+    const source = await createPortableFixture(database(), PLAYTEST_SCHEMA_VERSION);
+    source.append('original', [1, 2, 3, 4, 5].map(n => frame(n)));
+    source.finish('original', 'complete');
+    source.addFeedback('original', 1, 'outside');
+    const { feedbackId, frameId, step } = source.addFeedback('original', 4, 'chosen');
+    const target = { feedbackId, frameId, step };
+    const extra = source.addFeedback('original', 3, 'neighbour');
+    for (let i = 0; i < 70; i++) source.addFeedback('original', 4, 'other ' + i);
+    source.addObservation('original', 4, 'debug', { label: 'workspace only' });
+    const selection = { timeline: 'original', first: 3, last: 5, ...target, replayPrefix: true };
+    async function exportWith(feedbackScope, expectedFeedbackDigest) {
+      const output = database();
+      await source.extractClip(output, 'original', 3, 5, { replayPrefix: true, feedbackTarget: target,
+        feedbackScope, expectedFeedbackDigest });
+      const copy = PlaytestArchive.open(output);
+      await copy.validatePortable();
+      assert.equal(copy.replayFrames('original', 1, 5).length, 5);
+      assert.equal(copy.feedbackById('original', feedbackId).text, 'chosen');
+      return output;
+    }
+    const single = await source.previewFeedbackDelivery({ ...selection, feedbackScope: 'single' });
+    const full = await source.previewFeedbackDelivery({ ...selection, feedbackScope: 'window' });
+    assert.equal(single.notes.length, 1);
+    assert.equal(full.notes.length, 72);
+    assert.equal((await exportWith('single', single.digest)).all('SELECT * FROM observations').length, 1);
+    assert.equal((await exportWith('window', full.digest)).all('SELECT * FROM observations').length, 72);
+    assert.equal((await exportWith()).all('SELECT * FROM observations').length, 73);
+    source.updateFeedback('original', 3, 'updated', extra.feedbackId, extra.frameId);
+    await assert.rejects(exportWith('window', full.digest), { code: 'feedback_conflict' });
+    await exportWith('single', single.digest);
+    source.updateFeedback('original', 4, 'changed', feedbackId, frameId);
+    await assert.rejects(exportWith('single', single.digest), { code: 'feedback_conflict' });
+    await assert.rejects(exportWith('unknown'), /scope/);
+  } finally { for (const db of handles) db.close(); }
+});
+
+test('undo admission counts prior states, preserves the last gap and verifies the window baseline', async () => {
+  const { checkpointHistorySatisfies, validPlaytestContract } = await import('../dist/playtest/game.js');
+  for (const requirement of [{ commits: 0 }, { durationMs: -1 }, { commits: 1, durationMs: 3 }, 'unknown']) {
+    assert.equal(validPlaytestContract({ ...contract, historyRequirement: requirement }), false);
+  }
+  for (const gap of [0, 3, 8, 10]) {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const project = { ...contract, historyRequirement: { commits: 5 } };
+      const archive = PlaytestArchive.create(adapt(db), { ...header, contract: project });
+      archive.append('original', Array.from({ length: 10 }, (_, i) => ({ ...frame(i + 1),
+        ...(gap !== i + 1 && { storeCommits: [{ reason: 'advance', timestamp: i + 1 }] }) })));
+      const receipt = archive.checkpointStoreHistoryReceipt('original', 10);
+      const history = receipt.history;
+      const canUndo = checkpointHistorySatisfies(project.historyRequirement, history, 10);
+      assert.equal(canUndo, gap <= 5);
+      if (canUndo) assert.equal(JSON.parse(history).frames.at(-6).state.count, 5);
+      assert.equal(checkpointHistorySatisfies('full', history, 10), !gap);
+      assert.equal(checkpointHistorySatisfies({ durationMs: 80 }, history, 10), gap <= 5);
+      assert.equal(checkpointHistorySatisfies(project.historyRequirement, history, 9), false);
+      assert.equal(checkpointHistorySatisfies(project.historyRequirement, undefined, 10), false);
+      assert.equal(checkpointHistorySatisfies('diagnostic', undefined, 10), true);
+    } finally { db.close(); }
+  }
+});
+
+test('only explicit v9 accepts a large frame, independently of detailed history', async () => {
+  for (const detailed of [false, true]) {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const config = { ...contract, archiveProtocol: 9, ...(detailed && { storeHistoryMode: 'detailed' }) };
+      const archive = PlaytestArchive.create(adapt(db), { ...header, contract: config });
+      assert.equal(archive.schemaVersion, 9);
+      const row = frame(1, { tag: 'x'.repeat(512 * 1024) });
+      archive.append('original', [row]);
+      const reopened = PlaytestArchive.open(adapt(db));
+      assert.deepEqual(reopened.frames('original', 1, 1), [row]);
+      assert.deepEqual(await reopened.logicalTimelineDigest('original', 1), await reopened.logicalTimelineDigest('original', 1, 0));
+      assert.throws(() => reopened.append('original', [frame(2, { tag: 'x'.repeat(1024 * 1024) })]), /budget/);
+      assert.equal(reopened.paths()[0].through, 1);
+    } finally { db.close(); }
+  }
+});
+
+test('migration preserves v1 and v2 directly and after enabling v6 retention, including inherited IDs', async () => {
+  for (const version of [1, 2]) for (const window of [0, 64]) {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const connection = adapt(db);
+      const archive = await createPortableFixture(connection, version, {
+        contract: { ...contract, checkpointTakeover: true, checkpointRetention: true },
+      });
+      archive.append('original', [frame(1), frame(2), frame(3)]);
+      archive.finish('original', 'complete');
+      archive.forkAndAppendFirst('fork', 'original', 2, frame(3), undefined, undefined, window);
+      assert.equal(archive.schemaVersion, window ? 6 : version);
+      db.exec("DELETE FROM frame_ids WHERE step=1");
+      const known = archive.frameTarget('fork', 2);
+      const receipt = await archive.migrateStagedCopy();
+      const copy = PlaytestArchive.open(connection);
+      assert.equal(copy.schemaVersion, 9);
+      assert.deepEqual(await copy.migrationEvidence(), { digest: receipt.digest, timelines: receipt.timelines });
+      const migrated = copy.frameTarget('fork', 1);
+      assert.ok(migrated.frameId);
+      assert.deepEqual(migrated.legacySource, { digest: receipt.digest, path: 'original', step: 1 });
+      assert.equal(copy.frameTarget('original', 1).frameId, migrated.frameId);
+      assert.deepEqual(copy.frameTarget('fork', 2, known.frameId), known);
+      assert.deepEqual(receipt.timelines.map(t => t.missingIds), [1, 1]);
+      await copy.validatePortable();
+    } finally { db.close(); }
+  }
 });

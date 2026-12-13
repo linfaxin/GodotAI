@@ -18,39 +18,51 @@ export async function openPlayerSave(key: string) {
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     }),
-    write: (storage: PlaytestObject) => new Promise<void>((resolve, reject) => {
+    // Check the last observed value in the same transaction. An identical save is idempotent.
+    compareAndSet: (expected: unknown, next: PlaytestObject) => new Promise<void>((resolve, reject) => {
       const transaction = db.transaction(storeName, 'readwrite');
+      const objectStore = transaction.objectStore(storeName);
+      const read = objectStore.get(key);
+      read.onsuccess = () => {
+        const saved = JSON.stringify(read.result);
+        if (saved === JSON.stringify(next)) return;
+        if (saved !== JSON.stringify(expected)) { transaction.abort(); return; }
+        objectStore.put(next, key);
+      };
       transaction.oncomplete = () => resolve();
-      transaction.onabort = () => reject(transaction.error);
-      transaction.objectStore(storeName).put(storage, key);
+      transaction.onabort = () => reject(transaction.error ?? Error('玩家存档已被其他会话修改'));
     }),
   };
 }
 
-/** Persist the latest committed snapshot without making recording wait for storage. */
-export function queuePlayerSave(initial: PlaytestObject | undefined, write: (storage: PlaytestObject, json: string) => void | Promise<void>) {
-  let saved = JSON.stringify(initial);
+/** A slow local save may trail the recording. Keep only the latest committed snapshot. */
+export function createPlayerAutosave(write: (storage: PlaytestObject) => Promise<void>, onFailure: () => void) {
   let pending: PlaytestObject | undefined;
-  let busy = false;
+  let saving: Promise<void> | undefined;
+  let disabled = false;
 
   async function drain() {
-    while (pending) {
-      const storage = pending;
+    try {
+      while (pending) {
+        const next = pending;
+        pending = undefined;
+        await write(next);
+      }
+    } catch {
+      disabled = true;
       pending = undefined;
-      try {
-        const json = JSON.stringify(storage);
-        if (json === saved) continue;
-        await write(storage, json);
-        saved = json;
-      } catch { /* A failed local save does not invalidate the recording. */ }
+      onFailure();
+    } finally {
+      saving = undefined;
     }
-    busy = false;
   }
 
-  return (storage: PlaytestObject) => {
-    pending = storage;
-    if (busy) return;
-    busy = true;
-    setTimeout(() => { void drain(); }, 0);
+  return {
+    save(storage: PlaytestObject) {
+      if (disabled) return;
+      pending = storage;
+      saving ??= drain();
+    },
+    settled: () => saving,
   };
 }

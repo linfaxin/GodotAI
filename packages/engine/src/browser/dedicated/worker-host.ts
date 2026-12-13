@@ -1,4 +1,5 @@
 import { factsFromRuntimeSummary, isRuntimeSummary, sessionExitReason, type RuntimeSummary } from '../../session-facts.js';
+import {validPlaytestInputMap} from '../../playtest/input-lifecycle.js';
 import {PLAYTEST_CHANNEL} from '../../playtest/game.js';
 import {readParkedDrawProof, validParkedProbeStep, type ParkedDrawProof} from './worker-parked-probe.js';
 import {isScriptDiagnosticWatermark, readScriptDiagnostic, SCRIPT_DIAGNOSTICS_VERSION, type ScriptDiagnosticWatermark} from './worker-script-diagnostics.js';
@@ -317,6 +318,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
     if (!isWorkerEnvelope(raw) || !sameWorkerRun(raw, identity)) return;
     const m: any = raw;
     if (m.type === 'stop') { stop(m.cause, m.detail); return; }
+    if (m.type === 'editor-focus' && typeof m.focused==='boolean') { input?.editorFocus(m.focused); return; }
     if (m.type === 'input-script-request' || m.type === 'input-script-cancel') { receiveInputScript(raw); return; }
     if(m.type==='project-receipt'&&Number.isSafeInteger(m.projectSequence)){if(!finalized)toWorker({type:'project-receipt',projectSequence:m.projectSequence});return;}
     if (m.type === 'runtime-observation-request' && validInteractionId(m.requestId)) {
@@ -416,6 +418,8 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
     if (!lease.active) return;
     if (m.type === 'project-command' && running && isProjectData(m.data)) {
       if(!projectCommands?.reserve(m.commandSequence,workerProjectCommandBytes(m.data))){fail(Error('E_WORKER_PROJECT_COMMAND_BACKPRESSURE'));return;}
+      if(m.data.channel===PLAYTEST_CHANNEL && (m.data.command==='record'||m.data.command==='takeover')
+        && m.data.manual!==true && typeof m.data.request==='number') input?.physicalInput?.begin(m.data.request);
       try{toWorker({type:'project-command',commandSequence:m.commandSequence,data:m.data});publish();}catch(error){projectCommands.release(m.commandSequence);fail(error);}return;
     }
     if (m.type !== 'run' || started) return;
@@ -469,6 +473,10 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
         if(playtestInputGeneration===0)return;
         toData({ type: 'input', packet,...(playtestInputGeneration===undefined?{}:{playtestInputGeneration}) });
       },
+        requestEditorFocus: () => post({type:'editor-focus-request'}),
+        sendPhysicalInput: batch => {
+          if (playtestInputGeneration===batch.captureId) toData({type:'playtest-input',playtestInputGeneration,batch});
+        },
         sendState: state => toData({ type: 'host-state', state }), onGesture: () => { if(lease.active)void audio?.resumeFromGesture().catch(fail); }, onError: fail,benchmarkTimings:configuration.budgets.benchmarkTimingSamples>0 });
       control.onmessage = event => {
         const raw = event.data;
@@ -568,8 +576,21 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
             const message=m.data;
             if(message.channel===PLAYTEST_CHANNEL&&message.kind==='ack'&&(message.command==='record'||message.command==='takeover')&&
               typeof message.captureId==='number'&&Number.isSafeInteger(message.captureId)&&message.captureId>(playtestInputGeneration??0)){
-              input?.releaseHeld();
-              playtestInputGeneration=message.captureId;
+              if (message.manual!==true && typeof message.request==='number' && validPlaytestInputMap(message.inputMap)) {
+                playtestInputGeneration=message.captureId;
+                if (input?.physicalInput?.activate(message.request,message.captureId,message.inputMap)===false) {
+                  fail(Error('E_WORKER_INPUT_BACKPRESSURE'));
+                  return;
+                }
+              } else {
+                input?.physicalInput?.retire();
+                input?.releaseHeld();
+                playtestInputGeneration=message.captureId;
+              }
+            } else if (message.channel===PLAYTEST_CHANNEL) {
+              if (message.kind==='rejected' && typeof message.request==='number') input?.physicalInput?.reject(message.request);
+              if (message.kind==='capture-ended' && message.captureId===playtestInputGeneration ||
+                message.kind==='ack' && message.command==='end-recording') input?.physicalInput?.retire();
             }
             post(m);
           }

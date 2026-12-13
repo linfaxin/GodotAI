@@ -37,6 +37,8 @@ try {
     const handle = await page.waitForFunction(({ predicate, after }) => {
       const matches = {
         armed: frame => frame.store.phase === 'armed' && !frame.held.length,
+        separated: frame => frame.store.phase === 'moving' && !frame.assertions.collision
+          && frame.native.right.x - frame.native.left.x > 60,
         collision: frame => frame.assertions.collision,
         detached: frame => !frame.store.trackRight,
         attached: frame => frame.store.trackRight,
@@ -53,14 +55,16 @@ try {
   await panel();
   await press('rigid-body-template');
   await status('模板已打开');
-  await input('store-delta').check();
   await press('record');
   await status('正在录制。');
   await canvas.focus();
   await page.keyboard.press('Space', { delay: 64 });
   const armed = await frame('armed');
   await page.keyboard.press('ArrowRight', { delay: 64 });
-  const collision = await frame('collision', armed.step);
+  const separated = await frame('separated', armed.step);
+  assert.equal(separated.native.left.sleeping, false);
+  assert(separated.native.left.vx > 0);
+  const collision = await frame('collision', separated.step);
   assert.deepEqual(collision.store.left, collision.native.left);
   assert.deepEqual(collision.store.right, collision.native.right);
   assert(collision.native.right.vx > 1);
@@ -99,9 +103,21 @@ try {
   await status('已核验第 ' + (armed.step + 1) + '–');
 
   await panel();
+  // A separated pair can resume from public pose/velocity without solver internals.
+  await input('step').fill(String(separated.step));
+  await press('restore');
+  await status('已恢复第 ' + separated.step + ' 步');
+  const evidence = async () => JSON.parse(await input('evidence').textContent());
+  assert.equal((await evidence()).restoredFrom, separated.step);
+  assert.deepEqual((await evidence()).native, separated.native);
+  await press('resume');
+  await status('已核验第 ' + (separated.step + 1) + '–');
+  await panel();
   await input('step').fill(String(collision.step));
   await press('restore');
   await status('已核验并停在第 ' + collision.step + ' 步');
+  assert.equal((await evidence()).restoredFrom, undefined);
+  assert.deepEqual((await evidence()).native, collision.native);
   await press('takeover');
   await status('分支已就绪');
   await canvas.focus();
@@ -122,11 +138,13 @@ try {
 
   const { archive, close } = await readPlaytestArchive(filename);
   try {
+    assert(archive.schemaVersion >= 7, 'Expected the default delta-capable Store archive');
     const original = archive.paths().find(path => path.id === 'original');
     const branch = archive.paths().find(path => path.parent === 'original');
     assert.equal(branch.cut, collision.step);
     const states = archive.frames('original', 1, original.through);
     for (const [index, snapshot] of states.entries()) {
+      for (const body of [snapshot.native.left, snapshot.native.right]) assert.equal(typeof body.sleeping, 'boolean');
       assert.deepEqual(snapshot.store.left, snapshot.native.left, 'left pose at ' + snapshot.step);
       if (snapshot.store.trackRight) assert.deepEqual(snapshot.store.right, snapshot.native.right, 'right pose at ' + snapshot.step);
       else assert.deepEqual(snapshot.store.right, states[index - 1].store.right, 'detached pose at ' + snapshot.step);
@@ -135,7 +153,8 @@ try {
     assert.equal(branchFirst.store.trackRight, false);
     assert.deepEqual(branchFirst.store.right, collision.store.right);
     assert.deepEqual(branchFirst.native, states[collision.step].native);
-    const report = { browser: browser.version(), armed: armed.step, collision: collision.step,
+    const report = { browser: browser.version(), armed: armed.step, separated: separated.step, collision: collision.step,
+      sleepObserved: true, restoredFrom: separated.step, replayedThrough: collision.step,
       detached: detached.step, attached: attached.step, branch: branch.id, branchStart: branchFirst.step,
       originalThrough: original.through, branchThrough: branch.through, filename };
     await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2));

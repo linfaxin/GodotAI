@@ -1,3 +1,5 @@
+import {CaptureEventReceiver} from '../../playtest/capture-frame-parts.js';
+import {validPlaytestInputMap} from '../../playtest/input-lifecycle.js';
 import {PLAYTEST_CHANNEL} from '../../playtest/game.js';
 import {LIVE_STORE_CHANNEL, MAX_LIVE_STORE_TIMEOUT_MS, liveStoreError, liveStoreSequence, readLiveStoreCommand,
   type LiveStoreErrorCode} from '../../playtest/live.js';
@@ -10,7 +12,7 @@ type DrawCommand='view-frame'|'restore-checkpoint'|'present-parked'|'rollback-ch
 type Operation={command:CaptureCommand|DrawCommand;request:number;owner:object|undefined};
 type ParkedProbe={step:number;owner:object;after?:number;proof?:ParkedDrawProof};
 const captureCommand=(value:unknown):value is CaptureCommand=>value==='record'||value==='takeover';
-const captureSessionCommand=(value:unknown)=>value==='capture-state'||value==='pause-capture'||value==='resume-capture'||value==='capture-input-frame'||value==='capture-storage';
+const captureSessionCommand=(value:unknown)=>value==='confirm-capture'||value==='capture-state'||value==='pause-capture'||value==='resume-capture'||value==='capture-input-frame'||value==='capture-storage';
 const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||value==='restore-checkpoint'||value==='present-parked'||value==='rollback-checkpoint';
 
 export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,options:{
@@ -20,9 +22,10 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
   postLive?(request:number, owner:number, result:unknown):boolean;
   now?():number;
 }) {
+  const fragments=new CaptureEventReceiver();
   let capture:Operation|undefined,draw:(Operation&{step:number;positionId?:number})|undefined;
   let prepared:{owner:object;id:number}|undefined;
-  let activeCapture:{id:number;owner:object;manual:boolean}|undefined;
+  let activeCapture:{id:number;owner:object;manual:boolean;physical:boolean}|undefined;
   let inputGeneration=purpose?0:undefined;
   let renderSerial=0,iteration=0;
   let presentationUnconfirmed=false;
@@ -89,12 +92,16 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     },
     command(value:Packet, deliver:Deliver) {
       if (value.channel === LIVE_STORE_CHANNEL) return deliverLive(value, deliver);
+      if(value.channel===PLAYTEST_CHANNEL+'/physical')return false;
       if(value.channel!==PLAYTEST_CHANNEL)return deliver(undefined);
       const command=value.command,request=value.request;
       if(typeof request!=='number'||!Number.isSafeInteger(request)||request<1)return false;
       const status=options.status(),owner=status?.identity;
       if(command==='describe'&&purpose==='capture'&&!status&&options.startupComplete())
         return options.post({channel:PLAYTEST_CHANNEL,kind:'ack',command,request,recording:'unsupported'});
+      if(command==='verify-parked-fork'&&(draw||capture||activeCapture||presentationUnconfirmed||prepared||!status?.ready||purpose==='verify')){
+        reject(command,request,'fork-unavailable');return false;
+      }
       if((draw||capture)&&(drawCommand(command)||captureCommand(command)||command==='resume'||command==='prepare'||command==='seek')){
         reject(command,request,'playtest-operation-pending');return false;
       }
@@ -155,6 +162,10 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       }
       if(value.channel!==PLAYTEST_CHANNEL)return owner===undefined&&options.post(value,serialized);
       if(!isCurrent(owner))return false;
+      // Keep fragments within the project message budget until they reach the runner.
+      if(value.kind==='capture-fragment')return !!owner&&fragments.accept(owner,value)&&options.post(value,serialized);
+      if(value.transferId!==undefined&&(!owner||!fragments.takeParts(owner,value.transferId,value.transferChecksum)
+        ||value.transferField!=='frame'&&value.transferField!=='initial'||value.transferField in value))return false;
       if(value.kind==='parked'&&parkedProbe&&parkedProbe.owner===owner&&parkedProbe.step===value.step)
         parkedProbe.after??=renderSerial;
       const response=value.kind==='ack'||value.kind==='rejected';
@@ -164,7 +175,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         if(value.kind==='rejected')return options.post(value,serialized);
         const generation=(inputGeneration??0)+1;
         if(!options.post({...value,captureId:generation}))return false;
-        activeCapture={id:generation,owner,manual:value.manual===true};inputGeneration=generation;
+        activeCapture={id:generation,owner,manual:value.manual===true,physical:validPlaytestInputMap(value.inputMap)};inputGeneration=generation;
         return true;
       }
       if(response&&drawCommand(value.command)){
@@ -199,9 +210,12 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
           ...(value.checkpointInPlace===true&&purpose!=='verify'&&{checkpointDrawCommit:true})});
       }
       const frame=value.frame;
+      const clock={iteration,rendersBeforeStep:renderSerial,source:'worker'};
+      const captureFields=activeCapture===undefined?{}:{captureId:activeCapture.id};
+      if(value.transferId!==undefined&&value.transferField==='frame')
+        return options.post({...value,...captureFields,transferClock:clock});
       if(frame&&typeof frame==='object'&&!Array.isArray(frame)&&'clock' in frame&&frame.clock&&typeof frame.clock==='object'){
-        return options.post({...value,...(activeCapture===undefined?{}:{captureId:activeCapture.id}),
-          frame:{...frame,clock:{...frame.clock,iteration,rendersBeforeStep:renderSerial,source:'worker'}}});
+        return options.post({...value,...captureFields,frame:{...frame,clock:{...frame.clock,...clock}}});
       }
       return options.post(value,serialized);
     },
@@ -217,12 +231,20 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       if(draw.command==='rollback-checkpoint')prepared=undefined;
       draw=undefined;painted=undefined;presentationUnconfirmed=false;
     },
+    physicalInput(generation:unknown,batch:unknown,deliver:Deliver) {
+      const current=activeCapture;
+      if(!current?.physical || current.manual || generation!==current.id || !batch ||
+        (batch as Packet).captureId!==generation)return false;
+      const admit=()=>activeCapture===current && !capture && !draw && isCurrent(current.owner);
+      return admit() && deliver(current.owner,{channel:PLAYTEST_CHANNEL+'/physical',batch},admit);
+    },
     acceptsInput(generation:unknown) {
       if(draw||capture||activeCapture&&(activeCapture.manual||!isCurrent(activeCapture.owner)))return false;
       return inputGeneration===undefined||inputGeneration!==0&&generation===inputGeneration;
     },
     acceptsScriptedInput() { return !draw&&!capture&&!activeCapture&&inputGeneration!==0; },
     withdraw(owner:object) {
+      fragments.withdraw(owner);
       if(prepared?.owner===owner)prepared=undefined;
       if (liveBinding?.owner === owner) liveBinding = undefined;
       if (parkedProbe?.owner === owner) parkedProbe = undefined;

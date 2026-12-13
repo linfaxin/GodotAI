@@ -539,12 +539,12 @@ export async function branchPlaytest(source, { timeline: requestedTimeline, step
       archive.requireContinuable();
       const window = archive.continuationWindow(retentionSeconds === undefined ? undefined : retentionSeconds * archive.header.contract.tickRate);
       const timeline = archive.resolveTimeline(requestedTimeline);
-      const paths = archive.paths();
+      const { branches: paths } = archive.branchState();
       const parent = paths.find(path => path.id === timeline);
       const cut = frameId === undefined ? step ?? parent?.through : archive.frameTarget(timeline, step, frameId).step;
       if (!parent || !Number.isSafeInteger(cut) || cut < 1 || cut > parent.through)
         throw Error('Branch step is outside the committed timeline');
-      if (paths.some(path => path.id === name)) throw Error('Playtest branch already exists: ' + name);
+      if (paths.some(path => path.id === name || path.label === name)) throw Error('Playtest branch already exists: ' + name);
       if (paths.length >= 128) throw Error('Branch exceeds capacity');
       const capture = await captureContinuation(archive, parent, cut, name, script, { timeout, signal, replayPrefix,
         appendFirst: (frame, origin) => archive.forkAndAppendFirst(name, timeline, cut, frame, origin, frameId, window),

@@ -24,6 +24,7 @@ export default class Player extends CharacterBody2D {
   presentReact: () => void | Promise<void> = () => {};
 
   readonly playtest = new PlaytestController({
+    inputMap: { keys: { ArrowLeft: 'left', ArrowRight: 'right', Space: 'jump', 'Gamepad0.Button0': 'jump', 'Gamepad0.Button14': 'left', 'Gamepad0.Button15': 'right' } },
     contract: {
       version: 1, stateVersion: 'jump-store-v2', actions: ['left', 'right', 'jump'], tickRate: 60, seed: this.store.seed,
       randomAlgorithm: 'xorshift32-v1',
@@ -64,7 +65,7 @@ export default class Player extends CharacterBody2D {
 
   _notification(what: number) {
     if (what === Node.NOTIFICATION_APPLICATION_FOCUS_OUT || what === Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
-      this.playtest?.releaseInput();
+      this.playtest?.releaseInput('native-focus');
   }
 
   _input(event: InputEvent) {

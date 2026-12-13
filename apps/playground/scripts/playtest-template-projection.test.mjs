@@ -83,6 +83,15 @@ test('RigidPair draws an unbound body from native but requires a margin beyond c
   assert.throws(()=>restore.present(state,{...pair(290),left:pose(211)}));
   assert.equal(restore.rebuild(state,pair(250)),false);
   assert.notEqual(restore.rebuild(state,pair(250.01)),false);
+  const tracked = { ...state, left:{...state.left,sleeping:false}, right:{...state.right,sleeping:false} };
+  const asleep = { left:tracked.left, right:{ ...pair(300).right,sleeping:true } };
+  assert(restore.validate(tracked));
+  assert(!restore.validate({...tracked,left:state.left}));
+  assert.equal(restore.rebuild(tracked,pair(300)),false);
+  assert.equal(restore.rebuild(tracked,{...asleep,right:{...asleep.right,sleeping:1}}),false);
+  assert.notEqual(restore.rebuild(tracked,asleep),false);
+  restore.present(tracked,asleep);
+  assert.equal(instance.shown.right.sleeping,true);
 });
 
 test('Moving JointRig and Jolt require phase-consistent observed poses and a real solver to restore',()=>{

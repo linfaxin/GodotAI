@@ -959,3 +959,56 @@ test('pointer drag order is replayable and restoration releases stale held input
   assert.deepEqual(branch.activePointers(), [press]);
   assert.deepEqual(source.activePointers(), [{ ...press, x: 0.5 }]);
 });
+
+test('compatibility batches are breadth first across scopes with one history entry per root', () => {
+  const store = new ControlledPlaytestStore('compat', { inner: { n: 0 } }, undefined, { recordOperations: true });
+  const seen = [];
+  store.reader.subscribe(() => seen.push(store.value.inner.n));
+  store.begin(1);
+  const scope = store.scope(['inner']);
+  store.commitChangeCompat('outer', d => {
+    d.inner.n = 1;
+    store.commitChangeCompat('second', a => {
+      a.inner.n = a.inner.n * 10 + 2;
+      scope.update(b => { b.n = b.n * 10 + 4; });
+    });
+    store.commitChange('third', c => { c.inner.n = c.inner.n * 10 + 3; });
+  });
+  store.commitChangeCompat('noop', d => { d.inner.n = 1234; });
+  store.commitChangeCompat('roundtrip', d => {
+    d.inner.n = 1;
+    store.update(a => { a.inner.n = 1234; });
+  });
+  assert.deepEqual(seen, []);
+  store.finish();
+  assert.deepEqual(seen, [1234]);
+  assert.deepEqual(store.storeHistory.dump().frames.map(f => f.reason), ['init', 'outer', 'roundtrip']);
+});
+
+test('caught compatibility failure preserves only completed batches, and marks the whole frame unavailable', () => {
+  const store = new ControlledPlaytestStore('compat', { n: 0, score: 1 });
+  store.begin(1);
+  assert.throws(() => store.commitChangeCompat('outer', d => { d.n++; throw Error('outer'); }), /outer/);
+  assert.equal(store.read().n, 0);
+  assert.throws(() => store.commitChangeCompat('outer', d => {
+    d.n = 1;
+    store.update(a => { a.n++; });
+    store.update(() => { throw Error('inner'); });
+  }), /inner/);
+  assert.equal(store.read().n, 1);
+  store.commitChangeCompat('recover', d => { d.score += 10; });
+  assert.equal(store.frameStoreCommits(store.read(), true), undefined);
+  store.finish();
+  assert.deepEqual(store.value, { n: 1, score: 11 });
+  assert.deepEqual(store.storeHistory.dump().frames.map(f => f.reason), ['init', 'recover']);
+  assert.equal(store.frameStoreCommits(store.value), undefined);
+  store.begin(2);
+  store.commitChangeCompat('next', d => { d.score += d.n; });
+  store.finish();
+  assert.equal(store.value.score, 12);
+  store.begin(3);
+  const recurse = d => { d.n++; store.commitChangeCompat('recursive', recurse); };
+  assert.throws(() => store.commitChangeCompat('outer', recurse), /limit/);
+  store.abort();
+  assert.equal(store.value.n, 1);
+});

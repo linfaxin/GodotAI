@@ -611,6 +611,13 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     try {
       if (m.type === 'host-command-receipt') { receiveHostCommandReceipt(m.commandSequence); }
       else if (m.type === 'present-ack') presentation?.ack(m as any);
+      else if (m.type === 'playtest-input') {
+        playtest.physicalInput(m.playtestInputGeneration,m.batch,(owner,packet,admit)=>{
+          if (!owner || !binding?.receivePlaytestCommand(packet,owner,undefined,admit))
+            throw Error('E_WORKER_INPUT_BACKPRESSURE');
+          return true;
+        });
+      }
       else if (m.type === 'input'&&playtest.acceptsInput(m.playtestInputGeneration)) {
         benchmark?.inputReceived(m.packet);const accepted=dom?.dispatchInput(m.packet as any)??false;benchmark?.inputDispatched(m.packet.sequence,accepted);
       }

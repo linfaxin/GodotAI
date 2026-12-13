@@ -45,6 +45,8 @@ async function submitFeedback({ url, endpoint, artifactId, message, slot, retry 
   try {
     page.on('pageerror', error => console.error(error));
     await page.goto(url);
+    await page.waitForFunction(() => !document.querySelector('#player-mode option[value=online]')?.disabled);
+    await page.locator('#player-mode').selectOption('online');
     await page.locator('#start-capture').click();
     const status = page.locator('#status');
     await page.waitForFunction(() => document.getElementById('status').dataset.state === 'playing'
@@ -285,6 +287,7 @@ try {
     try {
       const next = await bundlePlaytestReplay(adopted.archive, { out: path.join(scratch, 'candidate-bundle'),
         previewBase: origin(preview), playerCapture: true, onlineFeedback: true });
+      await assert.rejects(stat(path.join(next.player, "initial.json")), { code: "ENOENT" });
       releases.push({ id: 'r2', player: next.player, preview: site, archive: adoptedFile });
     } finally { adopted.close(); }
   }

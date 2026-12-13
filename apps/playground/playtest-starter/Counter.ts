@@ -8,9 +8,10 @@ export default class Counter extends Node {
   present: () => void | Promise<void> = () => {};
 
   readonly playtest = new PlaytestController({
+    inputMap: {keys:{ Space:'increment', 'Gamepad0.Button0':'increment' }},
     contract: {
       version: 1, stateVersion: this.store.stateVersion, tickRate: 60, checkpointVersion: 1, checkpointTakeover: true,
-      checkpointRetention: true, checkpointInPlace: true, inputFrames: true,
+      historyRequirement: 'diagnostic', checkpointRetention: true, checkpointInPlace: true, inputFrames: true,
       actions: ['increment'], assertions: { counted: 'target', validCount: 'invariant' },
     },
     store: this.store,
@@ -49,7 +50,7 @@ export default class Counter extends Node {
 
   _notification(what: number) {
     if (what === Node.NOTIFICATION_APPLICATION_FOCUS_OUT || what === Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
-      this.playtest?.releaseInput();
+      this.playtest?.releaseInput('native-focus');
   }
 
   _physics_process(delta: number) {

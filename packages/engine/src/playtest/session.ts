@@ -1,3 +1,4 @@
+import { CAPTURE_FRAME_BYTES, frameChecksum, splitCaptureFrame } from './capture-frame-parts.js';
 import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_BYTES, MAX_CHECKPOINT_HISTORY_INLINE_BYTES } from './store-history.js';
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON, validPlaytestCheckpoint, type PlaytestCaptureStatus, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
 import type { PlaytestHeader } from './archive.js';
@@ -12,6 +13,8 @@ export interface PlaytestSessionEvent {
   pendingPosition?: number;
   afterDraw?: true;
   captureStorage?: true;
+  commitBarrier?: true;
+  commitProgress?: true;
   storeHistoryLength?: number;
   storeHistoryDurationMs?: number;
   kind: string;
@@ -172,6 +175,8 @@ export class PlaytestSession {
   private positionId = 0;
   private nextPosition = 0;
   private replacing = false;
+  private archiveProtocol?: 9;
+  private transfer = 0;
 
   get replaySourceEnd() { return this.source?.end; }
 
@@ -185,6 +190,7 @@ export class PlaytestSession {
       }
       const message = event.data as PlaytestSessionEvent | null;
       if (event.type !== 'project' || message?.channel !== PLAYTEST_CHANNEL || typeof message.kind !== 'string') return;
+      if (message.contract?.archiveProtocol === 9) this.archiveProtocol = 9;
       if (['source-needed', 'parked', 'replay-ended', 'replay-progress'].includes(message.kind)
         && (message.positionId ?? 0) !== this.positionId) return;
       if (typeof message.request === 'number' && ['ack', 'rejected'].includes(message.kind))
@@ -213,8 +219,32 @@ export class PlaytestSession {
     this.source?.retain();
   }
 
+  private async sendLarge(command: string, payload: Record<string, unknown>, timeout: number) {
+    const { initial, frame, frames, store, native, ...envelope } = payload;
+    const body = command === 'source' ? (frames as PlaytestFrame[])[0]
+      : command === 'view-frame' ? { store, ...(native !== undefined && { native }) } : frame ?? initial;
+    const { pieces } = splitCaptureFrame(body, CAPTURE_FRAME_BYTES);
+    if (pieces.length === 1) return this.dispatch(command, payload, timeout);
+    const id = ++this.transfer;
+    for (const [index, text] of pieces.entries()) {
+      await this.dispatch('command-payload-part', { id, index, count: pieces.length, text }, timeout);
+    }
+    // Preserve the draw target for the Worker presentation gate.
+    return this.dispatch(command, { ...envelope, ...(frame ? { frame: { step: (frame as PlaytestFrame).step } } : {}),
+      transferId: id, transferChecksum: frameChecksum(pieces) }, timeout);
+  }
+
   send(command: string, payload: Record<string, unknown> = {}, timeout = 3000): Promise<PlaytestSessionEvent> {
+    if (this.archiveProtocol === 9 && (command === 'prepare' || command === 'view-frame'
+      || command === 'restore-checkpoint' || command === 'source' && Array.isArray(payload.frames) && payload.frames.length === 1))
+      return this.sendLarge(command, payload, timeout);
+    return this.dispatch(command, payload, timeout);
+  }
+
+  private dispatch(command: string, payload: Record<string, unknown>, timeout: number): Promise<PlaytestSessionEvent> {
     if (this.cancelled) return Promise.reject(Error('Playtest run has ended'));
+    if (command === 'takeover' && (this.replacing || !this.source))
+      return Promise.reject(Error(this.replacing ? 'presentation-unconfirmed' : 'replay-source-unavailable'));
     const request = ++this.nextRequest;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => finish(), timeout);
@@ -233,19 +263,51 @@ export class PlaytestSession {
     });
   }
 
+  async confirmCapture(captureId: number, step: number) {
+    const receipt = await this.send('confirm-capture', { captureId, step });
+    if (receipt.captureId !== captureId || receipt.step !== step) throw Error('capture-commit-changed');
+  }
+
+  async endCapture(captureId: number, recording: { receivedThrough: number; waitForCommit(through: number): Promise<boolean> }, forSeek = false) {
+    const stop = () => this.send('end-recording', { captureId, forSeek });
+    try { return await stop(); }
+    catch (error) {
+      if (!(error instanceof Error) || error.message !== 'capture-commit-pending') throw error;
+      const alreadyPaused = forSeek && (await this.send('capture-state', { captureId })).captureStatus === 'paused';
+      if (!alreadyPaused) await this.send('pause-capture', { captureId });
+      if (!await recording.waitForCommit(recording.receivedThrough)) throw Error('capture-commit-unconfirmed');
+      try { return await stop(); }
+      catch (failure) {
+        // A queued release needs a running tick before the player can try again.
+        if (forSeek && !alreadyPaused && failure instanceof Error && failure.message === 'capture-input-pending')
+          await this.send('resume-capture', { captureId });
+        throw failure;
+      }
+    }
+  }
+
   async prepare(header: Pick<PlaytestHeader, 'contract' | 'initial'>, steps: number, target: number,
     read: ReadFrames, options: SourceOptions & { candidate?: boolean; fast?: boolean; single?: boolean; beforeSeek?: () => void } = {}) {
     if (!Number.isSafeInteger(steps) || steps > MAX_PLAYTEST_STEPS || !Number.isSafeInteger(target) || target < 1 || target > steps) throw Error('Target is outside the recorded prefix');
     options.signal?.throwIfAborted();
-    const declaration = await this.send('prepare', {
-      contract: header.contract, initial: header.initial, mode: options.candidate ? 'candidate' : 'verify', steps,
-    });
-    if (!declaration.streaming) throw Error('Playtest execution requires a driver with windowed replay');
-    const load = this.attachSource(0, steps, target, read, options);
-    await load(Math.min(32, target));
-    options.signal?.throwIfAborted();
-    options.beforeSeek?.();
-    await this.send('seek', { step: target, fast: options.fast !== false, single: options.single === true });
+    if (this.replacing || this.source) throw Error('replay-source-already-installed');
+    this.replacing = true;
+    try {
+      this.archiveProtocol = header.contract.archiveProtocol;
+      const declaration = await this.send('prepare', {
+        contract: header.contract, initial: header.initial, mode: options.candidate ? 'candidate' : 'verify', steps,
+      });
+      if (!declaration.streaming) throw Error('Playtest execution requires a driver with windowed replay');
+      const load = this.attachSource(0, steps, target, read, options);
+      await load(Math.min(32, target));
+      options.signal?.throwIfAborted();
+      options.beforeSeek?.();
+      await this.send('seek', { step: target, fast: options.fast !== false, single: options.single === true });
+      options.signal?.throwIfAborted();
+    } catch (error) {
+      this.close();
+      throw error;
+    } finally { this.replacing = false; }
   }
 
   async captureStep(advance: import('./game.js').PlaytestStepRequest) {
@@ -302,13 +364,13 @@ export class PlaytestSession {
   /** Stage projection, confirm its draw, then swap simulation state and the replay source exactly once. */
   async restoreInPlace(fromStep: number, frame: PlaytestFrame, steps: number, read: ReadFrames,
     options: SourceOptions & { beforeCommit?: () => Promise<void> } = {}) {
-    if (this.replacing || !this.source || !validPlaytestCheckpoint(frame) || !Number.isSafeInteger(frame.step)
+    if (this.replacing || !this.source || !frame || !Number.isSafeInteger(frame.step)
       || frame.step < 1 || !Number.isSafeInteger(steps) || steps < frame.step) throw Error('checkpoint-unavailable');
     this.replacing = true;
     try {
       options.signal?.throwIfAborted();
       const driver = await this.send('describe');
-      if (driver.mode !== 'parked' || driver.step !== fromStep || driver.pendingPosition !== undefined ||
+      if (!validPlaytestCheckpoint(frame, driver.contract) || driver.mode !== 'parked' || driver.step !== fromStep || driver.pendingPosition !== undefined ||
         !driver.checkpointInPlace || !driver.checkpointDrawCommit || driver.positionId !== this.positionId ||
         !driver.contract?.checkpointInPlace || driver.controlled !== true) throw Error('checkpoint-unavailable');
       const positionId = ++this.nextPosition;
@@ -349,20 +411,37 @@ export class PlaytestSession {
     return this.installCheckpoint(frame, steps, read, options, false);
   }
 
+  private async validLargeCheckpoint(frame: PlaytestFrame) {
+    const { contract } = await this.send('describe');
+    return contract?.archiveProtocol === 9 && validPlaytestCheckpoint(frame, contract);
+  }
+
   private async installCheckpoint(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions, requireDraw: boolean) {
-    if (!validPlaytestCheckpoint(frame) || !Number.isSafeInteger(frame.step) || frame.step < 1
-      || !Number.isSafeInteger(steps) || steps < frame.step)
+    options.signal?.throwIfAborted();
+    if (!frame || !Number.isSafeInteger(frame.step) || frame.step < 1 || !Number.isSafeInteger(steps)
+      || steps < frame.step || (!validPlaytestCheckpoint(frame) && !await this.validLargeCheckpoint(frame)))
       throw Error('Invalid playtest checkpoint');
     options.signal?.throwIfAborted();
-    const history = await this.checkpointHistoryPayload(options.history, options.signal);
-    options.signal?.throwIfAborted();
-    const payload = { frame, steps, ...history };
-    const receipt = requireDraw ? await this.show('restore-checkpoint', frame.step, payload)
-      : await this.send('restore-checkpoint', payload, 8000);
-    if (receipt.step !== frame.step || !requireDraw && receipt.afterDraw !== true) throw Error('Playtest checkpoint did not settle');
-    options.signal?.throwIfAborted();
-    this.attachSource(frame.step, steps, frame.step, read, options);
-    return receipt;
+    if (this.replacing || this.source) throw Error('checkpoint-unavailable');
+    this.replacing = true;
+    let submitted = false;
+    try {
+      const history = await this.checkpointHistoryPayload(options.history, options.signal);
+      options.signal?.throwIfAborted();
+      const payload = { frame, steps, ...history };
+      submitted = true;
+      const receipt = requireDraw ? await this.show('restore-checkpoint', frame.step, payload)
+        : await this.send('restore-checkpoint', payload, 8000);
+      if (this.cancelled || receipt.step !== frame.step || !requireDraw && receipt.afterDraw !== true)
+        throw Error('Playtest checkpoint did not settle');
+      options.signal?.throwIfAborted();
+      this.attachSource(frame.step, steps, frame.step, read, options);
+      return receipt;
+    } catch (error) {
+      // An unstaged driver may already have changed private KV even when the draw failed.
+      if (submitted) this.close();
+      throw error;
+    } finally { this.replacing = false; }
   }
 
   private attachSource(start: number, steps: number, target: number, read: ReadFrames, options: SourceOptions) {
@@ -398,7 +477,7 @@ export class PlaytestSession {
         // Keep diagnostic history in the archive so pinned drivers also verify settled frames.
         for (const { storeCommits: _history, ...frame } of frames) {
           const length = playtestBytes(JSON.stringify(frame)) + 1;
-          if (size + length > 120 * 1024 || packet.length >= 24) await flush();
+          if (packet.length && (size + length > 120 * 1024 || packet.length >= 24)) await flush();
           packet.push(frame);
           size += length;
         }

@@ -146,6 +146,7 @@ try {
     assert.notEqual(moving.native.right.y, latched.native.right.y);
     assert(frames.some(frame => !frame.native.left.frozen && Math.abs(frame.native.left.spin) > 0));
   } finally { recorded.close(); }
+  report.recovery = { latched:cut, moving:moving.step, through };
   check('joint transfers native motion from the pushed body', { latch: cut, push: pushed.step, moving: moving.step, through });
 
   await step(cut);
@@ -184,6 +185,7 @@ try {
     const readback = await evidence();
     assert.equal(readback.restoredFrom, undefined);
     assert.deepEqual(readback.native, moving.native);
+    report.recovery.replayedFrom = fallback.find(item => item.command === 'source').first;
     check('moving rig replays original input when the solver is unavailable', { step: moving.step });
   } else {
     await status('已恢复第 ' + moving.step + ' 步');
@@ -191,6 +193,7 @@ try {
     assert(restored.some(item => item.command === 'restore-checkpoint'));
     assert(!restored.some(item => item.command === 'prepare' || item.command === 'source'));
     assert.deepEqual((await evidence()).native, moving.native);
+    report.recovery.restoredFrom = moving.step;
     check('fresh run restores a warm joint and contact directly', { step: moving.step });
 
     await page.waitForFunction(() => !document.querySelector('#playtest-restore').disabled);
@@ -210,6 +213,7 @@ try {
     assert(failedCommands.some(command => command.command === 'prepare'));
     assert(!await previousFrame.evaluate(frame => frame.isConnected));
     assert.deepEqual((await evidence()).native, following.native);
+    report.recovery.refusedAt = failed.result.parked.step;
     check('failed native restore falls back to verified input replay', { step: following.step });
 
     if (jolt) {
@@ -223,6 +227,7 @@ try {
       assert.equal(malformed.result.restoredFrom, null);
       assert.equal(malformed.result.parked.step, following.step);
       assert.deepEqual((await evidence()).native, following.native);
+      report.recovery.layoutRejected = true;
       check('invalid Jolt layout is recovered by input replay', { step: following.step });
     }
 
@@ -251,6 +256,7 @@ try {
     const verified = await cli('verify', compact, '--step', String(through));
     assert.equal(verified.original?.restoredFrom, moving.step);
     assert.equal(verified.through, through);
+    report.recovery.verifiedThrough = verified.through;
     check('trimmed archive verifies its suffix from an active native checkpoint', { first: moving.step, through });
     if (godot) {
       const [full, cold] = await Promise.all([
@@ -300,6 +306,7 @@ try {
       const origin = archive.observations(branch.id, 0).find(entry => entry.kind === 'branch-origin');
       assert.equal(origin.data.restoredFrom, moving.step);
       assert.equal(origin.data.run.runId, prepared.run.runId);
+      report.recovery.branchFirst = first.step;
       check('takeover continues solving the active joint and contact from the restored Worker', { branch: branch.id, first: first.step });
     } finally { branched.close(); }
   }

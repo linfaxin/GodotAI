@@ -25,6 +25,7 @@ export default class ScrollDemo extends Control {
   publish: (message: PlaytestObject) => boolean = () => false;
 
   readonly playtest = new PlaytestController({
+    inputMap: { keys: { Space: 'switch-pane', 'Gamepad0.Button0': 'switch-pane' } },
     contract: { version: 1, checkpointVersion: 1, stateVersion: this.store.stateVersion,
       tickRate: 60, actions: ['switch-pane'], assertions: { scrolled: 'target' } },
     store: this.store,
@@ -110,7 +111,7 @@ export default class ScrollDemo extends Control {
 
   _notification(what: number) {
     if (what === Node.NOTIFICATION_APPLICATION_FOCUS_OUT || what === Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
-      this.playtest?.releaseInput();
+      this.playtest?.releaseInput('native-focus');
   }
 
   _physics_process(delta: number) {

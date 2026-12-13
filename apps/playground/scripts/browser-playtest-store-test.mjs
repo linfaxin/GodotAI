@@ -276,13 +276,23 @@ try {
   await press('replay-open');
   await status('回放页面已准备好');
   await press('replay-attach');
-  await status('已附带当前恢复步的画面');
-  await input('replay-preview').locator('summary').click();
-  const caption = page.frameLocator('#playtest-replay-preview-frame').locator('#screen-caption');
-  await caption.waitFor({ state: 'visible' });
-  assert.match(await caption.textContent(), new RegExp('^第 ' + anchor + ' 步停驻后采集'));
-  await input('replay-preview').locator('summary').click();
-  check('直接恢复的附图使用停驻描述');
+  const manifest = JSON.parse(await readFile(path.join(site, 'manifest.json'), 'utf8'));
+  if (manifest.runtimeProfile === 'engine-2d-v1') {
+    assert.equal(manifest.runtime.abi.gameProbe, undefined);
+    await status('无法读取停帧画面 · unsupported');
+    assert(await input('replay-download').isVisible());
+    assert.match(await input('replay-download').getAttribute('href'), /^blob:/);
+    check('2D 无截图接口时仍保留回放下载');
+  } else {
+    assert.equal(manifest.runtime.abi.gameProbe, 1);
+    await status('已附带当前恢复步的画面');
+    await input('replay-preview').locator('summary').click();
+    const caption = page.frameLocator('#playtest-replay-preview-frame').locator('#screen-caption');
+    await caption.waitFor({ state: 'visible' });
+    assert.match(await caption.textContent(), new RegExp('^第 ' + anchor + ' 步停驻后采集'));
+    await input('replay-preview').locator('summary').click();
+    check('直接恢复的附图使用停驻描述');
+  }
   await clearCommands();
   await press('resume');
   await status('已核验第 ' + (anchor + 1) + '–' + through);

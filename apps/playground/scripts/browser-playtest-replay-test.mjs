@@ -66,9 +66,11 @@ export async function verifyReplayHtml(browser, filename, {file = false, image =
     await page.waitForFunction(start => document.querySelector('#step-slider').value === String(start), first, {polling: 25});
     await page.evaluate(() => { location.hash = 'step=99999'; });
     await page.waitForFunction(() => document.querySelector('#notice').textContent.includes('不在导出范围'), undefined, {polling: 25});
-    assert.equal(await page.locator('#step-slider').inputValue(), String(anchor));
+    assert.equal(await page.locator('#step-slider').inputValue(), String(first));
     if (!file) {
       await context.setOffline(false);
+      await page.waitForFunction(() => navigator.onLine);
+      await page.goto('about:blank');
       await page.goto(url + '#step=' + last);
       await page.reload();
       await page.waitForFunction(end => document.querySelector('#step-slider').value === String(end), last, {polling: 25});

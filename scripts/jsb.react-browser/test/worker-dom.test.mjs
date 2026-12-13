@@ -88,13 +88,13 @@ class Node extends EventTarget {
   getBoundingClientRect(){return {left:10,top:20,width:100,height:50};}
   setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end;}
 }
-function hostSetup(t){
+function hostSetup(t, requestEditorFocus){
   const document=new EventTarget(),window=new EventTarget(),states=[],inputs=[],errors=[];
   Object.assign(document,{defaultView:window,visibilityState:'visible',fullscreenEnabled:true,baseURI:'https://example.test/',createElement:tag=>new Node(tag,document),exitPointerLock(){document.pointerLockElement=null;document.dispatchEvent(new Event('pointerlockchange'));},exitFullscreen:async()=>{document.fullscreenElement=null;document.dispatchEvent(new Event('fullscreenchange'));}});
   document.body=new Node('body',document);document.head=new Node('head',document);
   Object.assign(window,{navigator:{getGamepads:()=>[],maxTouchPoints:0,userActivation:{isActive:false}},screen:{width:1920,height:1080},URL,open(url){window.opened=(window.opened??0)+1;window.openedUrls??=[];window.openedUrls.push(url);}});
   const canvas=new Node('canvas',document);document.body.appendChild(canvas);canvas.requestFullscreen=()=>{window.fullscreens=(window.fullscreens??0)+1;document.fullscreenElement=canvas;return Promise.resolve();};canvas.requestPointerLock=()=>{window.locks=(window.locks??0)+1;document.pointerLockElement=canvas;document.dispatchEvent(new Event('pointerlockchange'));return Promise.resolve();};
-  const host=createInputHost({canvas,geometry,sendInput:packet=>inputs.push(packet),sendState:state=>states.push(state),onError:error=>errors.push(error)});t.after(()=>host.dispose());
+  const host=createInputHost({canvas,geometry,requestEditorFocus,sendInput:packet=>inputs.push(packet),sendState:state=>states.push(state),onError:error=>errors.push(error)});t.after(()=>host.dispose());
   return {host,canvas,document,window,states,inputs,errors};
 }
 for(const operation of ['fullscreen','pointer-lock','pointer-lock-void'])test(`disposal waits for late ${operation} grant and actual compensating exit`,async t=>{
@@ -277,4 +277,53 @@ test('invalid logical document base fails before installing DOM or replacing fet
   const canvas=new Canvas(),scope={OffscreenCanvas:Canvas,URL,navigator:{},fetch};const before=Object.getOwnPropertyDescriptors(scope);
   assert.throws(()=>createWorkerDom({canvas,geometry,scope,baseUrl,sendHostCommand(){}}));assert.deepEqual(Object.getOwnPropertyDescriptors(scope),before);assert.equal(canvas.focus,undefined);
  }
+});
+
+test('canvas blur releases keys only, pointer cancellation and delayed hardware releases remain scoped', t=>{
+  const {canvas,window,inputs,host}=hostSetup(t);
+  const fire=(target,type,fields)=>target.dispatchEvent(Object.assign(new Event(type),fields));
+  fire(canvas,'keydown',{code:'KeyA'});
+  for(const pointerId of [8,12])fire(canvas,'pointerdown',{pointerId,pointerType:'touch'});
+  fire(canvas,'pointercancel',{pointerId:8,pointerType:'touch'});
+  assert(host.conflictsWithGesture({kind:'key_tap',code:'KeyA'}));
+  assert(host.conflictsWithGesture({kind:'tap'}));
+  canvas.blur();
+  assert(!host.conflictsWithGesture({kind:'key_tap',code:'KeyA'}));
+  assert(host.conflictsWithGesture({kind:'tap'}));
+  fire(canvas,'keydown',{code:'KeyA',repeat:true});
+  fire(canvas,'keyup',{code:'KeyA'});
+  for(const pointerId of [8,12])fire(window,'pointerup',{pointerId,pointerType:'touch'});
+  assert.deepEqual(inputs.filter(i=>['keydown','keyup'].includes(i.event)).map(i=>i.event),['keydown','keyup']);
+  assert.deepEqual(inputs.filter(i=>i.event==='pointerup').map(i=>i.fields.pointerId),[12]);
+  assert(!host.conflictsWithGesture({kind:'tap'}));
+});
+
+test('visibility loss cancels every owned touch exactly once', t=>{
+  const {canvas,document,window,inputs}=hostSetup(t);
+  const changedTouches=[{identifier:9,clientX:35,clientY:35},{identifier:4,clientX:56,clientY:46}];
+  canvas.dispatchEvent(Object.assign(new Event('touchstart'),{changedTouches}));
+  document.visibilityState='hidden';
+  document.dispatchEvent(new Event('visibilitychange'));
+  window.dispatchEvent(new Event('blur'));
+  canvas.dispatchEvent(Object.assign(new Event('touchend'),{changedTouches}));
+  const end=inputs.filter(i=>i.event==='touchend'||i.event==='touchcancel');
+  assert.deepEqual(end.map(i=>i.event),['touchcancel']);
+  assert.deepEqual(end[0].fields.changedTouches.map(touch=>touch.identifier),[9,4]);
+});
+
+test('the preview iframe distinguishes editor focus from leaving the application',t=>{
+  let checks=0;
+  const {canvas,window,inputs,host}=hostSetup(t,()=>{checks++;});
+  canvas.dispatchEvent(Object.assign(new Event('keydown'),{code:'KeyA'}));
+  canvas.dispatchEvent(Object.assign(new Event('pointerdown'),{pointerId:9,pointerType:'touch'}));
+  canvas.blur();
+  window.dispatchEvent(new Event('blur'));
+  assert.equal(checks,1);
+  host.editorFocus(true);
+  assert.equal(host.conflictsWithGesture({kind:'key_tap',code:'KeyA'}),false);
+  assert.equal(host.conflictsWithGesture({kind:'tap'}),true);
+  host.editorFocus(false);
+  assert.equal(host.conflictsWithGesture({kind:'tap'}),false);
+  assert.equal(inputs.filter(i=>i.event==='keyup').length,1);
+  assert.equal(inputs.filter(i=>i.event==='pointerup').length,1);
 });

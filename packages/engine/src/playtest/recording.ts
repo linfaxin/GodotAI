@@ -1,10 +1,19 @@
-import { playtestBytes, playtestJSON, type PlaytestFrame } from './game.js';
+import type { PlaytestFrame } from './game.js';
+import { freezePlaytestData, playtestBytes, playtestJSON } from './playtest-data.js';
+import { CAPTURE_FRAME_BYTES, CAPTURE_STAGING_BYTES, CaptureCapacityError, splitCaptureFrame } from './capture-transfer.js';
 import { MAX_PLAYTEST_APPEND_FRAMES, PlaytestHeadChangedError } from './archive.js';
 
 export interface PlaytestRecordingResult {
   reason: string;
   acceptedThrough: number;
+  /** Contiguous confirmed prefix; never the head observed from a different writer. */
   committedThrough: number;
+  /** Explicit name for the compatible committedThrough field. */
+  confirmedThrough: number;
+  publishedThrough: number;
+  publicationError?: string;
+  /** Set when a conflicting acknowledgement also reports a later archive head. */
+  observedHead?: number;
   firstMissing: number | null;
   error?: string;
   sourceReason?: string;
@@ -17,23 +26,29 @@ export class PlaytestWriteUnconfirmedError extends Error {
 }
 
 export interface PlaytestFrameWriter {
-  append(path: string, frames: readonly PlaytestFrame[]): Promise<{ through: number }>;
-  finish(path: string, state: string, through: number): Promise<void | { state: string; through: number }>;
+  /** Chunked writers receive immutable snapshots for both append and publication. */
+  readonly chunked?: boolean;
+  /** Ordered irreversible effects are released only after a matching durable receipt. */
+  publish?(frame: PlaytestFrame, barrier: boolean, progress: boolean): void | Promise<void>;
+  append(path: string, frames: readonly PlaytestFrame[], receiptOnly: boolean): Promise<{ through: number }>;
+  finish(path: string, state: string, through: number, receiptOnly: boolean): Promise<void | { state: string; through: number }>;
   /** After an uncertain first write, only look up the receipt. Never repeat the timeline edit. */
   appendInitial?(path: string, cut: number, frame: PlaytestFrame, receiptOnly: boolean): Promise<{ through: number }>;
-  /** Reopen the same archive so a write with an unknown outcome can be retried once. */
+  /** Reopen the same archive to query the original operation without repeating its mutation. */
   reopen?(): Promise<void>;
 }
 
 export class PlaytestRecording {
-  private queue: { step: number; json: string; bytes: number }[] = [];
+  private queue: { step: number; json: string; bytes: number; barrier: boolean; progress: boolean }[] = [];
   private bytes = 0;
   private queuedAt = 0;
   private active = 0;
   private acceptedThrough: number;
   private committedThrough: number;
+  private publishedThrough: number;
+  private observedHead?: number;
   private readonly writeWaiters = new Set<{ through: number; resolve: (confirmed: boolean) => void }>();
-  private terminal?: Omit<PlaytestRecordingResult, 'acceptedThrough' | 'committedThrough'>;
+  private terminal?: Omit<PlaytestRecordingResult, 'acceptedThrough' | 'committedThrough' | 'confirmedThrough' | 'publishedThrough'>;
   private settle!: (result: PlaytestRecordingResult) => void;
   private finalizing = false;
   readonly result = new Promise<PlaytestRecordingResult>(resolve => { this.settle = resolve; });
@@ -41,7 +56,7 @@ export class PlaytestRecording {
 
   constructor(private readonly writer: PlaytestFrameWriter, private readonly path: string, private readonly cut = 0,
     private readonly stopSource?: () => void) {
-    this.acceptedThrough = this.committedThrough = cut;
+    this.acceptedThrough = this.committedThrough = this.publishedThrough = cut;
     this.clock = setInterval(() => this.flush(), 20);
   }
 
@@ -53,26 +68,37 @@ export class PlaytestRecording {
   waitForCommit(through: number): Promise<boolean> {
     if (this.terminal || !Number.isSafeInteger(through) || through < this.cut || through > this.acceptedThrough)
       return Promise.resolve(false);
-    if (through <= this.committedThrough) return Promise.resolve(true);
+    if (through <= this.publishedThrough) return Promise.resolve(true);
     return new Promise(resolve => {
       this.writeWaiters.add({ through, resolve });
       this.flush();
     });
   }
 
-  frame(frame: PlaytestFrame) {
+  frame(frame: PlaytestFrame, barrier = false, progress = false) {
     if (this.terminal) return;
     if (frame.step !== this.acceptedThrough + 1) { this.end('sequence-gap'); return; }
+    const available = (this.writer.chunked ? CAPTURE_STAGING_BYTES : 512 * 1024) - this.bytes;
+    if (this.queue.length + this.active >= 96 || available <= 0) { this.end('queue-capacity'); return; }
     let json: string;
-    try { json = playtestJSON(frame); }
-    catch (error) { this.end('invalid-frame', String(error)); return; }
-    const bytes = playtestBytes(json);
-    if (this.queue.length + this.active >= 96 || this.bytes + bytes > 512 * 1024) {
-      this.end('queue-capacity');
+    let bytes: number;
+    try {
+      if (this.writer.chunked) {
+        const encoded = splitCaptureFrame(frame, Math.min(available, CAPTURE_FRAME_BYTES));
+        json = encoded.pieces.join('');
+        bytes = encoded.bytes;
+      } else {
+        json = playtestJSON(frame);
+        bytes = playtestBytes(json);
+        if (bytes > available) { this.end('queue-capacity'); return; }
+      }
+    } catch (error) {
+      if (error instanceof CaptureCapacityError) this.end('queue-capacity');
+      else this.end('invalid-frame', String(error));
       return;
     }
     if (!this.queue.length) this.queuedAt = performance.now();
-    this.queue.push({ step: frame.step, json, bytes });
+    this.queue.push({ step: frame.step, json, bytes, barrier, progress });
     this.bytes += bytes;
     this.acceptedThrough = frame.step;
     this.flush();
@@ -97,7 +123,10 @@ export class PlaytestRecording {
       return;
     }
     const initial = !!this.writer.appendInitial && this.committedThrough === this.cut;
-    if (!initial && !this.terminal && !this.writeWaiters.size && this.queue.length < 8 && performance.now() - this.queuedAt < 50) return;
+    // Start a write while there is still room to admit the next large frame.
+    const roomForNext = !this.writer.chunked || CAPTURE_STAGING_BYTES - this.bytes >= CAPTURE_FRAME_BYTES;
+    if (!initial && !this.queue.at(-1)?.barrier && !this.terminal && !this.writeWaiters.size
+      && roomForNext && this.queue.length < 8 && performance.now() - this.queuedAt < 50) return;
     // Keep the normal flush threshold and amortize commits when a delayed write leaves a backlog.
     const batch = this.queue.splice(0, initial ? 1 : MAX_PLAYTEST_APPEND_FRAMES);
     this.active = batch.length;
@@ -106,26 +135,44 @@ export class PlaytestRecording {
 
   private async write(batch: typeof this.queue, initial: boolean) {
     const through = batch.at(-1)!.step;
-    // A retry sends the same admitted frames even if the first writer held on to them.
-    const frames = () => batch.map(item => JSON.parse(item.json) as PlaytestFrame);
+    // Reuse one immutable batch across the write, receipt lookup and publication.
+    // Legacy writers may mutate their copy, so re-read the admitted JSON for them.
+    const decode = (item: typeof batch[number]) => JSON.parse(item.json) as PlaytestFrame;
     try {
+      const snapshot = this.writer.chunked && freezePlaytestData(batch.map(decode));
       const receipt = await this.commit(async retry => {
+        const frames = snapshot || batch.map(decode);
         const receipt = initial
-          ? await this.writer.appendInitial!(this.path, this.cut, frames()[0], retry)
-          : await this.writer.append(this.path, frames());
+          ? await this.writer.appendInitial!(this.path, this.cut, frames[0], retry)
+          : await this.writer.append(this.path, frames, retry);
         if (!Number.isSafeInteger(receipt?.through) || receipt.through < through)
           throw new PlaytestWriteUnconfirmedError('Unexpected playtest commit acknowledgement');
         return receipt;
       });
-      this.committedThrough = receipt.through;
-      if (receipt.through > through) throw Error('The durable playtest path advanced past the captured batch');
+      if (receipt.through > through) {
+        this.observedHead = receipt.through;
+        throw new PlaytestHeadChangedError('The durable playtest path advanced past the captured batch');
+      }
+      this.committedThrough = through;
+      try {
+        for (const [index, item] of batch.entries()) {
+          if (this.writer.publish) await this.writer.publish(snapshot ? snapshot[index] : decode(item), item.barrier, item.progress);
+          else if (item.barrier) throw Error('Capture confirmation is unavailable');
+          this.publishedThrough = item.step;
+        }
+      } catch (error) {
+        this.failWrite('publish-failed', error);
+        this.terminal!.publicationError = String(error);
+        if (through === this.acceptedThrough) this.terminal!.firstMissing = null;
+        return;
+      }
       for (const waiter of this.writeWaiters) {
         if (waiter.through > through) continue;
         this.writeWaiters.delete(waiter);
         waiter.resolve(true);
       }
     } catch (error) {
-      const reason = this.committedThrough > through || writeConflict(error) ? 'write-conflict'
+      const reason = writeConflict(error) ? 'write-conflict'
         : error instanceof PlaytestWriteUnconfirmedError ? 'write-unconfirmed' : 'write-failed';
       this.failWrite(reason, error);
     } finally {
@@ -139,6 +186,7 @@ export class PlaytestRecording {
     const sourceReason = this.terminal?.reason;
     this.end(reason);
     this.terminal = { reason, firstMissing: this.committedThrough + 1, error: String(error),
+      ...(this.observedHead !== undefined && { observedHead: this.observedHead }),
       ...(sourceReason && sourceReason !== 'complete' ? { sourceReason } : {}) };
     for (const item of this.queue) this.bytes -= item.bytes;
     this.queue.length = 0;
@@ -148,8 +196,13 @@ export class PlaytestRecording {
     try { return await write(false); }
     catch (error) {
       if (!this.writer.reopen || !(error instanceof PlaytestWriteUnconfirmedError)) throw error;
-      await this.writer.reopen();
-      return write(true);
+      try {
+        await this.writer.reopen();
+        return await write(true);
+      } catch (failure) {
+        if (writeConflict(failure) || failure instanceof PlaytestWriteUnconfirmedError) throw failure;
+        throw new PlaytestWriteUnconfirmedError('Could not confirm the original write', { cause: failure });
+      }
     }
   }
 
@@ -161,8 +214,8 @@ export class PlaytestRecording {
       const emptyInitial = this.writer.appendInitial && this.committedThrough === this.cut;
       // An unconfirmed write can still be pending, and a conflict may belong to another writer.
       if (!emptyInitial && terminal.reason !== 'write-unconfirmed' && terminal.reason !== 'write-conflict')
-        await this.commit(async () => {
-          const receipt = await this.writer.finish(this.path, terminal.reason, this.committedThrough);
+        await this.commit(async retry => {
+          const receipt = await this.writer.finish(this.path, terminal.reason, this.committedThrough, retry);
           if (receipt === undefined) return; // Legacy in-process writers confirm by completing their call.
           if (!Number.isSafeInteger(receipt.through) || typeof receipt.state !== 'string')
             throw new PlaytestWriteUnconfirmedError('Unexpected playtest finalization acknowledgement');
@@ -174,10 +227,12 @@ export class PlaytestRecording {
         ? { ...terminal, reason: 'finalize-failed', error: String(error) }
         : { ...terminal, finalizationError: String(error) };
       this.settle({ ...failure,
-        acceptedThrough: this.acceptedThrough, committedThrough: this.committedThrough });
+        acceptedThrough: this.acceptedThrough, committedThrough: this.committedThrough,
+        confirmedThrough: this.committedThrough, publishedThrough: this.publishedThrough });
       return;
     }
-    this.settle({ ...terminal, acceptedThrough: this.acceptedThrough, committedThrough: this.committedThrough });
+    this.settle({ ...terminal, acceptedThrough: this.acceptedThrough, committedThrough: this.committedThrough,
+        confirmedThrough: this.committedThrough, publishedThrough: this.publishedThrough });
   }
 }
 
