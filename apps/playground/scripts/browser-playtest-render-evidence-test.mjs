@@ -26,6 +26,16 @@ const checkpointInput = path.join(out, 'checkpoint-input.json');
 const checkpointProject = path.join(out, 'checkpoint-project.json');
 const nativeProject = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
 const markerPath = '/root/PlaygroundEngineBootstrap/EvidenceCounter/Marker';
+// This probe follows the same paint path as the visible count, including on restore.
+const countPath = '/root/PlaygroundEngineBootstrap/CountAnchor';
+nativeProject.files['/src/start.ts'] = nativeProject.files['/src/start.ts']
+  .replace('Label, Vector2', 'Label, Node2D, Vector2')
+  .replace('  label.position = new Vector2(32, 32);', `  const anchor = new Node2D();
+  anchor.set_name('CountAnchor');
+  mount.add_child(anchor);`)
+  .replace('mount.add_child(label);', 'anchor.add_child(label);')
+  .replace('const paint = () => {', `const paint = () => {
+    anchor.position = new Vector2(32 + 10 * counter.reader.getSnapshot().count, 32);`);
 // The marker moves after the first paused draw, without advancing the Store.
 nativeProject.files['/src/Counter.ts'] = nativeProject.files['/src/Counter.ts']
   .replace('Key, Node }', 'Key, Label, Node, Node2D, Vector2 }')
@@ -33,7 +43,7 @@ nativeProject.files['/src/Counter.ts'] = nativeProject.files['/src/Counter.ts']
   private marker: Node2D | undefined;
   private parkedDraw = -1;`)
   .replace("actions: ['increment'],", `actions: ['increment'],
-      probes: [{ path: '${markerPath}', property: 'position' }],`)
+      probes: [{ path: '${markerPath}', property: 'position' }, { path: '${countPath}', property: 'position' }],`)
   .replace('pause: paused => { this.get_tree()!.paused = paused; },', `pause: paused => {
       this.get_tree()!.paused = paused;
       this.parkedDraw = -1;
@@ -211,13 +221,13 @@ try {
   const suffix = unwrap(await call('seek_playtest_frame', {...checkpointAddress, step: 6, captureFirstDraw: true}));
   assert.equal(suffix.verification.outcome, 'suffix-verified');
   const checkpointFrame = {...checkpointAddress, ...suffix.parked};
-  const markerPosition = input => page.evaluate(async ({input, markerPath}) => {
+  const probePosition = (input, path) => page.evaluate(async ({input, path}) => {
     const result = await globalThis.godotPlayground.read_playtest_render_evidence(input);
     if (!result.ok) throw Error(JSON.stringify(result));
-    return result.result.properties.find(item => item.path === markerPath && item.property === 'position')?.value;
-  }, {input, markerPath});
-  const firstMarker = await markerPosition({...checkpointFrame, source: 'first-parked'});
-  const currentMarker = await markerPosition(checkpointFrame);
+    return result.result.properties.find(item => item.path === path && item.property === 'position')?.value;
+  }, {input, path});
+  const firstMarker = await probePosition({...checkpointFrame, source: 'first-parked'}, markerPath);
+  const currentMarker = await probePosition(checkpointFrame, markerPath);
   assert.deepEqual(firstMarker, {x: 10, y: 60});
   assert.deepEqual(currentMarker, {x: 40, y: 60});
   const firstParkedComparison = unwrap(await call('compare_playtest_render_evidence', {...checkpointFrame, source: 'first-parked'}));
@@ -225,6 +235,25 @@ try {
   const checkpointComparison = unwrap(await call('compare_playtest_render_evidence', checkpointFrame));
   assert.equal(checkpointComparison.status, 'match', JSON.stringify(checkpointComparison));
   assert.notEqual(checkpointComparison.runId, checkpointComparison.remountedRunId);
+
+  // The full archive lets the comparison Worker replay from the start independently.
+  await page.goto(editorUrl + '&playtestCheckpointSeek=1');
+  await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  await control('file').setInputFiles(checkpointSource);
+  const full = unwrap(await control('file').evaluate(file => globalThis.godotPlayground.open_playtest_archive({file: file.files[0]})));
+  const target = {archiveId: full.archiveId, timeline: 'original', step: 6};
+  const direct = unwrap(await call('seek_playtest_frame', {...target, captureFirstDraw: true}));
+  assert.equal(direct.verification.restoredFrom, target.step);
+  assert.equal(direct.verification.recoveryEvidence.targetReadback.kind, 'checkpoint');
+  assert.equal(direct.verification.recoveryEvidence.replayed, null);
+  const firstPark = {...target, ...direct.parked, source: 'first-parked'};
+  const countPosition = await probePosition(firstPark, countPath);
+  assert.deepEqual(countPosition, {x: 42, y: 32});
+  const directComparison = unwrap(await call('compare_playtest_render_evidence', firstPark));
+  assert.equal(directComparison.frameId, direct.parked.frameId);
+  assert.equal(directComparison.runId, direct.parked.runId);
+  assert.notEqual(directComparison.remountedRunId, direct.parked.runId);
+  assert.equal(directComparison.status, 'match', JSON.stringify(directComparison));
 
   await browser.close();
   browser = await launchBrowser({headless: true, args: [...browserArgs, '--force-device-scale-factor=1.5', '--window-size=2160,1440']});

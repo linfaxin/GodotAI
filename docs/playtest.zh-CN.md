@@ -119,9 +119,15 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 回放核验结果、宿主 `restore_playtest_checkpoint` 的停帧回执以及 CLI 的核验结果包含 `godotai.playtest.recovery/1`。其中 `targetReadback` 说明目标帧的读回来源，`replayed` 记录本次实际核验过的输入区间，`visual` 记录绘制或截图，`takeover` 标记新输入接管资格。精确恢复目标检查点可以有读回和绘制证据，此时 `replayed` 为空。需要证明从开局输入可达时，使用完整前缀核验。
 
-工作台可用 `?playtestCheckpointSeek=1` 试验普通定位直接恢复目标检查点，或由站点在 `preview-config.json` 中设 `"playtestCheckpointSeek": true`。当前完整 v7 和 v8 归档中，具备稳定帧 ID 和有效目标检查点、运行构建匹配且项目声明 `checkpointTakeover: true` 时，跳帧、拖动、单步和复位优先恢复检查点。项目拒绝恢复或读回偏离且源帧仍有效时，从可执行起点重跑。回执用 `checkpointFailure` 标明发生过的恢复失败。原路线的候选核验和要求完整前缀的接管仍执行原输入。定位提交后，调用返回该次停帧的回执，后续续播由已发布的运行持有。
+工作台默认对声明 `checkpointInPlace: true`、从开局完整可见的 v7、v8 和实验性 v9 归档启用面板快跳。点击定位或松开停帧滑条时，若项目声明 `checkpointTakeover: true`、目标帧 ID 稳定、检查点有效且运行构建匹配，会优先恢复目标检查点。选段、滚动录制和隐藏开头的副本不自动开启。
 
-工作台使用单个回放预览。开启定位试验后，在停帧上拖动滑条时只更新步号，松手后再定位。「浏览原画面」仍随拖动实时绘制。已确认的停帧会先展示，再附加可选的首画截图。
+默认情况下，宿主对完整归档发起定位仍从开局核验输入。面板滑条与宿主 `scrub_playtest_replay` 的拖动请求若采用不同的核验方式，会分批依次执行。点击「快进到该步」后，若定位尚未完成，宿主发起的定位请求可能返回 `busy`。
+
+站点可在 `preview-config.json` 中设 `"playtestCheckpointSeek": false` 关闭快跳，或设为 `true` 让宿主跳帧、拖动、单步和复位也优先尝试检查点。URL 参数 `?playtestCheckpointSeek=0` 或 `?playtestCheckpointSeek=1` 优先于站点配置。显式恢复检查点仍可单独使用。
+
+项目拒绝恢复或读回偏离且源帧仍有效时，从可执行起点重跑。回执用 `checkpointFailure` 标明发生过的恢复失败。原路线的候选核验和要求完整前缀的接管仍执行原输入。定位提交后，调用返回该次停帧的回执，后续续播由已发布的运行持有。
+
+工作台使用单个回放预览。启用快跳后，在停帧上拖动滑条时只更新步号，松手后再定位。「浏览原画面」仍随拖动实时绘制。已确认的停帧会先展示，再附加可选的首画截图。
 
 面板快进、滑条定位和显式恢复检查点都会同步更新同一时间线已有的宿主续播状态。定位到新预览后，倍率回到 `1×`。旧预览退出后，定位核验失败会将状态更新为 `failed` 并清空 `parked`。如果在新停帧发布前取消，状态会更新为 `cancelled`，同时清空 `parked` 和 `runId`。这两种情况都需要重新定位。
 
@@ -131,7 +137,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 同一运行中反复定位还要求契约声明 `checkpointInPlace: true` 并且驱动支持原地恢复。此优化受上述检查点定位开关控制。原地恢复时核对停帧、原生状态和绘制回执，待验证通过才提交。失败后回滚或重建预览。首次绘制取证和独立候选验证继续使用隔离运行。
 
-在 Playground 目录运行 `pnpm test:browser:playtest-checkpoint-seek --benchmark`，可对照输入重放与检查点恢复从发起请求到面板展示停帧的耗时。基准脚本将结果写入 `benchmark.json`。
+在 Playground 目录运行 `pnpm test:browser:playtest-checkpoint-seek --benchmark`，可对照输入重放与检查点恢复的调用耗时。结果写入 `benchmark.json`，按步号、定位方式和是否原地复用分组，按最近秩法汇总 `elapsedMs` 的 P50 和 P95。`parkedMs` 仅表示面板展示停帧的时间，恢复失败记录在 `failures`。
 
 拖动进度条时，宿主可连续调用 `scrub_playtest_replay({archiveId, timeline, step}, signal?)`。`step` 使用录制时的绝对步号，四舍五入到整数，再限制在所选时间线当前保留的录制帧范围内。同一批次只发布最后一个仍有效的目标，未取消的调用收到该目标的 `godotai.playtest.replay-seek/1` 回执，可用其中的 `parked` 继续回放或单步。提交前取消单次调用会从这一批次移除该请求。正在续播时，先停下宿主续播再定位。
 

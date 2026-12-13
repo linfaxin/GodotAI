@@ -22,9 +22,9 @@ export async function createEnginePreview(container:HTMLElement, listener:(event
  let configured:string|undefined;
  let archivePreviewBase:unknown;
  let captureHistoryEnabled=true;
- let checkpointSeekEnabled=false;
+ let checkpointSeekEnabled:boolean|undefined;
  const config=await fetch('./preview-config.json',{cache:'no-cache'});
- if(config.ok){const value=await config.json();configured=value.previewOrigin;archivePreviewBase=value.playtestArchivePreviewBase;captureHistoryEnabled=value.playtestCaptureHistory!==false;checkpointSeekEnabled=value.playtestCheckpointSeek===true;}
+ if(config.ok){const value=await config.json();configured=value.previewOrigin;archivePreviewBase=value.playtestArchivePreviewBase;captureHistoryEnabled=value.playtestCaptureHistory!==false;if(typeof value.playtestCheckpointSeek==='boolean')checkpointSeekEnabled=value.playtestCheckpointSeek;}
  const search=new URL(location.href).searchParams;
  const override=search.get('previewOrigin');
  if(override)configured=override;

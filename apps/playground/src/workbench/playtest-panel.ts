@@ -42,7 +42,7 @@ export interface PlaytestBuildRun extends PlaytestRun {
 
 interface PlaytestBindings {
   captureHistoryEnabled(): boolean;
-  checkpointSeekEnabled(): boolean;
+  checkpointSeekEnabled(): boolean | undefined;
   newProject(project: unknown): Promise<unknown>;
   startCapture(signal: AbortSignal): Promise<PlaytestBuildRun>;
   prepareCandidate(): { start(signal: AbortSignal): Promise<PlaytestBuildRun>; viewport: { width: number; height: number } };
@@ -268,6 +268,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const replayControls: Array<(owner: AbortController, release: () => void) => void> = [];
   type ScrubBatch = {
     archiveId: string;
+    fast: boolean;
     abort: AbortController;
     pending: Set<{ timeline: string; step: number }>;
     done: Promise<PositionReceipt | undefined>;
@@ -502,7 +503,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const inboxSelection = get<HTMLSelectElement>('playtest-inbox-feedback').selectedOptions[0];
     get<HTMLButtonElement>('playtest-inbox-restore').disabled = busy || !inboxSelection?.dataset.version;
     get<HTMLButtonElement>('playtest-inbox-more').hidden = inboxBefore === null;
-    const canScrubReplay = bindings.checkpointSeekEnabled() && !!summary && !recording && !continuation
+    const canScrubReplay = !!summary && panelCheckpointSeek(summary, pathControl.value) && !recording && !continuation
       && (parked?.archiveId === summary.id || !!pending && scrubBatch?.archiveId === summary.id);
     viewScrubber.hidden = !viewing && !canScrubReplay;
     get('playtest-view-controls').hidden = !viewing;
@@ -550,6 +551,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     !retainedStart(source, path) && (!source.header.clip?.first || source.header.clip.replayPrefix === true);
   const firstVisibleStep = (source = summary, path = pathControl.value) =>
     Math.max(source?.header.clip?.first ?? source?.header.derivedFrom?.first ?? 0, retainedStart(source, path));
+  // Only panel navigation opts in automatically. Host requests still verify the input prefix by default.
+  function panelCheckpointSeek(source: PlaytestArchiveSummary, path: string) {
+    return bindings.checkpointSeekEnabled() ?? (source.header.contract.checkpointInPlace === true
+      && source.schemaVersion >= PLAYTEST_SCHEMA_VERSION && !source.header.clip && !source.header.retentionSteps
+      && firstVisibleStep(source, path) === 0);
+  }
   function archiveContext() {
     if (!summary) return undefined;
     const { id: archiveId, paths, schemaVersion, header, retainedFrom } = summary;
@@ -1862,8 +1869,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   window.addEventListener('blur', finishDrag);
   // Replacing the preview changes the slider's bounds. Wait for the drag to finish.
   viewSlider.addEventListener('change', () => {
-    if (!viewing && summary && bindings.checkpointSeekEnabled()) {
-      void scrubReplay({ archiveId: summary.id, timeline: pathControl.value, step: viewSlider.valueAsNumber })
+    if (!viewing && summary && panelCheckpointSeek(summary, pathControl.value)) {
+      void scrubReplay({ archiveId: summary.id, timeline: pathControl.value, step: viewSlider.valueAsNumber }, undefined, true)
         .catch(error => label(!parked && error instanceof DOMException && error.name === 'AbortError'
           ? repositionHint : operationError(error)));
     }
@@ -2365,7 +2372,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     };
     let result: PlaytestSessionEvent;
     const previous = parked, previousRun = active, previousOwner = session;
-    if (bindings.checkpointSeekEnabled() && source.header.contract.checkpointInPlace && !captureFirstDraw
+    // Interactive checkpoint seeks already resolved the end frame. Explicit restores follow the site setting.
+    const checkpointSeek = restore?.end !== undefined || bindings.checkpointSeekEnabled() === true;
+    if (checkpointSeek && source.header.contract.checkpointInPlace && !captureFirstDraw
       && !source.header.clip && !source.header.retentionSteps && !retainedStart(source, item.id)
       && !recording && !viewing && !control && checkpoint?.step === target && previousRun && previousOwner
       && previous?.archiveId === source.id && previous.path === item.id && previous.frameId && frameId && sourceEnd.frameId) {
@@ -2414,7 +2423,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       }
     }
     try {
-      const next = await runArchive(source.header, signal, !!restore || bindings.checkpointSeekEnabled(),
+      const next = await runArchive(source.header, signal, !!restore || checkpointSeek,
         () => readTarget(source, { timeline: item.id, step: target, frameId }, signal));
       run = active!;
       await checkArchiveRun(source, next, signal);
@@ -2461,10 +2470,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   async function seekInteractiveArchive(source: PlaytestArchiveSummary, item: PlaytestPath, anchor: PlaytestFrameTarget, signal: AbortSignal,
-    phase: 'seek' | 'step' | 'stop', captureFirstDraw = false, publication?: ReplayPublication) {
+    phase: 'seek' | 'step' | 'stop', fast: boolean, captureFirstDraw = false, publication?: ReplayPublication) {
     const { frame, frameId } = anchor;
     let restore: { checkpoint: PlaytestFrame; end: FrameAnchor } | undefined;
-    if (bindings.checkpointSeekEnabled() && source.schemaVersion >= PLAYTEST_SCHEMA_VERSION
+    if (fast && source.schemaVersion >= PLAYTEST_SCHEMA_VERSION
       && !source.header.clip && !source.header.retentionSteps && !retainedStart(source, item.id) && frameId !== undefined
       && source.header.contract.checkpointTakeover && 'clock' in frame && validPlaytestCheckpoint(frame, source.header.contract)) {
       const end = anchor.step === item.through ? anchor : await readTarget(source, { timeline: item.id, step: item.through }, signal);
@@ -2476,7 +2485,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   bind('playtest-seek', async signal => {
     const source = summary!, item = selected();
     const anchor = await readTarget(source, selectedPosition(), signal);
-    return seekInteractiveArchive(source, item, anchor, signal, 'seek');
+    return seekInteractiveArchive(source, item, anchor, signal, 'seek', panelCheckpointSeek(source, item.id));
   });
   async function showFrameLink({ summary: document, target, feedback }: PlaytestFrameLinkResult, signal: AbortSignal,
     { preparePage = true } = {}) {
@@ -3072,7 +3081,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
   async function parkReplay(source: PlaytestArchiveSummary, target: PlaytestFrameSelector, phase: 'seek' | 'step' | 'stop',
     signal: AbortSignal, interactive?: ReplayPublication & {
-      origin?: ReplayPositionOrigin; captureFirstDraw?: boolean;
+      origin?: ReplayPositionOrigin; captureFirstDraw?: boolean; fast: boolean;
     }): Promise<PositionReceipt> {
     const origin = interactive?.origin;
     const anchor = await readSeekTarget(source, target, signal);
@@ -3081,7 +3090,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (phase === 'step' && origin?.timeline === item.id && origin.from.step === anchor.step && isParkedAt(source, item.id, anchor))
       return { ...details, parked: origin.from, verification: null };
     const replay = interactive
-      ? await seekInteractiveArchive(source, item, anchor, signal, phase, interactive.captureFirstDraw, interactive)
+      ? await seekInteractiveArchive(source, item, anchor, signal, phase, interactive.fast, interactive.captureFirstDraw, interactive)
       : await seekArchive(source, item, anchor, signal, phase);
     return { ...details, parked: replayParked(replay.position, replay.verification), verification: replay.verification };
   }
@@ -3151,7 +3160,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       } else target = { timeline: input.timeline, step: clampPosition(source, input.timeline, 1) };
       const receipt = await hostReplay(source.id, (current, replaySignal) =>
         parkReplay(current, target, input.kind, replaySignal, {
-          origin, captureFirstDraw: input.kind === 'seek' && input.captureFirstDraw,
+          origin, fast: bindings.checkpointSeekEnabled() === true, captureFirstDraw: input.kind === 'seek' && input.captureFirstDraw,
           onPosition: result => reportPosition(result, playback),
         }), operation, owner, result => !!result.parked);
       if (!receipt) return undefined;
@@ -3166,14 +3175,15 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       ...(input.replayId && { replayId: input.replayId }) };
   }
 
-  async function scrubReplay(input: PlaytestScrubInput, signal?: AbortSignal) {
+  async function scrubReplay(input: PlaytestScrubInput, signal?: AbortSignal, fast = bindings.checkpointSeekEnabled() === true) {
     signal?.throwIfAborted();
     const source = summary;
     if (source?.id !== input.archiveId) return undefined;
     if (input.capture || recording) throw new PlaytestArchiveError('busy', '请先结束录制，再拖动回放');
     const timeline = input.timeline;
     const step = clampPosition(source, timeline, Math.round(input.step));
-    if (scrubBatch?.archiveId !== source.id || scrubBatch.abort.signal.aborted) {
+    // A batch shares its final receipt, so a full replay must never join a checkpoint seek.
+    if (scrubBatch?.archiveId !== source.id || scrubBatch.fast !== fast || scrubBatch.abort.signal.aborted) {
       const abort = new AbortController();
       const requests = new Set<{ timeline: string; step: number }>();
       const latest = () => Array.from(requests).at(-1);
@@ -3190,7 +3200,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
               return next?.timeline === target.timeline && next.step === target.step;
             };
             const result = await parkReplay(current, target, 'seek', operationSignal, {
-              canPublish, onPosition: result => {
+              fast, canPublish, onPosition: result => {
                 // Retire this batch before notifying subscribers that may enqueue another scrub.
                 batch.published = true;
                 if (scrubBatch === batch) scrubBatch = undefined;
@@ -3201,7 +3211,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           }
         }, abort.signal, owner, result => !!result?.parked);
       }).finally(() => { if (scrubBatch === batch) scrubBatch = undefined; });
-      const batch: ScrubBatch = { archiveId: source.id, abort, pending: requests, done, published: false };
+      const batch: ScrubBatch = { archiveId: source.id, fast, abort, pending: requests, done, published: false };
       scrubBatch = batch;
     }
     const batch = scrubBatch;

@@ -318,7 +318,8 @@ try {
   await sender.get('path').selectOption('candidate');
   await sender.get('step').fill(String(feedbackFrame.step));
   await sender.get('seek').click();
-  await sender.status('已核验并停在第 4 步');
+  await sender.status('已恢复第 4 步');
+  assert.equal((await sender.evidence()).frameId, feedbackFrame.frameId);
   await senderPage.waitForFunction(() => !document.getElementById('playtest-replay-open').disabled);
   const sourceHeader = check('inspect', browserSource).header;
   const senderId = () => senderPage.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId);

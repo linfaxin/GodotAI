@@ -242,6 +242,16 @@ try {
   await control('path').selectOption('original');
   await setStep(through);
   await press('seek');
+  await status('已恢复第 ' + through + ' 步');
+  assert.equal((await evidence()).restoredFrom, through);
+  await page.waitForFunction(() => !document.querySelector('#playtest-takeover').disabled);
+  const replay = await page.evaluate(async step => {
+    const api = globalThis.godotPlayground;
+    const { archiveId } = (await api.get_playtest_archive()).result;
+    return api.seek_playtest_frame({ archiveId, timeline: 'original', step });
+  }, through);
+  assert.equal(replay.result?.verification.outcome, 'verified', JSON.stringify(replay));
+  assert.deepEqual(replay.result.verification.recoveryEvidence.replayed, { first: 1, last: through });
   await status('原记录已核验到末尾');
   assert.deepEqual((await evidence()).store, { count: 2 });
   assert.deepEqual(errors, []);

@@ -65,18 +65,131 @@ async function open(page, file) {
   const { archiveId } = unwrap(await call(page, 'get_playtest_archive'));
   return { archiveId, timeline: 'original' };
 }
-async function tab(browser, flags = '') {
+async function tab(browser, flags = '', playtestCheckpointSeek) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(90_000);
+  if (playtestCheckpointSeek !== undefined) await page.route('**/preview-config.json', route =>
+    route.fulfill({ json: { previewOrigin: origin(preview), playtestCheckpointSeek } }));
   await page.goto(origin(editor) + '/' + flags);
   await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
   return page;
 }
 function restored(result, step) {
   assert.equal(result.parked?.step, step, JSON.stringify(result));
+  assert.equal(result.verification.outcome, 'suffix-verified');
   assert.equal(result.verification.restoredFrom, step);
   assert.equal(result.verification.recoveryEvidence.targetReadback.kind, 'checkpoint');
   assert.equal(result.verification.recoveryEvidence.replayed, null);
+}
+
+// Read the actual panel publication. A host seek here would replace the run under test.
+async function panelPosition(page, address, step) {
+  await page.waitForFunction(step => !document.querySelector('#playtest-takeover').disabled
+    && document.querySelector('#playtest-step').valueAsNumber === step
+    && JSON.parse(document.querySelector('#playtest-evidence').textContent || '{}').step === step, step);
+  const {results: [frame]} = unwrap(await call(page, 'read_playtest_store_plan', {
+    archiveId: address.archiveId, tasks: [{op: 'evidence', at: {timeline: address.timeline, step}}],
+  }));
+  assert(frame.ok, JSON.stringify(frame));
+  const results = frame.observations.filter(note => note.kind === 'replay-result').map(note => note.data);
+  const [verification] = results;
+  assert.equal(verification?.frameId, frame.frameId, JSON.stringify(results));
+  const shown = JSON.parse(await page.locator('#playtest-evidence').textContent());
+  assert.equal(shown.frameId, frame.frameId);
+  return {parked: {step, frameId: frame.frameId, runId: verification.run.runId}, verification, results, shown};
+}
+
+async function checkPanel(page, address) {
+  const control = name => page.locator('#playtest-' + name);
+  const seek = async step => {
+    await control('step').fill(String(step));
+    await control('seek').click();
+    const result = await panelPosition(page, address, step);
+    restored(result, step);
+    return result;
+  };
+  const first = await seek(7);
+  assert.equal(first.shown.store.count, 0);
+  await control('view-slider').press('ArrowRight');
+  const moved = await panelPosition(page, address, 8);
+  restored(moved, 8);
+  assert.equal(moved.shown.store.count, 0);
+  assert.notEqual(moved.parked.frameId, first.parked.frameId);
+  assert.equal(moved.parked.runId, first.parked.runId);
+  assert.equal(moved.verification.inPlace, true);
+
+  await control('resume').click();
+  const end = await panelPosition(page, address, 60);
+  assert.equal(end.shown.store.count, 1);
+  assert.equal(end.parked.runId, moved.parked.runId);
+  assert.equal(end.verification.phase, 'resume');
+  assert.equal(end.verification.restoredFrom, 8);
+  assert.equal(end.verification.verifiedThrough, 60);
+  assert.deepEqual(end.verification.recoveryEvidence.replayed, {first: 9, last: 60});
+
+  await control('toggle').click();
+  // Queue both requests before the first one publishes, at the same coordinate.
+  const host = unwrap(await page.evaluate(address => {
+    const slider = document.querySelector('#playtest-view-slider');
+    slider.value = '11';
+    slider.dispatchEvent(new Event('input'));
+    slider.dispatchEvent(new Event('change'));
+    return globalThis.godotPlayground.scrub_playtest_replay({...address, step: 11});
+  }, address));
+  assert.equal(host.verification.outcome, 'verified');
+  assert.deepEqual(host.verification.recoveryEvidence.replayed, {first: 1, last: 11});
+  const mixed = await panelPosition(page, address, 11);
+  assert.deepEqual(mixed.results.map(row => row.outcome), ['verified', 'suffix-verified']);
+  assert.equal(mixed.results[1].restoredFrom, 11);
+  console.log('Panel reused its checkpoint run through resume and kept host scrubs independent');
+  return seek(12);
+}
+
+async function checkTakeover(page, address, takeover, hasPlayback) {
+  restored(takeover, 12);
+  assert.equal(await page.locator('#preview iframe').count(), 1);
+  const continuation = call(page, 'continue_playtest_from_frame', { ...address, step: 12, mode: 'fork' });
+  await Promise.race([
+    page.waitForFunction(runId => globalThis.godotPlayground.get_playtest_archive().result?.capture?.runId === runId,
+      takeover.parked.runId, { timeout: 120_000 }).catch(async error => {
+      throw Error('Waiting for the parked run to accept takeover: ' + await page.locator('#playtest-status').textContent(), { cause: error });
+    }),
+    continuation.then(result => { throw Error('Takeover completed before player input: ' + JSON.stringify(result)); }),
+  ]);
+  const playback = unwrap(await call(page, 'get_playtest_replay_state', address));
+  if (hasPlayback) assert.deepEqual(playback?.parked, takeover.parked);
+  else assert.equal(playback, null);
+  await page.locator('#preview iframe').contentFrame().locator('canvas').focus();
+  await page.keyboard.press('Space');
+  const written = unwrap(await continuation);
+  assert.equal(written.runId, takeover.parked.runId);
+  assert.equal(written.source.frameId, takeover.parked.frameId);
+  assert.equal(written.range.last, 13);
+  assert.notEqual(written.timeline, 'original');
+  assert.equal(unwrap(await call(page, 'get_playtest_replay_state', address)), null);
+
+  const recording = unwrap(await call(page, 'get_playtest_archive'));
+  const capture = recording.capture;
+  assert(capture, JSON.stringify(recording));
+  unwrap(await call(page, 'finish_playtest_capture', { archiveId: address.archiveId, ...capture }));
+  assert.equal(unwrap(await call(page, 'get_playtest_replay_state', address)), null);
+  const branched = path.join(out, hasPlayback ? 'host-branched.godotrecord' : 'branched.godotrecord');
+  const dialog = page.locator('#playtest-dialog');
+  if (!await dialog.evaluate(value => value.open)) await page.locator('#playtest-toggle').click();
+  const download = page.waitForEvent('download', { timeout: 60_000 });
+  await page.locator('#playtest-export').click();
+  await (await download).saveAs(branched);
+  const at = (step, timeline = 'original', file = branched) =>
+    command('frame', 'evidence', file, '--timeline', timeline, '--step', String(step));
+  const pressed = at(9).frame;
+  assert.equal(pressed.store.count, 1);
+  assert.deepEqual(pressed.held, ['increment']);
+  assert.deepEqual(at(10).frame.held, []);
+  const original = at(13);
+  assert.equal(original.frameId, at(13, 'original', archive).frameId);
+  assert.equal(original.frame.store.count, 1);
+  assert.equal(at(13, written.timeline).frame.store.count, 2);
+  assert.equal(command('verify', branched, '--timeline', written.timeline).ok, true);
 }
 
 async function checkInitialFork(page, address) {
@@ -158,7 +271,7 @@ let browser;
 try {
   browser = await launchBrowser({ headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
   if (benchmark) {
-    const pages = await Promise.all([tab(browser), tab(browser, '?playtestCheckpointSeek=1')]);
+    const pages = await Promise.all([0, 1].map(value => tab(browser, '?playtestCheckpointSeek=' + value)));
     const addresses = await Promise.all(pages.map(page => open(page, archive)));
     const samples = [];
     const failures = [];
@@ -189,10 +302,14 @@ try {
             continue;
           }
           const result = reply.result;
+          if (index && result.verification.checkpointFailure) {
+            failures.push({strategy, step, repeat, checkpointFailure: result.verification.checkpointFailure});
+            continue;
+          }
           if (index) restored(result, step);
           else assert.deepEqual(result.verification.recoveryEvidence.replayed, { first: 1, last: step });
           assert(parkedMs > 0 && parkedMs <= elapsedMs, JSON.stringify(result));
-          const sample = { step, strategy, elapsedMs, parkedMs };
+          const sample = { step, strategy, elapsedMs, parkedMs, inPlace: result.verification.inPlace === true };
           samples.push(sample);
           console.log(sample);
         }
@@ -200,10 +317,12 @@ try {
     }
     const summary = [];
     for (const step of [12, 1200, 2200]) {
-      for (const strategy of ['replay', 'checkpoint']) {
-        const entries = samples.filter(sample => sample.step === step && sample.strategy === strategy).map(sample => sample.parkedMs).sort((a, b) => a - b);
-        summary.push({ step, strategy, samples: entries.length, p50Ms: entries[Math.ceil(entries.length * 0.5) - 1] ?? null,
-          p95Ms: entries[Math.ceil(entries.length * 0.95) - 1] ?? null });
+      for (const strategy of ['replay', 'checkpoint']) for (const inPlace of [false, true]) {
+        const entries = samples.filter(sample => sample.step === step && sample.strategy === strategy && sample.inPlace === inPlace)
+          .map(sample => sample.elapsedMs).sort((a, b) => a - b);
+        if (!entries.length) continue;
+        const nearestRank = p => entries[Math.ceil(entries.length * p) - 1];
+        summary.push({ step, strategy, inPlace, samples: entries.length, p50Ms: nearestRank(0.5), p95Ms: nearestRank(0.95) });
       }
     }
     await writeFile(path.join(out, 'benchmark.json'), JSON.stringify({ samples, failures, summary }, null, 2));
@@ -227,8 +346,18 @@ try {
       assert.equal(slow.verification.inPlace, undefined);
       console.log('Default seeking replayed the full input prefix');
       await defaults.close();
+
+      const disabled = await tab(browser, '', false);
+      const address = await open(disabled, archive);
+      await disabled.locator('#playtest-step').fill('7');
+      await disabled.locator('#playtest-seek').click();
+      const full = await panelPosition(disabled, address, 7);
+      assert.equal(full.verification.outcome, 'verified');
+      assert.deepEqual(full.verification.recoveryEvidence.replayed, {first: 1, last: 7});
+      assert(await disabled.locator('#playtest-view-slider').isHidden());
+      await disabled.close();
     }
-    const page = await tab(browser, '?playtestCheckpointSeek=1');
+    const page = await tab(browser, '?playtestCheckpointSeek=1', false);
     if (!takeoverOnly) {
       const address = await open(page, archive);
       const initial = unwrap(await call(page, 'seek_playtest_frame', { ...address, step: 8 }));
@@ -494,39 +623,16 @@ try {
       restored(unwrap(await call(page, 'seek_playtest_frame', { ...goodAddress, step: 40 })), 40);
       assert.equal(unwrap(await call(page, 'resume_playtest_replay', { ...goodAddress, rate: 4 })).parked.step, 60);
     }
-    const takeover = unwrap(await call(page, 'seek_playtest_frame', { ...goodAddress, step: 12 }));
-    restored(takeover, 12);
-    assert.equal(await page.locator('#preview iframe').count(), 1);
-    const continuation = call(page, 'continue_playtest_from_frame', { ...goodAddress, step: 12, mode: 'fork' });
-    await Promise.race([
-      page.waitForFunction(runId => globalThis.godotPlayground.get_playtest_archive().result?.capture?.runId === runId,
-        takeover.parked.runId, { timeout: 120_000 }).catch(async error => {
-        throw Error('Waiting for the parked run to accept takeover: ' + await page.locator('#playtest-status').textContent(), { cause: error });
-      }),
-      continuation.then(result => { throw Error('Takeover completed before player input: ' + JSON.stringify(result)); }),
-    ]);
-    if (!takeoverOnly) assert.deepEqual(unwrap(await call(page, 'get_playtest_replay_state', goodAddress)).parked, takeover.parked);
-    await page.locator('#preview iframe').contentFrame().locator('canvas').focus();
-    await page.keyboard.press('Space');
-    const written = unwrap(await continuation);
-    assert.equal(written.runId, takeover.parked.runId);
-    assert.equal(written.range.last, 13);
-    assert.notEqual(written.timeline, 'original');
-    assert.equal(unwrap(await call(page, 'get_playtest_replay_state', goodAddress)), null);
-
-    const recording = unwrap(await call(page, 'get_playtest_archive'));
-    const capture = recording.capture;
-    assert(capture, JSON.stringify(recording));
-    unwrap(await call(page, 'finish_playtest_capture', { archiveId: goodAddress.archiveId, ...capture }));
-    assert.equal(unwrap(await call(page, 'get_playtest_replay_state', goodAddress)), null);
-    const branched = path.join(out, 'branched.godotrecord');
-    const dialog = page.locator('#playtest-dialog');
-    if (!await dialog.evaluate(value => value.open)) await page.locator('#playtest-toggle').click();
-    const download = page.waitForEvent('download', { timeout: 60_000 });
-    await page.locator('#playtest-export').click();
-    await (await download).saveAs(branched);
-    assert.equal(command('verify', branched, '--timeline', written.timeline).ok, true);
+    const host = unwrap(await call(page, 'seek_playtest_frame', { ...goodAddress, step: 12 }));
+    await checkTakeover(page, goodAddress, host, !takeoverOnly);
     await page.close();
+
+    if (!takeoverOnly) {
+      const panel = await tab(browser);
+      const address = await open(panel, archive);
+      await checkTakeover(panel, address, await checkPanel(panel, address), false);
+      await panel.close();
+    }
   }
   console.log('Checkpoint seek validation completed', { benchmark });
 } finally {
