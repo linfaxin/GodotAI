@@ -12,7 +12,7 @@
   #status { color: #c0c9d8; }
   label, textarea { display: block; }
   textarea { width: min(100%, 40rem); box-sizing: border-box; margin: .3rem 0 .6rem; }
-  textarea, button { font: inherit; }
+  textarea, button, select { font: inherit; }
   button { padding: .25rem .75rem; }
   #player-review-step { width: min(100%, 28rem); }
   #player-review-store { max-height: 14rem; overflow: auto; }
@@ -21,11 +21,22 @@
 <main>
   <h1>游戏试玩</h1>
   <div id="viewport" hidden></div>
-  <p id="status" role="status">开始后，输入和游戏状态会保存在本机。你可以下载试玩片段并发送给游戏作者。</p>
+  <p id="status" role="status">按选择的范围在本机录制。仅在你提交时才会上传反馈、输入和游戏状态。</p>
+  <p id="player-save-warning" role="status" hidden>本机进度未能保存，本次试玩已停止自动存档。你仍可继续录制和提交反馈。</p>
   <section id="player-pending" hidden>
     <h2>本机待提交的反馈</h2>
     <div id="player-outbox"></div>
   </section>
+  <label id="player-mode-label">录制范围
+    <select id="player-mode">
+      <option value="30" selected>本地 · 最近 30 秒</option>
+      <option value="10">本地 · 最近 10 秒</option>
+      <option value="60">本地 · 最近 60 秒</option>
+      <option value="all">本地 · 从开局录制</option>
+      <option value="online" disabled hidden>在线反馈 · 从开局录制</option>
+      <option value="off">关闭录制</option>
+    </select>
+  </label>
   <button id="start-capture" type="button">开始试玩</button>
   <form id="player-feedback" hidden>
     <button type="button" id="player-finish">结束录制并选帧</button>

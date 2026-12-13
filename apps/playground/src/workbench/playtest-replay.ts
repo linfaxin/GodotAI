@@ -114,8 +114,13 @@ const player = String.raw`
       const match = /^#step=(\d+)$/.exec(fragment);
       const requested = match ? Number(match[1]) : anchor;
       const valid = !fragment || !!match && Number.isSafeInteger(requested) && requested >= first && requested <= last;
-      el('notice').textContent = valid ? '' : '此步不在导出范围，已返回' + (clip.feedback ? '反馈位置。' : '片段起点。');
-      timeline.seek(valid ? requested : anchor);
+      if (!valid) {
+        timeline.pause();
+        el('notice').textContent = '此步不在导出范围，请重新选择位置。';
+        return;
+      }
+      el('notice').textContent = '';
+      timeline.seek(requested);
     }
     el('previous').onclick = () => timeline.step(-1);
     el('next').onclick = () => timeline.step(1);
@@ -178,8 +183,8 @@ export async function createPlaytestReplayHtml(clip: PlaytestRangeExcerpt, image
   <section aria-label="时间线">
     <div class="controls"><button id="previous">上一步</button><button id="play">播放</button><button id="next">下一步</button>
     <button id="stop" title="停止并回到可见起点">停止</button><select id="rate" aria-label="播放速度">
-      <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
-      <option value="2">2×</option><option value="4">4×</option>
+      <option value="0">0×</option><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+      <option value="2">2×</option><option value="4">4×</option><option value="5">5×</option>
     </select>
     <output id="step-number" for="step-slider"></output><output id="time" for="step-slider"></output></div>
     <input type="range" id="step-slider" aria-label="逻辑步">

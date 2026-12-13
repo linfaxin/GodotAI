@@ -6,7 +6,7 @@ export function validateStoreTarget(lane, suite, manifest, release) {
   const full = lane === 'full' || lane === 'packed';
   const optIn = lane === '2d-playtest';
   assert(['full', 'packed', '2d', '2d-playtest'].includes(lane), 'Unknown Store lane');
-  assert(['release', 'physics', 'performance'].includes(suite), 'Unknown Store suite');
+  assert(['release', 'physics', 'performance', 'extended'].includes(suite), 'Unknown Store suite');
   assert(suite === 'release' || lane === 'full' || optIn, 'Specialized suites require a playable site');
   assert.equal(manifest.runtimeProfile, full ? 'full-engine-v1' : 'engine-2d-v1');
   assert.equal(manifest.engineTarget, full ? 'template_debug' : 'template_release');
@@ -35,7 +35,13 @@ export function validateStoreTarget(lane, suite, manifest, release) {
 export function storeBrowserPlan(lane, suite, { solver2d, jolt }) {
   const entries = [];
   const add = (name, script, ...args) => entries.push({name, script: 'browser-playtest-' + script + '.mjs', args});
-  if (suite === 'physics') {
+  if (suite === 'extended') {
+    for (const name of ['replay-control', 'replay-rate', 'continue', 'cli-branch', 'archive-snapshot',
+      'long-running', 'cli-extract']) add(name, name + '-test');
+    if (lane === '2d-playtest') add('cli-hit-unavailable', 'cli-hit-test', '--expect-unavailable');
+    else add('cli-hit', 'cli-hit-test');
+    add('archive-version', 'archive-version-test');
+  } else if (suite === 'physics') {
     add('store-jump', 'store-test');
     add('moving-platform', 'platform-test');
     add('scroll', 'scroll-test');
@@ -53,6 +59,7 @@ export function storeBrowserPlan(lane, suite, { solver2d, jolt }) {
     add('native', 'react-test', '--native');
     add('react', 'react-test');
     add('pointer', 'pointer-test');
+    add('player-pointer', 'player-test', '--pointer', '--review');
     add('view-native', 'view-test', '--native');
     add('view-react', 'view-test');
     add('checkpoint-seek', 'checkpoint-seek-test');
@@ -94,6 +101,13 @@ export function requireFullResults(full, release) {
   assert.deepEqual(full.plan, expected, 'Full/debug plan changed since validation');
   for (const {name} of expected) {
     const checks = full.checks.filter(check => check.name === name);
-    assert(checks.length === 1 && checks[0].ok === true && checks[0].exitCode === 0, 'Missing successful Full check ' + name);
+    const [check] = checks;
+    assert(checks.length === 1 && check.ok === true && check.exitCode === 0
+      && check.skipped !== true && check.executed !== false && check.signal == null, 'Missing successful Full check ' + name);
+    if (full.schemaVersion === 2) {
+      assert(check.skipped === false && check.executed === true && check.expectedExit === 0 && check.signal === null);
+      assert.equal(check.candidateId, release.candidateId);
+      assert.equal(check.batchId, full.batchId);
+    }
   }
 }

@@ -216,7 +216,7 @@ export async function createPlaytestFeedbackServer({ project, playerDir, preview
         frame_id AS frameId, step, message, length(clip) AS bytes
         FROM feedback WHERE deployment IN (${releases.map(() => '?').join(',')})
         AND (? IS NULL OR rowid < ?) ORDER BY rowid DESC LIMIT 101`);
-    const previous = db.prepare('SELECT sha256 FROM feedback WHERE id=?');
+    const previous = db.prepare('SELECT sha256, deployment FROM feedback WHERE id=?');
     const clip = db.prepare('SELECT clip, deployment FROM feedback WHERE id=?');
     const feedbackBuild = db.prepare('SELECT deployment FROM feedback WHERE id=?');
     const totals = db.prepare('SELECT count(*) AS entries, coalesce(sum(length(clip)), 0) AS bytes FROM feedback');
@@ -225,7 +225,7 @@ export async function createPlaytestFeedbackServer({ project, playerDir, preview
       db.exec('BEGIN IMMEDIATE;');
       try {
         const saved = previous.get(id);
-        if (saved && saved.sha256 !== digest) throw Object.assign(Error('Feedback ID already exists'), { status: 409 });
+        if (saved && (saved.sha256 !== digest || saved.deployment !== deployment)) throw Object.assign(Error('Feedback ID already exists'), { status: 409 });
         if (!saved) {
           const usage = totals.get();
           if (usage.entries >= entryLimit || usage.bytes + bytes.length > inboxLimit)
@@ -310,8 +310,11 @@ export async function createPlaytestFeedbackServer({ project, playerDir, preview
             if (note.text.length > 1000) throw Error('Feedback text exceeds the limit');
             return { target, message: note.text };
           });
-          save(publication, id, target, message, await playtestDigest(bytes), bytes);
-          respond(response, 201, { feedbackId: id, frameId: target.frameId, step: target.step, bytes: bytes.length });
+          const sha256 = await playtestDigest(bytes);
+          save(publication, id, target, message, sha256, bytes);
+          const { releaseId, descriptorHash, candidateId, buildKey, artifactId } = publication.launch;
+          respond(response, 201, { feedbackId: id, frameId: target.frameId, step: target.step, bytes: bytes.length,
+            sha256, deployment: { releaseId, descriptorHash, candidateId, buildKey, artifactId } });
         } else {
           let file, name, metadata;
           if (releaseTarget || match[2] === '/source.godotrecord') {

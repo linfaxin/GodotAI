@@ -3,7 +3,7 @@ import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { queuePlayerSave } from '../src/playtest-player-save.ts';
+import { createPlayerAutosave, openPlayerSave } from '../src/playtest-player-save.ts';
 import { recordPlaytest, runRecordingScript } from '../../../scripts/playtest-run.mjs';
 
 test('raw keyboard capture fails when the key release does not reach the page', async () => {
@@ -37,26 +37,56 @@ test('oversized encoded feedback is rejected before opening a project or creatin
   await assert.rejects(stat(out), { code: 'ENOENT' });
 });
 
-test('a player save buffers only the latest snapshot while archive writes can continue', async () => {
-  const written = [];
-  const first = Promise.withResolvers();
-  const latest = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  const save = queuePlayerSave({ slot: 0 }, async value => {
-    written.push(value.slot);
-    if (value.slot === 1) {
-      first.resolve();
-      await release.promise;
-    } else latest.resolve();
-  });
+test('player saves accept an identical retry and reject a stale tab without overwriting progress', async t => {
+  let saved;
+  const db = {
+    transaction() {
+      const tx = {
+        objectStore: () => ({
+          get() {
+            const read = { result: saved };
+            queueMicrotask(() => { read.onsuccess(); tx.oncomplete?.(); });
+            return read;
+          },
+          put(value) { saved = value; },
+        }),
+        abort() { tx.oncomplete = undefined; tx.onabort(); },
+      };
+      return tx;
+    },
+  };
+  globalThis.indexedDB = {
+    open() {
+      const request = { result: db };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    },
+  };
+  t.after(() => { delete globalThis.indexedDB; });
+  const save = await openPlayerSave('test');
+  await save.compareAndSet(undefined, { slot: 1 });
+  await save.compareAndSet(undefined, { slot: 1 });
+  await save.compareAndSet({ slot: 1 }, { slot: 2 });
+  await assert.rejects(save.compareAndSet({ slot: 1 }, { slot: 3 }), /其他会话/);
+  assert.deepEqual(await save.read(), { slot: 2 });
+});
 
-  assert.equal(save({ slot: 1 }), undefined);
-  assert.deepEqual(written, []);
-  await first.promise;
-  assert.equal(save({ slot: 2 }), undefined);
-  assert.equal(save({ slot: 3 }), undefined);
-  assert.deepEqual(written, [1]);
-  release.resolve();
-  await latest.promise;
-  assert.deepEqual(written, [1, 3]);
+test('slow player saves coalesce, and a conflict disables only local saving', async () => {
+  const first = Promise.withResolvers();
+  const attempts = [];
+  let warnings = 0;
+  const autosave = createPlayerAutosave(async ({ slot }) => {
+    attempts.push(slot);
+    if (slot === 1) await first.promise;
+    else throw Error('stale save');
+  }, () => { warnings++; });
+  autosave.save({ slot: 1 });
+  autosave.save({ slot: 2 });
+  autosave.save({ slot: 3 });
+  assert.deepEqual(attempts, [1]);
+  first.resolve();
+  await autosave.settled();
+  autosave.save({ slot: 4 });
+  assert.deepEqual(attempts, [1, 3]);
+  assert.equal(warnings, 1);
 });

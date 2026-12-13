@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 const directory=fileURLToPath(new URL('../',import.meta.url));
 const replacements={
  'verified-loader.js':'export function fetchVerifiedAsset(...args){return globalThis.__fetchAsset(...args)};export function loadVerifiedRuntimeWorker(...args){return globalThis.__loadRuntime(...args)}',
- 'worker-presentation.js':'export function createPresentationHost(...args){return globalThis.__presentation(...args)}',
+ 'worker-presentation.js':'export const presentationPixelRatio=(dpr,max=4)=>Math.min(dpr||1,max);export function createPresentationHost(...args){return globalThis.__presentation(...args)}',
  'worker-dom-host.js':'export function createInputHost(...args){return globalThis.__input(...args)}',
  'worker-browser.js':'export function createWorkerBrowserHost(...args){return globalThis.__browser(...args)}',
 };
@@ -35,7 +35,7 @@ class FakeNode {
  disconnect(){this.connections=[];}
 }
 
-async function fixture({fetchAsset,loadRuntime,moduleReady,closeReady,inputReady,ackAudio=true,managed=false,verifyRelease,budgets={},publishResizeState=false}={}){
+async function fixture({fetchAsset,loadRuntime,moduleReady,closeReady,inputReady,ackAudio=true,managed=false,verifyRelease,budgets={},publishResizeState=false,inputHooks={}}={}){
  let now=0,timerId=0,api,connect,width=320;const timers=new Map(),listeners=new Map(),channels=[],contexts=[],worklets=[],snapshots=[],createdUrls=[],revokedUrls=[];
  const counters={runtimeLoads:0,fetches:0,workerPosts:[],terminations:0,runtimeDisposals:0,presentationConsumes:0,presentationDisposals:0,presentationCheckpoints:[],inputCommands:0,inputDisposals:0,browserDisposals:0};
  const addTimer=(callback,delay,interval)=>{const id=++timerId;timers.set(id,{callback,due:now+Math.max(0,Number(delay)||0),interval});return id;};
@@ -80,7 +80,7 @@ async function fixture({fetchAsset,loadRuntime,moduleReady,closeReady,inputReady
   __fetchAsset(...args){counters.fetches++;return fetchAsset?fetchAsset(...args):Promise.resolve(new Uint8Array([1,2,3]));},
   __loadRuntime(...args){counters.runtimeLoads++;return loadRuntime?loadRuntime(runtime,...args):Promise.resolve(runtime);},
   __presentation(options){presentationOptions=options;return{offscreen:{},geometry:options.geometry,resize(next){this.geometry=next;return true;},observeWorkerCheckpoint(value,sequence){counters.presentationCheckpoints.push({value,sequence});},consume(){counters.presentationConsumes++;},dispose(){counters.presentationDisposals++;}};},
-  __input(options){inputOptions=options;return{resize(){if(publishResizeState)options.sendState({type:'dom-state',screen:{width:1920,height:1080}});},conflictsWithGesture(){return false;},command(){counters.inputCommands++;return true;},dispose(){counters.inputDisposals++;return inputReady;}};},
+  __input(options){inputOptions=options;return{...inputHooks,resize(){if(publishResizeState)options.sendState({type:'dom-state',screen:{width:1920,height:1080}});},conflictsWithGesture(){return false;},command(){counters.inputCommands++;return true;},dispose(){counters.inputDisposals++;return inputReady;}};},
   __browser(){return{dispose(){counters.browserDisposals++;}};},
  };
  const context=vm.createContext(sandbox);vm.runInContext(code,context);api=context.WorkerHostUnderTest;
@@ -370,5 +370,38 @@ for(const nativeExit of [false,true])test('managed close retains the first fatal
   if(nativeExit){f.sendControl({type:'native-exit',code:0});await f.flush();assert.equal(f.receipt.engineOutcome.kind,'native-exit');assert.equal(f.receipt.code,0);}
   else{await f.advance(11);assert.equal(f.receipt.engineOutcome.kind,'terminate-issued');}
   assert.equal(f.receipt.reason,'crashed');assert.equal(f.receipt.diagnostic.message,'first managed failure');assert.equal(f.receipt.sessionFacts.failure.message,'first managed failure');
+ }finally{await f.cleanup();}
+});
+
+test('playtest handoff installs the Worker generation before forwarding the first batch and fences late acknowledgements',async()=>{
+ const events=[];
+ const f=await fixture({inputHooks:{
+  editorFocus:focused=>events.push(['focus',focused]),
+  releaseHeld:()=>events.push(['release']),
+  physicalInput:{
+   begin:request=>events.push(['begin',request]),
+   activate(request,id,map){
+    events.push(['activate',request,id,map.keys.Space]);
+    f.inputOptions.sendPhysicalInput({captureId:id,handoff:true});
+   },
+   retire:()=>events.push(['retire']),
+  },
+ }});
+ try{
+  await f.ready();f.sendControl({type:'phase',phase:'running'});await f.flush();
+  const channel='godotai.playtest/1';
+  const send=packet=>f.editor.onmessage({data:f.envelope(packet)});
+  send({type:'project-command',commandSequence:1,data:f.clone({channel,command:'takeover',request:3})});
+  const ack=f.clone({channel,kind:'ack',command:'takeover',request:3,captureId:4,inputMap:{keys:{Space:'jump'}}});
+  f.sendControl({type:'project',projectSequence:1,data:ack});
+  f.sendControl({type:'project',projectSequence:2,data:ack});
+  await f.flush();
+  f.inputOptions.sendPhysicalInput({captureId:3});
+  f.inputOptions.requestEditorFocus();
+  assert.equal(f.editor.sent.at(-1).type,'editor-focus-request');
+  send({type:'editor-focus',focused:true});
+  const batches=f.connect.dataPort.peer.sent.filter(m=>m.type==='playtest-input');
+  assert.deepEqual(batches.map(b=>[b.playtestInputGeneration,b.batch.handoff]),[[4,true]]);
+  assert.deepEqual(events,[['begin',3],['activate',3,4,'jump'],['focus',true]]);
  }finally{await f.cleanup();}
 });

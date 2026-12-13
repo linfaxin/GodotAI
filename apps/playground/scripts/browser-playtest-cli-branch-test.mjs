@@ -56,6 +56,15 @@ const branchInput = await script('branch-input', [
   { steps: 3, input: [action(true)], until: { field: '/count', equals: 2 } },
   { steps: 1, input: [action(false)] },
 ]);
+const named = path.join(output, 'named.godotrecord');
+check('branches', source, 'create', '--compat', '--name', 'route', '--out', named);
+const conflicting = path.join(output, 'conflict.godotrecord');
+const conflict = run('branch', named, '--timeline', 'original', '--name', 'route', '--input', branchInput, '--out', conflicting);
+assert.notEqual(conflict.status, 0);
+assert.match(conflict.stderr, /branch already exists/);
+await assert.rejects(stat(conflicting), { code: 'ENOENT' });
+assert.equal(JSON.parse(run('branches', named).stdout).branches.length, 2);
+
 const branched = path.join(output, 'branched.godotrecord');
 const branch = check('branch', source, '--step', '2', '--name', 'manual', '--input', branchInput, '--out', branched);
 assert.equal(branch.committedThrough, 5);
@@ -127,7 +136,7 @@ try {
 } finally { partial.close(); }
 assert.equal(check('verify', partialBranch, '--timeline', 'original').sourceTimelineSha256, recorded.sourceTimelineSha256);
 assert.equal(check('verify', partialBranch, '--timeline', 'unmet').sourceTimelineSha256, branchMiss.timelineSha256);
-const runtimeFailure = await script('invalid-input-clock', [{ steps: 1 }, { steps: 1, inputTimeMs: 0 }]);
+const runtimeFailure = await script('invalid-input-clock', [{ steps: 1, inputTimeMs: 100 }, { steps: 1, inputTimeMs: 0 }]);
 const unpublished = path.join(output, 'unpublished.godotrecord');
 const failedBranch = run('branch', source, '--step', '2', '--input', runtimeFailure, '--out', unpublished);
 assert.equal(failedBranch.status, 1, failedBranch.error?.message ?? failedBranch.stderr);
@@ -195,6 +204,28 @@ assert.equal(initialStep.frameId, initialId);
 assert.equal(initialStep.from, 0);
 assert.equal(initialStep.committedThrough, 2);
 assert.equal(check('verify', empty).sourceTimelineSha256, initialStep.timelineSha256);
+
+// Exercise both directions of the real preview channel, including the CLI writer.
+const project = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+project.files['/src/Counter.ts'] = project.files['/src/Counter.ts']
+  .replace("historyRequirement: 'diagnostic'", "archiveProtocol: 9, historyRequirement: 'diagnostic'")
+  .replace('{ count: 0 }', "{ count: 0, sample: 'i'.repeat(80 * 1024) }")
+  .replace('draft.count += count;', "draft.count += count; draft.sample = 'x'.repeat(600 * 1024);");
+const largeProject = path.join(output, 'large.json');
+await writeFile(largeProject, JSON.stringify(project));
+const largeInput = await script('large-input', [{ steps: 1, input: [action(true)] }]);
+const largeFile = path.join(output, 'large.godotrecord');
+const large = check('record', largeProject, '--site', site, '--input', largeInput, '--out', largeFile);
+assert.equal(large.schemaVersion, 9);
+assert.equal(large.committedThrough, 1);
+assert.equal(check('verify', largeFile).through, 1);
+const godot = option('--godot');
+if (godot) {
+  assert.equal(check('verify', largeFile, '--godot', godot).through, 1);
+  const native = path.join(output, 'large-native.godotrecord');
+  check('record', largeProject, '--site', site, '--input', largeInput, '--out', native, '--godot', godot);
+  assert.equal(check('verify', native).through, 1);
+}
 
 const report = { source, branched, nestedFile, originalVerifiedThrough: originalVerification.through,
   branchVerifiedThrough: branchVerification.through, cut: branch.cut, nestedCut: nested.cut,

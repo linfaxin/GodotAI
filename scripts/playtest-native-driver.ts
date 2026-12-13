@@ -1,5 +1,6 @@
 import { createRuntimeBinding, type ProjectData } from '../packages/engine/src/runtime-host.js';
 import { PLAYTEST_CHANNEL, PLAYTEST_GROUP, playtestDifferences, playtestJSON, type PlaytestFrame, type PlaytestStepRequest } from '../packages/engine/src/playtest/game.js';
+import { CaptureEventReceiver } from '../packages/engine/src/playtest/capture-frame-parts.js';
 import { readPlaytestFrameHit } from '../packages/engine/src/playtest/frame-hit.js';
 import { PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '../packages/engine/src/playtest/session.js';
 
@@ -33,10 +34,12 @@ export default class NativePlaytestDriver extends G.Node {
       const tree = this.get_tree();
       tree.paused = true;
       const epoch = 'native:' + native.environmentId;
+      const fragments = new CaptureEventReceiver();
       const binding = createRuntimeBinding({
         sessionId: this.runId, role: 'engine',
         onDiagnostic: diagnostic => { this.finish({ ok: false, reason: diagnostic.message }); },
-        onPlaytest: value => { this.deliver?.(value); },
+        onPlaytest: (value, _serialized, owner) => fragments.deliver(owner, value, event => this.deliver?.(event as ProjectData)),
+        onPlaytestClosed: owner => fragments.withdraw(owner),
       });
       if (typeof native.setCleanupHandlers !== 'function' || !native.environmentId || !native.worldId
         || (globalThis as any).__godotjsRuntimeHost) throw Error('A compatible isolated GodotJS native runtime is required');

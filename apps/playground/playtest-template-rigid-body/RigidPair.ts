@@ -10,20 +10,24 @@ import { createPlaytestRigidBody2DWriteback, isPlaytestRigidBody2DPose, type Pla
 type Phase = 'ready' | 'armed' | 'moving';
 type Pair = { left: Pose; right: Pose };
 type PairState = Pair & { phase: Phase; trackRight: boolean };
-const startPose = (x: number, y: number): Pose => ({ x, y, angle: 0, vx: 0, vy: 0, spin: 0, frozen: true });
-const { BODY_STATE_TRANSFORM, BODY_STATE_LINEAR_VELOCITY, BODY_STATE_ANGULAR_VELOCITY } = PhysicsServer2D.BodyState;
+const startPose = (x: number, y: number): Pose => ({ x, y, angle: 0, vx: 0, vy: 0, spin: 0, frozen: true, sleeping: true });
+const { BODY_STATE_TRANSFORM, BODY_STATE_LINEAR_VELOCITY, BODY_STATE_ANGULAR_VELOCITY, BODY_STATE_SLEEPING } = PhysicsServer2D.BodyState;
 
 function validPair(state: Readonly<PairState>, value: PlaytestNativeSnapshot | undefined): value is Pair {
+  // Legacy captures omitted sleep on both bodies. This project disables automatic sleep.
+  const hasSleep = state.left.sleeping !== undefined;
   const frozen = state.phase !== 'moving';
   // Unbinding stops Store writeback. The second native body continues moving.
   return !!value && isPlaytestRigidBody2DPose(value.left) && isPlaytestRigidBody2DPose(value.right)
+    && [state.right, value.left, value.right].every(pose => hasSleep
+      ? typeof pose.sleeping === 'boolean' : !('sleeping' in pose))
     && value.left.frozen === frozen && value.right.frozen === frozen
     && playtestJSON(value.left) === playtestJSON(state.left)
     && (!state.trackRight || playtestJSON(value.right) === playtestJSON(state.right));
 }
 
 export default class RigidPair extends Node2D {
-  private readonly store = new ControlledPlaytestStore<PairState>('rigid-pair-v1', {
+  private readonly store = new ControlledPlaytestStore<PairState>('rigid-pair-v2', {
     phase: 'ready', trackRight: true, left: startPose(132, 180), right: startPose(256, 186),
   });
   private readonly bodies = createPlaytestRigidBody2DWriteback(this.store);
@@ -34,6 +38,7 @@ export default class RigidPair extends Node2D {
   publish: (message: PlaytestObject) => boolean = () => false;
 
   readonly playtest = new PlaytestController({
+    inputMap: { keys: { Space: 'arm', ArrowRight: 'launch', ArrowDown: 'right-binding', 'Gamepad0.Button0': 'arm', 'Gamepad0.Button15': 'launch', 'Gamepad0.Button13': 'right-binding' } },
     contract: { version: 1, checkpointVersion: 1, checkpointTakeover: true, stateVersion: this.store.stateVersion, tickRate: 60,
       actions: ['arm', 'launch', 'right-binding'], assertions: { collision: 'target' } },
     store: this.store,
@@ -47,7 +52,8 @@ export default class RigidPair extends Node2D {
     publish: message => this.publish(message as PlaytestObject),
     restore: {
       validate: state => (state.phase === 'ready' || state.phase === 'armed' || state.phase === 'moving')
-        && typeof state.trackRight === 'boolean' && isPlaytestRigidBody2DPose(state.left) && isPlaytestRigidBody2DPose(state.right),
+        && typeof state.trackRight === 'boolean' && isPlaytestRigidBody2DPose(state.left) && isPlaytestRigidBody2DPose(state.right)
+        && ('sleeping' in state.left) === ('sleeping' in state.right),
       present: (state, native) => {
         if (!validPair(state, native)) throw Error('Missing rigid-body observations');
         this.shown = native;
@@ -90,7 +96,7 @@ export default class RigidPair extends Node2D {
 
   _notification(what: number) {
     if (what === Node.NOTIFICATION_APPLICATION_FOCUS_OUT || what === Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
-      this.playtest?.releaseInput();
+      this.playtest?.releaseInput('native-focus');
   }
 
   _physics_process(delta: number) {
@@ -126,7 +132,7 @@ export default class RigidPair extends Node2D {
     const velocity = PhysicsServer2D.body_get_state(rid, BODY_STATE_LINEAR_VELOCITY) as Vector2;
     return { x: transform.origin.x, y: transform.origin.y, angle: transform.get_rotation(),
       vx: velocity.x, vy: velocity.y, spin: PhysicsServer2D.body_get_state(rid, BODY_STATE_ANGULAR_VELOCITY) as number,
-      frozen: body.freeze };
+      frozen: body.freeze, sleeping: PhysicsServer2D.body_get_state(rid, BODY_STATE_SLEEPING) as boolean };
   }
 
   private sample(): Pair {
@@ -140,6 +146,8 @@ export default class RigidPair extends Node2D {
     PhysicsServer2D.body_set_state(rid, BODY_STATE_TRANSFORM, transform);
     PhysicsServer2D.body_set_state(rid, BODY_STATE_LINEAR_VELOCITY, new Vector2(pose.vx, pose.vy));
     PhysicsServer2D.body_set_state(rid, BODY_STATE_ANGULAR_VELOCITY, pose.spin);
+    // Set this last. Changing velocity wakes a sleeping dynamic body.
+    if (!pose.frozen) PhysicsServer2D.body_set_state(rid, BODY_STATE_SLEEPING, pose.sleeping ?? false);
   }
 
   private bindRight() {

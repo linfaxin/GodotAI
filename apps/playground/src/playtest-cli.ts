@@ -80,6 +80,7 @@ const playtestCLI = {
     let captureId: number | undefined;
     const commit = (frames: readonly PlaytestFrame[]) => commitFrames(frames, captureId);
     const capture = new PlaytestRecording({
+      chunked: true,
       append: (_, frames) => commit(frames),
       ...(branch && { appendInitial: (_timeline, _cut, frame) => commit([frame]) }),
       finish: async () => {},

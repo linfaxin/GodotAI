@@ -5,7 +5,7 @@ import { prepareFeedback, sendFeedback } from '../src/playtest-feedback-outbox.t
 
 const launch = { releaseId: 'r1', descriptorHash: 'd', candidateId: 'c', buildKey: 'build', artifactId: 'artifact' };
 const file = new File(['recording'], 'issue.godotrecord');
-const feedback = { feedbackId: 'issue:1', frameId: crypto.randomUUID(), step: 5 };
+const feedback = { feedbackId: crypto.randomUUID(), frameId: crypto.randomUUID(), step: 5 };
 const share = { range: { first: 3, last: 5 }, recordingRunId: 'run', file, feedback };
 
 test('only a confirmed player recording or a fully saved capacity stop can be shared', () => {
@@ -45,10 +45,10 @@ test('pending feedback stays bound to the version path, build and exact bytes', 
 test('require the full acknowledgement and reuse the same bytes on retry', async t => {
   player(t);
   const item = await prepareFeedback(launch, 'archive', share);
-  const receipt = { ...feedback, bytes: file.size };
+  const receipt = { ...feedback, bytes: file.size, sha256: item.sha256, deployment: launch };
   let status = 503, body = receipt;
   const request = t.mock.method(globalThis, 'fetch', (url, options) => {
-    assert.equal(url.href, 'https://example.org/versions/one/api/feedback/issue:1');
+    assert.equal(url.href, 'https://example.org/versions/one/api/feedback/' + feedback.feedbackId);
     assert.equal(options.body, file);
     assert.equal(options.credentials, 'omit');
     assert.equal(options.redirect, 'error');
@@ -62,5 +62,16 @@ test('require the full acknowledgement and reuse the same bytes on retry', async
   }
   body = receipt;
   assert.equal(await sendFeedback(launch, item), feedback.feedbackId);
-  assert.equal(request.mock.callCount(), 6);
+  assert.equal(request.mock.callCount(), Object.keys(receipt).length + 2);
+});
+
+test('non-UUID feedback stays local and a stale deployment receipt never clears the queue', async t => {
+  player(t);
+  await assert.rejects(prepareFeedback(launch, 'archive', { ...share, feedback: { ...feedback, feedbackId: 'issue:1' } }), /编号/);
+  const item = await prepareFeedback(launch, 'archive', share);
+  let response = { ...feedback, bytes: file.size, sha256: item.sha256, deployment: { ...launch, artifactId: 'other' } };
+  t.mock.method(globalThis, 'fetch', () => Response.json(response, { status: 201 }));
+  await assert.rejects(sendFeedback(launch, item), /回执/);
+  response = { ...response, sha256: 'a'.repeat(64), deployment: launch };
+  await assert.rejects(sendFeedback(launch, item), /回执/);
 });

@@ -40,6 +40,7 @@ export default class JointRig extends Node2D {
   publish: (message: PlaytestObject) => boolean = () => false;
 
   readonly playtest = new PlaytestController({
+    inputMap: { keys: { Space: 'latch', ArrowRight: 'push', 'Gamepad0.Button0': 'latch', 'Gamepad0.Button15': 'push' } },
     contract: { version: 1, checkpointVersion: 1, stateVersion: this.store.stateVersion,
       ...(this.activeCheckpoints && { checkpointTakeover: true }),
       tickRate: 60, actions: ['latch', 'push'], assertions: { connected: 'checkpoint', driven: 'target' } },
@@ -100,7 +101,7 @@ export default class JointRig extends Node2D {
 
   _notification(what: number) {
     if (what === Node.NOTIFICATION_APPLICATION_FOCUS_OUT || what === Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
-      this.playtest?.releaseInput();
+      this.playtest?.releaseInput('native-focus');
   }
 
   _physics_process(delta: number) {

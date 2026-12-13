@@ -226,6 +226,7 @@
   <div class="playtest-controls">
     <label>时间线 <select id="playtest-path"></select></label>
     <input id="playtest-branch-name" aria-label="新分支名称" placeholder="新分支名称" maxlength="80">
+    <label><input type="checkbox" id="playtest-branch-switch">同时切换（支持中文名）</label>
     <button id="playtest-create-branch" data-playtest-operation type="button">在所选帧建分支</button>
     <button id="playtest-checkout" data-playtest-operation type="button">设为活动时间线</button>
     <button id="playtest-delete-branch" data-playtest-operation type="button">预览删除分支</button>
@@ -237,6 +238,7 @@
     <button id="playtest-restore" data-playtest-operation type="button" hidden>恢复到该步</button>
     <button id="playtest-seek" data-playtest-operation type="button">快进到该步</button>
     <button id="playtest-resume" data-playtest-operation type="button">继续原输入</button>
+    <button id="playtest-fork-current" data-playtest-operation type="button">从停帧立即分支并接管</button>
     <button id="playtest-takeover" data-playtest-operation type="button">从这里继续玩（新分支）</button>
     <button id="playtest-derive-clip" data-playtest-operation type="button" hidden>创建可续玩副本</button>
     <button id="playtest-continue-here" data-playtest-operation type="button"
@@ -257,8 +259,8 @@
     <button id="playtest-view-next" type="button">下一帧</button>
     <button id="playtest-view-stop" type="button" title="停止并回到可见起点">停止</button>
     <select id="playtest-view-rate" aria-label="浏览速度">
-      <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
-      <option value="2">2×</option><option value="4">4×</option>
+      <option value="0">0×</option><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+      <option value="2">2×</option><option value="4">4×</option><option value="5">5×</option>
     </select>
     <output id="playtest-view-position" for="playtest-view-slider" aria-live="off"></output>
   </div>
@@ -295,6 +297,10 @@
     <div class="playtest-controls">
       <a id="playtest-replay-download" download="playtest-replay.html" hidden>下载回放 HTML</a>
       <button id="playtest-feedback-link" data-playtest-operation type="button">复制本地反馈帧链接</button>
+      <label>片段反馈 <select id="playtest-feedback-scope">
+        <option value="single">仅所选反馈</option>
+        <option value="window">选段全部反馈（先预览）</option>
+      </select></label>
       <button id="playtest-replay-share-clip" data-playtest-operation type="button">下载片段并复制链接</button>
       <button id="playtest-feedback-verification" data-playtest-operation type="button">下载截至反馈帧的核验片段</button>
       <label id="playtest-replay-share-prefix-label" hidden><input id="playtest-replay-share-prefix" type="checkbox"> 包含选区前的帧，从头重放</label>

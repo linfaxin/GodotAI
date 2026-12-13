@@ -64,7 +64,6 @@ try {
   await panel();
   await press('scroll-template');
   await status('模板已打开');
-  await input('store-delta').check();
   await press('record');
   await status('正在录制。');
   await canvas.focus();
@@ -164,6 +163,7 @@ try {
   await (await download).saveAs(filename);
   const { archive, close } = await readPlaytestArchive(filename);
   try {
+    assert(archive.schemaVersion >= 7, 'Expected the default delta-capable Store archive');
     assert.deepEqual(archive.frames(branch, second.step, second.step), archive.frames('original', second.step, second.step));
     assert.deepEqual(archive.frames(branch, resumed.step, resumed.step)[0].store, resumed.store);
     const origin = archive.observations(branch).find(entry => entry.kind === 'branch-origin');

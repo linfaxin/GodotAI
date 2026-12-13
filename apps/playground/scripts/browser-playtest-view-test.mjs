@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { defaultTestDirectory } from './browser-harness.mjs';
 import { runStoreCase, waitForStarterPreview } from './playtest-acceptance.mjs';
-import { assessViewBenchmark } from './playtest-view-budget.mjs';
+import { assessViewBenchmark, measureView } from './playtest-view-budget.mjs';
 
 const { values } = parseArgs({ options: { site:{type:'string'}, out:{type:'string'},
   native:{type:'boolean'}, benchmark:{type:'boolean'} } });
@@ -12,87 +12,6 @@ const renderer = values.native ? 'native' : 'react';
 const site = path.resolve(values.site ?? defaultTestDirectory());
 const out = path.resolve(values.out ?? '.artifacts/playtest-view-' + renderer);
 const benchmark = !!values.benchmark;
-
-// Measure to the visible, matching acknowledgement in the page's own clock. IPC and screenshots
-// are kept outside the samples. Intermediate paints can trail the thumb while a drag is active.
-async function measure({ ids, benchmark }) {
-  const slider = document.querySelector('#playtest-view-slider');
-  const output = document.querySelector('#playtest-view-position');
-  const state = output.dataset;
-  const runId = state.runId;
-  const last = ids.length - 1;
-  const errors = [];
-  let serial = Number(state.renderSerial), published = 0, pending, target = Number(state.step);
-  const observer = new MutationObserver(() => {
-    const step = Number(state.step), next = Number(state.renderSerial);
-    if (state.status === 'failed') return pending?.reject(Error(output.textContent));
-    if (next === serial) return;
-    if (state.runId !== runId || !Number.isSafeInteger(next) || next <= serial
-      || !Number.isSafeInteger(Number(state.geometryEpoch)) || Number(state.geometryEpoch) < 0 || state.frameId !== ids[step])
-      errors.push({reason:'invalid-receipt', ...state});
-    serial = next;
-    published++;
-    if (Number(state.target) !== target) errors.push({reason:'stale-target', target, ...state});
-    if (state.status === 'paused' || state.status === 'ended') {
-      if (step !== target) errors.push({reason:'stale-publication', target, ...state});
-      else pending?.resolve(performance.now());
-    }
-  });
-  observer.observe(output, {attributes:true});
-  function input(step) {
-    target = step;
-    slider.value = String(step);
-    slider.dispatchEvent(new Event('input', {bubbles:true}));
-  }
-  async function settle(step, drag = false) {
-    let timeout;
-    const ack = new Promise((resolve,reject) => {
-      pending = {resolve,reject};
-      timeout = setTimeout(() => reject(Error('Presentation timed out at ' + step + ': ' + JSON.stringify({...state}))), 10_000);
-    });
-    try {
-      const start = performance.now();
-      input(step);
-      const release = performance.now();
-      if (drag) slider.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));
-      const end = await ack;
-      return {step,ms:end - (drag ? release : start),serial,frameId:state.frameId,geometryEpoch:Number(state.geometryEpoch)};
-    } finally {clearTimeout(timeout); pending = undefined;}
-  }
-
-  let seed = 48371;
-  function randomStep() {
-    seed = (Math.imul(seed,1664525) + 1013904223) >>> 0;
-    return (target + 1 + Math.floor(seed / 4294967296 * last)) % (last + 1);
-  }
-  function summarize(samples) {
-    const sorted = samples.map(s => s.ms).sort((a,b) => a-b);
-    return {p50:sorted[Math.ceil(sorted.length * 0.50)-1],p95:sorted[Math.ceil(sorted.length * 0.95)-1],
-      max:sorted.at(-1),samples};
-  }
-  try {
-    for (let i=0; i<4; i++) await settle(randomStep());
-    const random = [], drags = [];
-    for (let i=0; i<(benchmark ? 1000 : 8); i++) random.push(await settle(randomStep()));
-    for (const hz of [60,120]) {
-      const series = [];
-      for (let trial=0;trial<(benchmark ? 20 : 2);trial++) {
-        slider.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
-        const count = Math.round(hz * 0.5), start = performance.now();
-        for (let i=0;i<count;i++) {
-          const fraction = i/count;
-          input(Math.round(last * (trial % 2 ? 1-fraction : fraction)));
-          await new Promise(resolve => setTimeout(resolve, Math.max(0,start + (i+1)*1000/hz - performance.now())));
-        }
-        const deliveredHz = count*1000/(performance.now()-start);
-        series.push({...await settle(trial % 2 ? 0 : last, true),deliveredHz});
-      }
-      drags.push({hz,...summarize(series)});
-    }
-    await new Promise(resolve => setTimeout(resolve,100));
-    return {runId, published, errors, random:summarize(random), drags};
-  } finally { observer.disconnect(); }
-}
 
 await runStoreCase({site,out,name:'view-' + renderer}, async ({page,start,report,panel,press,status,canvas,pixels,control,download,checkArchive}) => {
   await start();
@@ -166,7 +85,7 @@ await runStoreCase({site,out,name:'view-' + renderer}, async ({page,start,report
   await press('view-stop');
   await wait(0);
   report.benchmark = benchmark;
-  report.measurement = await page.evaluate(measure,{ids,benchmark});
+  report.measurement = await page.evaluate(measureView,{ids,benchmark});
   const {random,errors} = report.measurement;
   assert.deepEqual(errors, []);
   assert.equal(random.samples.length, benchmark ? 1000 : 8);

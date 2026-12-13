@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { observePreviewTakeover, observeTakeover, takeoverDurations } from './playtest-takeover-timing.mjs';
 import { launchBrowser } from './browser-harness.mjs';
 import { waitForStarterPreview } from './playtest-acceptance.mjs';
 import { createStaticServer } from './serve.mjs';
@@ -194,6 +195,10 @@ try {
   await setStep(cut);
   await press('restore');
   await status('已恢复第 ' + cut + ' 步');
+  if (!dropBranchReceipt) {
+    await page.evaluate(observeTakeover, cut);
+    await canvas.evaluate(observePreviewTakeover, cut);
+  }
   await press('takeover');
   await status('分支已就绪');
   await canvas.focus();
@@ -204,6 +209,7 @@ try {
     return index >= 0 && events.slice(index + 1).some(event => event.kind === 'frame'
       && event.frame.step === cut + 1 && event.frame.store.count === 2);
   }, cut);
+  const previewTiming = !dropBranchReceipt && await canvas.evaluate(() => globalThis.playtestPreviewTiming);
   await openPanel();
   await press('finish');
   await status('录制结束');
@@ -216,6 +222,15 @@ try {
     console.log('Recovered the committed first branch frame after losing its archive Worker receipt');
   }
   await download(branched);
+  if (!dropBranchReceipt) {
+    const sample = await page.evaluate(() => globalThis.playtestTakeoverTiming);
+    Object.assign(sample, previewTiming);
+    assert.equal(sample.branch, branch);
+    const timing = {renderer, strategy:'parked-checkpoint', sample, durations:takeoverDurations(sample),
+      originalBytes:(await stat(original)).size, branchedBytes:(await stat(branched)).size};
+    await writeFile(path.join(output, 'takeover.json'), JSON.stringify(timing, null, 2) + '\n');
+    console.log('Verified the first branch write', timing);
+  }
 
   const command = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8' }));
   assert.equal(command('frame', 'query', branched, '--timeline', branch, '--step', String(cut), '--field', '/count').value, 1);

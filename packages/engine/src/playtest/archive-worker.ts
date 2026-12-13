@@ -9,7 +9,9 @@ import {
 } from './archive.js';
 import type { PlaytestFramePosition } from './frame-selection.js';
 import { MAX_PLAYTEST_STEPS } from './game.js';
-import { PlaytestCaptureChangedError, PlaytestCaptureWrites } from './capture-writes.js';
+import { PlaytestCaptureChangedError } from './capture-writes.js';
+import { CaptureReceiver, captureScope } from './capture-transfer.js';
+import { PlaytestCaptureLedger } from './capture-ledger.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
 import type { PlaytestCaptureFrame } from './browser-store.js';
 
@@ -85,21 +87,23 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   let current: OpenArchive | undefined;
   let staged: OpenArchive | undefined;
   let liveExport: { id: number; pinsFrames: boolean; done: Promise<void>; snapshotName?: string } | undefined;
-  const captureWrites = new PlaytestCaptureWrites();
+  let captureWrites: PlaytestCaptureLedger;
+  const chunks = new CaptureReceiver();
 
   const progress = (id: number, completed: number, total: number) => scope.postMessage({ id, progress: { completed, total } });
   const check = (id: number) => { if (cancelled.has(id)) throw Error('Playtest archive operation cancelled'); };
   const summary = ({ name, archive }: OpenArchive) => {
     const { branches: paths, activeTimeline } = archive.branchState();
     const updatedAt = archive.updatedAt;
-    return { id: name, schemaVersion: archive.schemaVersion, header: archive.header, paths,
+    return { id: name, schemaVersion: archive.schemaVersion, header: archive.header, paths, revision: archive.revision,
       ...(updatedAt !== undefined && { updatedAt }),
       ...(activeTimeline && activeTimeline !== 'original' && { activeTimeline }),
       ...(archive.hasRollingRetention && { retainedFrom: archive.replayStart }) };
   };
   const makeName = () => '/' + crypto.randomUUID() + PLAYTEST_EXTENSION;
   function switchArchive(next: OpenArchive) {
-    if (current?.name !== next.name) captureWrites.reset();
+    chunks.clear();
+    captureWrites = new PlaytestCaptureLedger(database(next.db), next.archive, next.name);
     current?.db.close();
     current = next;
   }
@@ -300,8 +304,22 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     };
     const { op, id } = request;
     check(id);
+    if (op === 'capture-part') return chunks.accept(request.part);
+    if (op === 'cancel-capture-parts') return chunks.cancel(request.token);
+    if (request.transfer) {
+      if (op === 'create') request.header = await chunks.consume(request.transfer, captureScope(op));
+      else if (op === 'append') {
+        request.frames = await chunks.consume(request.transfer,
+          captureScope(op, request.expectedArchiveId, request.lease.epoch, request.path, request.from));
+        if (request.frames[0]?.step !== request.from) throw Error('Capture batch start changed');
+      } else if (op === 'fork-and-append-first' || op === 'continue-and-append-first') {
+        request.frame = await chunks.consume(request.transfer, captureScope(op, request.expectedArchiveId,
+          request.lease.epoch, request.path ?? request.fallback, request.lease.cut + 1));
+      } else throw Error('Unsupported capture payload');
+      check(id);
+    }
     if (liveExport && liveExport.id !== id && ['create', 'open', 'reopen', 'reopen-feedback-link', 'derive-clip', 'remove', 'complete-build',
-      'discard-build', 'fork-and-append-first', 'continue-and-append-first', 'export', 'export-snapshot', 'export-feedback-clip',
+      'discard-build', 'fork-and-append-first', 'continue-and-append-first', 'export', 'migrate-snapshot', 'export-snapshot', 'export-feedback-clip',
       'export-feedback-share', 'export-capture-share', 'export-live-capture-share', 'export-live-snapshot', 'prepare-live-assets'].includes(op))
       throw new PlaytestArchiveError('busy', '正在导出录制快照');
     if (op === 'list') return pool.getFileNames().filter(name => validName.test(name) && name !== staged?.name && name !== liveExport?.snapshotName);
@@ -314,7 +332,6 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       if (current?.name === name) {
         current.db.close();
         current = undefined;
-        captureWrites.reset();
       }
       if (!pool.unlink(name)) throw Error('Unable to remove local playtest archive');
       return;
@@ -441,12 +458,12 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       staged = undefined;
     }
     if (!current) throw Error('Open a playtest archive first');
-    if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'capture-frame', 'continuation-expectation', 'checkpoint-store-history', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
-      'require-execution', 'clip-checkpoint', 'replay-frames', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share',
-      'export-live-capture-share', 'export-snapshot', 'export-live-snapshot', 'prepare-live-assets'].includes(op)
+    if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'capture-frame', 'continuation-expectation', 'checkpoint-store-history', 'store-commit-page', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
+      'require-execution', 'clip-checkpoint', 'replay-frames', 'preview-feedback-delivery', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share',
+      'export-live-capture-share', 'migrate-snapshot', 'export-snapshot', 'export-live-snapshot', 'prepare-live-assets'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
-    if (['release-capture', 'fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op)
+    if (['capture-baseline', 'claim-capture', 'release-capture', 'fork-and-append-first', 'continue-and-append-first', 'append', 'finish'].includes(op)
       && request.expectedArchiveId !== current.name) throw new PlaytestCaptureChangedError('Playtest archive changed during recording');
     const { archive, db, executionVerified } = current;
     if (op === 'derive-clip') {
@@ -489,7 +506,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           clipDb.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(clipDb.selectValue('PRAGMA page_size'))));
         }
         const retained = !name ? new Map((request.assets as PlaytestAssetBlob[]).map(asset => [asset.path, asset])) : undefined;
-        const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget, lastObservationId, referenceAssets: referenceAssets || !!assets,
+        const clip = await archive.extractClip(database(clipDb), timeline, first, last, { ...options, replayPrefix, feedbackTarget, lastObservationId,
+          ...(feedbackTarget && { feedbackScope: request.selection.feedbackScope, expectedFeedbackDigest: request.selection.expectedFeedbackDigest }),
+          referenceAssets: referenceAssets || !!assets,
           assetReader: retained && (async path => {
             const asset = retained.get(path);
             if (!asset) throw new PlaytestArchiveError('missing_asset', 'Missing retained playtest asset ' + path);
@@ -524,9 +543,11 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'truncate-branch':
       case 'delete-branch': {
         if (request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
-        if (op === 'branches') return archive.branchState();
+        if (op === 'branches') return { ...archive.branchState(), revision: archive.revision };
         if (op === 'checkout-branch') return archive.checkoutBranch(request.timeline);
-        if (op === 'create-branch') return archive.createBranch(request.name, request.source);
+        if (op === 'create-branch') return request.checkout
+          ? { ...archive.createAndCheckoutBranch(request.name, request.source), revision: archive.revision }
+          : archive.createBranch(request.name, request.source);
         if (op === 'plan-branch-deletion') return archive.planBranchDeletion(request.timeline, true);
         if (op === 'plan-branch-truncation') return archive.planBranchTruncation(request.timeline, request.step, true);
         if (!request.plan?.writer) throw new PlaytestHeadChangedError('请重新确认分支变更');
@@ -535,46 +556,47 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return summary(current);
       }
       case 'project': return archive.project();
-      case 'release-capture': return captureWrites.release(request.generation);
+      case 'capture-baseline': return captureWrites.baseline(request.lease, request.resumeThrough);
+      case 'claim-capture': return captureWrites.claim(request.lease, request.baseline, request.resumeThrough);
+      case 'release-capture': return captureWrites.release(request.generation, request.epoch);
       case 'append': {
-        captureWrites.path(request.lease, request.path);
-        const receipt = archive.append(request.path, request.frames, liveExport?.pinsFrames ? 0 : request.window);
+        const first = request.frames[0]?.step;
+        const prepared = await captureWrites.prepare(request.lease, {
+          key: 'append:' + first, path: request.path, first, through: request.frames.at(-1)?.step,
+          input: [request.frames, request.window],
+        }, request.receiptOnly);
+        const receipt = prepared.saved ?? archive.append(request.path, request.frames,
+          liveExport?.pinsFrames ? 0 : request.window, prepared.fence);
         return archive.hasRollingRetention ? { ...receipt, rolling: { schemaVersion: archive.schemaVersion,
           path: archive.paths().find(path => path.id === request.path)! } } : receipt;
       }
       case 'finish': {
         if (request.window && liveExport?.pinsFrames) await liveExport.done;
         check(id);
-        const owner = captureWrites.path(request.lease, request.path, true);
-        const path = archive.paths().find(item => item.id === request.path);
-        if (!path || path.through !== request.through)
-          throw new PlaytestHeadChangedError('The durable playtest path changed before finalization');
-        const receipt = archive.finish(request.path, request.state, request.window);
-        owner.finished = true;
-        return receipt;
+        const prepared = await captureWrites.prepare(request.lease, {
+          key: 'finish', path: request.path, first: request.through, through: request.through, finish: true,
+          input: [request.state, request.window],
+        }, request.receiptOnly);
+        return prepared.saved ?? archive.finish(request.path, request.state, request.window, prepared.fence);
       }
-      case 'fork-and-append-first': {
-        const owner = captureWrites.initial(request.lease, request.path, request.parent, request.cut,
-          request.origin?.run.runId, request.origin?.captureId);
-        if (!request.expected) throw new PlaytestHeadChangedError('请重新定位分支来源');
-        const receipt = request.receiptOnly ? archive.recoverFirstContinuation({
-          mode: 'fork', id: request.path, parent: request.parent, cut: request.cut, frame: request.frame,
-          origin: request.origin, frameId: request.frameId, window: request.window, expected: request.expected,
-        }) : archive.forkAndAppendFirst(request.path, request.parent, request.cut, request.frame,
-          request.origin, request.frameId, request.window, request.expected);
-        if (!receipt) throw new PlaytestWriteUnconfirmedError('无法确认原分支首写，已停止写入');
-        owner.destination = request.path;
-        return { ...receipt, retainedFrom: archive.visibleStartFor(request.path) };
-      }
+      case 'fork-and-append-first':
       case 'continue-and-append-first': {
-        const owner = captureWrites.initial(request.lease, request.fallback, request.head.head.id, request.head.source.step,
-          request.origin?.run.runId, request.origin?.captureId);
-        const receipt = request.receiptOnly ? archive.recoverFirstContinuation({
-          mode: 'replace', expected: request.head, fallback: request.fallback, frame: request.frame,
-          origin: request.origin, window: request.window,
-        }) : archive.continueAndAppendFirst(request.head, request.fallback, request.frame, request.origin, request.window);
-        if (!receipt) throw new PlaytestWriteUnconfirmedError('无法确认原时间线首写，已停止写入');
-        owner.destination = receipt.path;
+        const fork = op === 'fork-and-append-first';
+        const path = fork ? request.path : request.fallback;
+        const parent = fork ? request.parent : request.head.head.id;
+        const cut = fork ? request.cut : request.head.source.step;
+        if (fork && !request.expected) throw new PlaytestHeadChangedError('请重新定位分支来源');
+        if (request.lease?.requestedPath !== path || request.lease?.parent !== parent || request.lease.cut !== cut
+          || request.lease.runId !== request.origin?.run.runId || request.lease.captureId !== request.origin?.captureId)
+          throw new PlaytestCaptureChangedError('The playtest first frame belongs to a different capture');
+        const prepared = await captureWrites.prepare(request.lease, {
+          key: 'first', path: parent, first: cut + 1, through: cut + 1, initial: true,
+          input: [op, request.frame, request.origin, request.frameId, request.window, fork ? request.expected : request.head],
+        }, request.receiptOnly);
+        const receipt = prepared.saved ?? (fork
+          ? { path, ...archive.forkAndAppendFirst(path, parent, cut, request.frame, request.origin, request.frameId,
+            request.window, request.expected, prepared.fence) }
+          : archive.continueAndAppendFirst(request.head, path, request.frame, request.origin, request.window, prepared.fence));
         return { ...receipt, retainedFrom: archive.visibleStartFor(receipt.path) };
       }
       case 'timeline-digest':
@@ -597,6 +619,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         const { store, assertions } = frame;
         return { timeline, step, frameId, store, assertions, input: 'input' in frame ? frame.input : [] } satisfies PlaytestCaptureFrame;
       }
+      case 'store-commit-page': return db.transaction(() => archive.storeCommitPage(request.timeline, request.options));
       case 'checkpoint-store-history': {
         const result = await archive.readCheckpointHistory(request.timeline, request.step, request.frameId, async () => {
           await yieldHistoryPage();
@@ -605,19 +628,19 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return request.receipt ? result : result.history;
       }
       case 'frame-evidence': return archive.frameEvidence(request.timeline, request.step, request.frameId);
-      case 'frame-diff': return archive.diffFrames(request.from, request.to, request.field);
-      case 'store-plan': return archive.storePlan(request.tasks);
+      case 'frame-diff': return db.transaction(() => archive.diffFrames(request.from, request.to, request.field, request.options));
+      case 'store-plan': return db.transaction(() => archive.storePlan(request.tasks, undefined, request.options));
       case 'observations': return archive.observations(request.path, 0, request.step);
       case 'observations-at': return archive.observationsAt(request.timeline, request.step, request.beforeId, request.frameId);
       case 'feedback-at': return archive.feedbackAt(request.path, request.step, request.beforeId, request.frameId);
-      case 'add-feedback': return archive.addFeedback(request.timeline, request.step, request.text, request.frameId);
+      case 'add-feedback': return captureWrites.annotate(() => archive.addFeedback(request.timeline, request.step, request.text, request.frameId));
       case 'excerpt': return archive.excerpt(request.selection, async () => { await yieldTask(); check(id); });
       case 'asset': {
         const asset = await archive.asset(request.path);
         check(id);
         return asset;
       }
-      case 'observe': return archive.addObservation(request.path, request.step, request.kind, request.data, request.frameId);
+      case 'observe': return captureWrites.annotate(() => archive.addObservation(request.path, request.step, request.kind, request.data, request.frameId));
       case 'require-execution': {
         if (!current.executionVerified) {
           await archive.validateExecution({ check: () => check(id), yieldPage: yieldTask });
@@ -633,6 +656,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return assets;
       }
       case 'export': return copyFile(sqlite, db, id);
+      case 'migrate-snapshot':
       case 'export-snapshot':
       case 'export-live-snapshot': {
         if (archive.header.clip) throw new PlaytestArchiveError('invalid_archive', '需要完整试玩归档');
@@ -651,7 +675,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
             paths: copy.paths(), ...(updatedAt !== undefined && { updatedAt }), playhead };
         };
         const filename = 'playtest' + PLAYTEST_EXTENSION;
-        if (!live && !selection) return { ...details(archive, null), file: await copyFile(sqlite, db, id, filename) };
+        if (op !== 'migrate-snapshot' && !live && !selection) return { ...details(archive, null), file: await copyFile(sqlite, db, id, filename) };
         await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
         const name = makeName();
         if (liveExport?.id === id) liveExport.snapshotName = name;
@@ -663,6 +687,16 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           if (live) snapshot.exec('PRAGMA synchronous=OFF');
           await backupDatabase(sqlite, db, snapshot, id);
           const copy = live ? archive.openBackup(database(snapshot)) : PlaytestArchive.open(database(snapshot));
+          if (op === 'migrate-snapshot') {
+            const migration = await copy.migrateStagedCopy(options.check);
+            snapshot.close();
+            snapshot = openDatabase(pool, name);
+            const reopened = PlaytestArchive.open(database(snapshot));
+            await reopened.validatePortable(options);
+            if ((await reopened.migrationEvidence(options.check)).digest !== migration.digest)
+              throw Error('Migration could not be verified after reopen');
+            return { ...details(reopened, null), migration, file: await copyFile(sqlite, snapshot, id, filename) };
+          }
           // SQLite incorporates writes on the source connection while the backup is in progress.
           // Choose the playhead from the backed-up database so it describes exactly those commits.
           const target = live ? copy.frameTarget(live.timeline, copy.paths().find(path => path.id === live.timeline)!.through)
@@ -679,6 +713,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           try { snapshot?.close(); } finally { await discard(name); }
         }
       }
+      case 'preview-feedback-delivery': return archive.previewFeedbackDelivery(request.selection);
       case 'export-feedback-clip':
       case 'export-feedback-share': {
         const selection: PlaytestFeedbackClipSelection | PlaytestFeedbackShareSelection = request.selection;

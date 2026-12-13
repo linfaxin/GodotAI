@@ -3,6 +3,14 @@ export const MAX_PLAYTEST_DATA_DEPTH = 16;
 export type PlaytestValue = null | boolean | number | string | PlaytestValue[] | { [field: string]: PlaytestValue };
 export type PlaytestObject = { [field: string]: PlaytestValue };
 
+export function freezePlaytestData<T>(value: T): T {
+  if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) freezePlaytestData(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 export function playtestJSON(value: unknown): string {
   function sort(item: unknown, depth: number): unknown {
     if (depth > MAX_PLAYTEST_DATA_DEPTH) throw Error('Playtest data nested too deeply');

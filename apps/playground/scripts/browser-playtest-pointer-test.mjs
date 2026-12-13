@@ -72,6 +72,10 @@ await runStoreCase({site, out, name:'pointer'}, async ({page, start, report, pan
     const frames = archive.frames(branch.id,4,Math.min(branch.through,131));
     const phases = frames.flatMap(frame => frame.effects.map(effect => effect.value?.phase).filter(Boolean));
     assert.deepEqual(phases.filter(phase => phase !== 'move'), ['cancel','down','up']);
+    const sampled = frames.flatMap(frame => frame.inputEvidence?.samples ?? []).filter(s => s.device === 'mouse' && s.phase !== 'move');
+    assert.deepEqual(sampled.map(s => s.phase), ['down','up']);
+    assert.equal(sampled[0].pressId, sampled[1].pressId);
+    assert.equal(sampled[0].downMs, sampled[1].downMs);
     assert.equal(frames.at(-1).storage.slot,4);
     assert.equal(frames.at(-1).store.count,4);
     assert.deepEqual(archive.frames('original',3,3)[0],anchor);

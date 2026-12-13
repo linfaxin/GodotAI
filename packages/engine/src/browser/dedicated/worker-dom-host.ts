@@ -5,7 +5,12 @@ import { createWorkerHostServicesHost, type HostServiceCommand } from './worker-
 import { benchmarkNow, type BenchmarkInputTiming } from './worker-benchmark.js';
 import {DOM_ELEMENT_LIMIT,isDomCleanupOperation} from './worker-dom-policy.js';
 
+import {createPhysicalInputSource} from './worker-input-samples.js';
+import type {PlaytestInputBatch} from '../../playtest/input-lifecycle.js';
+
 export interface InputHostOptions {
+  sendPhysicalInput?(batch:PlaytestInputBatch):void;
+  requestEditorFocus?():void;
   canvas: HTMLCanvasElement; geometry: CanvasGeometry;
   sendInput(packet: DomInputPacket): void; sendState(state: DomHostState): void;
   onGesture?(event: Event): void; onError?(error: unknown): void;
@@ -27,6 +32,15 @@ export function createInputHost(options: InputHostOptions) {
   const utterances = new Map<number, SpeechSynthesisUtterance>();
   const mouseButtons = new Map<number, Record<string, unknown>>();
   const pointerButtons = new Map<number, Record<string, unknown>>();
+  const physicalInput = options.sendPhysicalInput && createPhysicalInputSource(options.sendPhysicalInput);
+  const contacts = new Map<number, Record<string,unknown>>();
+  let suspended = false;
+  let focusDeadline:ReturnType<typeof setTimeout>|undefined;
+  function editorFocus(focused:boolean) {
+    clearTimeout(focusDeadline);
+    suspended=!focused;
+    if (!focused && !closed && !draining) { releaseHeld(); clearGamepads(); }
+  }
   const pressedKeys = new Map<string, {target:string;fields:Record<string,unknown>}>();
   const dropAborter=new AbortController();let dropSerial=0,dropBusy:number|undefined;
   const previousTouchAction = canvas.style.touchAction, previousTabIndex = canvas.tabIndex;
@@ -61,6 +75,24 @@ export function createInputHost(options: InputHostOptions) {
     if (closed || draining) return;
     const capturedAtMs=options.benchmarkTimings?(options.benchmarkClock??benchmarkNow)():undefined;
     const fields=serialize(event,target);
+    if (event.type.startsWith('touch') && Array.isArray(fields.changedTouches)) {
+      const ending = event.type === 'touchend' || event.type === 'touchcancel';
+      const changed = fields.changedTouches.filter(point => {
+        if (ending) return contacts.delete(point.identifier);
+        if (event.type !== 'touchstart' && !contacts.has(point.identifier)) return false;
+        contacts.set(point.identifier,point);
+        return true;
+      });
+      if (!changed.length) return;
+      fields.changedTouches = changed;
+    }
+    if (physicalInput && event.isTrusted && (target==='canvas'||target==='window')) {
+      // Pointer IDs and Touch.identifier are independent spaces. Use one API
+      // for the entire contact, including individual pointercancel events.
+      if (event.type.startsWith('touch') && 'PointerEvent' in window) {
+        if (physicalInput.ownsPointers()) return;
+      } else if (physicalInput.event(event.type,fields,true)) return;
+    }
     forwardFields(target,event.type,fields,capturedAtMs===undefined?undefined:{capturedAtMs,forwardedAtMs:(options.benchmarkClock??benchmarkNow)(),trusted:event.isTrusted});
   }
   function forwardFields(target:string,event:string,fields:Record<string,unknown>,timing?:BenchmarkInputTiming) {
@@ -71,15 +103,35 @@ export function createInputHost(options: InputHostOptions) {
   }
   function rememberKey(target:string,event:Event) {
     const fields = serialize(event,target), code = String(fields.code ?? fields.key ?? '');
-    if (event.type === 'keydown') pressedKeys.set(code,{target,fields}); else pressedKeys.delete(code);
+    if (event.type === 'keyup') return pressedKeys.delete(code);
+    if (fields.repeat && !pressedKeys.has(code)) return false;
+    pressedKeys.set(code,{target,fields});
+    return true;
+  }
+  function releaseKeys():void {
+    physicalInput?.blurKeyboard();
+    for (const [code,entry] of pressedKeys) {
+      pressedKeys.delete(code);
+      if (!physicalInput?.ownsKey(code)) forwardFields(entry.target,'keyup',{...entry.fields,repeat:false});
+    }
+    // Legacy browsers with no Pointer Events have no capture to release outside.
+    if (!pointerButtons.size) releaseMouse();
+  }
+  function releaseMouse():void {
+    physicalInput?.cancelMouse();
+    for (const [button,fields] of mouseButtons) { mouseButtons.delete(button); if (button!==0 || !physicalInput?.ownsPointers()) forwardFields('window','mouseup',{...fields,button,buttons:0}); }
   }
   function releaseHeld():void {
-    for (const [button,fields] of mouseButtons) { mouseButtons.delete(button); forwardFields('window','mouseup',{...fields,button,buttons:0}); }
+    releaseKeys();
+    releaseMouse();
+    physicalInput?.reset();
+    if (contacts.size && !physicalInput?.ownsPointers())
+      forwardFields('canvas','touchcancel',{touches:[],targetTouches:[],changedTouches:[...contacts.values()]});
+    contacts.clear();
     for (const [pointerId,fields] of pointerButtons) {
       pointerButtons.delete(pointerId); forwardFields('window','pointerup',{...fields,pointerId,buttons:0});
       try { canvas.releasePointerCapture(pointerId); } catch { /* Capture may already be gone. */ }
     }
-    for (const [code,entry] of pressedKeys) { pressedKeys.delete(code); forwardFields(entry.target,'keyup',{...entry.fields,repeat:false}); }
   }
   function gesture(event: Event) {
     if (!event.isTrusted) return;
@@ -166,10 +218,15 @@ export function createInputHost(options: InputHostOptions) {
     on(canvas,type,event => {
       if ((type === 'wheel' || type === 'contextmenu') && !captured()) return;
       if (['keydown','mousedown','touchstart','pointerdown'].includes(type)) { canvas.focus(); gesture(event); }
-      if (type === 'keydown' || type === 'keyup') rememberKey('canvas',event);
+      if ((type === 'keydown' || type === 'keyup') && !rememberKey('canvas',event)) return;
       if (type === 'mousedown') mouseButtons.set((event as MouseEvent).button ?? 0,serialize(event,'canvas'));
       if (type === 'pointerdown') pointerButtons.set((event as PointerEvent).pointerId ?? 0,serialize(event,'canvas'));
-      if (type === 'pointercancel') releaseHeld();
+      if (type === 'pointercancel') {
+        const {pointerId,pointerType}=event as PointerEvent;
+        if (!pointerButtons.delete(pointerId)) return;
+        if (pointerType==='mouse') releaseMouse();
+        try { canvas.releasePointerCapture(pointerId); } catch { /* Already cancelled. */ }
+      }
       if (type === 'pointerdown') { try { canvas.setPointerCapture((event as PointerEvent).pointerId); } catch { /* Touch/mouse fallback still releases through window. */ } }
       forward('canvas',event);
       // Godot consumes the compatible mousedown/up stream. Cancelling the
@@ -188,10 +245,23 @@ export function createInputHost(options: InputHostOptions) {
     if (type === 'pointerup') { try { canvas.releasePointerCapture((event as PointerEvent).pointerId); } catch { /* Already released. */ } }
   });
   on(canvas,'focus',event => { sendState({focused:'canvas'}); forward('canvas',event); });
-  on(canvas,'blur',event => { releaseHeld(); sendState({focused:null}); forward('canvas',event); });
-  on(window,'blur',event => { releaseHeld(); forward('window',event); });
-  on(window,'focus',event => { releaseHeld(); forward('window',event); });
-  on(document,'visibilitychange',() => sendState({visible:document.visibilityState !== 'hidden'}));
+  on(canvas,'blur',event => { releaseKeys(); sendState({focused:null}); forward('canvas',event); });
+  on(window,'blur',event => {
+    // The preview is an iframe. Focusing an editor slider also blurs the
+    // iframe window. Only the editor can distinguish it from losing the app.
+    if (options.requestEditorFocus) {
+      releaseKeys();
+      clearTimeout(focusDeadline);
+      focusDeadline=setTimeout(()=>editorFocus(false),250);
+      options.requestEditorFocus();
+    } else editorFocus(false);
+    forward('window',event);
+  });
+  on(window,'focus',event => { editorFocus(true); forward('window',event); });
+  on(document,'visibilitychange',() => {
+    if (document.visibilityState==='hidden') { releaseHeld(); clearGamepads(); }
+    sendState({visible:document.visibilityState !== 'hidden'});
+  });
   on(document,'pointerlockchange',() => sendState({pointerLocked:document.pointerLockElement === canvas}));
   on(document,'fullscreenchange',() => sendState({fullscreen:document.fullscreenElement === canvas}));
   on(canvas,'dragover',event=>{event.preventDefault();forward('canvas',event);});
@@ -213,15 +283,20 @@ export function createInputHost(options: InputHostOptions) {
     forwardFields('window','paste',{clipboardText:text});
   });
   let lastGamepads = '';
+  function clearGamepads() {
+    physicalInput?.gamepads([]);
+    if (lastGamepads !== '[]') { lastGamepads='[]'; sendState({gamepads:[]}); }
+  }
   function sampleGamepads() {
-    if (closed) return;
+    if (closed || suspended || document.visibilityState==='hidden') return;
     try { const gamepads = Array.from(window.navigator.getGamepads?.() ?? []).slice(0,16).map(pad => pad ? {
       id:pad.id.slice(0,256), index:pad.index, mapping:pad.mapping, connected:pad.connected, timestamp:pad.timestamp,
       axes:Array.from(pad.axes).slice(0,32), buttons:Array.from(pad.buttons).slice(0,64).map(button => ({pressed:button.pressed,touched:button.touched,value:button.value})),
     } : null);
+      physicalInput?.gamepads(gamepads);
       const serialized = JSON.stringify(gamepads);
       if (serialized !== lastGamepads) { lastGamepads = serialized; sendState({gamepads}); }
-    } catch { /* Gamepad policy denial is an empty sample. */ }
+    } catch { clearGamepads(); }
   }
   on(window,'gamepadconnected',event => { sampleGamepads(); forward('window',event); });
   on(window,'gamepaddisconnected',event => { sampleGamepads(); forward('window',event); });
@@ -239,7 +314,7 @@ export function createInputHost(options: InputHostOptions) {
     clipboard:{write:typeof window.navigator.clipboard?.writeText==='function',read:typeof window.navigator.clipboard?.readText==='function'},
     screen:{width:window.screen.width,height:window.screen.height}});
   return {
-    releaseHeld,
+    releaseHeld, physicalInput, editorFocus,
     conflictsWithGesture(gesture: import('./worker-interaction.js').GameGesture): boolean {
       return gesture.kind === 'key_tap' ? pressedKeys.has(gesture.code) : mouseButtons.has(0) || pointerButtons.size > 0;
     },
@@ -265,8 +340,8 @@ export function createInputHost(options: InputHostOptions) {
             for (const type of DOM_INPUT_EVENTS) if (['input','keydown','keyup','compositionstart','compositionupdate','compositionend','focus','blur'].includes(type)) on(node,type,event => {
               if (type === 'keydown') gesture(event);
               if (type === 'keydown' || type === 'keyup') rememberKey(command.target!,event);
-              if (type === 'focus') { releaseHeld(); sendState({focused:command.target}); }
-              if (type === 'blur') { releaseHeld(); sendState({focused:null}); }
+              if (type === 'focus') { releaseKeys(); sendState({focused:command.target}); }
+              if (type === 'blur') { releaseKeys(); sendState({focused:null}); }
               // Preserve GodotIME's original inline DOM timing. Clearing a
               // preedit via a later Worker command would cancel composition.
               const ime=node.tagName==='DIV'&&node.className==='ime';
@@ -332,7 +407,7 @@ export function createInputHost(options: InputHostOptions) {
       let complete!:()=>void,fail!:(error:unknown)=>void;disposePromise=new Promise<void>((resolve,reject)=>{complete=resolve;fail=reject;});void disposePromise.catch(()=>{});
       releaseHeld();
       dropAborter.abort(Error('E_WORKER_DROP_CLOSED'));
-      closed = true; clearInterval(gamepadTimer); listeners.splice(0).forEach(remove => remove());
+      closed = true; clearTimeout(focusDeadline); clearInterval(gamepadTimer); listeners.splice(0).forEach(remove => remove());
       const cleanup:Array<Promise<unknown>>=[...privilegedOperations];
       const attempt=(action:()=>unknown)=>{try{cleanup.push(Promise.resolve(action()));}catch(error){cleanup.push(Promise.reject(error));}};
       attempt(()=>services.dispose());

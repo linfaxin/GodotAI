@@ -9,7 +9,7 @@ import type {
 import type {WorkerRunIdentity} from '@godot-js/engine/browser/dedicated/worker-protocol';
 import {MAX_PLAYTEST_EXCERPT_POSITIONS, MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchiveError, isPlaytestFeedbackId, isPlaytestFrameId,
   type PlaytestArchive, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestFeedbackShareSelection, type PlaytestFrameSelector,
-  type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask} from '@godot-js/engine/playtest/archive';
+  type PlaytestLiveCaptureShareSelection, type PlaytestStoreTask, type StorePlanOptions, correlateStoreResults} from '@godot-js/engine/playtest/archive';
 import {MAX_PLAYTEST_STEPS, isPlaytestReplayRate, validPlaytestStep, type PlaytestStepRequest} from '@godot-js/engine/playtest/game';
 import type {createPlaytestPanel, PlaytestCaptureIdentity, PlaytestCaptureObserver, PlaytestContinuationInput, PlaytestRenderEvidenceInput, PlaytestReplayInput, PlaytestReplayObserver, PlaytestResumeReplayInput, PlaytestScrubInput, PlaytestSeekReplayInput, PlaytestStepReplayInput, PlaytestStopReplayInput} from './workbench/playtest-panel';
 import {PlaytestWriteUnconfirmedError} from '@godot-js/engine/playtest/recording';
@@ -699,15 +699,41 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     compare_playtest_render_evidence: tool('compare_playtest_render_evidence', async (input: PlaytestReplayInput & {runId: string;source?:'current'|'first-parked'}, signal?: AbortSignal) =>
       !validRecordedPosition(input) || !isId(input.runId) || input.source !== undefined && !['current','first-parked'].includes(input.source) ? fail('invalid_input', '需要归档、时间线、录制帧及停帧运行 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.compareRenderEvidence(input, signal), signal)),
-    diff_playtest_frames: tool('diff_playtest_frames', async (input: {archiveId: string; from: PlaytestFrameSelector; to: PlaytestFrameSelector; field?: string}, signal?: AbortSignal) =>
+    diff_playtest_frames: tool('diff_playtest_frames', async (input: StorePlanOptions & {archiveId: string; from: PlaytestFrameSelector; to: PlaytestFrameSelector; field?: string}, signal?: AbortSignal) =>
       !isId(input?.archiveId) || !validPosition(input.from) || !validPosition(input.to)
         || input.field !== undefined && (typeof input.field !== 'string' || input.field.length > 512)
         ? fail('invalid_input', '需要归档及有效的起始和目标位置')
         : archivedEvidence(() => actions.playtestArchive?.()?.diff(input, signal), signal)),
-    read_playtest_store_plan: tool('read_playtest_store_plan', async (input: {archiveId: string; tasks: readonly PlaytestStoreTask[]}, signal?: AbortSignal) =>
-      !isId(input?.archiveId) || !Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > MAX_PLAYTEST_STORE_TASKS
-        ? fail('invalid_input', '需要归档 ID 及 1–' + MAX_PLAYTEST_STORE_TASKS + ' 项 Store 查询或比较任务')
-        : archivedEvidence(() => actions.playtestArchive?.()?.storePlan(input, signal), signal)),
+    read_playtest_history_page: tool('read_playtest_history_page', async (input: {archiveId: string; timeline: string}
+      & Parameters<PlaytestArchive['storeCommitPage']>[1], signal?: AbortSignal) => {
+      const cursor = input?.cursor;
+      if (!isId(input?.archiveId) || !isId(input.timeline) || [input.from, input.to].some(step => step !== undefined && !isRevision(step))
+        || input.from !== undefined && input.to !== undefined && input.to < input.from
+        || input.limit !== undefined && (!isRevision(input.limit) || input.limit < 1 || input.limit > 128)
+        || input.direction !== undefined && !['forward', 'backward'].includes(input.direction)
+        || input.expectedRevision !== undefined && !isId(input.expectedRevision)
+        || cursor !== undefined && (!cursor || cursor.timeline !== input.timeline || !isId(cursor.revision) || !isId(cursor.recordingRunId) || !isId(cursor.checksum)
+          || !isRevision(cursor.from) || !isRevision(cursor.to) || !isRevision(cursor.step) || !isPlaytestFrameId(cursor.frameId)
+          || !Number.isSafeInteger(cursor.index) || cursor.index < -1 || !['forward', 'backward'].includes(cursor.direction)))
+        return fail('invalid_input', '需要归档、时间线和有效的历史分页参数');
+      return archivedEvidence(() => actions.playtestArchive?.()?.historyPage(input, signal), signal);
+    }),
+    read_playtest_store_plan: tool('read_playtest_store_plan', async (input: StorePlanOptions & {archiveId: string; tasks: readonly PlaytestStoreTask[]}, signal?: AbortSignal) => {
+      if (!isId(input?.archiveId) || !Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > MAX_PLAYTEST_STORE_TASKS)
+        return fail('invalid_input', '需要归档 ID 及 1–' + MAX_PLAYTEST_STORE_TASKS + ' 项 Store 查询或比较任务');
+      const response = await archivedEvidence(async () => {
+        const request = structuredClone(input);
+        const reply = await actions.playtestArchive?.()?.storePlan(request, signal);
+        if (!reply) return undefined;
+        if (reply.archiveId !== request.archiveId || request.expectedRevision !== undefined && reply.revision !== request.expectedRevision)
+          throw Error('归档或修订已变化，请重新读取');
+        return { ...reply, ...correlateStoreResults(request.tasks, reply.results, request) };
+      }, signal);
+      // Legacy positional plans keep their transport-level success for existing UI consumers.
+      if (response.ok && !response.result.ok && response.result.correlation === 'taskId')
+        return { ...fail('invalid_input', '部分 Store 任务失败，请按 taskId 查看分项结果'), result: response.result };
+      return response;
+    }),
     seek_playtest_frame: tool('seek_playtest_frame', async (input: PlaytestSeekReplayInput, signal?: AbortSignal) => {
       if (!validRecordedPosition(input) || (input.capture === undefined
         ? input.replayId !== undefined && !isId(input.replayId) || input.captureFirstDraw !== undefined && input.captureFirstDraw !== true
@@ -809,12 +835,21 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     list_playtest_branches: tool('list_playtest_branches', async (input: {archiveId: string}, signal?: AbortSignal) =>
       !isId(input?.archiveId) ? fail('invalid_input', '需要归档 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.branches(input.archiveId, signal), signal)),
+    fork_playtest_from_current_frame: tool('fork_playtest_from_current_frame',
+      (input: {archiveId: string; timeline: string; step: number; frameId: string; runId: string; name?: string; expectedRevision?: string},
+        signal?: AbortSignal) =>
+        !validRecordedPosition(input) || !isRevision(input.step) || !isPlaytestFrameId(input.frameId) || !isId(input.runId)
+          || input.name !== undefined && !isId(input.name) || input.expectedRevision !== undefined && !isId(input.expectedRevision)
+          ? fail('invalid_input', '需要归档、时间线、停帧步数、帧 ID 和运行 ID')
+          : archivedEvidence(() => actions.playtestArchive?.()?.forkFromCurrentFrame(input, signal), signal, () => true)),
     create_playtest_branch: tool('create_playtest_branch',
-      (input: {archiveId: string; name: string; timeline: string; step?: number; frameId?: string}, signal?: AbortSignal) =>
+      (input: {archiveId: string; name: string; timeline: string; step?: number; frameId?: string; checkout?: boolean; expectedRevision?: string}, signal?: AbortSignal) =>
         !isId(input?.archiveId) || !isId(input.name) || !isId(input.timeline)
+          || input.checkout !== undefined && typeof input.checkout !== 'boolean'
+          || input.expectedRevision !== undefined && (!input.checkout || !isId(input.expectedRevision))
           || (input.step !== undefined || input.frameId !== undefined) && !validAddress(input)
           ? fail('invalid_input', '需要归档 ID、分支名和有效的来源位置')
-          : archivedEvidence(() => actions.playtestArchive?.()?.createBranch(input, signal), signal)),
+          : archivedEvidence(() => actions.playtestArchive?.()?.createBranch(input, signal), signal, () => input.checkout === true)),
     checkout_playtest_branch: tool('checkout_playtest_branch', async (input: {archiveId: string; timeline: string}, signal?: AbortSignal) =>
       !isId(input?.archiveId) || !isId(input.timeline) ? fail('invalid_input', '需要归档 ID 和时间线')
         : archivedEvidence(() => actions.playtestArchive?.()?.checkoutBranch(input.archiveId, input.timeline, signal), signal)),
@@ -908,6 +943,8 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     export_playtest_feedback_clip: tool('export_playtest_feedback_clip',
       async (input: {archiveId: string} & PlaytestFeedbackShareSelection, signal?: AbortSignal) => {
         if (!isId(input?.archiveId) || !isId(input.timeline) || !isPlaytestFeedbackId(input.feedbackId)
+          || input.feedbackScope !== undefined && input.feedbackScope !== 'single' && input.feedbackScope !== 'window'
+          || input.expectedFeedbackDigest !== undefined && (!input.feedbackScope || !/^[a-f0-9]{64}$/.test(input.expectedFeedbackDigest))
           || input.endAtFeedback !== undefined && (input.endAtFeedback !== true || input.after !== 0)
           || ![input.before, input.after].every(size => isRevision(size) && size < MAX_PLAYTEST_EXCERPT_POSITIONS)
           || input.step !== undefined && (!isRevision(input.step) || input.step === 0)

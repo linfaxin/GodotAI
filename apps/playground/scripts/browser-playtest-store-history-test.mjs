@@ -293,12 +293,22 @@ try {
   const replayState = await page.evaluate(archiveId => globalThis.godotPlayground.get_playtest_replay_state({ archiveId }), archiveId);
   assert.equal(replayState.result, null);
 
+  await page.locator('#playtest-step').fill('1');
+  await page.locator('#playtest-frame-id').fill(first.result.parked.frameId);
+  const switched = await page.evaluate(input => globalThis.godotPlayground.create_playtest_branch(input),
+    { archiveId, timeline: 'original', name: '反馈分支', frameId: third.result.parked.frameId, checkout: true });
+  assert.equal(switched.ok, true, JSON.stringify(switched));
+  const { head } = switched.result;
+  assert.equal(await page.locator('#playtest-path').inputValue(), head.timeline);
+  assert.equal(await page.locator('#playtest-step').inputValue(), '3');
   const beforeFeedback = await updatedAt();
   await page.locator('#playtest-feedback').fill('检查归档更新时间');
   await page.locator('#playtest-note').click();
   await page.waitForFunction(() => document.getElementById('playtest-status').textContent === '已保存该帧反馈');
   const afterFeedback = await updatedAt();
   assert(afterFeedback > beforeFeedback);
+  const annotated = await page.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input), { archiveId, ...head });
+  assert(annotated.result.observations.some(note => note.kind === 'feedback' && note.data.text === '检查归档更新时间'));
   const exportUpdatedAt = (tab, archiveId) => tab.evaluate(async archiveId => {
     const receipt = await globalThis.godotPlayground.export_playtest_archive({ archiveId });
     if (!receipt.ok) throw Error(JSON.stringify(receipt.error));

@@ -164,10 +164,11 @@ export async function withPlaytestArchiveCopy(source, temporary, update, signal)
 }
 
 /** Publish a copy only after all its work has completed and SQLite has closed. */
-export async function publishPlaytestCopy(source, destination, update, signal) {
+export async function publishPlaytestCopy(source, destination, update, signal, verifyClosedCopy) {
   let result;
   await stageOutput(path.resolve(destination), async temporary => {
     result = await withPlaytestArchiveCopy(source, temporary, update, signal);
+    if (verifyClosedCopy) await verifyClosedCopy(temporary);
   }, signal);
   return result;
 }

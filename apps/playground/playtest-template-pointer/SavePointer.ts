@@ -12,8 +12,9 @@ export default class SavePointer extends Node2D {
   publish: (message: PlaytestObject) => boolean = () => false;
 
   readonly playtest = new PlaytestController({
+    inputMap: {keys:{ Space:'inspect', 'Gamepad0.Button0':'inspect' }, canvasPointers:true},
     contract: { version: 1, tickRate: 60, stateVersion: this.store.stateVersion, storage: true, pointers: true,
-      checkpointVersion: 1, checkpointRetention: true, checkpointTakeover: true, checkpointInPlace: true,
+      checkpointVersion: 1, historyRequirement: 'diagnostic', checkpointRetention: true, checkpointTakeover: true, checkpointInPlace: true,
       actions: ['inspect'], assertions: { saved: 'target' } },
     store: this.store,
     staged: { apply: state => this.present(state) },
@@ -82,7 +83,7 @@ export default class SavePointer extends Node2D {
 
   _notification(what: number) {
     if (what === Node.NOTIFICATION_APPLICATION_FOCUS_OUT || what === Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
-      this.playtest?.releaseInput();
+      this.playtest?.releaseInput('native-focus');
   }
 
   _physics_process(delta: number) {

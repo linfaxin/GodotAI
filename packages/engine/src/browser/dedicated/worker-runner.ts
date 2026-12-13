@@ -1,3 +1,5 @@
+import { CaptureEventReceiver } from '../../playtest/capture-frame-parts.js';
+import { PLAYTEST_CHANNEL } from '../../playtest/game.js';
 import { createSessionFacts, isSessionFacts, sessionExitReason, type SessionFacts, type SessionExitReason } from '../../session-facts.js';
 import {isScriptDiagnosticWatermark, readScriptDiagnostic, ScriptDiagnosticBuffer, SCRIPT_DIAGNOSTICS_VERSION,
   type RuntimeScriptDiagnostics} from './worker-script-diagnostics.js';
@@ -161,6 +163,7 @@ interface Session {
   failure?: ReturnType<typeof previewDiagnostic>;
   timer?: ReturnType<typeof setTimeout>; watchdog?: ReturnType<typeof setInterval>;
   onVisibility?: () => void;
+  onEditorFocus?: () => void;
   resolveRun(value: WorkerRunResult): void; rejectRun(error: Error): void;
   exit: Promise<WorkerRunnerExit>; resolveExit(value: WorkerRunnerExit): void; report?: WorkerRunnerExit;
 }
@@ -242,6 +245,7 @@ export class WorkerPreviewRunner {
     s.projectQueue.length=0;s.projectBytes=0;s.commands.clear();
     clearTimeout(s.timer); clearInterval(s.watchdog);
     if(s.onVisibility)this.options.container.ownerDocument.removeEventListener?.('visibilitychange',s.onVisibility);
+    if(s.onEditorFocus)for(const type of ['blur','focus'])this.options.container.ownerDocument.defaultView?.removeEventListener?.(type,s.onEditorFocus);
     s.port.onmessage = null; s.port.close(); s.peer?.close();
     s.frame.onload = s.frame.onerror = null; s.frame.remove();
     if (this.active === s) { this.active = undefined; this.currentState = 'exited'; }
@@ -316,9 +320,23 @@ export class WorkerPreviewRunner {
     if (this.runtimePropertiesVersions.size > MAX_RECEIPTS) this.runtimePropertiesVersions.delete(this.runtimePropertiesVersions.keys().next().value!);
     s.onVisibility=()=>{if(this.live(s)&&this.options.container.ownerDocument.visibilityState!=='hidden')s.lastWorkerBeat=now();};
     this.options.container.ownerDocument.addEventListener?.('visibilitychange',s.onVisibility);
+    const editorDocument=this.options.container.ownerDocument;
+    s.onEditorFocus=()=>{
+      if(!this.live(s)||s.state!=='running')return;
+      const focused=editorDocument.visibilityState!=='hidden' && editorDocument.hasFocus?.()===true;
+      s.port.postMessage({...identity,protocolVersion:WORKER_PROTOCOL,type:'editor-focus',focused});
+    };
+    for(const type of ['blur','focus'])editorDocument.defaultView?.addEventListener?.(type,s.onEditorFocus);
+    const fragments = new CaptureEventReceiver();
+    const emitProject = (data: Record<string, unknown>) => this.emit({ type: 'project', ...identity, data });
+    const receiveProject = (data: Record<string, unknown>) => {
+      if (data.channel !== PLAYTEST_CHANNEL) return emitProject(data);
+      if (!fragments.deliver(s, data, emitProject)) this.beginStop(s, 'project-backpressure', 'Invalid playtest capture transfer');
+    };
     s.port.onmessage = event => {
       if (!this.live(s) || !isWorkerEnvelope(event.data) || !sameWorkerRun(event.data, identity)) return;
       const m: any = event.data;
+      if (m.type === 'editor-focus-request') { s.onEditorFocus?.(); return; }
       if (m.type === 'input-script-terminal') {
         const current = s.inputScript;
         if (!current || !matchesInputScript(current.receipt, readInputScriptKey(m, identity.runId, this.release.releaseId))) return;
@@ -492,7 +510,7 @@ export class WorkerPreviewRunner {
           s.resolveRun({ ...identity, state: 'running', releaseId: this.release.releaseId });
           for(const queued of s.projectQueue.splice(0)){
             if(!this.live(s)||s.state!=='running')break;
-            this.emit({type:'project',...identity,data:queued.data});
+            receiveProject(queued.data);
             if(this.live(s)&&s.state==='running'&&queued.projectSequence!==undefined)s.port.postMessage({...identity,protocolVersion:WORKER_PROTOCOL,type:'project-receipt',projectSequence:queued.projectSequence});
           }
           s.projectBytes=0;
@@ -502,7 +520,7 @@ export class WorkerPreviewRunner {
         this.emit({ type: 'log', ...identity, level: m.level, text: m.text, untrusted: true });
       } else if (m.type === 'project' && isProjectData(m.data)) {
         if(s.state==='running'){
-          this.emit({type:'project',...identity,data:m.data});
+          receiveProject(m.data);
           if(this.live(s)&&Number.isSafeInteger(m.projectSequence))s.port.postMessage({...identity,protocolVersion:WORKER_PROTOCOL,type:'project-receipt',projectSequence:m.projectSequence});
         } else if(RUN_PHASES.includes(s.state as typeof RUN_PHASES[number])){
           const bytes=new TextEncoder().encode(JSON.stringify(m.data)).byteLength;

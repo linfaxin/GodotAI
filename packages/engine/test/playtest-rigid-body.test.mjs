@@ -120,3 +120,30 @@ test('a native failure discards prepared gameplay and every pending pose receipt
     assert.match(result.error.message, /native solve failed/);
   }
 });
+
+test('sleep is distinct from freeze and cannot silently go stale on a tracked pose', () => {
+  const run = fixture();
+  run.bodies.bind('left', state => state.left, () => run.native.left);
+  for (const [step, sleeping] of [[1, true], [2, false]]) {
+    run.native.left = { ...pose(step), sleeping };
+    run.controller.advance(1 / 60);
+    run.controller.postStep(clock(step));
+    assert.deepEqual(run.frames.at(-1).store.left, run.native.left);
+  }
+  run.native.left = pose(3);
+  run.controller.advance(1 / 60);
+  run.controller.postStep(clock(3));
+  assert.equal(run.store.step, 2);
+  assert.equal(run.messages.at(-1).reason, 'controlled-observation-invalid');
+});
+
+test('malformed sleep data aborts gathering before either pose is staged', () => {
+  const run = fixture();
+  run.bodies.bind('left', state => state.left, () => pose(5));
+  run.bodies.bind('right', state => state.right, () => ({ ...pose(8), sleeping: 1 }));
+  run.controller.advance(1 / 60);
+  run.controller.postStep(clock(1));
+  assert.equal(run.receipts.length, 0);
+  assert.equal(run.store.step, 0);
+  assert.equal(run.messages.at(-1).reason, 'controlled-observation-invalid');
+});

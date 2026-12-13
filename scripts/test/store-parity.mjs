@@ -12,9 +12,15 @@ import { requirePlaytestDependency } from '../playtest-browser-build.mjs';
 import { requireFullResults, storeBrowserPlan, validateStorePayloads, validateStoreTarget } from './store-parity-plan.mjs';
 import { resolveBrowserExecutable } from './browser-launch.mjs';
 
+import { verifyStoreRecords, verifyPlayerRecords } from './store-parity-records.mjs';
+import { aggregateStoreResults, archiveHashes, checkDevice, machineEvidence, playerEvidence,
+  readStoreSuite, storeSources, suiteEvidence } from './store-parity-evidence.mjs';
+
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const node = process.execPath;
-const usage = 'pnpm test:store-parity <full|packed|2d|2d-playtest> --site DIRECTORY --out NEW_DIRECTORY [--full-results DIRECTORY] [--suite release|physics|performance]';
+const usage = 'pnpm test:store-parity <full|packed|2d|2d-playtest> --site DIRECTORY --out NEW_DIRECTORY [--full-results DIRECTORY] [--suite release|physics|performance|extended] [--historical-archive FILE] [--device INVENTORY_ID]\n'
+  + 'pnpm test:store-parity player --site DIRECTORY --full-results RELEASE_DIRECTORY --out NEW_DIRECTORY --device INVENTORY_ID\n'
+  + 'pnpm test:store-parity aggregate --results ROOT --out NEW_DIRECTORY';
 const readJson = async filename => JSON.parse(await readFile(filename, 'utf8'));
 const writeJson = (filename, value) => writeFile(filename, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
 const inside = (directory, filename) => {
@@ -33,9 +39,20 @@ async function runCheck(result, out, name, command, args, options = {}) {
       PLAYGROUND_ACCEPTANCE_CONTEXT: undefined, ...options.env },
     encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
   });
-  await writeFile(log, `${child.stdout ?? ''}${child.stderr ?? ''}${child.error ? '\n' + child.error.message : ''}`);
-  const ok = child.status === (options.exitCode ?? 0) && !child.error;
-  result.checks.push({ name, ok, durationMs: Math.round(performance.now() - started), exitCode: child.status, signal: child.signal, log: path.basename(log) });
+  const text = `${child.stdout ?? ''}${child.stderr ?? ''}${child.error ? '\n' + child.error.message : ''}`;
+  await writeFile(log, text);
+  const expectedExit = options.exitCode ?? 0;
+  const executed = !child.error && child.status !== null;
+  const ok = executed && child.status === expectedExit && child.signal === null;
+  const check = { name, ok, executed, skipped:false, candidateId:result.release.candidateId, batchId:result.batchId,
+    durationMs:Math.round(performance.now()-started), expectedExit, exitCode:child.status, signal:child.signal,
+    log:path.basename(log), logSha256:digest(text) };
+  result.checks.push(check);
+  if (ok && name === 'reject-mismatched-archive') {
+    const rejection = JSON.parse(child.stdout || child.stderr);
+    check.observedCode = rejection.code;
+    await writeJson(path.join(out, 'reject-mismatched-archive.json'), rejection);
+  }
   if (!ok) throw Error(`${name} failed. See ${log}`);
   return child.stdout || child.stderr;
 }
@@ -63,9 +80,14 @@ async function checkArchiveMismatch({ archive, cli, consumer, isolated, run }) {
   assert.equal(rejected.code, 'corrupt_asset');
 }
 
-async function checkPackedConsumer({ site, out, fullResults, release, run }) {
-  const full = await readJson(path.join(fullResults, 'result.json'));
+async function checkPackedConsumer({ site, out, fullResults, result, run }) {
+  const { release } = result;
+  const full = await readStoreSuite(fullResults, 'full', 'release');
+  assert.deepEqual(full.source, result.source);
+  result.archives = archiveHashes(full);
+  result.fullBatchId = full.batchId;
   requireFullResults(full, release);
+  await verifyStoreRecords(fullResults, full);
   await run('sdk-pack-consumers', node, ['--test', 'packages/engine/test/packed-consumer.test.mjs',
     'packages/project-tools/test/packed-consumer.test.mjs']);
   const kit = path.join(out, 'kit');
@@ -77,7 +99,7 @@ async function checkPackedConsumer({ site, out, fullResults, release, run }) {
   const isolated = { cwd: consumer, env: { NODE_PATH: undefined, npm_config_update_notifier: 'false' } };
   try {
     await writeJson(path.join(consumer, 'package.json'), { name: 'godotai-store-consumer', private: true });
-    await run('install-playtest-kit', 'npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', tarball], isolated);
+    await run('install-playtest-kit', 'npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock=true', tarball], isolated);
     const packageRoot = path.join(consumer, 'node_modules', '@godot-js', 'playtest');
     const manifest = await readJson(path.join(packageRoot, 'package.json'));
     const cli = await realpath(path.join(packageRoot, manifest.bin['godotai-playtest']));
@@ -106,11 +128,13 @@ async function checkPackedConsumer({ site, out, fullResults, release, run }) {
     const checked = await command('rebuild-installed-projects', 'test', 'project-tests.json', '--site', site,
       '--out', path.join(out, 'project-tests'));
     assert.equal(checked.ok, true);
+    assert.equal(checked.tests.length, tests.length);
     for (const test of checked.tests) {
       assert.equal(test.replay.source.releaseId, release.releaseId);
       assert.deepEqual(test.replay.original.externalOrigins, []);
     }
     await checkArchiveMismatch({ archive: path.join(fullResults, 'react', 'react.godotrecord'), cli, consumer, isolated, run });
+    assert.deepEqual(archiveHashes(await readStoreSuite(fullResults, 'full', 'release')), result.archives);
     await copyFile(path.join(consumer, 'package-lock.json'), path.join(out, 'consumer-package-lock.json'));
     return { name: manifest.name, version: manifest.version, tarball: packed.filename, sha256: digest(await readFile(tarball)) };
   } finally {
@@ -118,20 +142,67 @@ async function checkPackedConsumer({ site, out, fullResults, release, run }) {
   }
 }
 
+async function player(site, out, results, machine) {
+  const result = { schemaVersion:2, lane:'player', machine, status:'failed', checks:[] };
+  try {
+    const { payloads, ...release } = await siteIdentity(site);
+    const lane = release.profile === 'full-engine-v1' ? 'full' : '2d-playtest';
+    const source = await readStoreSuite(results, lane, 'release');
+    assert.deepEqual(source.release, release);
+    checkDevice(source.machine, machine);
+    Object.assign(result, { release, source:source.source, batchId:source.batchId, archives:archiveHashes(source) });
+    for (const renderer of ['native','react']) {
+      await runCheck(result, out, renderer, node, ['apps/playground/scripts/browser-playtest-player-test.mjs',
+        '--archive', path.join(results, renderer, renderer + '.godotrecord'), '--site', site,
+        '--out', path.join(out, renderer), '--review']);
+    }
+    result.artifacts = await playerEvidence(out, result, source);
+    await verifyPlayerRecords(out, results, release);
+    assert.equal((await siteIdentity(site)).siteHash, release.siteHash);
+    result.status = 'passed';
+  } catch (error) {
+    result.error = error.message;
+    throw error;
+  } finally {
+    await writeJson(path.join(out, 'result.json'), result);
+  }
+}
+
 async function main() {
   const { positionals, values } = parseArgs({ allowPositionals: true, options: {
+    results: { type:'string' }, 'historical-archive':{ type:'string' }, device:{ type:'string' },
     suite: { type: 'string', default: 'release' }, site: { type: 'string' }, out: { type: 'string' }, 'full-results': { type: 'string' }, help: { type: 'boolean' },
   } });
   if (values.help) return console.log(usage);
   const [lane] = positionals;
-  if (positionals.length !== 1 || !['full', 'packed', '2d', '2d-playtest'].includes(lane)
-    || !values.site || !values.out || (lane === 'packed') !== Boolean(values['full-results'])) throw Error(usage);
+  if (positionals.length !== 1 || !values.out) throw Error(usage);
+  if (values['historical-archive'] && values.suite !== 'extended') throw Error(usage);
+  if (lane === 'aggregate') {
+    if (!values.results || values.site || values['full-results'] || values.suite !== 'release') throw Error(usage);
+    const root = await realpath(values.results);
+    await mkdir(values.out);
+    const result = { schemaVersion:2, lane, status:'failed' };
+    try {
+      Object.assign(result, await aggregateStoreResults(root), { status:'passed' });
+    } catch (error) {
+      result.error = error.message;
+      throw error;
+    } finally {
+      await writeJson(path.join(values.out, 'result.json'), result);
+    }
+    return console.log(JSON.stringify({ lane, status:result.status, suites:Object.keys(result.suites) }));
+  }
+  if (!['full', 'packed', '2d', '2d-playtest', 'player'].includes(lane) || !values.site || values.results
+    || (lane === 'player' && values.suite !== 'release')
+    || (lane === 'packed' || lane === 'player') !== Boolean(values['full-results'])) throw Error(usage);
   const site = await realpath(values.site);
   const out = path.join(await realpath(path.dirname(path.resolve(values.out))), path.basename(values.out));
   if (inside(site, out)) throw Error('Output must be outside the immutable candidate site');
   await mkdir(out);
   const suite = values.suite;
-  const result = { schemaVersion: 1, lane, suite, status: 'failed', node: process.version, checks: [] };
+  const machine = machineEvidence(values.device ?? process.env.STORE_PARITY_DEVICE_ID);
+  if (lane === 'player') return player(site, out, await realpath(values['full-results']), machine);
+  const result = { schemaVersion:2, lane, suite, machine, status:'failed', node:process.version, checks:[] };
   const run = (...args) => runCheck(result, out, ...args);
   const browserEnv = { PLAYGROUND_ACCEPTANCE_CONTEXT: path.join(out, 'site-preflight', 'site-start.json') };
   const browser = (name, script, ...args) => run(name, node,
@@ -139,9 +210,12 @@ async function main() {
     { env: browserEnv });
   try {
     const manifest = await readJson(path.join(site, 'manifest.json'));
-    result.target = validateStoreTarget(lane, suite, manifest, await readJson(path.join(site, 'engine-release.json')));
+    const engine = await readJson(path.join(site, 'engine-release.json'));
+    result.target = validateStoreTarget(lane, suite, manifest, engine);
     result.plan = storeBrowserPlan(lane, suite, result.target);
     const candidate = await sealSiteAcceptance(site, path.join(out, 'site-preflight'), { begin: true });
+    for (const file of ['engine-release.json', 'manifest.json'])
+      await copyFile(path.join(site, file), path.join(out, 'site-preflight', file));
     const { payloads, ...release } = await siteIdentity(site);
     result.templates = validateStorePayloads(result.target, manifest.payloads, payloads);
     for (const name of result.templates) {
@@ -150,6 +224,8 @@ async function main() {
     }
     assert.equal(release.siteHash, candidate.siteHash);
     result.release = release;
+    result.batchId = candidate.acceptanceBatchId;
+    result.source = storeSources(engine.build, (await readJson(browserEnv.PLAYGROUND_ACCEPTANCE_CONTEXT)).testSources);
     const { chromium } = requirePlaytestDependency('playwright');
     const { executablePath } = resolveBrowserExecutable(chromium, 'chromium');
     const version = await run('chromium-version', executablePath, ['--version']);
@@ -159,7 +235,16 @@ async function main() {
     const failures = [];
     for (const { name, script, args } of result.plan) {
       try {
-        await browser(name, script, ...args);
+        if (name === 'archive-version') {
+          const historical = values['historical-archive'];
+          if (!historical) throw Error('Extended requires --historical-archive from a different runtime release');
+          const copy = path.join(out, name, 'historical.godotrecord');
+          await mkdir(path.dirname(copy));
+          await copyFile(historical, copy);
+          await browser(name, script, ...args, '--archive', copy);
+        } else if (name === 'player-pointer') {
+          await browser(name, script, ...args, '--archive', path.join(out, 'pointer', 'pointer.godotrecord'));
+        } else await browser(name, script, ...args);
         if (name === 'live-store') {
           const live = await readJson(path.join(out, name, 'result.json'));
           assert.equal(live.status, 'passed');
@@ -171,7 +256,7 @@ async function main() {
     }
     if (failures.length) throw Error(failures.join('\n'));
     if (lane === 'packed') {
-      result.package = await checkPackedConsumer({ site, out, fullResults: path.resolve(values['full-results']), release, run });
+      result.package = await checkPackedConsumer({ site, out, fullResults: path.resolve(values['full-results']), result, run });
     } else if (lane === '2d') {
       const filename = path.join(out, '2d-demos.json');
       await run('2d-demos', node, ['apps/playground/scripts/browser-demo-regressions-test.mjs'], { env: {
@@ -187,6 +272,8 @@ async function main() {
       assert.equal(online.projectHistory.crossSession.version, 'r1');
     }
     assert.equal((await siteIdentity(site)).siteHash, release.siteHash, 'Candidate site changed during validation');
+    result.artifacts = await suiteEvidence(out, result);
+    await verifyStoreRecords(out, result);
     result.status = 'passed';
   } catch (error) {
     result.error = error.message;

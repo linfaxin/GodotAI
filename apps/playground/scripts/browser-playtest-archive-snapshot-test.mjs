@@ -126,7 +126,9 @@ try {
     const text = document.getElementById('playtest-evidence').textContent;
     return context.ok && context.result.archiveId !== archiveId && !document.getElementById('playtest-open').disabled
       && text && JSON.parse(text).frameId === frameId;
-  }, {archiveId: reopened.archiveId, frameId});
+  }, {archiveId: reopened.archiveId, frameId}, {timeout: 90_000}).catch(async cause => {
+    throw Error('Panel did not restore the exported frame: ' + await control('status').textContent(), {cause});
+  });
   assert.equal(await control('path').inputValue(), timeline);
   await writeFile(path.join(out, 'result.json'), JSON.stringify({snapshot, reopened}, null, 2) + '\n');
   console.log(JSON.stringify({paths: snapshot.paths.length, playhead, verifiedThrough: reopened.verification.verifiedThrough,

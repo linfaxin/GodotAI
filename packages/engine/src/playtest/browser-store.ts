@@ -4,14 +4,17 @@ import { PlaytestArchiveError, PlaytestContinuationError, PlaytestHeadChangedErr
   type PlaytestHeader, type PlaytestPath, type PlaytestExcerpt, type PlaytestExcerptSelection, type PlaytestFeedback, type PlaytestFrameTarget,
   type PlaytestFeedbackClipSelection, type PlaytestFeedbackLinkTarget, type PlaytestFeedbackShare, type PlaytestFeedbackShareSelection,
   type PlaytestCaptureShare, type PlaytestCaptureShareSelection, type PlaytestClipAddress, type PlaytestLiveCaptureShareSelection,
-  type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
+  correlateStoreResults, type StorePlanOptions, type PlaytestBranchOrigin, type PlaytestStoreTask } from './archive.js';
 import type { PlaytestFramePosition, PlaytestFrameSelector } from './frame-selection.js';
 import type { PlaytestFrame, PlaytestValue } from './game.js';
+import { CAPTURE_PART_BYTES, captureScope, transferCapture } from './capture-transfer.js';
+import { playtestJSON } from './playtest-data.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
 import { PlaytestCaptureChangedError, type PlaytestCaptureWriteLease } from './capture-writes.js';
 export type { PlaytestCaptureWriteLease } from './capture-writes.js';
 
 export interface PlaytestArchiveSummary {
+  revision?: string | null;
   id: string;
   schemaVersion: PlaytestArchiveVersion;
   header: PlaytestHeader;
@@ -103,12 +106,13 @@ export class BrowserPlaytestStore {
   }
 
   private request<T>(op: string, fields: object = {}, signal?: AbortSignal, progress?: (completed: number, total: number) => void): Promise<T> {
-    const durableReceipt = ['append', 'finish', 'fork-and-append-first', 'continue-and-append-first'].includes(op);
+    const durableReceipt = op === 'create-branch' && 'checkout' in fields && fields.checkout === true
+      || ['claim-capture', 'append', 'finish', 'fork-and-append-first', 'continue-and-append-first'].includes(op);
     // Finishing a rolling recording can wait for the in-flight share to release its pinned frames.
     const waitForSnapshot = op === 'finish' && 'window' in fields
       && (fields.window === true || typeof fields.window === 'number' && fields.window > 0);
     const timeout = op === 'capture-frame' ? captureFrameTimeout : waitForSnapshot ? archiveOperationTimeout + archiveWriteTimeout
-      : durableReceipt ? archiveWriteTimeout : archiveOperationTimeout;
+      : durableReceipt || op === 'capture-part' || op === 'capture-baseline' ? archiveWriteTimeout : archiveOperationTimeout;
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.closed) return Promise.reject(durableReceipt ? new PlaytestWriteUnconfirmedError('Playtest archive Worker closed')
       : Error('Playtest archive Worker closed'));
@@ -151,8 +155,30 @@ export class BrowserPlaytestStore {
     });
   }
 
+  private async capturePayload<T>(op: string, fields: object, field: 'header' | 'frames' | 'frame', payload: unknown,
+    scope: string): Promise<T> {
+    const text = field === 'frames' ? '[' + (payload as PlaytestFrame[]).map(playtestJSON).join(',') + ']'
+      : field === 'frame' ? playtestJSON(payload) : JSON.stringify(payload);
+    if (text.length < CAPTURE_PART_BYTES / 3)
+      return this.request<T>(op, { ...fields, [field]: payload });
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.length <= CAPTURE_PART_BYTES)
+      return this.request<T>(op, { ...fields, [field]: payload });
+    let token: string | undefined;
+    try {
+      const transfer = await transferCapture(scope, bytes, async part => {
+        token = part.manifest.id;
+        await this.request<void>('capture-part', { part });
+      });
+      return await this.request<T>(op, { ...fields, transfer });
+    } catch (error) {
+      if (token && this.available) await this.request<void>('cancel-capture-parts', { token }).catch(() => {});
+      throw error;
+    }
+  }
+
   create(header: PlaytestHeader, source: string) {
-    return this.request<PlaytestArchiveSummary>('create', { header, source });
+    return this.capturePayload<PlaytestArchiveSummary>('create', { source }, 'header', header, captureScope('create'));
   }
 
   completeBuild(signal?: AbortSignal, candidateResult?: PlaytestValue) {
@@ -210,11 +236,17 @@ export class BrowserPlaytestStore {
   summary() { return this.request<PlaytestArchiveSummary>('summary'); }
 
   branches(expectedArchiveId: string, signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['branchState']>>('branches', { expectedArchiveId }, signal);
+    return this.request<ReturnType<PlaytestArchive['branchState']> & { revision: string | null }>('branches', { expectedArchiveId }, signal);
   }
 
   createBranch(expectedArchiveId: string, name: string, source: Parameters<PlaytestArchive['createBranch']>[1], signal?: AbortSignal) {
     return this.request<ReturnType<PlaytestArchive['createBranch']>>('create-branch', { expectedArchiveId, name, source }, signal);
+  }
+
+  createAndCheckoutBranch(expectedArchiveId: string, name: string | undefined,
+    source: Parameters<PlaytestArchive['createAndCheckoutBranch']>[1], signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['createAndCheckoutBranch']> & { revision: string | null }>('create-branch',
+      { expectedArchiveId, name, source, checkout: true }, signal);
   }
 
   checkoutBranch(expectedArchiveId: string, timeline: string, signal?: AbortSignal) {
@@ -240,17 +272,31 @@ export class BrowserPlaytestStore {
 
   project() { return this.request<string | null>('project'); }
 
-  releaseCapture(expectedArchiveId: string, generation: number) {
-    return this.request<void>('release-capture', { expectedArchiveId, generation });
+  private readonly captureEpochs = new Map<number, number>();
+
+  /** Allocate a durable epoch. Only renew after an exact receipt has been recovered. */
+  async claimCapture(expectedArchiveId: string, lease: PlaytestCaptureWriteLease, resumeThrough?: number) {
+    const baseline = await this.request('capture-baseline', { expectedArchiveId, lease, resumeThrough });
+    const granted = await this.request<PlaytestCaptureWriteLease>('claim-capture', { expectedArchiveId, lease, baseline, resumeThrough });
+    if (!granted?.epoch || !Number.isSafeInteger(granted.epoch) || granted.generation !== lease.generation)
+      throw new PlaytestWriteUnconfirmedError('Invalid capture authorization receipt');
+    this.captureEpochs.set(granted.generation, granted.epoch);
+    return granted;
   }
 
-  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string, window: number | boolean, lease: PlaytestCaptureWriteLease) {
-    return this.request<{ through: number; rolling?: { schemaVersion: PlaytestArchiveVersion; path: PlaytestPath } }>(
-      'append', { path, frames, expectedArchiveId, window, lease });
+  releaseCapture(expectedArchiveId: string, generation: number, epoch = this.captureEpochs.get(generation)) {
+    if (this.captureEpochs.get(generation) === epoch) this.captureEpochs.delete(generation);
+    return this.request<void>('release-capture', { expectedArchiveId, generation, epoch });
   }
 
-  async finish(path: string, state: string, expectedArchiveId: string, window: number | boolean, lease: PlaytestCaptureWriteLease, through: number) {
-    const receipt = await this.request<ReturnType<PlaytestArchive['finish']>>('finish', { path, state, expectedArchiveId, window, lease, through });
+  append(path: string, frames: readonly PlaytestFrame[], expectedArchiveId: string, window: number | boolean, lease: PlaytestCaptureWriteLease, receiptOnly = false) {
+    return this.capturePayload<{ through: number; rolling?: { schemaVersion: PlaytestArchiveVersion; path: PlaytestPath } }>(
+      'append', { path, expectedArchiveId, window, lease, receiptOnly, from: frames[0]?.step }, 'frames', frames,
+      captureScope('append', expectedArchiveId, lease.epoch, path, frames[0]?.step));
+  }
+
+  async finish(path: string, state: string, expectedArchiveId: string, window: number | boolean, lease: PlaytestCaptureWriteLease, through: number, receiptOnly = false) {
+    const receipt = await this.request<ReturnType<PlaytestArchive['finish']>>('finish', { path, state, expectedArchiveId, window, lease, through, receiptOnly });
     if (!receipt || receipt.path !== path || typeof receipt.state !== 'string' || !Number.isSafeInteger(receipt.through))
       throw new PlaytestWriteUnconfirmedError('Unexpected playtest finalization acknowledgement');
     return receipt;
@@ -259,14 +305,16 @@ export class BrowserPlaytestStore {
   forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame,
     origin: PlaytestBranchOrigin, frameId: string | undefined, window: number, lease: PlaytestCaptureWriteLease,
     expected: PlaytestForkExpectation, receiptOnly: boolean) {
-    return this.request<{ through: number; retainedFrom: number }>('fork-and-append-first',
-      { expectedArchiveId, path, parent, cut, frame, origin, frameId, window, lease, expected, receiptOnly });
+    return this.capturePayload<{ through: number; retainedFrom: number }>('fork-and-append-first',
+      { expectedArchiveId, path, parent, cut, origin, frameId, window, lease, expected, receiptOnly }, 'frame', frame,
+      captureScope('fork-and-append-first', expectedArchiveId, lease.epoch, path, cut + 1));
   }
 
   continueAndAppendFirst(expectedArchiveId: string, head: PlaytestContinuationExpectation, fallback: string,
     frame: PlaytestFrame, origin: PlaytestBranchOrigin, window: number, lease: PlaytestCaptureWriteLease, receiptOnly: boolean) {
-    return this.request<{ path: string; through: number; retainedFrom: number }>('continue-and-append-first',
-      { expectedArchiveId, head, fallback, frame, origin, window, lease, receiptOnly });
+    return this.capturePayload<{ path: string; through: number; retainedFrom: number }>('continue-and-append-first',
+      { expectedArchiveId, head, fallback, origin, window, lease, receiptOnly }, 'frame', frame,
+      captureScope('continue-and-append-first', expectedArchiveId, lease.epoch, fallback, lease.cut + 1));
   }
 
   timelineDigest(path: string, through: number, selection?: { expectedArchiveId: string; from?: number }) {
@@ -289,6 +337,12 @@ export class BrowserPlaytestStore {
 
   checkpointStoreHistory(expectedArchiveId: string, at: PlaytestFrameSelector, signal?: AbortSignal) {
     return this.request<string | undefined>('checkpoint-store-history', { expectedArchiveId, ...at }, signal);
+  }
+
+  storeCommitPage(expectedArchiveId: string, timeline: string,
+    options: Parameters<PlaytestArchive['storeCommitPage']>[1] = {}, signal?: AbortSignal) {
+    return this.request<ReturnType<PlaytestArchive['storeCommitPage']>>('store-commit-page',
+      { expectedArchiveId, timeline, options }, signal);
   }
 
   checkpointStoreHistoryReceipt(expectedArchiveId: string, at: PlaytestFrameSelector, signal?: AbortSignal) {
@@ -320,12 +374,16 @@ export class BrowserPlaytestStore {
     return this.request<ReturnType<PlaytestArchive['frameEvidence']>>('frame-evidence', { expectedArchiveId, timeline, step, frameId }, signal);
   }
 
-  frameDiff(expectedArchiveId: string, from: PlaytestFrameSelector, to: PlaytestFrameSelector, field = '', signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['diffFrames']>>('frame-diff', { expectedArchiveId, from, to, field }, signal);
+  frameDiff(expectedArchiveId: string, from: PlaytestFrameSelector, to: PlaytestFrameSelector, field = '', signal?: AbortSignal, options?: StorePlanOptions) {
+    return this.request<ReturnType<PlaytestArchive['diffFrames']>>('frame-diff', { expectedArchiveId, from, to, field, options }, signal);
   }
 
-  storePlan(expectedArchiveId: string, tasks: readonly PlaytestStoreTask[], signal?: AbortSignal) {
-    return this.request<ReturnType<PlaytestArchive['storePlan']>>('store-plan', { expectedArchiveId, tasks }, signal);
+  async storePlan(expectedArchiveId: string, tasks: readonly PlaytestStoreTask[], signal?: AbortSignal, options?: StorePlanOptions) {
+    const request = structuredClone({ tasks, options });
+    const result = await this.request<ReturnType<PlaytestArchive['storePlan']>>('store-plan', { expectedArchiveId, ...request }, signal);
+    if (request.options?.expectedRevision !== undefined && result.revision !== request.options.expectedRevision)
+      throw new PlaytestArchiveError('not_ready', 'Stale Store plan receipt');
+    return { ...result, ...correlateStoreResults(request.tasks, result.results, request.options) };
   }
 
   feedbackAt(expectedArchiveId: string, path: string, step: number, beforeId: number | null, signal?: AbortSignal, frameId?: string) {
@@ -338,6 +396,11 @@ export class BrowserPlaytestStore {
 
   excerpt(expectedArchiveId: string, selection: PlaytestExcerptSelection, signal?: AbortSignal) {
     return this.request<PlaytestExcerpt>('excerpt', { expectedArchiveId, selection }, signal);
+  }
+
+  previewFeedbackDelivery(expectedArchiveId: string, selection: PlaytestFeedbackClipSelection, signal?: AbortSignal) {
+    return this.request<Awaited<ReturnType<PlaytestArchive['previewFeedbackDelivery']>>>(
+      'preview-feedback-delivery', { expectedArchiveId, selection }, signal);
   }
 
   exportFeedbackClip(expectedArchiveId: string, selection: PlaytestFeedbackClipSelection, signal?: AbortSignal,
@@ -389,6 +452,11 @@ export class BrowserPlaytestStore {
 
   note(path: string, step: number, kind: string, data: unknown, selection?: { expectedArchiveId: string; frameId?: string }) {
     return this.request<void>('observe', { path, step, kind, data, ...selection });
+  }
+
+  migrateSnapshot(expectedArchiveId: string, signal?: AbortSignal) {
+    return this.request<PlaytestArchiveSnapshot & { migration: Awaited<ReturnType<PlaytestArchive['migrateStagedCopy']>> }>(
+      'migrate-snapshot', { expectedArchiveId }, signal);
   }
 
   export(signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
