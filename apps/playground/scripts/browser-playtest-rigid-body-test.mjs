@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
+import { seekPhysicsFrame } from './playtest-physics-seek.mjs';
 import { createStaticServer } from './serve.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
@@ -104,20 +105,14 @@ try {
 
   await panel();
   // A separated pair can resume from public pose/velocity without solver internals.
-  await input('step').fill(String(separated.step));
-  await press('restore');
-  await status('已恢复第 ' + separated.step + ' 步');
-  const evidence = async () => JSON.parse(await input('evidence').textContent());
-  assert.equal((await evidence()).restoredFrom, separated.step);
-  assert.deepEqual((await evidence()).native, separated.native);
+  const direct = await seekPhysicsFrame(page, separated.step);
   await press('resume');
   await status('已核验第 ' + (separated.step + 1) + '–');
   await panel();
-  await input('step').fill(String(collision.step));
-  await press('restore');
-  await status('已核验并停在第 ' + collision.step + ' 步');
-  assert.equal((await evidence()).restoredFrom, undefined);
-  assert.deepEqual((await evidence()).native, collision.native);
+  const fallback = await seekPhysicsFrame(page, collision.step, {
+    slider: true, replay: true, refusal: 'checkpoint-unavailable',
+  });
+  assert.notEqual(fallback.run.runId, direct.run.runId);
   await press('takeover');
   await status('分支已就绪');
   await canvas.focus();
@@ -142,6 +137,9 @@ try {
     const original = archive.paths().find(path => path.id === 'original');
     const branch = archive.paths().find(path => path.parent === 'original');
     assert.equal(branch.cut, collision.step);
+    const origin = archive.observations(branch.id).find(note => note.kind === 'branch-origin').data;
+    assert.equal(origin.run.runId, fallback.run.runId);
+    assert.equal(origin.restoredFrom, undefined);
     const states = archive.frames('original', 1, original.through);
     for (const [index, snapshot] of states.entries()) {
       for (const body of [snapshot.native.left, snapshot.native.right]) assert.equal(typeof body.sleeping, 'boolean');

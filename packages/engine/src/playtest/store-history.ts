@@ -33,6 +33,13 @@ export const MAX_CHECKPOINT_HISTORY_INLINE_BYTES = 96 * 1024;
 export const MAX_CHECKPOINT_HISTORY_BYTES = 8 * 1024 * 1024;
 export const CHECKPOINT_HISTORY_CHUNK_CHARS = 16 * 1024;
 
+// Keep the last commit at or before the cutoff as the window's baseline.
+export function firstRetainedHistoryIndex(frames: readonly { tickedTimeMs: number }[], cursor: number, cutoff: number) {
+  let first = Math.max(0, frames.length - MAX_STORE_HISTORY_FRAMES);
+  while (first < cursor && frames[first + 1].tickedTimeMs <= cutoff) first++;
+  return first;
+}
+
 /** One timeline of settled Store commits. The controller separately owns native simulation time. */
 export class StoreHistory<State extends StoreObject> {
   private initial: StoreSnapshot<State>;
@@ -171,9 +178,7 @@ export class StoreHistory<State extends StoreObject> {
       this.frames.push(...commits.map(commit => ({ ...commit, tickedTimeMs })));
       this.cursor = this.frames.length - 1;
     }
-    const cutoff = this.time - this.retentionMs;
-    let remove = Math.max(0, this.frames.length - MAX_STORE_HISTORY_FRAMES);
-    while (remove < this.cursor && this.frames[remove + 1].tickedTimeMs <= cutoff) remove++;
+    const remove = firstRetainedHistoryIndex(this.frames, this.cursor, this.time - this.retentionMs);
     if (remove) {
       this.frames.splice(0, remove);
       const { operations: _past, ...first } = this.frames[0];

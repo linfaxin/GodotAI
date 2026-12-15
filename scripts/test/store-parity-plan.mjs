@@ -64,7 +64,7 @@ export function storeBrowserPlan(lane, suite, { solver2d, jolt }) {
     add('view-react', 'view-test');
     add('checkpoint-seek', 'checkpoint-seek-test');
     add('history-enabled', 'live-capture-test', '--rolling', '--capture-state');
-    add('history-disabled', 'live-capture-test', '--disable-capture-history');
+    add('history-disabled', 'live-capture-test', '--disable-capture-history', '--stop-capture');
     if (lane === 'full') {
       add('render-evidence', 'render-evidence-test');
       add('store-history', 'store-history-test');

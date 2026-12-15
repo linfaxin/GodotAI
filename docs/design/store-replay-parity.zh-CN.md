@@ -2,6 +2,8 @@
 
 评审基线为 GodotAI `1d34a9c8` 和 [1game-engine `cf8ba3e7`](https://github.com/1GameEngine/1game-engine/tree/cf8ba3e7)，2026-12-13。
 
+本文记录首轮实现。后续默认快跳范围、等待定位后续播和严格历史校验见[对齐实施方案](store-replay-alignment.zh-CN.md)。
+
 **实现与回归。** 工作台、宿主和浏览器回归已在同一套新引擎上验证。下文记录默认范围、验收和复跑方法。
 
 本期只改变一项用户体验。打开支持恢复的完整录制后，用户在工作台点击定位或拖动滑条，可直接恢复目标帧，再沿原输入续播或接管。宿主主动发起的核验保持既有默认行为。参考 1game 的[定位控制](https://github.com/1GameEngine/1game-engine/blob/cf8ba3e7/packages/1gamerecord/src/player/api/replay-coordinates.ts)和[恢复画面检查](https://github.com/1GameEngine/1game-engine/blob/cf8ba3e7/docs/render-consistency-design.md)。

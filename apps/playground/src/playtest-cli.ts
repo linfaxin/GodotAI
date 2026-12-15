@@ -200,14 +200,22 @@ const playtestCLI = {
     }
   },
 
-  async hit(runId: string, step: number, point: { x: number; y: number }) {
+  async hit(runId: string, step: number, point: { x: number; y: number }, field?: string) {
     await session.confirmParkedDraw(step);
     const capture = await runner?.gameProbe({ runId, hit: point, screenshot: false });
     if (!capture?.ok || !capture.result.hit)
       throw Error('Frame hit requires a matching Web runtime with viewport hit support: ' +
         (capture?.ok ? 'missing_result' : capture?.error.code ?? 'no-run'));
     if (capture.result.run.runId !== runId) throw Error('Frame hit does not match the parked run');
-    return { step, releaseId: capture.result.releaseId, runId, ...capture.result.hit };
+    const hit = { step, releaseId: capture.result.releaseId, runId, ...capture.result.hit };
+    if (field === undefined) return hit;
+    const read = await runner?.readLiveStore({ runId, path: field });
+    if (!read?.ok) throw Error('Parked Store read failed: ' + (read?.error.code ?? 'no-run'));
+    const snapshot = read.result;
+    if (snapshot.kind !== 'snapshot' || snapshot.step !== step || snapshot.path !== field)
+      throw Error('Store read does not match the parked frame');
+    return { ...hit, runtimeStore: { field, found: snapshot.found, storeRevision: snapshot.storeRevision,
+      ...(snapshot.found && { value: snapshot.value }) } };
   },
 
   async screenshot(runId: string, step: number) {

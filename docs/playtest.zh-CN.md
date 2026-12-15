@@ -18,7 +18,7 @@
 
 - **录制中**可展开已提交帧记录。手动选帧后，只有读取成功才能点「结束录制并回看」。读取失败或所选帧已超出滚动保留范围时，请重新选帧，或收起历史后回看末帧。运行时先处理已接收的输入，队列落盘后才定位。如果还有输入待消费，按提示恢复录制或稍后重试。尚未保存第一帧的接管可取消，返回来源帧。
 - **浏览原画面**支持播放、暂停、停止、前后单帧、0× 保持和 0.25× 到 5× 变速。停止回到可见起点。播放按模拟时间推进，输入帧可能与相邻帧同刻。要区分它们，请单步或按帧 ID 定位。拖动时可看到已绘制帧和目标帧，暂停并等两者一致后才能为该画面写反馈、建分支或续玩。
-- **继续原输入**从选定位置执行已保存的后续输入。末帧没有可续播的原输入。选择「从这里继续玩（新分支）」可保留原路线并录制新输入。具备完整起始状态和稳定帧 ID 时，第 0 步也支持新建分支。执行前按契约恢复并读回游戏，必要时从可执行起点重放。只读画面的绘制成功不能证明执行时的状态一致。
+- **继续原输入**从选定位置执行已保存的后续输入。松开浏览或停帧滑条、点击「快进到该步」后，即使还在定位也可以点一次「继续原输入」。面板会等目标确认，再从下一步开始。待播期间「导出归档」暂时禁用。点「取消待播」、改选帧、切档、关闭面板或定位失败都会取消这次续播。接管和保存反馈仍要等定位完成。末帧没有可续播的原输入。选择「从这里继续玩（新分支）」可保留原路线并录制新输入。具备完整起始状态和稳定帧 ID 时，第 0 步也支持新建分支。执行前按契约恢复并读回游戏，必要时从可执行起点重放。只读画面的绘制成功不能证明执行时的状态一致。
 - **替换独占后续**会先显示预计删除的帧和反馈数。确认后到首帧落盘前，归档仍保留原后缀。尾部接管会续写，存在共享引用时会新建分支。接管前后的归档代次或受影响内容发生变化时需要重新定位。
 - **创建可续玩副本**适用于可执行的只读片段。工作台先用原构建独立恢复到选中帧，然后另存为可写归档。副本保留来源、绝对步号、反馈和可见范围。工作台和 CLI 可以重放可见起点之前的输入。续玩和结束录制返回的范围均从可见首帧开始。若片段从中段开始且缺少输入前缀，必须具备可独立恢复并接管的起始检查点，且声明 `checkpointTakeover` 和 `checkpointRetention`。这类副本不能用于从开局验证候选。
 
@@ -115,11 +115,11 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 播放中可在同一调用中传入 `replayId`。它必须匹配该归档及时间线的当前宿主续播。调用先确认目标存在，再停稳续播并核验目标帧。暂停前发现目标越界、已失效或步号与帧 ID 不匹配时，该请求返回 `not_found`。如果没有其他有效定位请求，续播会继续。过期的续播 ID 返回 `not_ready`。等待停稳时取消会保留实际暂停帧。定位回执带上 `replayId`，状态订阅报告核验后的停帧。
 
-录制中请先调用 `finish_playtest_capture` 等待落盘，再用结束回执中的保留范围定位。也可以调用 `stop_playtest_replay` 结束录制并停在首帧。
+录制中请先调用 `finish_playtest_capture` 等待落盘，再用结束回执中的保留范围定位。也可以调用 `stop_playtest_replay` 结束录制并停在指定的已提交帧，省略地址时停在首帧。
 
 回放核验结果、宿主 `restore_playtest_checkpoint` 的停帧回执以及 CLI 的核验结果包含 `godotai.playtest.recovery/1`。其中 `targetReadback` 说明目标帧的读回来源，`replayed` 记录本次实际核验过的输入区间，`visual` 记录绘制或截图，`takeover` 标记新输入接管资格。精确恢复目标检查点可以有读回和绘制证据，此时 `replayed` 为空。需要证明从开局输入可达时，使用完整前缀核验。
 
-工作台默认对声明 `checkpointInPlace: true`、从开局完整可见的 v7、v8 和实验性 v9 归档启用面板快跳。点击定位或松开停帧滑条时，若项目声明 `checkpointTakeover: true`、目标帧 ID 稳定、检查点有效且运行构建匹配，会优先恢复目标检查点。选段、滚动录制和隐藏开头的副本不自动开启。
+工作台默认对声明 `checkpointTakeover: true`、从开局完整可见的 v7、v8 和实验性 v9 归档启用面板快跳。点击「快进到该步」或松开停帧滑条时，若目标帧 ID 稳定、检查点有效且运行构建匹配，会优先恢复目标检查点。跳跃和移动平台等模板新建运行，具备原地恢复能力的模板可复用停帧。选段、滚动录制和隐藏开头的副本不自动开启。
 
 默认情况下，宿主对完整归档发起定位仍从开局核验输入。面板滑条与宿主 `scrub_playtest_replay` 的拖动请求若采用不同的核验方式，会分批依次执行。点击「快进到该步」后，若定位尚未完成，宿主发起的定位请求可能返回 `busy`。
 
@@ -145,7 +145,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 `step_playtest_replay({archiveId, timeline, delta}, signal?)` 从执行时实际核验的停帧计算位移，适合连续跳步。`resume_playtest_replay({archiveId, timeline, rate?}, signal?)` 从执行时同一时间线的停帧继续。需要固定起点时，可传入该停帧的 `runId` 及 `step` 或 `frameId`。排队期间固定起点失效会返回 `not_ready`。
 
-宿主可把回放回执中的 `parked` 坐标和运行 ID 传给 `read_playtest_render_evidence({archiveId, timeline, runId, step?, frameId?}, signal?)`。`godotai.playtest.render-evidence/1` 回执包含归档帧、构建和运行身份、渲染序号、`image.bytes` 中的 PNG（`ArrayBuffer`）、场景树采样，以及项目 `probes` 声明的属性。PNG 最长边上限为 960 像素，场景树按深度 4、最多 200 节点采样。截图和采样来自同一次渲染探针。用 `frameId` 可稳定寻址，也可用录制步号读取旧归档的停帧。读取期间继续播放、切换停帧或关闭预览会使旧请求返回 `not_ready`。该接口使用 Chromium Full/debug Direct 的探针能力。
+宿主可把回放回执中的 `parked` 坐标和运行 ID 传给 `read_playtest_render_evidence({archiveId, timeline, runId, step?, frameId?}, signal?)`。`godotai.playtest.render-evidence/1` 回执包含归档帧、构建和运行身份、渲染序号、`image.bytes` 中的 PNG（`ArrayBuffer`）、场景树采样，以及项目 `probes` 声明的属性。PNG 最长边上限为 960 像素，场景树按深度 4、最多 200 节点采样。截图和采样来自同一次渲染探针。用 `frameId` 可稳定寻址，也可用录制步号读取旧归档的停帧。读取期间继续播放、切换停帧或关闭预览会使旧请求返回 `not_ready`。该接口使用 Chromium Full/debug Direct 的探针能力。若恢复后 Store 一致但画面朝向有偏差，可在 `probes` 中为父节点声明 `{path: "/root/World/Anchor", property: "rotation"}`，比较 Node2D 的局部旋转角（弧度）。只有采样到该属性才能判断旋转是否一致。
 
 将停帧的 `runId` 和同一帧坐标传给 `resume_playtest_replay({archiveId, timeline, runId, step?, frameId?, rate?}, signal?)`，即可继续播放原输入至所选时间线末尾。`godotai.playtest.replay-resume/1` 回执包含起点、预期末帧、核验结果和实际停帧。需要从保留检查点重建时，`verification` 会记录核验起点。检查点续播失败后，回执可附带另一次核验的 `recovery`。输入出现偏差时，回执保留已核验末步、发生偏差的步号及字段。精确定位和续播都支持取消。已经失效的运行或停帧会返回 `not_ready`。
 
@@ -154,6 +154,8 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 宿主可调用 `stop_playtest_replay({archiveId, timeline, replayId?}, signal?)` 停止指定时间线的续播并复位。停止请求把时间线保留的首帧设为目标。完整归档的首帧在第 1 步，滚动归档和片段使用各自保留的首帧。收到停止回执后，可从回执中的停帧继续跳步。已暂停或空闲时也可直接复位。提供 `replayId` 时，它必须匹配该时间线最近一次宿主续播。`godotai.playtest.replay-stop/1` 回执给出最终 `target`、`verification` 和实际 `parked`。有对应的续播状态且最终目标成功复位时，状态订阅报告 `stopped`。再次回放或单步时使用新的停帧坐标和运行 ID。等待停稳时取消会保留实际暂停位置。
 
 录制中使用 `stop_playtest_replay({archiveId, capture: {runId, captureId}}, signal?)`。宿主先停稳录制并确认所有已接收帧的写入，再核验实际写入时间线裁剪后保留的第一个录制帧。接管后尚未写入新帧时，复位到来源时间线的首帧。新录制完全没有写入帧时，停止预览，`target` 和 `parked` 为 `null`。回执中的 `capture` 给出最终写入范围，停录命令发出后取消仍会等待这份结果。未消费的输入和 Store 效果继续由录制处理，此时返回 `busy`。
+
+若要直接停在已提交帧，使用 `stop_playtest_replay({archiveId, capture: {runId, captureId}, timeline, frameId}, signal?)`。顶层 `timeline` 和 `frameId` 必须同时提供，不能使用第 0 步。驱动停录前先校验录制身份和所选路线上的帧。地址无效时保留录制。校验期间取消请求会返回 `cancelled`，当前录制保持原状态。写入确认后，会在实际保存的时间线上复核步号和帧 ID。若停录期间滚动窗口已移过目标，回执仍含 `capture.recording` 和最终 `capture.range`，同时给出 `parkingError` 且 `parked` 为 `null`。此时按新范围重新定位即可。旧站点拒绝带地址的停录请求时，不要自动改用无地址停录。
 
 宿主可调用 `step_playtest_replay({archiveId, timeline, runId, step?, frameId?, delta}, signal?)`，从已核验停帧向前或向后移动指定帧数。`delta` 是非零安全整数，每次请求的目标限制在时间线保留的首尾帧之间。跳步完成后，从回执的 `parked` 取得下一次跳步的坐标和运行 ID。
 
@@ -248,7 +250,7 @@ const hp = useGameStore(health.reader, stats => stats?.hp);
 
 项目可实现同步的 `restore.rebuild(store, native)`，在暂停的新运行中用归档原生观测重建检查点。回调返回 `false` 时，Playground 从起点核验到目标步。浏览原画面只调用 `restore.present(store, native)`，两个回调拿到的原生数据都是只读副本。关节 Store 模板通过空格键连接两个冻结的 `RigidBody2D`，再用右方向键释放并推动其中一个刚体。冻结阶段可以直接恢复姿态和 `PinJoint2D`，运动阶段的恢复走输入重跑。
 
-Store 试玩模板的状态版本 `store-jump-v2` 会在 `restore.rebuild` 中恢复落体的位置和速度。归档标记已接地时，模板用 Godot 的 `apply_floor_snap()` 重建固定地面接触。恢复时核对接地标记和姿态，随后还会校验归档中的原生速度和地面法线。用当前模板新录制的归档声明 `checkpointTakeover: true`，工作台接管和 CLI 分支都可使用已恢复的检查点。普通跳帧直接恢复检查点需开启定位试验。匹配的检查点可以从非零步直接导出可执行片段。此前的录制继续使用归档中的构建。
+Store 试玩模板的状态版本 `store-jump-v2` 会在 `restore.rebuild` 中恢复落体的位置和速度。归档标记已接地时，模板用 Godot 的 `apply_floor_snap()` 重建固定地面接触。恢复时核对接地标记和姿态，随后还会校验归档中的原生速度和地面法线。用当前模板新录制的归档声明 `checkpointTakeover: true`，工作台接管和 CLI 分支都可使用已恢复的检查点。完整归档的工作台快跳默认尝试恢复目标检查点。匹配的检查点可以从非零步直接导出可执行片段。此前的录制继续使用归档中的构建。
 
 「移动平台 Store 模板」演示单个水平往复的 `AnimatableBody2D` 和一个 `CharacterBody2D`。求解后，平台和角色各自回写位置与速度。接触记录包含平台的场景路径、法线和角色缓存的接触速度。平台掉头时，接触缓存仍保留掉头前的速度。检查点用缓存速度和 `apply_floor_snap()` 重建接触，以 Godot 运动查询核对实际接触体，再恢复平台求解后的速度供角色下一步使用。之后由平台位移重新求解速度。可从角色位于平台上的一步直接导出可执行片段，逐步核验随平台位移、掉头和跳离时的速度继承。
 
@@ -296,9 +298,20 @@ node scripts/playtest-archive.mjs materialize sample.godotrecord ./new-preview-d
 
 `verify`、`branch` 和 `step` 也接受 `--frame-id` 来定位验证末步、分叉点或续录起点。可同时提供 `--step`（`verify`、`branch`）或 `--from`（`step`）核对步号。成功回执带有所选的 `frameId`。使用 `step` 时仍可用 `--expect-head` 独立核对当前末步。提交事务会再次检查起点 ID，防止并发重录在同一步号放入新帧后继续写入。
 
-`frame plan` 在同一冻结归档视图上执行 1–32 项任务，按输入顺序返回 `results`。Store 查询、比较、历史及 `evidence`、`events` 无需启动游戏，支持 v1 完整帧与 v2 增量归档。截图用 `frame screenshot`，命中查询用 `frame hit`。这两个命令使用匹配的归档运行时复验。CLI 的退出状态表示计划能否执行，每项成功与否读取自己的 `ok`。Playground Agent 可用 `read_playtest_store_plan({ archiveId, tasks })` 执行其中的离线任务，归档 ID 从 `get_playtest_archive` 获取。
+`frame plan` 在同一冻结归档视图上执行 1–32 项任务，按输入顺序返回 `results`。Store 查询、比较、历史及 `evidence`、`events` 无需启动游戏，支持 v1 完整帧与 v2 增量归档。截图用 `frame screenshot`，单次命中查询用 `frame hit`。这两个命令使用匹配的归档运行时复验。CLI 的退出状态表示计划能否执行，每项成功与否读取自己的 `ok`。Playground Agent 可用 `read_playtest_store_plan({ archiveId, tasks })` 执行其中的离线任务，归档 ID 从 `get_playtest_archive` 获取。
 
 每个任务可以指定唯一非空的 `taskId`。只要一项使用 ID，其余任务也要指定，缺失、重复或回复数量不符会拒绝整批。调用方按 ID 关联各项，再检查 `results[i].ok`、`failures` 和计划的 `ok`。有 ID 的任务失败时 Agent 也会返回 `ok: false`，分项结果保留在 `result`。无 ID 旧计划按位置返回。CLI 的 `frame plan`、`frame diff` 可加 `--compat`，对应 Agent 的 `compatibility: '1game'`，此时计划必须带任务 ID，比较限定为当前分支正向，原有的跨分支和逆向比较仍可通过默认模式使用。使用 `--revision` 或 `expectedRevision` 可拒绝归档修订变化的请求。
+
+CLI 命名计划可把离线任务和 `hit` 放在同一个 JSON 文件。下面的计划读取计数器第 2 步的归档值，并在同一修订的 Web 回放中检查命中及运行态计数。
+
+```json
+[
+  {"taskId":"saved","op":"query","at":{"step":2},"field":"/count"},
+  {"taskId":"live","op":"hit","at":{"step":2},"point":{"x":0.02,"y":0.02},"field":"/count"}
+]
+```
+
+每个 `hit` 任务都用归档运行时核验到指定录制帧，坐标为根视口内的归一化位置。提供 `field` 时，从同一停帧的运行实例读取一个 Store 字段。结果包含 `timeline`、`step`、`frameId`、`runId`、`hit` 和可选的 `runtimeStore`，后者包含 `field`、`found`、`storeRevision` 和找到的 `value`。运行时缺少相应能力时该任务失败，其他查询结果仍可读取。纯离线计划沿用原有读取路径。
 
 跨帧读取提交历史可用 `read_playtest_history_page({ archiveId, timeline, from, to, direction, limit })`，方向取 `forward` 或 `backward`，每页 1–128 条。将 `next` 原样作为下一次请求的 `cursor`，修订、分支或查询范围变化后从首页重读。
 
@@ -846,7 +859,7 @@ node scripts/playtest-archive.mjs frame history-page converted.godotrecord --tim
 | `{ durationMs: 5000 }` | 连续历史覆盖最近五秒模拟时间，包含窗口基线，或从初始化完整覆盖 |
 | `'full'` | 自初始化起没有缺口 |
 
-历史不足时驱动返回 `checkpoint-history-insufficient`。有完整输入的工作台路径可重建后重放，缺失可执行前缀时仍可查阅帧。玩法必须长期保存的撤销栈应进入受控 Store。旧项目可沿用原有声明。初次恢复提交后取消、绘制失败或回执不匹配时，SDK 会关闭候选会话，宿主负责销毁对应实例。
+驱动在修改 Store 和 KV 前，按运行时保留窗口计算加载后仍可用的历史。截止时刻及之前最后一次提交成为基线，基线本身不计入可撤销次数。只有初始化记录仍在且中间没有缺口，才算从初始化完整覆盖。导出可执行片段时，若归档含保留时长也会执行同一检查。历史不足时驱动返回 `checkpoint-history-insufficient`。有完整输入的工作台路径可重建后重放，缺失可执行前缀时仍可查阅帧。玩法必须长期保存的撤销栈应进入受控 Store。旧项目可沿用原有声明。初次恢复提交后取消、绘制失败或回执不匹配时，SDK 会关闭候选会话，宿主负责销毁对应实例。
 
 需要兼容嵌套提交时在可写步骤内调用 `store.commitChangeCompat('outer', recipe)`。同批写入完成后才执行派生批次，订阅者只收到结算状态。外层失败撤销当批，捕获内层异常时保留先前成功批次，本帧的增量提交历史标记为不可用。原 `commitChange` 单独调用仍禁止重入。受控 KV 和录制发布回调按持久化确认推进，项目自行发出的网络请求、支付及原生效果需在项目侧隔离。
 

@@ -11,6 +11,7 @@ import {
   playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
 import { readPlaytestFrameHit, readPlaytestHitPoint } from '../packages/engine/dist/playtest/frame-hit.js';
+import { summarizeStoreResults } from '../packages/engine/dist/playtest/store-plan.js';
 import { playtestJSON } from '../packages/engine/dist/playtest/game.js';
 import {
   materializePlaytest, publishPlaytestArtifact, publishPlaytestClip, publishPlaytestCopy, requireNewPlaytestOutput,
@@ -50,11 +51,12 @@ export async function readPlaytestArchive(filename, {
   }
 }
 
-export async function withPlaytestSnapshot(filename, use, { capture } = {}) {
+export async function withPlaytestSnapshot(filename, use, { capture, trial } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'godotai-playtest-snapshot-'));
   try {
     const snapshot = path.join(directory, 'snapshot.godotrecord');
-    return await withPlaytestArchiveCopy(filename, snapshot, archive => {
+    return await withPlaytestArchiveCopy(trial?.effectivePath ?? filename, snapshot, (archive, db) => {
+      if (trial) assertPlaytestDryRunSnapshot(trial, db);
       if (capture) {
         const head = archive.paths().find(timeline => timeline.id === 'original');
         if (!capture.frameId || head?.through !== capture.committedThrough
@@ -455,12 +457,53 @@ function playtestPngSize(bytes) {
 
 const planOptions = { compat: { type: 'boolean' }, revision: { type: 'string' } };
 const readOptions = values => ({ compatibility: values.compat ? '1game' : undefined, expectedRevision: values.revision });
+
+export async function mixedFramePlan(filename, tasks, options = {}, verify = verifyPlaytestArchive) {
+  const trial = options.dryRun ? readPlaytestDryRun(filename, { checkFreshness: false }) : undefined;
+  return withPlaytestSnapshot(filename, async (snapshot, archive) => {
+    // Resolve named positions and validate the revision before launching any replay.
+    // Reuse query validation for the field, but discard its value for hit tasks.
+    const plan = archive.storePlan(tasks.map(task => task?.op === 'hit'
+      ? { ...task, op: 'query' } : task), undefined, options);
+    if (plan.correlation !== 'taskId') throw Error('Hit tasks require a named frame plan');
+    const { results } = plan;
+    for (const [index, task] of tasks.entries()) {
+      const row = results[index];
+      if (task?.op !== 'hit' || !row.ok) continue;
+      const { taskId, timeline, step, frameId } = row;
+      const target = { taskId, op: 'hit', timeline, step, frameId };
+      const point = readPlaytestHitPoint(task.point);
+      if (!point || step < 1) {
+        results[index] = { ...target, ok: false, error: { code: 'invalid_task',
+          message: 'Expected a recorded frame, normalized point and optional Store field' } };
+        continue;
+      }
+      try {
+        const report = await verify(snapshot, { timeline, step, frameId, hit: point, hitField: task.field });
+        const hit = readPlaytestFrameHit(report.original?.hit);
+        const { run, runtimeStore } = report.original ?? {};
+        if (!report.ok || !hit || !run?.runId || report.through !== step || report.timeline !== timeline || report.frameId !== frameId)
+          throw Error(report.original?.reason ?? 'Missing or mismatched verified hit');
+        if (task.field !== undefined && runtimeStore?.field !== task.field)
+          throw Error('Missing or mismatched runtime Store field');
+        results[index] = { ...target, ok: true, runId: run.runId, normalized: point, hit,
+          ...(task.field !== undefined && { runtimeStore }) };
+      } catch (error) {
+        results[index] = { ...target, ok: false, error: { code: 'read_failed', message: String(error) } };
+      }
+    }
+    return withDryRun({ ...plan, ...summarizeStoreResults(results, true) }, trial);
+  }, { trial });
+}
+
 async function framePlan(filename, args) {
   const { values } = parseArgs({ args, options: { ...planOptions, 'plan-file': { type: 'string' }, 'dry-run': { type: 'boolean' } } });
   if (!values['plan-file']) throw Error('frame plan requires --plan-file TASKS.json');
   const tasks = JSON.parse(await readFile(values['plan-file'], 'utf8'));
   if (!Array.isArray(tasks) || tasks.length < 1 || tasks.length > MAX_PLAYTEST_STORE_TASKS)
     throw Error('Expected a frame plan with 1–' + MAX_PLAYTEST_STORE_TASKS + ' tasks');
+  if (tasks.some(task => task?.op === 'hit' && task.taskId !== undefined))
+    return mixedFramePlan(filename, tasks, { ...readOptions(values), dryRun: values['dry-run'] });
   const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
   try { return withDryRun(archive.storePlan(tasks, () => archive.resolveTimeline(), readOptions(values)), trial); }
   finally { close(); }

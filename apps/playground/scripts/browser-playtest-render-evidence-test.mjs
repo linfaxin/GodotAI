@@ -34,6 +34,11 @@ nativeProject.files['/src/start.ts'] = nativeProject.files['/src/start.ts']
   anchor.set_name('CountAnchor');
   mount.add_child(anchor);`)
   .replace('mount.add_child(label);', 'anchor.add_child(label);')
+  // Deliberately mispaint only the restored second count. The Store and ordinary replay stay unchanged.
+  .replace('counter.present = paint;', `counter.present = () => {
+    paint();
+    if (counter.reader.getSnapshot().count === 2) anchor.rotation = 0.5;
+  };`)
   .replace('const paint = () => {', `const paint = () => {
     anchor.position = new Vector2(32 + 10 * counter.reader.getSnapshot().count, 32);`);
 // The marker moves after the first paused draw, without advancing the Store.
@@ -43,11 +48,12 @@ nativeProject.files['/src/Counter.ts'] = nativeProject.files['/src/Counter.ts']
   private marker: Node2D | undefined;
   private parkedDraw = -1;`)
   .replace("actions: ['increment'],", `actions: ['increment'],
-      probes: [{ path: '${markerPath}', property: 'position' }, { path: '${countPath}', property: 'position' }],`)
+      probes: [{ path: '${markerPath}', property: 'position' }, { path: '${countPath}', property: 'position' },
+        { path: '${countPath}', property: 'rotation' }],`)
   .replace('pause: paused => { this.get_tree()!.paused = paused; },', `pause: paused => {
       this.get_tree()!.paused = paused;
       this.parkedDraw = -1;
-      if (paused && this.store.step > 0 && this.marker) {
+      if (paused && this.store.step === 6 && this.marker) {
         this.parkedDraw = Number(Engine.get_frames_drawn());
         this.marker.position = new Vector2(10, 60);
       }
@@ -69,7 +75,9 @@ nativeProject.files['/src/Counter.ts'] = nativeProject.files['/src/Counter.ts']
 await writeFile(checkpointProject, JSON.stringify(nativeProject));
 await writeFile(checkpointInput, JSON.stringify({steps: [
   {steps: 1, input: [{action: 'increment', pressed: true}]},
-  {steps: 1, input: [{action: 'increment', pressed: false}]}, {steps: 10},
+  {steps: 1, input: [{action: 'increment', pressed: false}]}, {steps: 6},
+  {steps: 1, input: [{action: 'increment', pressed: true}]},
+  {steps: 1, input: [{action: 'increment', pressed: false}]}, {steps: 2},
 ]}));
 execFileSync(process.execPath, [cli, 'record', checkpointProject,
   '--site', site, '--input', checkpointInput, '--out', checkpointSource], {timeout: 120_000});
@@ -255,6 +263,20 @@ try {
   assert.notEqual(directComparison.remountedRunId, direct.parked.runId);
   assert.equal(directComparison.status, 'match', JSON.stringify(directComparison));
 
+  const rotated = unwrap(await call('seek_playtest_frame', {...target, step: 10, captureFirstDraw: true}));
+  assert.equal(rotated.verification.restoredFrom, 10);
+  assert.equal(rotated.verification.recoveryEvidence.targetReadback.kind, 'checkpoint');
+  const rotatedFrame = {...target, ...rotated.parked};
+  const rotationComparisons = [];
+  for (const sample of [{...rotatedFrame, source: 'first-parked'}, rotatedFrame]) {
+    const result = unwrap(await call('compare_playtest_render_evidence', sample));
+    assert.equal(result.frameId, rotated.parked.frameId);
+    assert.notEqual(result.remountedRunId, rotated.parked.runId);
+    assert.equal(result.status, 'mismatch', JSON.stringify(result));
+    assert.deepEqual(result.differences, [{kind: 'property', path: countPath + ':rotation'}]);
+    rotationComparisons.push(result);
+  }
+
   await browser.close();
   browser = await launchBrowser({headless: true, args: [...browserArgs, '--force-device-scale-factor=1.5', '--window-size=2160,1440']});
   page = await browser.newPage({viewport: null});
@@ -295,7 +317,7 @@ try {
     assertion: 'counted', preserveThrough: 0, mode: 'regression'}));
   assert.equal(candidate.outcome, 'verified', JSON.stringify(candidate));
   await writeFile(path.join(out, 'result.json'), JSON.stringify({rendered, current, stale, comparison, checkpointComparison,
-    firstParkedComparison, firstMarker, currentMarker, viewportWidth, deviceScaleFactor, candidate}, null, 2) + '\n');
+    firstParkedComparison, rotationComparisons, firstMarker, currentMarker, viewportWidth, deviceScaleFactor, candidate}, null, 2) + '\n');
   console.log(JSON.stringify({frame: first.parked.step, target: current.step, png: rendered.decoded, nodes: rendered.data.tree.nodes.length,
     stale: stale.error.code, feedbackImage: true}));
 } finally {

@@ -386,6 +386,56 @@ test('checkpoint history uses the recorded duration and keeps the last commit be
   }
 });
 
+for (const [seconds, duration, entries] of [[9, 10_000, 5], [10, 10_000, 5], [11, 10_000, 2], [11, undefined, 5]]) {
+  test('checkpoint undo uses the runtime history window at ' + seconds + 's, recorded duration=' + duration, async t => {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    const project = { ...contract, inputFrames: true, variableDelta: true, checkpointTakeover: true, historyRequirement: { commits: 3 } };
+    const archive = PlaytestArchive.create(adapt(db), { ...header, contract: project,
+      ...(duration !== undefined && { storeHistoryDurationMs: duration }) });
+    // Three input commits at time zero, then one final commit after the idle ticks.
+    const end = seconds + 3;
+    const frames = Array.from({ length: end }, (_, i) => {
+      const step = i + 1, simulationStep = Math.max(0, step - 3);
+      const changed = !simulationStep || step === end;
+      return { ...frame(step), ...playing(changed ? step : 3), kind: simulationStep ? 'tick' : 'input-only',
+        simulationStep, inputTimeMs: step, deltaMs: simulationStep ? 1000 : 0, simulationTimeMs: simulationStep * 1000,
+        storeCommits: changed ? [{ reason: 'update', timestamp: step }] : [] };
+    });
+    archive.append('original', frames);
+    const { history, coverage } = archive.checkpointStoreHistoryReceipt('original', end);
+    assert.equal(coverage.status, 'complete');
+    assert.equal(coverage.entries, entries);
+
+    const store = new ControlledPlaytestStore(project.stateVersion, header.initial.store);
+    const events = [];
+    const game = new PlaytestController({
+      contract: project, store, staged: {}, pause() {}, setPhysicsTimeScale() {}, applyInput() {},
+      observe: state => ({ native: {}, assertions: { reached: state.count >= 5 } }),
+      advance() { store.commit(store.storeHistory.dump().frames.at(-4).state); },
+      publish(event) { events.push(event); return true; },
+      restore: { validate: () => true, rebuild: () => true, present() {} },
+    });
+    const clock = n => ({ physicsFrame: n, iteration: n, rendersBeforeStep: 0 });
+    game.ready();
+    game.postStep(clock(0));
+    game.command({ channel: PLAYTEST_CHANNEL, command: 'restore-checkpoint', request: 1, frame: frames.at(-1), steps: end, history });
+    await Promise.resolve();
+    if (seconds >= 10) {
+      assert.equal(events.at(-1).reason, 'checkpoint-history-insufficient');
+      assert.deepEqual(store.value, header.initial.store);
+      assert.equal(store.storeHistory.getHistoryLength(), 1);
+      return;
+    }
+    game.command({ channel: PLAYTEST_CHANNEL, command: 'takeover', request: 2 });
+    game.input('right', true);
+    game.postStep(clock(1));
+    game.advance(1 / 60);
+    game.postStep(clock(2));
+    assert.equal(events.find(e => e.kind === 'frame').frame.store.count, 1);
+  });
+}
+
 test('independent input frames keep the rolling archive on simulation time and reject clock jumps atomically', async () => {
   const sqlite = new DatabaseSync(':memory:');
   try {
@@ -970,6 +1020,12 @@ test('an executable clip must retain the history required by its first checkpoin
   const history = JSON.parse(clip.checkpointStoreHistory('original', 1));
   assert.equal(history.coverage.fromFrameId, source.frameTarget('original', 0).frameId);
   assert.throws(() => clip.frameTarget('original', 0), /committed prefix/);
+
+  const noRetention = await createPortableFixture(database(), PLAYTEST_SCHEMA_VERSION,
+    { contract: { ...contract, inputFrames: true, historyRequirement: 'full' }, storeHistoryDurationMs: 0 });
+  noRetention.append('original', [{ ...frame(1), kind: 'input-only', inputTimeMs: 1, simulationStep: 0,
+    storeCommits: [{ reason: 'advance', timestamp: 1 }] }]);
+  await assert.rejects(noRetention.extractClip(database(), 'original', 1, 1), { code: 'checkpoint_unavailable' });
 });
 
 test('a clip may retain and verify the input prefix without exposing it as the selected range', async () => {
@@ -2011,6 +2067,10 @@ test('undo admission counts prior states, preserves the last gap and verifies th
       if (canUndo) assert.equal(JSON.parse(history).frames.at(-6).state.count, 5);
       assert.equal(checkpointHistorySatisfies('full', history, 10), !gap);
       assert.equal(checkpointHistorySatisfies({ durationMs: 80 }, history, 10), gap <= 5);
+      // A shorter runtime window still keeps its boundary commit as the baseline.
+      assert.equal(checkpointHistorySatisfies({ durationMs: 80 }, history, 10, 40), false);
+      assert.equal(checkpointHistorySatisfies({ durationMs: 40 }, history, 10, 40), gap <= 5);
+      assert.equal(checkpointHistorySatisfies({ commits: 3 }, history, 10, 40), gap <= 5);
       assert.equal(checkpointHistorySatisfies(project.historyRequirement, history, 9), false);
       assert.equal(checkpointHistorySatisfies(project.historyRequirement, undefined, 10), false);
       assert.equal(checkpointHistorySatisfies('diagnostic', undefined, 10), true);

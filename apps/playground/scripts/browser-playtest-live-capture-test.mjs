@@ -81,6 +81,11 @@ try {
           const op = this.operations.get(data.id);
           this.operations.delete(data.id);
           globalThis.liveCaptureWire.push({id: data.id, op, kind: 'reply', through: data.value?.through, error: data.error, at: performance.now()});
+          if (op === 'append' && this.releaseStop && data.value?.through >= globalThis.delayStopUntil) {
+            this.releaseStop();
+            this.releaseStop = undefined;
+            globalThis.delayStopUntil = undefined;
+          }
         });
         this.addEventListener('message', event => {
           if (this.heldAppendId !== undefined && event.data.id === this.heldAppendId && !event.data.progress) {
@@ -99,6 +104,11 @@ try {
         });
       }
       postMessage(message, ...transfer) {
+        // Let real appends trim the checked frame before the driver closes the capture.
+        if (this.operations && message.op === 'summary' && globalThis.delayStopUntil) {
+          this.releaseStop = () => super.postMessage(message, ...transfer);
+          return;
+        }
         if (this.operations && message.op === 'export-live-snapshot' && globalThis.holdFullSnapshot) {
           globalThis.holdFullSnapshot = false;
           super.postMessage({snapshotTest: 'arm'});
@@ -240,6 +250,15 @@ try {
     assert.equal(reply.result.archiveId, archiveId);
     return reply.result;
   };
+  async function waitForQueuedSpace() {
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      const state = await readCaptureState();
+      if (state.pendingEventCount === 2) return state;
+      assert(Date.now() < deadline, 'Expected queued Space press and release, got ' + JSON.stringify(state));
+      await player.waitForTimeout(50);
+    }
+  }
   let captureStates;
   if (captureStateTest) {
     const waiting = await readCaptureState();
@@ -275,13 +294,11 @@ try {
     const paused = await controlCapture(true);
     assert.equal(paused.step, 0);
     await player.keyboard.press('Space', {delay: 45});
-    await player.waitForTimeout(200);
+    const queuedInput = await waitForQueuedSpace();
     assert.equal(await appendRequests(), 0);
     if (captureStates) {
-      const queuedInput = await readCaptureState();
       assert.equal(queuedInput.status, 'paused');
       assert.equal(queuedInput.liveAdvancing, false);
-      assert.equal(queuedInput.pendingEventCount, 2);
       assert.equal(queuedInput.committedThrough, 0);
       await player.waitForFunction(() => globalThis.captureNotifications.some(state =>
         state?.status === 'paused' && state.pendingEventCount === 2 && state.committedThrough === 0));
@@ -657,7 +674,7 @@ try {
   const takeoverPause = pauseCapture ? await controlCapture(true) : undefined;
   await player.keyboard.press('Space', {delay: 45});
   if (takeoverPause) {
-    await player.waitForTimeout(200);
+    await waitForQueuedSpace();
     assert.equal(await appendRequests(), 0);
     assert.equal(takeoverPause.step, cut);
     const resumed = await controlCapture(false);
@@ -711,11 +728,41 @@ try {
   assert.deepEqual(rejectedWhileRecording.replies.map(reply => reply.error?.code), ['busy', 'busy', 'busy']);
   assert.deepEqual(rejectedWhileRecording.stillRecording, rejectedWhileRecording.capture);
 
-  let branchFinish;
+  let branchFinish, expiredStop;
   if (stopCapture) {
-    const stopped = await player.evaluate(async archiveId => {
+    const timeline = branchRange.timeline;
+    // Exporting a shared clip can itself outlast the rolling window. Pin a still-retained address.
+    const paused = await controlCapture(true);
+    const targetStep = rolling ? paused.step - branchWindowSteps + 120 : seekWindow.range.last;
+    const target = await player.evaluate(input => globalThis.godotPlayground.read_playtest_frame(input),
+      {archiveId, timeline, step: targetStep});
+    assert(target.ok && target.result.frameId, JSON.stringify(target));
+    const address = {archiveId, capture: rejectedWhileRecording.capture, timeline, frameId: target.result.frameId};
+    const stopAt = input => player.evaluate(input => globalThis.godotPlayground.stop_playtest_replay(input), input);
+    const wrongPath = await stopAt({...address, timeline: 'original'});
+    assert.equal(wrongPath.error?.code, 'not_found', JSON.stringify(wrongPath));
+    const missing = await stopAt({...address, frameId: '00000000-0000-4000-8000-000000000000'});
+    assert.equal(missing.error?.code, 'not_found', JSON.stringify(missing));
+    // Cancel after dispatching the frame lookup, before the archive Worker can reply.
+    const cancelled = await player.evaluate(input => {
+      const abort = new AbortController();
+      const stop = globalThis.godotPlayground.stop_playtest_replay(input, abort.signal);
+      abort.abort();
+      return stop;
+    }, address);
+    assert.equal(cancelled.error?.code, 'cancelled', JSON.stringify(cancelled));
+    assert.deepEqual((await currentArchive()).capture, address.capture);
+    await player.locator('#preview iframe').contentFrame().locator('canvas').focus();
+    await player.keyboard.press('Space', {delay: 45});
+    await waitForQueuedSpace();
+    const busy = await stopAt(address);
+    assert.equal(busy.error?.code, 'busy', JSON.stringify(busy));
+    assert.deepEqual((await currentArchive()).capture, address.capture);
+    await controlCapture(false);
+    await waitForCommit(paused.step + 1);
+    const stopped = await player.evaluate(async ({archiveId, timeline, frameId, delayUntil}) => {
       const api = globalThis.godotPlayground, { capture } = api.get_playtest_archive().result;
-      const input = { archiveId, capture };
+      const input = { archiveId, capture, timeline, frameId };
       const stale = await api.stop_playtest_replay({ ...input, capture: { ...capture, captureId: capture.captureId + 1 } });
       const abort = new AbortController();
       let late;
@@ -724,15 +771,31 @@ try {
         abort.abort();
       };
       globalThis.dropFinishReceipt = true;
+      globalThis.delayStopUntil = delayUntil;
       const stop = await api.stop_playtest_replay(input, abort.signal);
       return { stale, stop, concurrent: await late, aborted: abort.signal.aborted };
-    }, archiveId);
+    }, {archiveId, timeline, frameId: target.result.frameId, delayUntil: rolling ? targetStep + branchWindowSteps : undefined});
     assert.equal(stopped.stale.error?.code, 'not_ready');
     assert.equal(stopped.concurrent?.error?.code, 'busy');
     assert.equal(stopped.aborted, true);
     assert(stopped.stop.ok, JSON.stringify(stopped));
-    assert.equal(stopped.stop.result.verification.phase, 'stop');
-    branchFinish = { ...stopped.stop.result.capture, parked: stopped.stop.result.parked };
+    const receipt = stopped.stop.result;
+    assert.deepEqual(receipt.target, {step: targetStep, frameId: target.result.frameId});
+    if (rolling) {
+      assert(receipt.capture.range.first > targetStep);
+      assert.equal(receipt.parked, null);
+      assert(receipt.parkingError);
+      assert.equal((await currentArchive()).capture, undefined);
+      expiredStop = receipt;
+      const reset = await stopAt({archiveId, timeline});
+      assert(reset.ok, JSON.stringify(reset));
+      branchFinish = { ...receipt.capture, parked: reset.result.parked };
+    } else {
+      assert.equal(receipt.verification.phase, 'stop');
+      assert.equal(receipt.parked.frameId, address.frameId);
+      assert.equal(receipt.parked.step, targetStep);
+      branchFinish = { ...receipt.capture, parked: receipt.parked };
+    }
   } else {
     branchFinish = await finishCapture({ dropReceipt: true });
   }
@@ -743,7 +806,7 @@ try {
   assert.equal(branchFinish.range.last, branchCapture.committedThrough);
   assert.equal(branchCapture.reason, 'complete');
   assert.equal(branchCapture.acceptedThrough, branchCapture.committedThrough);
-  const finalTarget = stopCapture ? Math.max(1, branchFinish.range.first) : branchFinish.range.last;
+  const finalTarget = !stopCapture ? branchFinish.range.last : rolling ? branchFinish.range.first : seekWindow.range.last;
   assert.equal(branchFinish.parked.step, finalTarget);
   if (!stopCapture) {
     const scrub = await player.evaluate(({archiveId, timeline, first}) => globalThis.godotPlayground.scrub_playtest_replay({
@@ -817,7 +880,7 @@ try {
     assert.equal(emptyTakeoverStop.timeline, branchFinish.timeline);
     assert.deepEqual(emptyTakeoverStop.capture.range, branchFinish.range);
     assert.equal(emptyTakeoverStop.capture.recording.committedThrough, takeoverStep);
-    assert.equal(emptyTakeoverStop.parked.step, finalTarget);
+    assert.equal(emptyTakeoverStop.parked.step, Math.max(1, branchFinish.range.first));
     assert.deepEqual((await currentArchive()).paths, beforeTakeover.paths);
   }
 
@@ -859,7 +922,7 @@ try {
     ...(captureStates && { captureStates }),
     hostFinish: {root: rootFinish, emptyBranch: emptyBranchFinish, branch: branchFinish, recoveredFinishReceipt: true},
     explicitStopRequired: true,
-    ...(stopCapture && { liveStop: { branch: branchFinish, empty: emptyCaptureStop, emptyTakeover: emptyTakeoverStop } }),
+    ...(stopCapture && { liveStop: { branch: branchFinish, empty: emptyCaptureStop, emptyTakeover: emptyTakeoverStop, expiredStop } }),
     playerShare: {range: playerRange, resumedKeyboardInput: true, replay: playerReplay.result}, ...(rollingResult && { rolling: rollingResult }), liveFullSnapshot};
   await writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report));

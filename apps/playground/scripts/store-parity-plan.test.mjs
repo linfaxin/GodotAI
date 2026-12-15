@@ -33,6 +33,7 @@ test('Store functional checks run on both playable builds, with separate opt-out
       assert(cases.has(name),name);
     assert.deepEqual(cases.get('player-pointer').args, ['--pointer', '--review']);
     assert(cases.get('history-disabled').args.includes('--disable-capture-history'));
+    assert(cases.get('history-disabled').args.includes('--stop-capture'));
     assert(!cases.get('history-enabled').args.includes('--disable-capture-history'));
     assert.equal(cases.has('live-store'),lane==='full');
     assert.equal(cases.has('store-history'),lane==='full');

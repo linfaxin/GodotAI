@@ -237,6 +237,12 @@ test('checkpoint archives enforce frame and replay excerpt byte budgets', async 
   } finally { sqlite.close(); }
 });
 
+test('playtest contracts accept rotation probes and reject unknown properties', () => {
+  const withProbe = property => ({ ...contract, probes: [{ path: '/root/CountAnchor', property }] });
+  assert(validPlaytestContract(withProbe('rotation')));
+  assert(!validPlaytestContract(withProbe('rotation_degrees')));
+});
+
 test('unseeded and seeded playtests reopen with their own checkpoint contract', () => {
   const { seed, randomAlgorithm, ...base } = contract;
   const unseeded = { ...base, checkpointVersion: 1 };
