@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { adaptPlaytestDatabase } from '../../../scripts/playtest-sqlite.mjs';
 import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
+import { checkPhysicsResume } from './playtest-physics-seek.mjs';
 import { createStaticServer } from './serve.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
@@ -237,6 +238,8 @@ try {
   await open();
   await click('finish');
   await status('录制结束');
+  const panelSeek = await checkPhysicsResume(page, grounded.step);
+  await open();
   await control('step').fill(String(grounded.step));
   await click('restore');
   await status('已恢复第 ' + grounded.step + ' 步');
@@ -276,7 +279,7 @@ try {
     assert.equal(origin.restoredFrom, grounded.step);
     const restores = exported.observations('original', 0, grounded.step).filter(note => note.kind === 'checkpoint-restored');
     assert.deepEqual(origin.run, restores.at(-1).data.run);
-    workbench = { browser: browser.version(), restoredFrom: grounded.step, originalJump: airborne.step, branchJump: step,
+    workbench = { browser: browser.version(), panelSeek, restoredFrom: grounded.step, originalJump: airborne.step, branchJump: step,
       inheritedVx: newFrame.native.rider.vx, resumed };
   } finally { closeExported(); }
 

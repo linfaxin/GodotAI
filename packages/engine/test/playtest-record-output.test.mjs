@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { readPlaytestArchive, withPlaytestSnapshot } from '../../../scripts/playtest-archive.mjs';
+import { mixedFramePlan, readPlaytestArchive, withPlaytestSnapshot } from '../../../scripts/playtest-archive.mjs';
 import { runProjectPlaytests } from '../../../scripts/playtest-project-tests.mjs';
 import { runPlaytestSuite } from '../../../scripts/playtest-suite.mjs';
 import { publishPlaytestArchive, publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, withPlaytestArchiveCopy, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
@@ -237,6 +237,64 @@ async function checkSuitePublication(t, replayPasses) {
 test('suite publishes a replayed candidate', t => checkSuitePublication(t, true));
 test('suite keeps a failed candidate unpublished', t => checkSuitePublication(t, false));
 
+test('CLI mixed plans pin one snapshot, preserve order and use only the parked Store reply', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-hit-plan-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'archive.godotrecord');
+  const ids = await writeThreeFrameFixture(file);
+  const at = { step: 3 }, point = { x: 0.25, y: 0.5 }, field = '/count';
+  const task = { op: 'hit', at, point, field };
+  const tasks = [
+    { ...task, taskId: 'live' },
+    { taskId: 'saved', op: 'query', at, field },
+    { ...task, taskId: 'bad-point', point: { x: 1, y: 0 } },
+    { ...task, taskId: 'bad-field', field: 'no-slash' },
+    { ...task, taskId: 'unsupported' },
+    { ...task, taskId: 'stale' },
+    { taskId: 'plain', op: 'hit', at: { frameId: ids[3] }, point },
+  ];
+  let calls = 0, snapshot;
+  const hit = { point: { x: 100, y: 100 }, viewport: { x: 400, y: 200 }, target: null };
+  const runtimeStore = { field, found: true, value: 42, storeRevision: 1 };
+  const verify = async (filename, request) => {
+    calls++;
+    if (calls === 1) {
+      snapshot = filename;
+      await replaceFinalFrame(file, 99);
+    }
+    assert.notEqual(filename, file);
+    assert.equal(filename, snapshot);
+    assert.equal(request.frameId, ids[3]);
+    assert.deepEqual(request.hit, point);
+    assert.equal(request.hitField, calls === 4 ? undefined : field);
+    const reader = await readPlaytestArchive(filename, { stateOnly: true });
+    try { assert.equal(reader.archive.frameTarget('original', 3, request.frameId).frame.store.count, 3); }
+    finally { reader.close(); }
+    if (calls === 2) throw Error('unsupported');
+    return { ok: true, timeline: request.timeline, through: request.step, frameId: calls === 3 ? ids[2] : request.frameId,
+      original: { hit, run: { runId: 'parked' }, ...(request.hitField && { runtimeStore }) } };
+  };
+  await assert.rejects(mixedFramePlan(file, tasks, { expectedRevision: 'old' }, verify), /revision/);
+  await assert.rejects(mixedFramePlan(file, [tasks[0], tasks[0]], {}, verify), /taskId/);
+  assert.equal(calls, 0);
+  const plan = await mixedFramePlan(file, tasks, { compatibility: '1game' }, verify);
+  assert.equal(calls, 4);
+  assert.deepEqual(plan.results.map(row => row.taskId), tasks.map(task => task.taskId));
+  assert.deepEqual(plan.failures, ['bad-point', 'bad-field', 'unsupported', 'stale']);
+  assert.equal(plan.ok, false);
+  const [live, saved, , , unsupported, stale, plain] = plan.results;
+  assert.equal(live.frameId, ids[3]);
+  assert.equal(live.runId, 'parked');
+  assert.deepEqual(live.runtimeStore, runtimeStore);
+  assert.deepEqual(live.hit, hit);
+  assert.equal(saved.value, 3);
+  assert.match(unsupported.error.message, /unsupported/);
+  assert.match(stale.error.message, /mismatched/);
+  assert.equal(plain.ok, true);
+  assert.equal('runtimeStore' in plain, false);
+  await assert.rejects(stat(snapshot), { code: 'ENOENT' });
+});
+
 test('CLI frame plans return offline results in order without execution assets', async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-mixed-plan-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -266,6 +324,17 @@ test('CLI frame plans return offline results in order without execution assets',
   assert.equal(results[3].error.code, 'invalid_task');
   assert.equal(results[4].frameId, ids[1]);
   assert.deepEqual(results[5].changes, [{ path: '/count', kind: 'changed', before: 1, after: 3 }]);
+
+  const at = { frameId: ids[1] };
+  await writeFile(plan, JSON.stringify([
+    { taskId: 'live', op: 'hit', at, point: { x: 0.5, y: 0.5 }, field: '/count' },
+    { taskId: 'saved', op: 'query', at, field: '/count' },
+  ]));
+  const mixed = await promisify(execFile)(process.execPath, [cli, 'frame', 'plan', archive, '--plan-file', plan], { timeout: 20_000 });
+  const partial = JSON.parse(mixed.stdout);
+  assert.deepEqual(partial.failures, ['live']);
+  assert.equal(partial.results[0].error.code, 'read_failed');
+  assert.equal(partial.results[1].value, 1);
   assert.deepEqual(await readFile(archive), before);
 });
 

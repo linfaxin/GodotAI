@@ -680,6 +680,13 @@ try {
   assert.equal(clipReset.parked.step, 9);
   assert.equal(clipReset.verification.restoredFrom, 9);
   assert.equal(clipReset.verification.outcome, 'suffix-verified');
+  await control('step').fill('12');
+  await control('view').click();
+  const pausedAt = step => page.locator(`#playtest-view-position[data-status="paused"][data-step="${step}"]`).waitFor();
+  await pausedAt(12);
+  await control('view-stop').click();
+  await pausedAt(9);
+  assert.equal(await control('view-position').getAttribute('data-frame-id'), clipped.fromFrameId);
 
   let legacyPause;
   if (legacy) {

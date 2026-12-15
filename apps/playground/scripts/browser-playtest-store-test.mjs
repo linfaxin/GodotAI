@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { launchBrowser } from './browser-harness.mjs';
+import { checkPhysicsResume, seekPhysicsFrame } from './playtest-physics-seek.mjs';
 import { createStaticServer } from './serve.mjs';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 
@@ -100,7 +101,7 @@ async function importFile(filename) {
   await status('归档已打开', 90_000);
 }
 try {
-  await page.goto(origin(editor) + '/?project=native&playtestCheckpointSeek=1');
+  await page.goto(origin(editor) + '/?project=native');
   await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
   await panel();
   await press('store-template');
@@ -153,16 +154,8 @@ try {
     } finally { close(); }
   }
   check('真实按键录制和检查点', { through, recordingElapsedMs, archiveBytes: (await stat(original)).size });
-  const floorPosition = await page.evaluate(async step => {
-    const api = globalThis.godotPlayground;
-    const { archiveId } = api.get_playtest_archive().result;
-    return api.seek_playtest_frame({ archiveId, timeline: 'original', step });
-  }, floorContact.step);
-  assert.equal(floorPosition.ok, true, JSON.stringify(floorPosition));
-  assert.equal(floorPosition.result.parked?.step, floorContact.step);
-  assert.equal(floorPosition.result.verification.recoveryEvidence.targetReadback.kind, 'checkpoint');
-  assert.equal(floorPosition.result.verification.recoveryEvidence.replayed, null);
-  check('普通定位直接恢复原生接地检查点', { step: floorContact.step });
+  check('默认定位直接恢复接地帧，拖动后从新实例续播下一步', await checkPhysicsResume(page, floorContact.step));
+  await panel();
   if (storeDelta) {
     const db = new DatabaseSync(original, { readOnly: true });
     try {
@@ -234,7 +227,8 @@ try {
   await setStep(54);
   assert.equal(await input('view-position').getAttribute('data-step'), '51');
   assert.equal(await input('view-position').getAttribute('data-target'), '54');
-  for (const name of ['note', 'takeover', 'resume', 'create-branch']) assert(await input(name).isDisabled());
+  for (const name of ['note', 'takeover', 'create-branch']) assert(await input(name).isDisabled());
+  assert(await input('resume').isEnabled());
   await releaseArchive();
   await status('正在浏览第 54 步');
   await input('frame-id').fill(at50.frameId);
@@ -444,8 +438,7 @@ try {
     return output.timeline === 'original' && output.step === step && output.store && !output.checkpoint;
   }, anchor);
   await clearCommands();
-  await press('restore');
-  await status('已核验并停在第 ' + anchor, 120_000);
+  await seekPhysicsFrame(page, anchor, { replay: true });
   assert((await commands()).some(command => command.command === 'prepare'));
   assert((await commands()).every(command => command.command !== 'restore-checkpoint'));
   check('缺失检查点自动走匹配构建的从头核验');

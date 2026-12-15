@@ -80,6 +80,33 @@ if (process.argv.includes('--expect-unavailable')) {
   rejected = { backend: 'web', reason: 'unsupported', exitCode: attempt.status };
   backends.shift();
 }
+const plan = path.join(output, 'plan.json');
+const at = { frameId: first.frameId }, field = '/count';
+await writeFile(plan, JSON.stringify([
+  { taskId: 'saved', op: 'query', at, field },
+  { taskId: 'live', op: 'hit', at, field, point: { x: 0.02, y: 0.02 } },
+]));
+const planned = run('frame', 'plan', recording, '--plan-file', plan, '--compat');
+assert.equal(planned.status, 0, planned.error?.message ?? planned.stderr);
+const mixed = JSON.parse(planned.stdout);
+const [saved, live] = mixed.results;
+assert.equal(saved.frameId, first.frameId);
+assert.equal(saved.value, 0);
+assert.equal(live.frameId, first.frameId);
+assert.equal(live.step, 1);
+assert.equal(live.timeline, 'original');
+if (rejected) {
+  assert.deepEqual(mixed.failures, ['live']);
+  assert.match(live.error.message, /viewport hit support: unsupported/);
+} else {
+  assert.equal(mixed.ok, true, JSON.stringify(mixed));
+  assert(live.runId);
+  assert.match(live.hit.target.path, /\/Front$/);
+  assert.equal(live.runtimeStore.field, field);
+  assert.equal(live.runtimeStore.found, true);
+  assert.equal(live.runtimeStore.value, saved.value);
+  assert(Number.isSafeInteger(live.runtimeStore.storeRevision));
+}
 const hits = [];
 for (const backend of backends) {
   const before = check('frame', 'hit', recording, '--frame-id', first.frameId, '--point', '0.02,0.02', ...backend);
@@ -96,4 +123,4 @@ for (const backend of backends) {
   console.log(JSON.stringify({ before, after, miss }));
 }
 assert.equal(await digest(recording), original);
-await writeFile(path.join(output, 'result.json'), JSON.stringify({ hits, rejected, sourceUnchanged:true }, null, 2) + '\n');
+await writeFile(path.join(output, 'result.json'), JSON.stringify({ hits, mixed, rejected, sourceUnchanged:true }, null, 2) + '\n');

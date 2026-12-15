@@ -2298,7 +2298,7 @@ export class PlaytestArchive {
     }
     const requirement = this.header.contract.historyRequirement;
     if (needsCheckpoint && requirement && requirement !== 'diagnostic'
-      && !checkpointHistorySatisfies(requirement, copy.checkpointStoreHistory('original', first), first))
+      && !checkpointHistorySatisfies(requirement, copy.checkpointStoreHistory('original', first), first, this.header.storeHistoryDurationMs))
       throw new PlaytestArchiveError('checkpoint_unavailable', 'Insufficient checkpoint history at step ' + first);
     await this.copyClipObservations(db, chain, first, last, lastObservationId, check, yieldPage,
       preview && new Set(preview.notes.map(note => note.id)));

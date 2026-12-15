@@ -10,7 +10,7 @@ import { freezePlaytestData, playtestBytes, playtestJSON, type PlaytestObject, t
 import { LIVE_STORE_CHANNEL, MAX_LIVE_STORE_BYTES, liveStoreError, liveStoreJSON, liveStorePredicateJSON, liveStoreSequence, readLiveStoreCommand,
   type LiveStoreCapabilities, type LiveStoreCommand, type LiveStoreHistoryWireEntry, type LiveStoreOperation, type LiveStoreWireResult } from './live.js';
 import { decodePlaytestStore, encodePlaytestStore } from './archive-store-codec.js';
-import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_BYTES, MAX_DETAILED_STORE_COMMITS_PER_STEP, MAX_STORE_COMMITS_PER_STEP, StoreHistory, type StoreCommit, type StoreHistoryDump } from './store-history.js';
+import { CHECKPOINT_HISTORY_CHUNK_CHARS, firstRetainedHistoryIndex, MAX_CHECKPOINT_HISTORY_BYTES, MAX_DETAILED_STORE_COMMITS_PER_STEP, MAX_STORE_COMMITS_PER_STEP, StoreHistory, type StoreCommit, type StoreHistoryDump } from './store-history.js';
 export { MAX_PLAYTEST_DATA_DEPTH, playtestBytes, playtestJSON, type PlaytestObject, type PlaytestValue } from './playtest-data.js';
 export type { StoreHistoryDump, StoreHistoryFrame, StoreHistorySlice } from './store-history.js';
 export { selectStoreValue as readPlaytestStoreField } from './store.js';
@@ -218,7 +218,7 @@ function validHistoryRequirement(value: unknown) {
 
 /** The first retained entry is a baseline, never an extra undo operation. */
 export function checkpointHistorySatisfies(requirement: PlaytestHistoryRequirement | undefined,
-  history: unknown, step: number) {
+  history: unknown, step: number, retentionMs?: number) {
   if (!requirement || requirement === 'diagnostic') return true;
   if (typeof history !== 'string' || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES) return false;
   try {
@@ -229,12 +229,17 @@ export function checkpointHistorySatisfies(requirement: PlaytestHistoryRequireme
       || !Number.isSafeInteger(coverage.fromIndex) || coverage.fromIndex < 0
       || !Array.isArray(coverage.gaps) || coverage.gaps.some((gap: number) =>
         !Number.isSafeInteger(gap) || gap > coverage.fromStep || gap >= step)) return false;
-    const base = frames[0];
-    if (coverage.fromStep === 0) return coverage.fromIndex === 0 && !coverage.gaps.length
-      && base.reason === 'init' && base.tickedTimeMs === 0 && playtestJSON(base.state) === playtestJSON(initialState);
+    // Installing a checkpoint immediately settles the Store at the target time.
+    const first = firstRetainedHistoryIndex(frames, currentFrameIndex, tickedTimeMs - (retentionMs ?? Infinity));
+    if (coverage.fromStep === 0) {
+      const base = frames[0];
+      if (coverage.fromIndex !== 0 || coverage.gaps.length || base.reason !== 'init' || base.tickedTimeMs !== 0
+        || playtestJSON(base.state) !== playtestJSON(initialState)) return false;
+      if (first === 0) return true;
+    }
     if (requirement === 'full') return false;
-    if ('commits' in requirement) return currentFrameIndex >= requirement.commits;
-    return base.tickedTimeMs <= tickedTimeMs - requirement.durationMs;
+    if ('commits' in requirement) return currentFrameIndex - first >= requirement.commits;
+    return frames[first].tickedTimeMs <= tickedTimeMs - requirement.durationMs;
   } catch { return false; }
 }
 
@@ -265,7 +270,7 @@ export interface PlaytestContract {
   checkpointRetention?: true;
   /** Rebuild can replace and roll back the native state of an already parked runtime. */
   checkpointInPlace?: true;
-  probes?: {path: string; property: 'position' | 'global_position' | 'linear_velocity' | 'sleeping'}[];
+  probes?: {path: string; property: 'position' | 'rotation' | 'global_position' | 'linear_velocity' | 'sleeping'}[];
 }
 
 export interface PlaytestGame<State extends PlaytestObject = PlaytestObject> {
@@ -351,7 +356,7 @@ export function validPlaytestContract(value: unknown): value is PlaytestContract
     && (value.checkpointInPlace === undefined || value.checkpointInPlace === true && value.checkpointTakeover === true)
     && (value.probes === undefined || Array.isArray(value.probes) && value.probes.length <= 16
       && value.probes.every(probe => isObject(probe) && typeof probe.path === 'string' && probe.path.startsWith('/root/')
-        && probe.path.length <= 512 && ['position', 'global_position', 'linear_velocity', 'sleeping'].includes(String(probe.property))));
+        && probe.path.length <= 512 && ['position', 'rotation', 'global_position', 'linear_velocity', 'sleeping'].includes(String(probe.property))));
 }
 
 export function declaresCheckpointRetention(contract: PlaytestContract) {
@@ -1844,7 +1849,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         const { frame, steps } = message;
         const history = this.takeCheckpointHistory(message);
         if (isObject(frame) && typeof frame.step === 'number'
-          && !checkpointHistorySatisfies(this.game.contract.historyRequirement, history, frame.step)) {
+          && !checkpointHistorySatisfies(this.game.contract.historyRequirement, history, frame.step, this.game.store.storeHistory.retentionMs)) {
           reject('checkpoint-history-insufficient'); break;
         }
         if (message.positionId !== undefined) {

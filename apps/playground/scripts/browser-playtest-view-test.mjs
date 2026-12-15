@@ -39,9 +39,11 @@ await runStoreCase({site,out,name:'view-' + renderer}, async ({page,start,report
   await frame(1);
   await page.keyboard.press('Space',{delay:60});
   await frame(2);
+  await control('capture-history').locator('summary').click();
+  await control('capture-history-step').fill('1');
   await panel();
-  await press('finish');
-  await status('录制结束');
+  await press('finish-view');
+  await status('已保存至第');
   const file = path.join(out,'reference.godotrecord');
   await download(file);
   const {archive,close} = await readPlaytestArchive(file, {stateOnly:true});
@@ -64,9 +66,8 @@ await runStoreCase({site,out,name:'view-' + renderer}, async ({page,start,report
     const s = document.querySelector('#playtest-view-position').dataset;
     return Number(s.step) === step && Number(s.target) === step && ['paused','ended'].includes(s.status);
   },step);
-  await control('step').fill('1');
-  await press('view');
   await wait(1);
+  assert.equal(await control('view-position').getAttribute('data-frame-id'), ids[1]);
   const workerStarts = [];
   page.on('worker', worker => workerStarts.push(worker.url()));
   const originalPreview = await page.locator('#preview iframe').elementHandle();
@@ -79,11 +80,20 @@ await runStoreCase({site,out,name:'view-' + renderer}, async ({page,start,report
   await wait(second);
   const secondImage = await pixels('second');
   assert.notEqual(firstImage,secondImage);
-  await control('view-rate').selectOption('4');
+  await control('view-rate').selectOption('0');
   await press('view-play');
+  await page.evaluate(async () => {
+    for (let n = 0; n < 6; n++) await new Promise(requestAnimationFrame);
+  });
+  assert.equal(await control('view-position').getAttribute('data-status'), 'playing');
+  assert.equal(await control('view-position').getAttribute('data-frame-id'), ids[second]);
+  await control('view-rate').selectOption('5');
   await wait(report.through);
+  assert.equal(await control('view-position').getAttribute('data-frame-id'), ids.at(-1));
   await press('view-stop');
   await wait(0);
+  assert.equal(await control('view-position').getAttribute('data-frame-id'), ids[0]);
+  assert(await control('resume').isEnabled());
   report.benchmark = benchmark;
   report.measurement = await page.evaluate(measureView,{ids,benchmark});
   const {random,errors} = report.measurement;
@@ -97,11 +107,23 @@ await runStoreCase({site,out,name:'view-' + renderer}, async ({page,start,report
   await wait(second);
   assert.equal(await pixels('second-again'),secondImage);
   report.pixels = {firstImage,secondImage};
-  report.workerStarts = workerStarts;
+  report.workerStarts = [...workerStarts];
   assert.deepEqual(workerStarts, []);
   if (benchmark) {
     report.budget = assessViewBenchmark(report.measurement);
     console.log(JSON.stringify({renderer, ...report.budget}));
     assert(report.budget.passed, 'One or more view benchmark budgets missed. See result.json');
+  } else if (values.native) {
+    await press('record');
+    await status('正在录制。');
+    await panel();
+    await press('finish-view');
+    await status('尚未录到可回看的帧');
+    await control('step').fill('0');
+    await press('view');
+    await wait(0);
+    assert.equal(await control('view-slider').getAttribute('max'), '0');
+    assert(await control('view-play').isDisabled());
+    assert(await control('resume').isDisabled());
   }
 });

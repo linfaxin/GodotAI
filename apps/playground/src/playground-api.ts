@@ -766,9 +766,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     }),
     stop_playtest_replay: tool('stop_playtest_replay', async (input: PlaytestStopReplayInput, signal?: AbortSignal) => {
       if (!isId(input?.archiveId) || (input.capture === undefined
-        ? !isId(input.timeline) || input.replayId !== undefined && !isId(input.replayId)
-        : !validCaptureIdentity(input.capture) || input.timeline !== undefined || input.replayId !== undefined))
-        return fail('invalid_input', '需要归档 ID 及有效的时间线或录制身份');
+        ? !isId(input.timeline) || input.frameId !== undefined || input.replayId !== undefined && !isId(input.replayId)
+        : !validCaptureIdentity(input.capture) || input.replayId !== undefined || 'step' in input || 'target' in input
+          || (input.timeline !== undefined || input.frameId !== undefined) && !validRecordedPosition(input)))
+        return fail('invalid_input', '需要归档 ID 及有效的时间线或录制身份。指定停录位置时需同时提供时间线和录制帧 ID');
       if (signal?.aborted) return fail('cancelled', '操作已取消');
       return archivedEvidence(() => actions.playtestArchive?.()?.stopReplay(input, signal), input.capture ? undefined : signal, result => !!result.parked);
     }),

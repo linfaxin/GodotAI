@@ -620,7 +620,7 @@ export async function stepPlaytest(source, { timeline: requestedTimeline, from, 
 }
 
 export async function verifyPlaytest(archive, preview, { timeline: requestedTimeline, step, frameId, single, timeout = 90_000,
-  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', feedbackId, browser, restoreFrom, candidateOutput, screenshot, hit, expectedFrame }) {
+  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', feedbackId, browser, restoreFrom, candidateOutput, screenshot, hit, hitField, expectedFrame }) {
   const { header } = archive;
   const timeline = archive.resolveTimeline(requestedTimeline);
   const first = archive.visibleStartFor(timeline);
@@ -678,10 +678,12 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
       if (result.event.kind === 'rejected' || !screenshot && !hit) return result;
       if (!reachedTarget(result)) throw Error('Frame observation requires a verified replay boundary');
       if (hit) {
-        const sample = await page.evaluate(({ runId, step, point }) => globalThis.godotPlaytestCLI.hit(runId, step, point),
-          { runId: run.identity.runId, step: through, point: hit });
-        if (sample.step !== through || sample.releaseId !== header.releaseId) throw Error('Hit build or position differs');
-        return { ...result, hit: sample };
+        const { runtimeStore, ...sample } = await page.evaluate(
+          ({ runId, step, point, field }) => globalThis.godotPlaytestCLI.hit(runId, step, point, field),
+          { runId: run.identity.runId, step: through, point: hit, field: hitField });
+        if (sample.step !== through || sample.releaseId !== header.releaseId || sample.runId !== run.identity.runId)
+          throw Error('Hit build or position differs');
+        return { ...result, hit: sample, ...(runtimeStore && { runtimeStore }) };
       }
       const image = await page.evaluate(({ runId, step }) => globalThis.godotPlaytestCLI.screenshot(runId, step),
         { runId: run.identity.runId, step: through });

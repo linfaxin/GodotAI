@@ -529,6 +529,31 @@ test('Store capture stop validates the capture and reports the durable reset aft
   assert.deepEqual(calls, [{input, signal: abort.signal}]);
 });
 
+test('capture stop requires an exact recorded frame and preserves a failed parking receipt', async () => {
+  const controller = new AbortController(), calls = [];
+  const input = {archiveId: 'opened', capture: {runId: 'capture-run', captureId: 2}};
+  const address = {timeline: 'original', frameId: '41b034e7-611b-4014-93d6-61cc09c7b124'};
+  const receipt = {schema: 'godotai.playtest.replay-stop/1', timeline: address.timeline, parked: null,
+    target: {step: 7, frameId: address.frameId}, capture: {range: {first: 8, last: 23}}, parkingError: 'frame unavailable'};
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async stopReplay(request, signal) {
+        calls.push({request, signal});
+        controller.abort();
+        return receipt;
+      },
+    }),
+  });
+  for (const invalid of [{frameId: address.frameId}, {...address, timeline: ''}, {...address, frameId: 'invalid'},
+    {...address, frameId: 'initial:run'}, {...address, replayId: 'playing'}, {...address, step: 7},
+    {...address, capture: undefined}, {step: 7}, {target: address}])
+    assert.equal((await api.stop_playtest_replay({...input, ...invalid})).error.code, 'invalid_input');
+  assert.equal(calls.length, 0);
+  const request = {...input, ...address};
+  assert.deepEqual(unwrap(await api.stop_playtest_replay(request, controller.signal)), receipt);
+  assert.deepEqual(calls, [{request, signal: controller.signal}]);
+});
+
 test('finishing a Store capture validates its run and returns the confirmed result after abort', async () => {
   const controller = new AbortController(), calls = [];
   const receipt = {schema: 'godotai.playtest.capture-finish/1', range: {first: 10, last: 22}, parked: {step: 22}};

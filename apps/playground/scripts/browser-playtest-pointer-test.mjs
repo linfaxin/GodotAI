@@ -46,13 +46,27 @@ await runStoreCase({site, out, name:'pointer'}, async ({page, start, report, pan
   await control('view-slider').fill('2');
   await status('正在浏览第 2 步');
   assert.equal(await pixels('left-again'), first);
+  // Resume in the input event's turn, before the held pointer has been redrawn.
+  await control('view-slider').evaluate(slider => {
+    slider.value = '3';
+    slider.dispatchEvent(new Event('input'));
+    document.querySelector('#playtest-resume').click();
+  });
+  await page.waitForFunction(() => !document.querySelector('#playtest-takeover').disabled
+    && document.querySelector('#playtest-step').valueAsNumber === 4);
+  const originalEnd = await call('read_playtest_frame', {...address,step:4});
+  const shown = JSON.parse(await control('evidence').textContent());
+  assert.equal(shown.frameId, originalEnd.frameId);
+  assert.deepEqual(shown.storage, {slot:3});
+  assert.deepEqual(shown.store, originalEnd.frame.store);
+  // Resume closes the panel. Restore the same viewport before comparing canvas pixels.
+  await panel();
   const initial = await call('seek_playtest_frame',{...address,step:2});
   const parked = await call('seek_playtest_frame',{...address,step:3});
   assert.equal(parked.parked.runId, initial.parked.runId);
   assert.equal(parked.verification.inPlace, true);
   assert.equal(parked.verification.restoredFrom, 3);
   assert.equal(await pixels('restored'), second);
-  await panel();
   await press('takeover');
   await status('分支已就绪');
   const box = await canvas.boundingBox();
@@ -80,6 +94,15 @@ await runStoreCase({site, out, name:'pointer'}, async ({page, start, report, pan
     assert.equal(frames.at(-1).store.count,4);
     assert.deepEqual(archive.frames('original',3,3)[0],anchor);
     assert.equal(archive.frames('original',4,4)[0].storage.slot,3);
+    const reopened = await open(branched);
+    const end = archive.frameTarget(branch.id, branch.through);
+    const replay = await call('seek_playtest_frame', {...reopened, timeline:branch.id, frameId:end.frameId});
+    assert.equal(replay.parked.frameId, end.frameId);
+    assert.notEqual(archive.frameTarget(branch.id,4).frameId,originalEnd.frameId);
+    assert.equal((await call('read_playtest_frame',{...reopened,step:4})).frameId,originalEnd.frameId);
+    const resumed = JSON.parse(await control('evidence').textContent());
+    assert.deepEqual(resumed.store, end.frame.store);
+    assert.deepEqual(resumed.storage, {slot:4});
     report.branch = {cut:branch.cut, phases, slot:frames.at(-1).storage.slot, parked:parked.parked, pixels:[first,second]};
   } finally {close();}
 });

@@ -99,8 +99,46 @@ async function panelPosition(page, address, step) {
   return {parked: {step, frameId: frame.frameId, runId: verification.run.runId}, verification, results, shown};
 }
 
+// Hold the actual read so Playwright cannot silently wait for a completed seek before clicking.
+async function queueResume(page, step, select) {
+  const control = name => page.locator('#playtest-' + name);
+  await page.evaluate(step => {
+    const send = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (request, ...args) {
+      if (request?.op !== 'frame-target' || request.step !== step) return send.call(this, request, ...args);
+      Worker.prototype.postMessage = send;
+      globalThis.releaseFrame = () => {
+        delete globalThis.releaseFrame;
+        send.call(this, request, ...args);
+      };
+    };
+  }, step);
+  await select();
+  await page.waitForFunction(() => !!globalThis.releaseFrame);
+  assert(await control('resume').isEnabled());
+  await control('resume').click();
+  assert.equal(await control('resume').textContent(), '取消待播');
+  assert(await control('export').isDisabled());
+  assert(await control('takeover').isDisabled());
+  assert(await control('note').isDisabled());
+}
+
 async function checkPanel(page, address) {
   const control = name => page.locator('#playtest-' + name);
+  const queueSlider = () => queueResume(page, 8, () => control('view-slider').fill('8'));
+  const pausedAt = step => page.locator(`#playtest-view-position[data-status="paused"][data-step="${step}"]`).waitFor();
+  async function releaseAndCheckResume() {
+    await page.evaluate(() => globalThis.releaseFrame());
+    const end = await panelPosition(page, address, 60);
+    const resumes = end.results.filter(row => row.phase === 'resume' && row.run?.runId === end.parked.runId);
+    assert.deepEqual(resumes.map(row => row.recoveryEvidence.replayed), [{first: 9, last: 60}]);
+    assert.equal(end.verification.restoredFrom, 8);
+    assert.equal(end.verification.verifiedThrough, 60);
+    assert.equal(end.shown.store.count, 1);
+    await control('toggle').click();
+    assert(await control('export').isEnabled());
+    return end;
+  }
   const seek = async step => {
     await control('step').fill(String(step));
     await control('seek').click();
@@ -110,7 +148,9 @@ async function checkPanel(page, address) {
   };
   const first = await seek(7);
   assert.equal(first.shown.store.count, 0);
-  await control('view-slider').press('ArrowRight');
+  await queueSlider();
+  await control('resume').click();
+  await page.evaluate(() => globalThis.releaseFrame());
   const moved = await panelPosition(page, address, 8);
   restored(moved, 8);
   assert.equal(moved.shown.store.count, 0);
@@ -118,16 +158,29 @@ async function checkPanel(page, address) {
   assert.equal(moved.parked.runId, first.parked.runId);
   assert.equal(moved.verification.inPlace, true);
 
-  await control('resume').click();
-  const end = await panelPosition(page, address, 60);
-  assert.equal(end.shown.store.count, 1);
+  await seek(7);
+  await queueSlider();
+  const end = await releaseAndCheckResume();
   assert.equal(end.parked.runId, moved.parked.runId);
-  assert.equal(end.verification.phase, 'resume');
-  assert.equal(end.verification.restoredFrom, 8);
-  assert.equal(end.verification.verifiedThrough, 60);
-  assert.deepEqual(end.verification.recoveryEvidence.replayed, {first: 9, last: 60});
 
-  await control('toggle').click();
+  await control('step').fill('7');
+  await control('view').click();
+  await pausedAt(7);
+  await queueSlider();
+  await control('resume').click();
+  assert(await control('export').isEnabled());
+  await control('resume').click();
+  assert(await control('export').isDisabled());
+  await control('view-slider').fill('6');
+  await page.evaluate(() => globalThis.releaseFrame());
+  await pausedAt(6);
+  assert.equal(await control('resume').textContent(), '继续原输入');
+  assert(await control('export').isEnabled());
+  await queueSlider();
+  const fromView = await releaseAndCheckResume();
+  assert.notEqual(fromView.parked.runId, end.parked.runId);
+  console.log('Resumed once from both delayed panel seeks and discarded cancelled and superseded clicks');
+
   // Queue both requests before the first one publishes, at the same coordinate.
   const host = unwrap(await page.evaluate(address => {
     const slider = document.querySelector('#playtest-view-slider');
@@ -599,8 +652,10 @@ try {
         assert.equal((await state(badAddress)).parked.step, 8);
         if (method === 'panel') {
           await stepInput.fill('17');
-          await page.locator('#playtest-seek').click();
+          await queueResume(page, 17, () => page.locator('#playtest-seek').click());
+          await page.evaluate(() => globalThis.releaseFrame());
           await page.waitForFunction(() => !document.querySelector('#playtest-step').disabled);
+          assert.equal(await page.locator('#playtest-resume').textContent(), '继续原输入');
         } else {
           assert.equal((await call(page, method, { ...badAddress, step: 17 })).error?.code, 'not_ready');
         }
