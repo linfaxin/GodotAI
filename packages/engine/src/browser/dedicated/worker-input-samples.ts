@@ -4,6 +4,10 @@ type Sample = PlaytestInputSample;
 type Phase = Sample['phase'];
 type Device = Sample['device'];
 type Point = { normalizedX?: unknown; normalizedY?: unknown; identifier?: unknown };
+type MouseRect = Pick<DOMRectReadOnly, 'left' | 'top' | 'width' | 'height'>;
+function sameRect(a: MouseRect, b: MouseRect) {
+  return a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
+}
 const coordinate = (n: unknown) =>
   typeof n === 'number' && Number.isFinite(n) ? Math.min(1, Math.max(0, Math.round(n * 10_000) / 10_000)) : undefined;
 const boundaryLimit = 48;
@@ -13,13 +17,18 @@ const boundaryLimit = 48;
 export function createPhysicalInputSource(
   send: (batch: PlaytestInputBatch) => void,
   now = () => Math.floor(performance.now()),
-  source = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
+  source = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'),
+  readMouseRect?: () => MouseRect
 ) {
   let sequence = 0,
     focus = 0;
   let capture: { id: number; map: PlaytestInputMap } | undefined;
   let pending: { request: number; contacts: Sample[]; samples: Sample[]; overflow: boolean } | undefined;
   const held = new Map<string, Sample>();
+  // Keep geometry local to the current press. An unobserved layout change
+  // that has already reverted cannot invalidate a recorded contact.
+  let mouseRect: MouseRect | undefined;
+  let crossedRect = false;
   const interruptedButtons = new Set<string>();
   const pads = new Map<number, string>();
   const mapped = (s: Sample): Sample | undefined => {
@@ -80,8 +89,10 @@ export function createPhysicalInputSource(
       offsetMs: 0,
       ...pointer,
     };
-    if (phase === 'up' || phase === 'cancel') held.delete(key);
-    else held.set(key, s);
+    if (phase === 'up' || phase === 'cancel') {
+      held.delete(key);
+      if (device === 'mouse') mouseRect = undefined;
+    } else held.set(key, s);
     list.push(s);
     if (pending) {
       if (pending.samples.length >= boundaryLimit) pending.overflow = true;
@@ -105,6 +116,15 @@ export function createPhysicalInputSource(
       const boundary = pending?.request === request ? pending : undefined;
       pending = undefined;
       if (boundary?.overflow) return false;
+      const mouse = held.get('mouse:Primary');
+      if (map.canvasPointers && mouse && mouseRect && readMouseRect &&
+        boundary?.contacts.some(s => s.pressId === mouse.pressId) &&
+        (crossedRect || !sameRect(mouseRect, readMouseRect()))) {
+        // Only drop an inherited contact. releasePointers at the controller
+        // cancels it once, without using a slot in the boundary sample queue.
+        held.delete('mouse:Primary');
+        mouseRect = undefined;
+      }
       capture = { id, map };
       // Use the contact position at the boundary, then replay moves in order.
       // A real release while waiting for the acknowledgement invalidates that hold.
@@ -163,7 +183,7 @@ export function createPhysicalInputSource(
     },
     /** True only for the explicitly opted-in surface, to avoid also routing a
      * trusted event through Godot's compatibility mouse / keyboard path. */
-    event(type: string, fields: Record<string, unknown>, trusted: boolean) {
+    event(type: string, fields: Record<string, unknown>, trusted: boolean, rect?: MouseRect) {
       if (!trusted) return false;
       const events: Sample[] = [],
         at = now();
@@ -184,6 +204,14 @@ export function createPhysicalInputSource(
           undefined,
           fields
         );
+        if (events.length && readMouseRect) {
+          if (type === 'mousedown') {
+            mouseRect = rect ?? readMouseRect();
+            crossedRect = false;
+          } else if (mouseRect && type === 'mousemove' && !crossedRect) {
+            crossedRect = !sameRect(mouseRect, rect ?? readMouseRect());
+          }
+        }
       } else if (type.startsWith('pointer') && fields.pointerType === 'touch' && Number.isSafeInteger(fields.pointerId)) {
         owns = !!capture?.map.canvasPointers;
         sample(

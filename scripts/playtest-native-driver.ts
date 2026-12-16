@@ -95,6 +95,10 @@ export default class NativePlaytestDriver extends G.Node {
     if (!declaration.controlled || !declaration.initial || !declaration.contract || config.initial
       && (playtestJSON(declaration.initial) !== playtestJSON(config.initial) || playtestJSON(declaration.contract) !== playtestJSON(config.contract))) throw Error('Archive baseline or contract differs on the native runtime');
 
+    const required = declaration.contract.historyRequirement;
+    if (config.advances && config.initial && required && required !== 'diagnostic' && declaration.takeoverValidation !== true)
+      throw Error('The archived driver cannot validate live state and Store history before takeover');
+
     const terminal = new Promise<PlaytestSessionEvent>(resolve => {
       session.subscribe(event => {
         if (event.kind === 'parked' || event.kind === 'replay-ended' || event.kind === 'run-exited') resolve(event);
@@ -180,7 +184,7 @@ export default class NativePlaytestDriver extends G.Node {
     try {
       const command = config.target ? 'takeover' : 'record';
       const capture = await session.send(command, { manual: true, rolling: config.rolling === true });
-      if (capture.manual !== true || config.target && capture.step !== config.target)
+      if (capture.command !== command || capture.manual !== true || config.target && capture.step !== config.target)
         throw Error('Native runtime did not confirm the recording boundary');
       for (const advance of advances) {
         const receipt = await session.captureStep(advance);
@@ -192,7 +196,7 @@ export default class NativePlaytestDriver extends G.Node {
         }
       }
       const stop = await session.send('end-recording');
-      if (stop.step !== through || through === config.target) throw Error('Native capture did not record a complete suffix');
+      if (stop.command !== 'end-recording' || stop.step !== through || through === config.target) throw Error('Native capture did not record a complete suffix');
       return { capturedThrough: through, captureReason };
     } finally { unsubscribe(); output.close(); }
   }

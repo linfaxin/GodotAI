@@ -33,6 +33,14 @@ export const MAX_CHECKPOINT_HISTORY_INLINE_BYTES = 96 * 1024;
 export const MAX_CHECKPOINT_HISTORY_BYTES = 8 * 1024 * 1024;
 export const CHECKPOINT_HISTORY_CHUNK_CHARS = 16 * 1024;
 
+/** Last eligible fixed tick, including the exact boundary. Never subtract two rounded clocks. */
+export function fixedHistoryCutoffStep(simulationStep: number, durationMs: number, tickRate: number) {
+  const ticks = durationMs * tickRate / 1000;
+  // Converting whole ticks to milliseconds and back can land just above the integer.
+  const nearest = Math.round(ticks);
+  return simulationStep - (Math.abs(ticks - nearest) <= Number.EPSILON * ticks ? nearest : Math.ceil(ticks));
+}
+
 // Keep the last commit at or before the cutoff as the window's baseline.
 export function firstRetainedHistoryIndex(frames: readonly { tickedTimeMs: number }[], cursor: number, cutoff: number) {
   let first = Math.max(0, frames.length - MAX_STORE_HISTORY_FRAMES);
@@ -47,6 +55,8 @@ export class StoreHistory<State extends StoreObject> {
   private cursor = 0;
   private time = 0;
   private epoch = 0;
+  // -1 includes the real initial state. Otherwise the entry is a baseline, not an undo.
+  private continuousStart = -1;
 
   constructor(initial: StoreSnapshot<State>, private readonly apply: (state: StoreSnapshot<State>) => void,
     private readonly assertWritable: () => void, readonly retentionMs = 10_000) {
@@ -57,6 +67,8 @@ export class StoreHistory<State extends StoreObject> {
 
   getTickedTimeMs() { return this.time; }
   getCurrentFrameIndex() { return this.cursor; }
+  /** @internal Only the controller decides whether diagnostic history permits takeover. */
+  getContinuousStart() { return this.continuousStart; }
   getCurrentStateDetail(): StoreSnapshot<State> { return copy(this.frames[this.cursor].state); }
   getInitialState(): StoreSnapshot<State> { return copy(this.initial); }
   getHistoryLength() { return this.frames.length; }
@@ -87,8 +99,11 @@ export class StoreHistory<State extends StoreObject> {
 
   onSeek(timeMs: number) {
     if (!Number.isFinite(timeMs) || timeMs < 0) throw RangeError('Invalid Store history time');
+    // Allow 1 ns of accumulated tick rounding, as in the physics clock.
+    // Keep recorded times intact for checkpoint comparisons.
+    const roundingMs = 1e-6;
     let index = this.frames.length - 1;
-    while (index > 0 && this.frames[index].tickedTimeMs > timeMs) index--;
+    while (index > 0 && this.frames[index].tickedTimeMs - timeMs > roundingMs) index--;
     this.seek(index, timeMs);
   }
 
@@ -136,11 +151,12 @@ export class StoreHistory<State extends StoreObject> {
   }
 
   /** @internal Install the validated history as part of publishing a checkpoint. */
-  install(prepared: ReturnType<StoreHistory<State>['prepareRestore']>) {
+  install(prepared: ReturnType<StoreHistory<State>['prepareRestore']>, includesInitial = false) {
     this.initial = prepared.initial;
     this.frames = prepared.frames;
     this.cursor = prepared.cursor;
     this.time = prepared.time;
+    this.continuousStart = includesInitial ? -1 : 0;
     this.epoch++;
   }
 
@@ -150,40 +166,51 @@ export class StoreHistory<State extends StoreObject> {
     try {
       const dump = source instanceof StoreHistory ? source.dump() : source;
       const original = this.prepareRestore(dump);
+      const sameInitial = JSON.stringify(original.initial) === JSON.stringify(this.initial);
       let previous = original.initial;
       // The first retained entry may already include writes made before pruning.
       let migrated = this.initial;
       const frames = original.frames.map(frame => {
         if (options?.requireOperations && !frame.operations && JSON.stringify(previous) !== JSON.stringify(frame.state))
           throw Error('Store operation history is incomplete');
+        if (sameInitial) {
+          previous = frame.state;
+          return frame;
+        }
         migrated = frame.operations ? applyStoreOperations(previous, migrated, frame.operations)
           : snapshotStore(applyChanges(previous, frame.state, migrated) as State, migrated);
         previous = frame.state;
         return { ...frame, state: migrated };
       });
-      this.restoreFromDump({ ...dump, frames, initialState: this.initial });
+      if (sameInitial) {
+        this.install(original);
+        this.apply(this.frames[this.cursor].state);
+      } else this.restoreFromDump({ ...dump, frames, initialState: this.initial });
       return true;
     } catch { return false; }
   }
 
   /** @internal Called at step settlement before notifying readers. */
-  settle(commits: readonly StoreCommit<State>[], deltaMs: number) {
-    this.time += deltaMs;
+  settle(commits: readonly StoreCommit<State>[], timeMs: number, cutoffMs: number, gap = false) {
+    this.time = timeMs;
     if (commits.length) {
       if (this.cursor < this.frames.length - 1) {
         this.frames.length = this.cursor + 1;
+        if (this.continuousStart > this.cursor) this.continuousStart = this.cursor;
         this.epoch++;
       }
       const tickedTimeMs = Math.max(this.time, this.frames.at(-1)!.tickedTimeMs);
       this.frames.push(...commits.map(commit => ({ ...commit, tickedTimeMs })));
       this.cursor = this.frames.length - 1;
     }
-    const remove = firstRetainedHistoryIndex(this.frames, this.cursor, this.time - this.retentionMs);
+    if (gap) this.continuousStart = this.cursor;
+    const remove = firstRetainedHistoryIndex(this.frames, this.cursor, cutoffMs);
     if (remove) {
       this.frames.splice(0, remove);
       const { operations: _past, ...first } = this.frames[0];
       this.frames[0] = first;
       this.cursor -= remove;
+      this.continuousStart = Math.max(0, this.continuousStart - remove);
       this.epoch++;
     }
   }
@@ -192,6 +219,7 @@ export class StoreHistory<State extends StoreObject> {
   reset(state: StoreSnapshot<State>, timeMs: number) {
     this.frames = [{ state, reason: 'checkpoint', tickedTimeMs: timeMs, timestamp: Date.now() }];
     this.cursor = 0;
+    this.continuousStart = 0;
     this.time = timeMs;
     this.epoch++;
   }

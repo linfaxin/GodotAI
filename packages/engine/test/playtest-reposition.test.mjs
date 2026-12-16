@@ -311,6 +311,79 @@ test('explicit fork checks the committed projection under the checkpoint barrier
   await assert.rejects(verify(5), /fork-unavailable/);
 });
 
+test('initial recording and both takeover modes recheck the actual host binding before touching input', async t => {
+  const h = harness(t);
+  assert.equal((await h.session.send('describe')).takeoverValidation, true);
+  h.faults.changedHost = true;
+  await assert.rejects(h.session.send('record'), /takeover-state-changed/);
+  assert.equal((await h.session.send('describe')).mode, 'idle');
+  h.faults.changedHost = false;
+  await h.install({ ...frame(2), pointers: [pointer] });
+  h.faults.changedHost = true;
+  for (const manual of [true, false]) {
+    await assert.rejects(h.session.send('takeover', { manual }), /takeover-state-changed/);
+    assert.equal((await h.session.send('describe')).mode, 'parked');
+    assert.deepEqual(h.store.activePointers(), [pointer]);
+    assert.equal(h.store.hasPendingEffects, false);
+  }
+  h.faults.changedHost = false;
+  h.store.enqueue('late', 7);
+  await assert.rejects(h.session.send('takeover'), /takeover-state-changed/);
+  assert.equal(h.store.pendingEffectCount, 1);
+});
+
+test('an empty takeover rolls back its pointer cancel but never discards later effects', async t => {
+  const h = harness(t);
+  const source = { ...frame(2), pointers: [pointer] };
+  const pending = source.checkpoint.pending = [{ kind: 'native', name: 'score', value: 9 }];
+  await h.install(source);
+  const effects = () => h.store.captureCheckpoint(new Set(['go'])).pending;
+  await h.session.send('takeover');
+  assert.equal(effects().at(-1).value.phase, 'cancel');
+  await h.session.send('end-recording');
+  assert.deepEqual(effects(), pending);
+  await h.session.send('takeover');
+  h.store.enqueue('late', 42);
+  await h.session.send('end-recording');
+  assert.equal(effects().at(-1).name, 'late');
+  await assert.rejects(h.session.send('takeover'), /takeover-state-changed/);
+});
+
+test('an input received before cancellation requires a fresh preparation', async t => {
+  const h = harness(t);
+  await h.install();
+  await h.session.send('takeover');
+  h.game.input('stop', true);
+  await h.session.send('end-recording');
+  await assert.rejects(h.session.send('takeover'), /takeover-state-changed/);
+  await assert.rejects(h.session.send('resume'), /takeover-state-changed/);
+});
+
+test('a cancelled replacement cannot publish its shorter history or remove initial coverage', async t => {
+  const h = harness(t, { historyRequirement: { commits: 3 } });
+  const history = (from, to) => {
+    const frames = Array.from({ length: to - from + 1 }, (_, index) => {
+      const n = from + index;
+      return { state: { count: n }, tickedTimeMs: playtestSimulationTimeMs(frame(n)), timestamp: n, reason: n ? 'tick' : 'init' };
+    });
+    return JSON.stringify({ frames, initialState: { count: 0 }, currentFrameIndex: frames.length - 1,
+      tickedTimeMs: frames.at(-1).tickedTimeMs, coverage: { entries: frames.length, fromStep: from, fromIndex: 0,
+        toStep: to, toIndex: 0, gaps: [] } });
+  };
+  await h.session.restore(frame(2), 8, h.read('old'), { history: history(0, 2) });
+  h.session.retainReplaySource();
+  assert.equal(h.store.hasRequiredHistory('full'), true);
+  await assert.rejects(h.session.restoreInPlace(2, frame(5), 8, h.read('interrupted'), {
+    history: history(2, 5), async beforeCommit() { throw Error('cancelled'); },
+  }), PlaytestCheckpointRolledBack);
+  assert.equal(h.store.hasRequiredHistory('full'), true);
+  assert.equal(h.store.storeHistory.getCurrentFrameIndex(), 2);
+  await h.session.restoreInPlace(2, frame(5), 8, h.read('new'), { history: history(2, 5) });
+  assert.equal(h.store.hasRequiredHistory('full'), false);
+  assert.equal(h.store.hasRequiredHistory({ commits: 3 }), true);
+  assert.equal(h.store.hasRequiredHistory({ commits: 4 }), false);
+});
+
 test('a pending effect blocks explicit fork without consuming the event', async t => {
   const h = harness(t);
   const source = frame(2);
@@ -363,4 +436,42 @@ test('v9 large checkpoint crosses the Worker in bounded commands and retains the
   assert.deepEqual(h.state(), [5, 5, 5, 5, 5]);
   assert.ok(h.commands.filter(c => c.command === 'command-payload-part').length >= 16);
   for (const packet of h.commands) assert.ok(Buffer.byteLength(JSON.stringify(packet)) < 256 * 1024);
+});
+
+test('stop for a seek waits once for a consumed step without advancing it again', async t => {
+  const h = harness(t);
+  const { captureId } = await h.session.send('record');
+  h.game.input('go', true);
+  h.game.postStep(clock(1));
+  h.game.advance(1 / 60);
+  const waits = [];
+  const result = h.session.endCapture(captureId, {
+    get receivedThrough() { return h.events.filter(event => event.kind === 'frame').length; },
+    async waitForCommit(step) { waits.push(step); return true; },
+  }, true);
+  await flush();
+  assert.equal(h.commands.at(-1).command, 'pause-capture');
+  assert.deepEqual(waits, []);
+  h.game.postStep(clock(2));
+  assert.equal((await result).step, 1);
+  assert.deepEqual(waits, [1]);
+  assert.deepEqual(h.events.filter(event => event.command === 'end-recording').map(event => event.reason ?? event.step),
+    ['step-settling', 1]);
+});
+
+test('a stale, malformed or mismatched stop receipt must never trigger a second stop', async t => {
+  for (const invalid of [{ captureId: 2 }, { command: 'record' }, { step: null }, { captureSeek: false }]) {
+    let receive, stops = 0;
+    const session = new PlaytestSession({
+      subscribe(fn) { receive = fn; return () => {}; },
+      command(packet) {
+        ++stops;
+        receive({ type: 'project', runId: 'run', data: { ...packet, kind: 'ack', captureSeek: true, step: 3, ...invalid } });
+        return true;
+      },
+    }, 'run');
+    t.after(() => session.close());
+    await assert.rejects(session.endCapture(1, { receivedThrough: 3 }, true), /capture-stop-unconfirmed|Playtest command unconfirmed/);
+    assert.equal(stops, 1);
+  }
 });

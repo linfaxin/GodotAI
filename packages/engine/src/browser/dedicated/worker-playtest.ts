@@ -26,6 +26,8 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
   let capture:Operation|undefined,draw:(Operation&{step:number;positionId?:number})|undefined;
   let prepared:{owner:object;id:number}|undefined;
   let activeCapture:{id:number;owner:object;manual:boolean;physical:boolean}|undefined;
+  let trialScene:{owner:object;step:number;after:number}|undefined;
+  let trial:{owner:object;step:number;request:number;active:boolean}|undefined;
   let inputGeneration=purpose?0:undefined;
   let renderSerial=0,iteration=0;
   let presentationUnconfirmed=false;
@@ -38,6 +40,10 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     options.post({channel:PLAYTEST_CHANNEL,kind:'rejected',command,request,reason});
   }
   function isCurrent(owner:object|undefined) { return options.status()?.identity===owner; }
+  function trialReady(owner:object, step:unknown) {
+    return inputGeneration===undefined && !trial && !draw && !capture && !activeCapture && !prepared &&
+      !presentationUnconfirmed && trialScene?.owner===owner && trialScene.step===step && renderSerial>trialScene.after;
+  }
   let liveBinding: {owner:object; generation:number}|undefined;
   let liveGeneration=0, liveRequest=0;
   const livePending = new Map<number, {owner:object; generation:number; deadline:number}>();
@@ -59,7 +65,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     if (!command || typeof deadline !== 'number' || !Number.isFinite(deadline) ||
       deadline > time + MAX_LIVE_STORE_TIMEOUT_MS + 1000) return failLive(request, 0, 'invalid_input');
     if (deadline <= time) return failLive(request, 0, 'timeout');
-    if (purpose !== undefined && command.kind !== 'read' && command.kind !== 'history') return failLive(request, 0, 'unsupported');
+    if ((purpose !== undefined || trial) && command.kind !== 'read' && command.kind !== 'history') return failLive(request, 0, 'unsupported');
     for (const [id, pending] of livePending)
       if (time >= pending.deadline) failLive(id, pending.generation, 'timeout');
     const status = options.status(), current = liveBinding;
@@ -97,6 +103,15 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       const command=value.command,request=value.request;
       if(typeof request!=='number'||!Number.isSafeInteger(request)||request<1)return false;
       const status=options.status(),owner=status?.identity;
+      if (trial && command !== 'describe') { reject(command,request,'trial-active'); return false; }
+      if (command === 'trial') {
+        // A fresh ordinary preview is the only run without an input generation.
+        // An installed replacement is not visible until its draw and commit.
+        if (!status?.ready || !owner || typeof value.step !== 'number' || !trialReady(owner,value.step)) {
+          reject(command,request,'trial-unavailable'); return false;
+        }
+        trial={owner,step:value.step,request,active:false};
+      }
       if(command==='describe'&&purpose==='capture'&&!status&&options.startupComplete())
         return options.post({channel:PLAYTEST_CHANNEL,kind:'ack',command,request,recording:'unsupported'});
       if(command==='verify-parked-fork'&&(draw||capture||activeCapture||presentationUnconfirmed||prepared||!status?.ready||purpose==='verify')){
@@ -140,6 +155,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         presentationUnconfirmed=true;
       }
       if(deliver(owner,value))return true;
+      if(command==='trial')trial=undefined;
       if(capture?.request===request)capture=undefined;
       if(draw?.request===request){draw=undefined;painted=undefined;}
       reject(command,request,'playtest-command-unavailable');
@@ -162,6 +178,10 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       }
       if(value.channel!==PLAYTEST_CHANNEL)return owner===undefined&&options.post(value,serialized);
       if(!isCurrent(owner))return false;
+      if(owner && value.kind==='ready' && value.trial===true)
+        trialScene={owner,step:0,after:renderSerial};
+      if(trialScene && trialScene.owner===owner && value.kind==='parked' && typeof value.step==='number')
+        trialScene={owner,step:value.step,after:renderSerial};
       // Keep fragments within the project message budget until they reach the runner.
       if(value.kind==='capture-fragment')return !!owner&&fragments.accept(owner,value)&&options.post(value,serialized);
       if(value.transferId!==undefined&&(!owner||!fragments.takeParts(owner,value.transferId,value.transferChecksum)
@@ -169,6 +189,16 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       if(value.kind==='parked'&&parkedProbe&&parkedProbe.owner===owner&&parkedProbe.step===value.step)
         parkedProbe.after??=renderSerial;
       const response=value.kind==='ack'||value.kind==='rejected';
+      if(response && value.command==='trial'){
+        if(!trial || trial.active || trial.owner!==owner || trial.request!==value.request)return false;
+        if(value.kind==='rejected'){trial=undefined;return options.post(value,serialized);}
+        if(value.step!==trial.step || value.trial!==true || value.captureId!==undefined){
+          trial=undefined;reject('trial',value.request,'trial-unconfirmed');return false;
+        }
+        if(!options.post(value,serialized))return false;
+        trial.active=true;
+        return true;
+      }
       if(response&&captureCommand(value.command)){
         if(!owner||!matches(capture,value,owner))return false;
         capture=undefined;
@@ -188,6 +218,8 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
           return false;
         }
         painted={value,after:renderSerial,step:operation.step};
+        if(trialScene && trialScene.owner===owner)
+          trialScene={owner,step:operation.step,after:renderSerial};
         if(operation.command==='restore-checkpoint'&&parkedProbe&&parkedProbe.owner===owner&&parkedProbe.step===operation.step)
           parkedProbe.after??=renderSerial;
         return true;
@@ -199,14 +231,20 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       }
       if(value.kind==='capture-state-changed'||value.kind==='ack'&&captureSessionCommand(value.command))
         return !!activeCapture&&activeCapture.owner===owner&&options.post({...value,captureId:activeCapture.id});
-      if(response&&value.command==='end-recording'&&value.kind==='ack')activeCapture=undefined;
+      if(response&&value.command==='end-recording'&&value.kind==='ack'&&activeCapture){
+        const captureId=activeCapture.id;
+        activeCapture=undefined;
+        return options.post({...value,captureId});
+      }
       if(response&&value.command==='commit-checkpoint'&&value.kind==='ack'){
         if(!prepared||prepared.id!==value.positionId||prepared.owner!==owner)return false;
         prepared=undefined;
       }
       if(value.kind==='ack'&&value.command==='describe'){
         const status=options.status();
-        return options.post({...value,recording:status?(status.ready?'eligible':'pending'):'unsupported',
+        const {trialReady:_ignored,...description}=value;
+        return options.post({...description,recording:status?(status.ready?'eligible':'pending'):'unsupported',
+          ...(value.trial===true && status?.ready && owner && trialReady(owner,value.step) && {trialReady:true}),
           ...(value.checkpointInPlace===true&&purpose!=='verify'&&{checkpointDrawCommit:true})});
       }
       const frame=value.frame;
@@ -239,12 +277,19 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       return admit() && deliver(current.owner,{channel:PLAYTEST_CHANNEL+'/physical',batch},admit);
     },
     acceptsInput(generation:unknown) {
+      if(trial && (!trial.active || !isCurrent(trial.owner)))return false;
       if(draw||capture||activeCapture&&(activeCapture.manual||!isCurrent(activeCapture.owner)))return false;
       return inputGeneration===undefined||inputGeneration!==0&&generation===inputGeneration;
     },
-    acceptsScriptedInput() { return !draw&&!capture&&!activeCapture&&inputGeneration!==0; },
+    acceptsScriptedInput() { return !trial&&!draw&&!capture&&!activeCapture&&inputGeneration!==0; },
     withdraw(owner:object) {
       fragments.withdraw(owner);
+      if(trialScene?.owner===owner)trialScene=undefined;
+      if(trial?.owner===owner){
+        if(trial.active)options.post({channel:PLAYTEST_CHANNEL,kind:'trial-ended',request:trial.request});
+        else reject('trial',trial.request,'playtest-binding-closed');
+        trial=undefined;
+      }
       if(prepared?.owner===owner)prepared=undefined;
       if (liveBinding?.owner === owner) liveBinding = undefined;
       if (parkedProbe?.owner === owner) parkedProbe = undefined;

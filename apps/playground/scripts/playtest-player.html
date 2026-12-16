@@ -17,10 +17,23 @@
   #player-review-step { width: min(100%, 28rem); }
   #player-review-store { max-height: 14rem; overflow: auto; }
   a { color: #99d2ff; }
+  #archive-review h2 { font-size: 1.2rem; }
+  #archive-review fieldset { margin: 0; padding: 0; border: none; min-width: 0; }
+  #archive-review .row { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin: .75rem 0; }
+  #archive-review input, #archive-review select { box-sizing: border-box; max-width: 100%; padding: .3rem; }
+  #archive-review input[type=range] { width: 100%; margin: .5rem 0; }
+  #archive-review input[type=text] { width: 21rem; }
+  #archive-review .bar { justify-content: space-between; }
+  #archive-review details { border: 1px solid #424c5d; padding: .6rem .85rem; border-radius: .4rem; }
+  #archive-review summary { cursor: pointer; }
+  #archive-review pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow: auto; }
+  #archive-status, #archive-current { color: #c0c9d8; overflow-wrap: anywhere; }
+  #archive-status[data-error] { color: #ffb2a0; }
 </style>
 <main>
   <h1>游戏试玩</h1>
   <div id="viewport" hidden></div>
+  <div id="player-home">
   <p id="status" role="status">按选择的范围在本机录制。仅在你提交时才会上传反馈、输入和游戏状态。</p>
   <p id="player-save-warning" role="status" hidden>本机进度未能保存，本次试玩已停止自动存档。你仍可继续录制和提交反馈。</p>
   <section id="player-pending" hidden>
@@ -38,6 +51,7 @@
     </select>
   </label>
   <button id="start-capture" type="button">开始试玩</button>
+  <button id="archive-open" type="button">回看完整归档</button>
   <form id="player-feedback" hidden>
     <button type="button" id="player-finish">结束录制并选帧</button>
     <fieldset id="player-review" hidden>
@@ -54,6 +68,55 @@
     <button id="player-portable" type="button" hidden>准备便携试玩片段</button>
     <a id="player-download" hidden>下载试玩片段</a>
   </form>
+  </div>
+  <section id="archive-review" hidden aria-label="只读回看">
+    <div class="row bar"><h2>只读回看</h2><button id="archive-exit">退出回看</button></div>
+    <p>导入会在此浏览器保存一份副本。再次浏览时直接打开已有副本。回看不会修改存档或反馈。</p>
+    <fieldset id="archive-controls">
+      <details>
+        <summary>打开到指定位置（可选）</summary>
+        <p>指定目标时请填写时间线 ID。也可只填时间线，打开到其末帧。</p>
+        <div class="row">
+          <label>时间线 ID <input id="archive-timeline" type="text" autocomplete="off"></label>
+          <label>步数 <input id="archive-target-step" type="number" min="0" step="1"></label>
+          <label>帧 ID <input id="archive-frame-id" type="text" autocomplete="off"></label>
+          <label>反馈 ID <input id="archive-feedback-id" type="text" autocomplete="off"></label>
+          <label>录制 ID <input id="archive-run-id" type="text" autocomplete="off"></label>
+        </div>
+      </details>
+      <div class="row">
+        <input id="archive-file" aria-label="完整归档文件" type="file" accept=".godotrecord">
+        <button id="archive-import">导入新副本</button>
+      </div>
+      <div class="row">
+        <select id="archive-copy" aria-label="本机副本"></select>
+        <button id="archive-reopen">打开副本</button><button id="archive-refresh">刷新列表</button>
+      </div>
+      <div id="archive-document" hidden>
+        <p id="archive-current"></p>
+        <label>查看时间线 <select id="archive-route"></select></label>
+        <div id="archive-playback" hidden>
+          <input id="archive-step" aria-label="回看步数" type="range" step="1">
+          <div class="row">
+            <button id="archive-previous">上一帧</button><button id="archive-play">播放</button>
+            <button id="archive-next">下一帧</button><button id="archive-stop">回到起点</button>
+            <select id="archive-rate" aria-label="播放速度">
+              <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+              <option value="2">2×</option><option value="5">5×</option>
+            </select>
+            <output id="archive-position" for="archive-step"></output>
+            <button id="archive-preview">显示原画面</button>
+          </div>
+        </div>
+      </div>
+    </fieldset>
+    <p id="archive-status" role="status"></p>
+    <div id="archive-detail" hidden>
+      <h3>本帧反馈</h3>
+      <pre id="archive-feedback"></pre><button id="archive-more" hidden>更早的反馈</button>
+      <details open><summary>帧状态</summary><pre id="archive-state"></pre></details>
+    </div>
+  </section>
 </main>
 <script type="module" src="./player.js"></script>
 </html>

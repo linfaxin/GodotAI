@@ -63,6 +63,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
   let captureRequest: string | undefined, inputOperation: string | undefined;
   let configuration: Readonly<WorkerRunConfiguration> | undefined;
   let playtestInputGeneration:number|undefined;
+  let pendingTrial:{request:number;step:number}|undefined;
   let runtime: Awaited<ReturnType<typeof loadVerifiedRuntimeWorker>> | undefined;
   let control: MessagePort | undefined, data: MessagePort | undefined;
   let presentation: ReturnType<typeof createPresentationHost> | undefined;
@@ -420,6 +421,9 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       if(!projectCommands?.reserve(m.commandSequence,workerProjectCommandBytes(m.data))){fail(Error('E_WORKER_PROJECT_COMMAND_BACKPRESSURE'));return;}
       if(m.data.channel===PLAYTEST_CHANNEL && (m.data.command==='record'||m.data.command==='takeover')
         && m.data.manual!==true && typeof m.data.request==='number') input?.physicalInput?.begin(m.data.request);
+      if(m.data.channel===PLAYTEST_CHANNEL && m.data.command==='trial' && !pendingTrial &&
+        playtestInputGeneration===undefined && typeof m.data.request==='number' && typeof m.data.step==='number')
+        pendingTrial={request:m.data.request,step:m.data.step};
       try{toWorker({type:'project-command',commandSequence:m.commandSequence,data:m.data});publish();}catch(error){projectCommands.release(m.commandSequence);fail(error);}return;
     }
     if (m.type !== 'run' || started) return;
@@ -588,6 +592,13 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
                 playtestInputGeneration=message.captureId;
               }
             } else if (message.channel===PLAYTEST_CHANNEL) {
+              if(message.kind==='trial-ended')input?.setTrial(false);
+              if(pendingTrial && message.command==='trial' && message.request===pendingTrial.request &&
+                (message.kind==='ack'||message.kind==='rejected')){
+                input?.setTrial(message.kind==='ack' && message.trial===true && message.step===pendingTrial.step &&
+                  message.captureId===undefined && playtestInputGeneration===undefined);
+                pendingTrial=undefined;
+              }
               if (message.kind==='rejected' && typeof message.request==='number') input?.physicalInput?.reject(message.request);
               if (message.kind==='capture-ended' && message.captureId===playtestInputGeneration ||
                 message.kind==='ack' && message.command==='end-recording') input?.physicalInput?.retire();

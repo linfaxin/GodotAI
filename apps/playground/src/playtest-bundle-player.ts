@@ -6,6 +6,7 @@ import { PLAYTEST_ASSET_BYTES, playtestRuntimeAssets, type PlaytestExcerpt, type
 import { BrowserPlaytestStore } from '@godot-js/engine/playtest/browser-store';
 import { discardFeedback, otherFeedbackVersions, pendingFeedback, readLocalFeedback, prepareFeedback, saveFeedback, sendFeedback, type PendingFeedback } from './playtest-feedback-outbox';
 import { canSubmitRecording, reviewPlayerRecording, type PlayerSelection } from './playtest-player-review';
+import { setupArchiveReview } from './playtest-archive-review';
 import { playtestJSON, supportsPlaytestRetention, validPlaytestStorage } from '@godot-js/engine/playtest/game';
 import { createViewTimeline, lastDueStep, viewTimeMs } from './workbench/playtest-view-timeline.ts';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
@@ -217,6 +218,18 @@ function openArchiveStore() {
   return new BrowserPlaytestStore(new Worker(new URL('./playtest-archive.worker.js', location.href), { type: 'module' }));
 }
 
+async function openReviewViewer(launch: ReplayLaunch, { contract, initial }: Pick<PlaytestHeader, 'contract' | 'initial'>) {
+  if (contract.checkpointVersion !== 1) return;
+  const viewer = await startPinnedRun(launch);
+  const close = async () => { viewer.session.close(); await viewer.runner.dispose(); };
+  try {
+    const check = await readPlaytestBaseline(viewer.session, undefined, false, initial.storage);
+    if (playtestJSON(check.contract) !== playtestJSON(contract) || playtestJSON(check.initial) !== playtestJSON(initial))
+      throw Error('回放基准状态不同');
+    return { session: viewer.session, close };
+  } catch (error) { await close(); throw error; }
+}
+
 async function removePlayerRecording(item: PendingFeedback) {
   const store = openArchiveStore();
   try {
@@ -305,6 +318,13 @@ async function showOutbox(launch: ReplayLaunch) {
 
 function setupPlayer(start: HTMLButtonElement) {
   const mode = element<HTMLSelectElement>('player-mode');
+  const reviewArchive = element<HTMLButtonElement>('archive-open');
+  setupArchiveReview(openArchiveStore, async () => {
+    const launch = await (await read('./launch.json')).json() as ReplayLaunch;
+    const { buildKey, artifactId, releaseId, descriptorHash, candidateId } = launch;
+    return { build: { buildKey, artifactId, releaseId, descriptorHash, candidateId },
+      openViewer: header => openReviewViewer(launch, header) };
+  });
   void read('./launch.json').then(response => response.json()).then((launch: ReplayLaunch) => {
     const option = mode.querySelector<HTMLOptionElement>('option[value=online]')!;
     option.hidden = option.disabled = !launch.onlineFeedback;
@@ -323,7 +343,7 @@ function setupPlayer(start: HTMLButtonElement) {
   const download = element<HTMLAnchorElement>('player-download');
   const portable = element<HTMLButtonElement>('player-portable');
   start.onclick = async () => {
-    mode.disabled = start.disabled = true;
+    mode.disabled = start.disabled = reviewArchive.disabled = true;
     const choice = mode.value;
     viewport.inert = true;
     status.textContent = '正在校验游戏构建…';
@@ -559,20 +579,11 @@ function setupPlayer(start: HTMLButtonElement) {
         try {
           const last = await finalize();
           await closeCapture();
-          closeReview = await reviewPlayerRecording(store, archiveId, last, async () => {
-            if (contract.checkpointVersion !== 1) return;
-            const viewer = await startPinnedRun(launch);
-            const dispose = async () => { viewer.session.close(); await viewer.runner.dispose(); };
-            try {
-              const check = await readPlaytestBaseline(viewer.session, undefined, false, initial.storage);
-              if (playtestJSON(check.contract) !== playtestJSON(contract) || playtestJSON(check.initial) !== playtestJSON(initial))
-                throw Error('回放基准状态不同');
-              return { session: viewer.session, close: dispose };
-            } catch (error) { await dispose(); throw error; }
-          }, position => {
-            selection = position;
-            submit.disabled = !position;
-          });
+          closeReview = await reviewPlayerRecording(store, archiveId, last,
+            () => openReviewViewer(launch, { contract, initial }), position => {
+              selection = position;
+              submit.disabled = !position;
+            });
           reviewed = true;
           finish.hidden = true;
         } catch (error) {
@@ -645,7 +656,7 @@ function setupPlayer(start: HTMLButtonElement) {
     } catch (error) {
       await close?.().catch(() => {});
       viewport.hidden = true;
-      mode.disabled = start.disabled = false;
+      mode.disabled = start.disabled = reviewArchive.disabled = false;
       status.textContent = '无法开始试玩。' + String(error);
     }
   };

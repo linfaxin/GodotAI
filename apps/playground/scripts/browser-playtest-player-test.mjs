@@ -43,6 +43,33 @@ try {
   } finally { close(); }
 
   browser = await launchBrowser({ headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  if (review && build.contract.checkpointVersion === 1) {
+    // The read-only player can use the actual preview release as well as fall back to Store-only mode.
+    const reader = await browser.newPage();
+    await reader.goto(origin(player));
+    await reader.locator('#archive-open').click();
+    await reader.locator('#archive-file').setInputFiles(sourceFile);
+    await reader.locator('#archive-import').click();
+    const status = reader.locator('#archive-status');
+    await reader.waitForFunction(() => document.querySelector('#archive-status').matches('[data-error]')
+      || !document.querySelector('#archive-detail').hidden, undefined, { timeout: 90000 });
+    assert.equal(await reader.locator('#archive-detail').isVisible(), true, await status.textContent());
+    const first = JSON.parse(await reader.locator('#archive-state').textContent());
+    await reader.locator('#archive-preview').click();
+    await reader.waitForFunction(() => !document.querySelector('#archive-controls').disabled
+      && /原画面|失败/.test(document.querySelector('#archive-status').textContent), undefined, { timeout: 90000 });
+    assert.match(await status.textContent(), /正在只读浏览原画面/);
+    assert.equal(await reader.locator('#viewport').evaluate(el => el.inert), true);
+    await reader.frameLocator('#viewport iframe').locator('canvas').waitFor();
+    if (!await reader.locator('#archive-previous').isDisabled()) {
+      await reader.locator('#archive-previous').click();
+      await reader.waitForFunction(id => JSON.parse(document.querySelector('#archive-state').textContent).frameId !== id, first.frameId);
+      assert.match(await status.textContent(), /正在只读浏览原画面/);
+    }
+    await reader.locator('#archive-exit').click();
+    await reader.close();
+    assert.equal(await fileHash(sourceFile), sourceSha256);
+  }
   const context = await browser.newContext({ acceptDownloads: true, ...(pointer && { hasTouch: true }) });
   const page = await context.newPage();
   page.on('pageerror', error => console.error(error));

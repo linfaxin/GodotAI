@@ -8,7 +8,8 @@ type SceneSample = Pick<Probe, 'run' | 'releaseId' | 'tree' | 'properties'> & {
 
 /** Compare the observed scene, independently of transient node instance IDs. */
 export function comparePlaytestRender(before: SceneSample, after: SceneSample) {
-  if (before.releaseId !== after.releaseId || before.run.buildKey !== after.run.buildKey || before.run.runId === after.run.runId)
+  if (!before.releaseId || !before.run.buildKey || !before.run.runId || !after.run.runId
+    || before.releaseId !== after.releaseId || before.run.buildKey !== after.run.buildKey || before.run.runId === after.run.runId)
     return { status: 'unavailable' as const, reason: 'run-identity' as const };
   if (before.viewport.width !== after.viewport.width || before.viewport.height !== after.viewport.height
     || before.viewport.dpr !== after.viewport.dpr)

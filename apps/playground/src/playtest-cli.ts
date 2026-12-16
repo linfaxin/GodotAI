@@ -1,6 +1,6 @@
 import { prepareWorkerRelease } from '@godot-js/engine/browser/release-adapter';
 import { assertCurrentWorkerRelease } from './release-context';
-import { WorkerPreviewRunner } from '@godot-js/engine/browser/dedicated/worker-runner';
+import { WorkerPreviewRunner, type GameProbeInput } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { PlaytestHeader, PlaytestSiteDocument } from '@godot-js/engine/playtest/archive';
 import type { PlaytestFrame, PlaytestState, PlaytestStepRequest } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
@@ -19,6 +19,40 @@ const bytes = async (path: string) => new Uint8Array(await (await request(path))
 let runner: WorkerPreviewRunner | undefined;
 let session: PlaytestSession;
 let recorder: PlaytestRecording | undefined;
+let manualStep: { captureId: number; mode: 'record' | 'branch'; step?: number } | undefined;
+
+type SceneQuery = Pick<GameProbeInput, 'props' | 'tree'>;
+
+// State probes do not imply a draw. Bind the sample to the same settled step on
+// both sides of the request, including any accompanying live Store read.
+async function readScene(runId: string, step: number, query: SceneQuery, mode: 'record' | 'branch' | 'parked',
+  point?: GameProbeInput['hit'], field?: string) {
+  const current = session;
+  const active = runner;
+  const check = async () => {
+    const state = await current.send('describe');
+    if (session !== current || runner !== active || state.mode !== mode || state.step !== step)
+      throw Error('Scene probe position changed');
+  };
+  await check();
+  const capture = await active?.gameProbe({ runId, tree: query.tree, props: query.props, ...(point && { hit: point }), screenshot: false });
+  if (!capture?.ok) throw Error('Scene probe unavailable: ' + (capture?.error.code ?? 'no-run'));
+  if (capture.result.run.runId !== runId || capture.result.mode !== 'state' || !capture.result.viewport)
+    throw Error('Missing or mismatched scene probe');
+  const runtimeStore = field === undefined ? undefined : await readParkedStore(runId, step, field);
+  await check();
+  return { render: { ...capture.result, step }, ...(runtimeStore && { runtimeStore }) };
+}
+
+async function readParkedStore(runId: string, step: number, field: string) {
+  const read = await runner?.readLiveStore({ runId, path: field });
+  if (!read?.ok) throw Error('Parked Store read failed: ' + (read?.error.code ?? 'no-run'));
+  const snapshot = read.result;
+  if (snapshot.kind !== 'snapshot' || snapshot.step !== step || snapshot.path !== field)
+    throw Error('Store read does not match the parked frame');
+  return { field, found: snapshot.found, storeRevision: snapshot.storeRevision,
+    ...(snapshot.found && { value: snapshot.value }) };
+}
 
 const commitFrames = (frames: readonly PlaytestFrame[], captureId?: number) =>
   (globalThis as typeof globalThis & {
@@ -63,11 +97,11 @@ const playtestCLI = {
       const run = await runner.run({ ...artifact, manifest: { ...manifest, releaseContext } },
         capture ? { playtestPurpose: 'capture' } : undefined);
       session = new PlaytestSession(runner, run.runId);
-      const { contract, initial, controlled, recording, rollingCapture, storeHistoryDurationMs } =
+      const { contract, initial, controlled, recording, rollingCapture, storeHistoryDurationMs, takeoverValidation } =
         await readPlaytestBaseline(session, undefined, capture, header.initial?.storage);
       if (!controlled) throw Error('Playtest requires a controlled 60 Hz project and a matching Direct preview');
       const { runId, workerId, runConfigurationHash } = run;
-      return { contract, initial, recording, rollingCapture, storeHistoryDurationMs,
+      return { contract, initial, recording, rollingCapture, storeHistoryDurationMs, takeoverValidation,
         identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
     } catch (error) {
       if (!recent.length) throw error;
@@ -86,6 +120,7 @@ const playtestCLI = {
       finish: async () => {},
     }, branch?.timeline ?? 'original', branch?.cut);
     recorder = capture;
+    manualStep = undefined;
     const unsubscribe = session.subscribe(event => {
       if (event.kind === 'ack' && event.command === command) captureId = event.captureId;
       if (event.kind === 'frame' && event.frame && captureId !== undefined && event.captureId === captureId) capture.frame(event.frame);
@@ -97,8 +132,9 @@ const playtestCLI = {
       const receipt = await session.send(command, { manual, rolling });
       if (branch && manual && receipt.manual !== true)
         throw Error('This archived build supports keyboard actions for branch recording. Use an actions script.');
-      if (!receipt.captureId || manual && receipt.manual !== true || branch && manual && receipt.step !== branch.cut)
+      if (receipt.command !== command || !receipt.captureId || receipt.captureId !== captureId || manual && receipt.manual !== true || branch && manual && receipt.step !== branch.cut)
         throw Error('Recording did not receive the requested input capture identity');
+      if (manual) manualStep = { captureId: receipt.captureId, mode: branch ? 'branch' : 'record' };
     } catch (error) {
       await capture.end('recording-unconfirmed', String(error));
       throw error;
@@ -109,7 +145,20 @@ const playtestCLI = {
     const capture = recorder;
     if (!capture || capture.stopping) return;
     const receipt = await session.captureStep(advance);
+    if (manualStep && recorder === capture) manualStep.step = receipt.step;
     if (!capture.stopping) return receipt;
+  },
+
+  async recordingScene(runId: string, query: SceneQuery) {
+    const capture = recorder, position = manualStep;
+    const step = position?.step;
+    if (!capture || !position || !step || capture.stopping || capture.receivedThrough !== step)
+      throw Error('No settled manual step');
+    const { render } = await readScene(runId, step, query, position.mode);
+    const through = await playtestCLI.commitRecording();
+    if (recorder !== capture || capture.stopping || manualStep !== position || position.step !== step || through !== step)
+      throw Error('Recording changed during scene probe');
+    return { render, captureId: position.captureId };
   },
 
   recordingThrough() { return recorder?.receivedThrough ?? 0; },
@@ -131,6 +180,9 @@ const playtestCLI = {
     if (capture.stopping || reason !== 'complete') return capture.end(reason, error);
     try {
       const receipt = await session.send('end-recording');
+      if (receipt.command !== 'end-recording' || receipt.step !== capture.receivedThrough
+        || manualStep && receipt.captureId !== undefined && receipt.captureId !== manualStep.captureId)
+        return capture.end('recording-unconfirmed');
       return { ...await capture.end(), observedThrough: receipt.step };
     } catch (error) {
       return capture.end('recording-unconfirmed', String(error));
@@ -200,8 +252,18 @@ const playtestCLI = {
     }
   },
 
-  async hit(runId: string, step: number, point: { x: number; y: number }, field?: string) {
+  async parkedScene(runId: string, step: number, query: SceneQuery) {
     await session.confirmParkedDraw(step);
+    return readScene(runId, step, query, 'parked');
+  },
+
+  async hit(runId: string, step: number, point: { x: number; y: number }, field?: string, query?: SceneQuery) {
+    await session.confirmParkedDraw(step);
+    if (query) {
+      const sample = await readScene(runId, step, query, 'parked', point, field);
+      if (!sample.render.hit) throw Error('Missing frame hit');
+      return { ...sample, step, releaseId: sample.render.releaseId, runId, ...sample.render.hit };
+    }
     const capture = await runner?.gameProbe({ runId, hit: point, screenshot: false });
     if (!capture?.ok || !capture.result.hit)
       throw Error('Frame hit requires a matching Web runtime with viewport hit support: ' +
@@ -209,13 +271,7 @@ const playtestCLI = {
     if (capture.result.run.runId !== runId) throw Error('Frame hit does not match the parked run');
     const hit = { step, releaseId: capture.result.releaseId, runId, ...capture.result.hit };
     if (field === undefined) return hit;
-    const read = await runner?.readLiveStore({ runId, path: field });
-    if (!read?.ok) throw Error('Parked Store read failed: ' + (read?.error.code ?? 'no-run'));
-    const snapshot = read.result;
-    if (snapshot.kind !== 'snapshot' || snapshot.step !== step || snapshot.path !== field)
-      throw Error('Store read does not match the parked frame');
-    return { ...hit, runtimeStore: { field, found: snapshot.found, storeRevision: snapshot.storeRevision,
-      ...(snapshot.found && { value: snapshot.value }) } };
+    return { ...hit, runtimeStore: await readParkedStore(runId, step, field) };
   },
 
   async screenshot(runId: string, step: number) {

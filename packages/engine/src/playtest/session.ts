@@ -7,6 +7,9 @@ import { diffStoreValues } from './frame-selection.js';
 export interface PlaytestSessionEvent {
   channel: typeof PLAYTEST_CHANNEL;
   checkpointHistory?: true;
+  takeoverValidation?: true;
+  trial?: true;
+  trialReady?: true;
   checkpointInPlace?: true;
   checkpointDrawCommit?: true;
   positionId?: number;
@@ -165,11 +168,15 @@ export class PlaytestCheckpointRolledBack extends Error {
   }
 }
 
+/** Only a correlated negative reply establishes that a command was refused.
+ * A timeout, a transport error or a stale acknowledgement leaves its outcome unknown. */
+export class PlaytestCommandRejected extends Error {}
+
 export class PlaytestSession {
   private nextRequest = 0;
   private cancelled = false;
   private readonly unbind: () => void;
-  private readonly pending = new Map<number, { finish: (message?: PlaytestSessionEvent) => void }>();
+  private readonly pending = new Map<number, { command: string; finish: (message?: PlaytestSessionEvent) => void }>();
   private readonly listeners = new Set<(event: PlaytestSessionEvent) => void>();
   private source?: { end: number; release(): void; retain(): void };
   private positionId = 0;
@@ -193,8 +200,13 @@ export class PlaytestSession {
       if (message.contract?.archiveProtocol === 9) this.archiveProtocol = 9;
       if (['source-needed', 'parked', 'replay-ended', 'replay-progress'].includes(message.kind)
         && (message.positionId ?? 0) !== this.positionId) return;
-      if (typeof message.request === 'number' && ['ack', 'rejected'].includes(message.kind))
-        this.pending.get(message.request)?.finish(message);
+      if (message.kind === 'ack' || message.kind === 'rejected') {
+        const pending = typeof message.request === 'number' && this.pending.get(message.request);
+        if (!pending) return;
+        pending.finish(message);
+        // A late or unrelated reply must never install a capture identity in an observer.
+        if (message.command !== pending.command) return;
+      }
       for (const observe of this.listeners) observe(message);
     });
   }
@@ -235,6 +247,18 @@ export class PlaytestSession {
   }
 
   send(command: string, payload: Record<string, unknown> = {}, timeout = 3000): Promise<PlaytestSessionEvent> {
+    if (command === 'trial') {
+      const { step } = payload;
+      if (this.replacing) return Promise.reject(Error('presentation-unconfirmed'));
+      if (typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0 ||
+        (step === 0 ? !!this.source : !this.source || step > this.source.end))
+        return Promise.reject(Error('replay-source-unavailable'));
+      return this.dispatch(command, { step }, timeout).then(receipt => {
+        if (receipt.command !== command || receipt.trial !== true || receipt.step !== step || receipt.captureId !== undefined)
+          throw Error('trial-unconfirmed');
+        return receipt;
+      });
+    }
     if (this.archiveProtocol === 9 && (command === 'prepare' || command === 'view-frame'
       || command === 'restore-checkpoint' || command === 'source' && Array.isArray(payload.frames) && payload.frames.length === 1))
       return this.sendLarge(command, payload, timeout);
@@ -251,10 +275,14 @@ export class PlaytestSession {
       const finish = (message?: PlaytestSessionEvent) => {
         clearTimeout(timer);
         this.pending.delete(request);
-        if (!message || message.kind === 'rejected') reject(Error(message?.reason ?? 'Playtest command unconfirmed'));
+        if (message?.kind === 'rejected' && message.command === command && message.request === request)
+          reject(new PlaytestCommandRejected(message.reason ?? 'playtest-command-rejected'));
+        else if (!message || message.command !== undefined && message.command !== command)
+          reject(Error('Playtest command unconfirmed'));
+        else if (message.kind === 'rejected') reject(Error(message.reason ?? 'Playtest command unconfirmed'));
         else resolve(message);
       };
-      this.pending.set(request, { finish });
+      this.pending.set(request, { command, finish });
       try {
         if (!this.runner.command({ ...payload, channel: PLAYTEST_CHANNEL, command, request })) finish();
       } catch (error) {
@@ -265,14 +293,23 @@ export class PlaytestSession {
 
   async confirmCapture(captureId: number, step: number) {
     const receipt = await this.send('confirm-capture', { captureId, step });
-    if (receipt.captureId !== captureId || receipt.step !== step) throw Error('capture-commit-changed');
+    if (receipt.command !== 'confirm-capture' || receipt.captureId !== captureId || receipt.step !== step) throw Error('capture-commit-changed');
   }
 
   async endCapture(captureId: number, recording: { receivedThrough: number; waitForCommit(through: number): Promise<boolean> }, forSeek = false) {
-    const stop = () => this.send('end-recording', { captureId, forSeek });
+    const stop = async () => {
+      const ack = await this.send('end-recording', { captureId, forSeek });
+      // Older workers enforce the capture generation on dispatch without echoing it.
+      if (ack.command !== 'end-recording' || ack.captureId !== undefined && ack.captureId !== captureId
+        || !Number.isSafeInteger(ack.step) || forSeek && ack.captureSeek !== true) throw Error('capture-stop-unconfirmed');
+      return ack;
+    };
     try { return await stop(); }
     catch (error) {
-      if (!(error instanceof Error) || error.message !== 'capture-commit-pending') throw error;
+      // A seek can race an already consumed input. A pause acknowledgement waits for
+      // that solve to publish its frame, without advancing an extra physics step.
+      if (!(error instanceof PlaytestCommandRejected) || error.message !== 'capture-commit-pending'
+        && !(forSeek && error.message === 'step-settling')) throw error;
       const alreadyPaused = forSeek && (await this.send('capture-state', { captureId })).captureStatus === 'paused';
       if (!alreadyPaused) await this.send('pause-capture', { captureId });
       if (!await recording.waitForCommit(recording.receivedThrough)) throw Error('capture-commit-unconfirmed');
@@ -312,7 +349,7 @@ export class PlaytestSession {
 
   async captureStep(advance: import('./game.js').PlaytestStepRequest) {
     const receipt = await this.send('capture-step', { advance }, 15_000);
-    if (typeof receipt.step !== 'number' || !Number.isSafeInteger(receipt.step) || receipt.step < 1
+    if (receipt.command !== 'capture-step' || typeof receipt.step !== 'number' || !Number.isSafeInteger(receipt.step) || receipt.step < 1
       || typeof receipt.matched !== 'boolean') throw Error('Invalid playtest step receipt');
     return { step: receipt.step, matched: receipt.matched };
   }

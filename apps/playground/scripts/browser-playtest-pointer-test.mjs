@@ -67,8 +67,45 @@ await runStoreCase({site, out, name:'pointer'}, async ({page, start, report, pan
   assert.equal(parked.verification.inPlace, true);
   assert.equal(parked.verification.restoredFrom, 3);
   assert.equal(await pixels('restored'), second);
-  await press('takeover');
-  await status('分支已就绪');
+  // The scripted archive has no browser press identity. Observe what the real
+  // host hands off, before the controller independently rejects foreign holds.
+  const handoff = async moveWhileScaled => {
+    await press('close');
+    const box = await canvas.boundingBox();
+    await canvas.evaluate(() => {
+      const post = MessagePort.prototype.postMessage;
+      MessagePort.prototype.postMessage = function(message, ...args) {
+        if (message?.type === 'playtest-input' && message.batch.handoff) {
+          globalThis.handoff = {through:message.batch.through, held:message.batch.held.map(sample => sample.control)};
+          MessagePort.prototype.postMessage = post;
+        }
+        return post.call(this, message, ...args);
+      };
+    });
+    const x = box.x + box.width * 0.6, y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.keyboard.down('Space');
+    const transform = await canvas.evaluate(el => {
+      const original = el.style.transform;
+      el.style.transform = 'scale(0.8)';
+      return original;
+    });
+    assert.ok((await canvas.boundingBox()).width < box.width);
+    if (moveWhileScaled) await page.mouse.move(x + 8, y);
+    await canvas.evaluate((el, original) => { el.style.transform = original; }, transform);
+    assert.equal((await canvas.boundingBox()).width, box.width);
+    // A pointer click on the editor would release our still-held mouse button.
+    await control('takeover').evaluate(button => button.click());
+    await status('分支已就绪');
+    const evidence = await canvas.evaluate(() => globalThis.handoff);
+    await page.mouse.up();
+    await page.keyboard.up('Space');
+    assert.ok(evidence.through >= (moveWhileScaled ? 3 : 2));
+    assert.deepEqual(evidence.held, moveWhileScaled ? ['Space'] : ['Primary','Space']);
+    return evidence;
+  };
+  report.scaledMove = await handoff(true);
   const box = await canvas.boundingBox();
   await page.mouse.click(box.x + box.width / 4, box.y + box.height / 2, {delay:75});
   await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.some(event =>
@@ -104,5 +141,6 @@ await runStoreCase({site, out, name:'pointer'}, async ({page, start, report, pan
     assert.deepEqual(resumed.store, end.frame.store);
     assert.deepEqual(resumed.storage, {slot:4});
     report.branch = {cut:branch.cut, phases, slot:frames.at(-1).storage.slot, parked:parked.parked, pixels:[first,second]};
+    report.unmoved = await handoff(false);
   } finally {close();}
 });

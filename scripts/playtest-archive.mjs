@@ -22,6 +22,7 @@ import {
   playtestSwapPath, readPlaytestDryRun, requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
 } from './playtest-dry-run.mjs';
 import { parsePlaytestActions } from './playtest-action-script.mjs';
+import { sceneQuery, verifiedScene } from './playtest-render.mjs';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
 
@@ -233,7 +234,8 @@ node scripts/playtest-archive.mjs frame storage FILE (--step N | --frame-id ID) 
 node scripts/playtest-archive.mjs frame history-dump FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs frame diff FILE [--compat] [--revision ID] (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
 node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--compat] [--revision ID] [--dry-run]
-  Plan ops: query, diff, history, evidence, events.
+  Plan ops: query, diff, history, evidence, events. Named Web tasks: hit, hit-render.
+  hit-render requires point {x,y} normalized in [0,1) and render {tree,props?}. Optional field "" reads the live Store root.
 node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--feedback-id ID] [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs feedback update FILE (--step N | --frame-id ID) --feedback-id ID --text TEXT [--timeline ID] [--dry-run]
 node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline ID] [--before-id N] [--dry-run]
@@ -245,7 +247,10 @@ node scripts/playtest-archive.mjs branches FILE truncate --timeline ID --step N 
 node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline ID] [--dry-run] [--replay-prefix] [--timeout MS] [--godot EXECUTABLE]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--godot EXECUTABLE] [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json] [--store-delta]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
-node scripts/playtest-archive.mjs step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix]
+node scripts/playtest-archive.mjs step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix] [--check-render [--render-props PROPS.json]]
+  --check-render accepts manual Web steps only. Compare the final scene tree and selected properties on an independent replay.
+  PROPS.json overrides compatible contract probes with up to 16 {path,property} entries (visible, position or rotation).
+  Check renderCheck.status separately from step success. A failed comparison does not undo committed inputs.
 node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
@@ -305,16 +310,20 @@ async function executePlaytest(operation, filename, args) {
     const { values } = parseArgs({ args, options: {
       timeline: { type: 'string' }, from: { type: 'string' }, 'frame-id': { type: 'string' }, 'expect-head': { type: 'string' },
       input: { type: 'string' }, ms: { type: 'string' }, repeat: { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'replay-prefix': { type: 'boolean' },
+      'check-render': { type: 'boolean' }, 'render-props': { type: 'string' },
       'retain-seconds': { type: 'string' }, godot: { type: 'string' },
     } });
     if (Boolean(values.input) === (values.ms !== undefined) || values.repeat !== undefined && values.ms === undefined)
       throw Error('Choose --input SCRIPT.json or --ms MS with optional --repeat N');
+    if (values['render-props'] !== undefined && !values['check-render']) throw Error('--render-props requires --check-render');
     if (values.godot === '') throw Error('--godot requires an executable');
     const script = values.ms === undefined ? undefined : parsePlaytestActions({
       steps: [{ steps: integerOption(values, 'repeat') ?? 1, deltaMs: Number(values.ms) }],
     });
     const { stepPlaytest } = await import('./playtest-run.mjs');
     return stepPlaytest(filename, { timeline: values.timeline, input: values.input, script, godot: values.godot, dryRun: values['dry-run'], replayPrefix: values['replay-prefix'],
+      checkRender: values['check-render'], verify: verifyPlaytestArchive,
+      renderProps: values['render-props'] === undefined ? undefined : JSON.parse(await readFile(values['render-props'], 'utf8')),
       from: integerOption(values, 'from'), frameId: values['frame-id'], expectHead: integerOption(values, 'expect-head'),
       timeout: timeoutOption(values), retentionSeconds: retentionOption(values) });
   }
@@ -457,36 +466,52 @@ function playtestPngSize(bytes) {
 
 const planOptions = { compat: { type: 'boolean' }, revision: { type: 'string' } };
 const readOptions = values => ({ compatibility: values.compat ? '1game' : undefined, expectedRevision: values.revision });
+const hitTask = task => task?.op === 'hit' || task?.op === 'hit-render';
 
 export async function mixedFramePlan(filename, tasks, options = {}, verify = verifyPlaytestArchive) {
   const trial = options.dryRun ? readPlaytestDryRun(filename, { checkFreshness: false }) : undefined;
   return withPlaytestSnapshot(filename, async (snapshot, archive) => {
     // Resolve named positions and validate the revision before launching any replay.
     // Reuse query validation for the field, but discard its value for hit tasks.
-    const plan = archive.storePlan(tasks.map(task => task?.op === 'hit'
+    const plan = archive.storePlan(tasks.map(task => hitTask(task)
       ? { ...task, op: 'query' } : task), undefined, options);
     if (plan.correlation !== 'taskId') throw Error('Hit tasks require a named frame plan');
     const { results } = plan;
+    const queries = tasks.map(task => task?.op === 'hit-render' && sceneQuery(task.render, task.point));
     for (const [index, task] of tasks.entries()) {
       const row = results[index];
-      if (task?.op !== 'hit' || !row.ok) continue;
+      if (!hitTask(task) || !row.ok) continue;
       const { taskId, timeline, step, frameId } = row;
-      const target = { taskId, op: 'hit', timeline, step, frameId };
+      const target = { taskId, op: task.op, timeline, step, frameId };
       const point = readPlaytestHitPoint(task.point);
-      if (!point || step < 1) {
+      const query = queries[index];
+      if (!point || step < 1 || task.op === 'hit-render' && !query) {
         results[index] = { ...target, ok: false, error: { code: 'invalid_task',
-          message: 'Expected a recorded frame, normalized point and optional Store field' } };
+          message: task.op === 'hit-render' ? 'Expected a recorded frame, normalized point and bounded render tree and props'
+            : 'Expected a recorded frame, normalized point and optional Store field' } };
         continue;
       }
       try {
-        const report = await verify(snapshot, { timeline, step, frameId, hit: point, hitField: task.field });
+        const report = await verify(snapshot, { timeline, step, frameId, hit: point, hitField: task.field,
+          ...(query && { render: query, expectedRevision: plan.revision }) });
         const hit = readPlaytestFrameHit(report.original?.hit);
         const { run, runtimeStore } = report.original ?? {};
         if (!report.ok || !hit || !run?.runId || report.through !== step || report.timeline !== timeline || report.frameId !== frameId)
           throw Error(report.original?.reason ?? 'Missing or mismatched verified hit');
         if (task.field !== undefined && runtimeStore?.field !== task.field)
           throw Error('Missing or mismatched runtime Store field');
+        if (query) {
+          const { original, source } = report;
+          if (source?.path !== timeline || source.digestThrough !== step || original.hit.step !== step || original.hit.runId !== run.runId
+              || original.hit.releaseId !== archive.header.releaseId || ['buildKey', 'artifactId', 'releaseId'].some(key =>
+                source[key] !== archive.header[key] || original[key] !== archive.header[key]))
+            throw Error('Hit source or run differs from the selected frame');
+          if (task.field !== undefined && (typeof runtimeStore.found !== 'boolean' || !Number.isSafeInteger(runtimeStore.storeRevision)
+              || runtimeStore.found !== Object.hasOwn(runtimeStore, 'value')))
+            throw Error('Incomplete runtime Store result');
+        }
         results[index] = { ...target, ok: true, runId: run.runId, normalized: point, hit,
+          ...(query && { render: verifiedScene(query, report.original.render, { step, run, header: archive.header }, hit) }),
           ...(task.field !== undefined && { runtimeStore }) };
       } catch (error) {
         results[index] = { ...target, ok: false, error: { code: 'read_failed', message: String(error) } };
@@ -502,7 +527,7 @@ async function framePlan(filename, args) {
   const tasks = JSON.parse(await readFile(values['plan-file'], 'utf8'));
   if (!Array.isArray(tasks) || tasks.length < 1 || tasks.length > MAX_PLAYTEST_STORE_TASKS)
     throw Error('Expected a frame plan with 1–' + MAX_PLAYTEST_STORE_TASKS + ' tasks');
-  if (tasks.some(task => task?.op === 'hit' && task.taskId !== undefined))
+  if (tasks.some(task => hitTask(task) && task.taskId !== undefined))
     return mixedFramePlan(filename, tasks, { ...readOptions(values), dryRun: values['dry-run'] });
   const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
   try { return withDryRun(archive.storePlan(tasks, () => archive.resolveTimeline(), readOptions(values)), trial); }

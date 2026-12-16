@@ -35,6 +35,10 @@ export interface PlaytestArchiveOpenResult {
   target?: PlaytestFrameTarget;
   feedback?: PlaytestFeedback;
 }
+export type PlaytestArchiveBuild = Pick<PlaytestHeader, 'buildKey' | 'artifactId'>
+  & Partial<Pick<PlaytestHeader, 'releaseId' | 'descriptorHash' | 'candidateId'>>;
+export type PlaytestArchiveSelection = { timeline: string; recordingRunId?: string; feedbackId?: string;
+  step?: number; frameId?: string };
 export interface PlaytestArchiveSnapshot {
   file: File;
   recordingRunId: string;
@@ -220,8 +224,12 @@ export class BrowserPlaytestStore {
   }
 
   openFullArchive(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void,
-    expectedBuild?: { buildKey: string; artifactId: string }) {
-    return this.request<PlaytestArchiveOpenResult>('open', { file, openFullArchive: true, expectedBuild }, signal, progress);
+    expectedBuild?: PlaytestArchiveBuild, selection?: PlaytestArchiveSelection) {
+    return this.request<PlaytestArchiveOpenResult>('open', { file, openFullArchive: true, expectedBuild, selection }, signal, progress);
+  }
+
+  reopenFullArchive(name: string, expectedBuild: PlaytestArchiveBuild, selection?: PlaytestArchiveSelection, signal?: AbortSignal) {
+    return this.request<PlaytestArchiveOpenResult>('reopen', { name, openFullArchive: true, expectedBuild, selection }, signal);
   }
 
   openFeedbackClip(file: File, signal?: AbortSignal, progress?: (completed: number, total: number) => void, feedbackId?: string) {

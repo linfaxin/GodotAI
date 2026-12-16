@@ -7,8 +7,8 @@ import { canonicalIdentityJson } from '../identities.js';
 import { pckMd5 } from '../pck-index.js';
 import { decodePlaytestStore, encodePlaytestStore, MAX_PLAYTEST_STORE_DELTA_CHAIN, validateParsedPlaytestData } from './archive-store-codec.js';
 import { diffStoreValues, isPlaytestFrameId, type PlaytestFramePosition, type PlaytestFrameSelector } from './frame-selection.js';
-import { selectStoreValue, type StoreOperation } from './store.js';
-import { MAX_CHECKPOINT_HISTORY_BYTES, MAX_STORE_HISTORY_FRAMES } from './store-history.js';
+import { applyStoreOperations, selectStoreValue, type StoreOperation } from './store.js';
+import { fixedHistoryCutoffStep, MAX_CHECKPOINT_HISTORY_BYTES, MAX_STORE_HISTORY_FRAMES } from './store-history.js';
 import {
   checkpointHistorySatisfies,
   declaresCheckpointRetention, supportsPlaytestRetention, playtestFrameBudget, MAX_PLAYTEST_STEPS, followsPlaytestFrame, playtestBytes, playtestJSON, playtestSimulationStep, playtestSimulationTimeMs, readPlaytestStoreCommits, validPlaytestCheckpoint, validPlaytestCheckpointFields, validPlaytestContract, validPlaytestFrame, validPlaytestState,
@@ -630,6 +630,35 @@ function transaction<T>(db: PlaytestDatabase, operation: () => T, begin = 'BEGIN
   }
 }
 
+// Missing detail and a contradictory empty list are both history gaps in an old
+// recording. The frame's settled Store remains a valid starting point after the gap.
+function checkedStoreCommits(frame: PlaytestFrame, previous?: PlaytestObject) {
+  if (frame.storeCommits?.length === 0 && previous && JSON.stringify(previous) !== JSON.stringify(frame.store)
+    && playtestJSON(previous) !== playtestJSON(frame.store)) return;
+  const commits = readPlaytestStoreCommits(frame);
+  for (const commit of commits ?? []) {
+    if (commit.operations && previous
+      && playtestJSON(applyStoreOperations<{}>(previous, previous, commit.operations)) !== playtestJSON(commit.store))
+      throw new PlaytestArchiveError('invalid_archive', 'Store operations conflict with the recorded commit at step ' + frame.step);
+    previous = commit.store;
+  }
+  return commits;
+}
+
+// Normal writes without operations already passed the frame decoder. Avoid
+// expanding every intermediate state a second time just to audit the transition.
+function validStoreTransition(frame: PlaytestFrame, previous?: PlaytestObject) {
+  const commits = frame.storeCommits;
+  if (!commits) return false;
+  if (commits.length && !commits.some(entry => entry.operations)) return true;
+  return checkedStoreCommits(frame, previous) !== undefined;
+}
+
+function requireStoreTransition(frame: PlaytestFrame, previous?: PlaytestObject) {
+  if (frame.storeCommits !== undefined && !validStoreTransition(frame, previous))
+    throw Error('Empty Store commits conflict with the previous state at step ' + frame.step);
+}
+
 export class PlaytestArchive {
   // These tokens authorize one opened writer, never an imported file with the same path names.
   private readonly branchGenerations = new Map<string, string>();
@@ -850,22 +879,29 @@ export class PlaytestArchive {
     return archive;
   }
 
-  /** Validate every committed frame in bounded batches for a portable archive. */
+  /** Validate each owned frame once. Missing detail and old false-empty receipts
+   * are counted as gaps without invalidating the settled frames of a legacy archive. */
   async auditFrames({ check = () => {}, yieldPage = () => {} }: { check?: () => void; yieldPage?: () => void | Promise<void> } = {}) {
     const paths = this.paths();
     const coverage = this.version >= PLAYTEST_BRANCH_RETENTION_VERSION ? this.timelineCoverage(paths) : undefined;
+    let historyGaps = 0;
     for (const entry of paths) {
       const ranges = coverage ? coverage.get(entry.id) ?? [] : [{ from: entry.cut + 1, to: entry.through }];
       let count = 0;
       for (const { from, to } of ranges) {
         const start = Math.max(from, entry.cut + 1);
         count += Math.max(0, to - start + 1);
-        let previous: PlaytestFrame | undefined;
+        // The inherited cut is an input only if this interval still includes it.
+        let previous = start <= to && start > 1 && entry.parent && start === entry.cut + 1 && (!coverage || from < start)
+          ? this.ownedFrames(this.chain(entry.id, paths), start - 1, start - 1)[0].frame : undefined;
         for (let first = start; first <= to; first += 128) {
           check();
           const frames = this.readOwnFrames(entry.id, first, Math.min(first + 127, to));
           if (previous) this.validateInputClock(frames[0], previous);
-          previous = frames.at(-1);
+          for (const frame of frames) {
+            if (!validStoreTransition(frame, frame.step === 1 ? this.header.initial.store : previous?.store)) historyGaps++;
+            previous = frame;
+          }
           await yieldPage();
         }
       }
@@ -879,6 +915,7 @@ export class PlaytestArchive {
       }
     }
     check();
+    return { historyGaps };
   }
 
   /** Verify the source, all committed frames, and the assets included in a complete portable archive. */
@@ -1441,7 +1478,9 @@ export class PlaytestArchive {
     // Step zero belongs to the initial state, not a persisted checkpoint or input row.
     const previous = cut === 0 ? undefined : this.frames(parent, cut, cut)[0];
     if (cut === 0) this.frameTarget(parent, 0, source.frameId);
-    if (this.header.contract.inputFrames) this.validateInputClock(JSON.parse(json) as PlaytestFrame, previous);
+    const frame = JSON.parse(json) as PlaytestFrame;
+    requireStoreTransition(frame, previous?.store ?? this.header.initial.store);
+    if (this.header.contract.inputFrames) this.validateInputClock(frame, previous);
     this.requireBranchSlot(id);
     this.db.exec("INSERT INTO paths VALUES (?,?,?,'recording',?)", id, parent, cut, first);
     this.inheritRetention(id, parent);
@@ -1580,10 +1619,23 @@ export class PlaytestArchive {
 
   frameStoreHistory(timeline: string, step?: number, frameId?: string) {
     const target = this.frameTarget(timeline, step, frameId);
-    const commits = 'clock' in target.frame ? readPlaytestStoreCommits(target.frame) : undefined;
+    const detail = 'clock' in target.frame && target.frame.storeCommits;
+    const previous = target.step === 1 ? this.header.initial.store
+      : detail && (!detail.length || detail[0].operations) && target.step > this.visibleStartFor(timeline)
+        ? this.storeAt({ timeline, step: target.step - 1 }) : undefined;
+    const commits = 'clock' in target.frame ? checkedStoreCommits(target.frame, previous) : undefined;
     return { ok: true as const, timeline, step: target.step, frameId: target.frameId, available: commits !== undefined,
       status: commits !== undefined ? 'complete' as const : 'unavailable' as const,
       mode: this.header.contract.storeHistoryMode ?? 'inline' as const, commits: commits ?? [] };
+  }
+
+  /** One lookbehind per page, even across parent cuts. Never read below the selected root. */
+  private historyPage(chain: PlaytestPath[], first: number, last: number) {
+    const start = Math.max(first - 1, this.startOf(chain), 1);
+    const rows = this.ownedFrames(chain, start, last);
+    return rows.slice(first - start).map(({ frame }, i) => ({
+      frame, previous: frame.step === 1 ? this.header.initial.store : rows[first - start + i - 1]?.frame.store,
+    }));
   }
 
   /**
@@ -1628,15 +1680,15 @@ export class PlaytestArchive {
       // A small result limit should not turn a search through idle frames into single-frame reads.
       const size = Math.min(scan - offset, offset === 0 ? Math.min(32, limit) : 32);
       const first = start + delta * offset - (delta < 0 ? size - 1 : 0);
-      const frames = this.ownedFrames(chain, first, first + size - 1);
+      const frames = this.historyPage(chain, first, first + size - 1);
       const positions = this.frameCoordinates(chain, first, first + size - 1);
       offset += size;
       for (let i = 0; i < size; i++) {
         const at = delta > 0 ? i : size - 1 - i;
-        const { frame } = frames[at];
+        const { frame, previous } = frames[at];
         const { step, frameId } = positions[at];
         if (!frameId) throw new PlaytestArchiveError('unsupported', 'Store history pages require stable frame IDs');
-        const history = readPlaytestStoreCommits(frame);
+        const history = checkedStoreCommits(frame, previous);
         const count = history?.length ?? 0;
         let index = delta > 0 ? 0 : count - 1;
         if (cursor?.step === step) {
@@ -1672,35 +1724,38 @@ export class PlaytestArchive {
     this.requireStep(chain, from);
     this.requireStep(chain, to);
     if (to < from || to - from >= MAX_PLAYTEST_EXCERPT_POSITIONS) throw Error('Invalid Store history range');
-    const baseline = this.startOf(chain);
-    const anchor = Math.max(baseline, from - 1);
-    const initial = this.header.initial.store;
-    const base = anchor === 0 ? undefined : this.frameAt(chain, anchor).frame;
-    const ms = (frame?: Pick<PlaytestFrame, 'step' | 'simulationStep' | 'simulationTimeMs'>) =>
-      frame ? playtestSimulationTimeMs(frame) : 0;
-    const frames: ArchiveHistoryFrame[] = [{ state: base?.store ?? initial, reason: base ? 'checkpoint' : 'init', tickedTimeMs: ms(base), timestamp: 0 }];
-    const start = Math.max(1, from, anchor + 1);
-    let coveredFrom = start;
-    let bytes = playtestBytes(playtestJSON(frames[0]));
-    for (const recorded of this.ownedFrames(chain, start, to)) {
-      const { frame } = recorded;
-      const history = readPlaytestStoreCommits(frame);
-      if (history === undefined) {
+    const start = Math.max(1, from);
+    const anchor = start - 1;
+    const initialState = this.header.initial.store;
+    const frames: ArchiveHistoryFrame[] = [];
+    let coveredFrom = start, bytes = 0, tickedTimeMs = 0;
+    let previous: PlaytestObject | undefined;
+    if (anchor === 0 || anchor >= this.startOf(chain)) {
+      const base = anchor ? this.frameAt(chain, anchor).frame : undefined;
+      previous = base?.store ?? initialState;
+      tickedTimeMs = base ? playtestSimulationTimeMs(base) : 0;
+      frames.push({ state: previous, reason: base ? 'checkpoint' : 'init', tickedTimeMs, timestamp: 0 });
+      bytes = playtestBytes(playtestJSON(frames[0]));
+    }
+    for (const { frame } of this.ownedFrames(chain, start, to)) {
+      const history = checkedStoreCommits(frame, previous);
+      previous = frame.store;
+      tickedTimeMs = playtestSimulationTimeMs(frame);
+      if (!history || !history.length && !frames.length) {
         frames.length = 1;
-        frames[0] = { state: frame.store, reason: 'checkpoint', tickedTimeMs: ms(frame), timestamp: 0 };
+        frames[0] = { state: frame.store, reason: 'checkpoint', tickedTimeMs, timestamp: 0 };
         bytes = playtestBytes(playtestJSON(frames[0]));
         coveredFrom = frame.step + 1;
         continue;
       }
-      for (const { reason, timestamp, tickedTimeMs, store: state, operations } of history) {
-        const entry = { reason, timestamp, tickedTimeMs, state, ...(operations && { operations }) };
+      for (const { reason, timestamp, store: state, operations } of history) {
+        const entry = { reason, timestamp, tickedTimeMs, state, ...(frames.length && operations && { operations }) };
         bytes += playtestBytes(playtestJSON(entry));
         if (frames.length >= MAX_STORE_HISTORY_FRAMES || bytes > MAX_PLAYTEST_EXCERPT_BYTES) throw Error('Store history range exceeds its export budget');
         frames.push(entry);
       }
     }
-    return { timeline, from, to, coveredFrom, dump: { frames, currentFrameIndex: frames.length - 1,
-      initialState: initial, tickedTimeMs: ms(to ? this.frameAt(chain, to).frame : undefined) } };
+    return { timeline, from, to, coveredFrom, dump: { frames, currentFrameIndex: frames.length - 1, initialState, tickedTimeMs } };
   }
 
   /** A bounded suffix of the selected path, carried with a native checkpoint. */
@@ -1732,112 +1787,126 @@ export class PlaytestArchive {
     const { frame: target, ownerPath } = this.frameAt(chain, at.step);
     const tickedTimeMs = playtestSimulationTimeMs(target);
     const duration = this.header.storeHistoryDurationMs;
-    const oldest = Math.max(1, this.startOf(chain), at.step - MAX_STORE_HISTORY_FRAMES + 1);
-    let first = oldest;
-    let anchor: number | undefined;
-    if ('clock' in target && target.storeCommits === undefined) first = at.step;
-    else if (duration !== undefined && duration < tickedTimeMs) {
-      const cutoff = this.header.contract.variableDelta ? tickedTimeMs - duration
-        : this.simulationPosition(target) - duration * this.header.contract.tickRate / 1000;
-      first = yield* this.simulationBoundaryPages(chain, oldest, at.step, cutoff, true);
-      if (first > oldest) anchor = this.lastStoreHistoryAnchor(chain, oldest, first - 1) ?? (oldest === 1 ? 0 : oldest);
-    }
-    yield;
+    const oldest = Math.max(1, this.startOf(chain));
+    const { variableDelta, tickRate, historyRequirement: requirement } = this.header.contract;
+    const cutoff = duration === undefined || duration >= tickedTimeMs ? -Infinity : variableDelta
+      ? tickedTimeMs - duration : fixedHistoryCutoffStep(playtestSimulationStep(target), duration, tickRate);
+    const initialState = this.header.initial.store;
     const limits = new Set<HistoryLimit>();
     const gaps: number[] = [];
-    const gap = (step: number) => {
-      limits.add('gap');
-      if (gaps.at(-1) !== step) gaps.push(step);
-    };
-    if (oldest > 1 && first === oldest)
-      limits.add(oldest > this.startOf(chain) ? 'entry_limit' : 'retention');
-    const initialState = this.header.initial.store;
     const entries: { json: string; bytes: number; step: number; index: number; hasOperations: boolean }[] = [];
-    let lastState: PlaytestObject | undefined;
-    let bytes = playtestBytes(JSON.stringify(initialState)) + 120;
+    const budget = MAX_CHECKPOINT_HISTORY_BYTES - playtestBytes(JSON.stringify(initialState));
+    let bytes = 0;
     const push = (frame: ArchiveHistoryFrame, step: number, index = 0) => {
+      if (entries.length >= MAX_STORE_HISTORY_FRAMES) {
+        limits.add('entry_limit');
+        return false;
+      }
       const json = JSON.stringify(frame);
       const size = playtestBytes(json) + 1;
       entries.push({ json, bytes: size, step, index, hasOperations: frame.operations !== undefined });
-      lastState = frame.state;
       bytes += size;
-      while (entries.length > 1 && (bytes > MAX_CHECKPOINT_HISTORY_BYTES || entries.length > MAX_STORE_HISTORY_FRAMES)) {
-        limits.add(bytes > MAX_CHECKPOINT_HISTORY_BYTES ? 'byte_limit' : 'entry_limit');
-        bytes -= entries.shift()!.bytes;
-      }
+      // A crossing entry may still fit as a baseline once its operations are stripped.
+      if (bytes > budget) limits.add('byte_limit');
+      return bytes <= budget;
     };
-    if (first === 1 || anchor === 0) push({ state: initialState, reason: 'init', tickedTimeMs: 0, timestamp: 0 }, 0);
-    if (anchor) {
-      const [{ frame }] = this.ownedFrames(chain, anchor, anchor);
-      const last = frame.storeCommits?.at(-1);
-      if (frame.storeCommits === undefined) gap(frame.step);
-      push({ state: frame.store, reason: last?.reason ?? 'checkpoint', tickedTimeMs: playtestSimulationTimeMs(frame), timestamp: last?.timestamp ?? 0 }, frame.step, Math.max(0, (frame.storeCommits?.length ?? 1) - 1));
-    }
-    for (let page = first; page <= at.step; page += 32) {
-      for (const { frame } of this.ownedFrames(chain, page, Math.min(at.step, page + 31))) {
-        const commits = readPlaytestStoreCommits(frame);
-        if (commits === undefined) {
-          gap(frame.step);
-          for (const entry of entries) bytes -= entry.bytes;
-          entries.length = 0;
+
+    // Count actual commits, not input frames. An arbitrarily long run of empty
+    // frames can separate two commits at the same simulation time.
+    scan: {
+      let findBaseline = this.storeDeltas;
+      for (let high = at.step; high >= oldest;) {
+        yield;
+        const low = Math.max(oldest, high - 31);
+        const page = this.historyPage(chain, low, high);
+        for (let i = page.length - 1; i >= 0; i--) {
+          const { frame, previous } = page[i];
+          const commits = checkedStoreCommits(frame, previous);
+          if (!commits || !commits.length && !previous) {
+            if (!commits) {
+              limits.add('gap');
+              gaps.push(frame.step);
+            } else limits.add('retention');
+            push({ state: frame.store, reason: 'checkpoint', tickedTimeMs: playtestSimulationTimeMs(frame), timestamp: 0 }, frame.step);
+            break scan;
+          }
+          for (let index = commits.length - 1; index >= 0; index--) {
+            const { reason, timestamp, tickedTimeMs, store: state, operations } = commits[index];
+            if (!push({ reason, timestamp, tickedTimeMs, state, ...(operations && { operations }) }, frame.step, index)
+              || this.simulationPosition(frame) <= cutoff) break scan;
+          }
         }
-        if (!entries.length && !commits?.length)
-          push({ state: frame.store, reason: 'checkpoint', tickedTimeMs: playtestSimulationTimeMs(frame), timestamp: 0 }, frame.step);
-        for (const [index, { reason, timestamp, tickedTimeMs, store: state, operations }] of (commits ?? []).entries())
-          push({ reason, timestamp, tickedTimeMs, state, ...(operations && { operations }) }, frame.step, index);
+        high = low - 1;
+        // Past the window only the last write or gap can supply the baseline.
+        if (findBaseline && high > oldest && this.simulationPosition(page[0].frame) <= cutoff) {
+          findBaseline = false;
+          high = this.idleHistoryAnchor(chain, oldest, high, page[0].frame);
+        }
       }
-      yield;
+      if (oldest === 1) push({ state: initialState, reason: 'init', tickedTimeMs: 0, timestamp: 0 }, 0);
+      else limits.add('retention');
     }
-    // A legacy frame can supply its settled state even when it has no readable commits.
-    // Each entry was already encoded to count its bytes. Reuse it so the last page
-    // doesn't synchronously walk the entire history again or retain all its states.
-    const frames = entries.map(entry => entry.json);
-    if (entries[0]?.hasOperations) {
-      const { operations: _prior, ...base } = JSON.parse(frames[0]) as ArchiveHistoryFrame;
-      frames[0] = JSON.stringify(base);
-    }
-    if (!frames.length || playtestJSON(lastState) !== playtestJSON(target.store)) {
-      gap(at.step);
-      frames.push(JSON.stringify({ state: target.store, reason: 'checkpoint', tickedTimeMs, timestamp: 0 }));
-    }
-    const requirement = this.header.contract.historyRequirement;
-    const fromStep = entries[0]?.step ?? at.step;
-    const coverage = requirement && requirement !== 'diagnostic' ? {
-      fromStep, fromIndex: entries[0]?.index ?? 0, toStep: at.step,
-      toIndex: entries.at(-1)?.index ?? 0, gaps, entries: frames.length,
-      // A clip starting at step 1 retains the initial state outside its visible range.
-      fromFrameId: fromStep === 0 ? this.idAt('original', 0) : this.frameTarget(timeline, fromStep).frameId,
-      toFrameId: this.idAt(ownerPath, at.step),
-    } : undefined;
-    const tail = JSON.stringify({ currentFrameIndex: frames.length - 1, initialState, tickedTimeMs, coverage });
+    yield;
+    entries.reverse();
+
+    // The baseline has no preceding entry to apply its operations to. Account
+    // for the exact UTF-8 size including coverage, IDs and the initial snapshot.
     const prefix = '{"frames":[';
-    const suffix = '],' + tail.slice(1);
-    // Only a stripped anchor and a synthetic final checkpoint can differ from
-    // the strings metered above. Avoid rescanning up to 8 MiB on the last turn.
-    let size = playtestBytes(prefix + suffix) + frames.length - 1;
-    for (const [index, json] of frames.entries()) {
-      const entry = entries[index];
-      size += entry && !(index === 0 && entry.hasOperations) ? entry.bytes - 1 : playtestBytes(json);
+    const strict = requirement && requirement !== 'diagnostic';
+    const toFrameId = strict ? this.idAt(ownerPath, at.step) : undefined;
+    let size = 0, suffix = '';
+    while (entries.length) {
+      const base = entries[0];
+      if (base.hasOperations) {
+        const { operations: _prior, ...state } = JSON.parse(base.json) as ArchiveHistoryFrame;
+        bytes -= base.bytes;
+        base.json = JSON.stringify(state);
+        base.bytes = playtestBytes(base.json) + 1;
+        bytes += base.bytes;
+      }
+      const coverage = strict ? {
+        fromStep: base.step, fromIndex: base.index, toStep: at.step, toIndex: entries.at(-1)!.index,
+        gaps, entries: entries.length,
+        // A clip starting at step 1 keeps its initial state outside the visible range.
+        fromFrameId: base.step === 0 ? this.idAt('original', 0) : this.frameTarget(timeline, base.step).frameId,
+        toFrameId,
+      } : undefined;
+      const tail = JSON.stringify({ currentFrameIndex: entries.length - 1, initialState, tickedTimeMs, coverage });
+      suffix = '],' + tail.slice(1);
+      size = playtestBytes(prefix + suffix) + bytes - 1;
+      if (size <= MAX_CHECKPOINT_HISTORY_BYTES) break;
+      limits.add('byte_limit');
+      bytes -= entries.shift()!.bytes;
     }
-    if (frames.length > MAX_STORE_HISTORY_FRAMES) limits.add('entry_limit');
-    if (size > MAX_CHECKPOINT_HISTORY_BYTES) limits.add('byte_limit');
-    const fits = frames.length <= MAX_STORE_HISTORY_FRAMES && size <= MAX_CHECKPOINT_HISTORY_BYTES;
-    return { ...(fits && { history: prefix + frames.join(',') + suffix }), coverage: {
+    const fits = entries.length > 0;
+    return { ...(fits && { history: prefix + entries.map(entry => entry.json).join(',') + suffix }), coverage: {
       mode: this.header.contract.storeHistoryMode ?? 'inline',
       status: !fits || gaps.at(-1) === at.step ? 'unavailable' : limits.size ? 'partial' : 'complete',
-      reasons: [...limits], gaps, fromStep, toStep: at.step,
-      entries: fits ? frames.length : 0, bytes: fits ? size : 0,
+      reasons: [...limits], gaps, fromStep: entries[0]?.step ?? at.step, toStep: at.step,
+      entries: entries.length, bytes: fits ? size : 0,
     } };
   }
 
-  /** StoreHistory keeps the last settled entry at or before its time cutoff. */
-  private lastStoreHistoryAnchor(chain: PlaytestPath[], first: number, last: number) {
-    for (const { ownerPath, from, to } of [...this.frameWindows(chain, first, last)].reverse()) {
-      const query = `SELECT step FROM frames WHERE path=? AND step BETWEEN ? AND ?
-          AND json_array_length(json, '$.storeCommits') IS NOT 0 ORDER BY step DESC LIMIT 1`;
-      const row = this.db.one(query, ownerPath, from, to);
-      if (row) return Number(row.step);
+  private idleHistoryAnchor(chain: PlaytestPath[], oldest: number, high: number, idle: PlaytestFrame) {
+    const state = JSON.stringify(this.encodedState(idle));
+    for (const { ownerPath, from, to } of [...this.frameWindows(chain, oldest, high)].reverse()) {
+      // Only skip empty receipts with an empty delta or the same full snapshot.
+      const row = this.db.one(`SELECT step FROM frames WHERE path=? AND step BETWEEN ? AND ?
+        AND (json_extract(json, '$.storeCommits') IS NOT '[]' OR NOT (
+          (store_kind='delta' AND store_json='[]') OR (store_kind='full' AND store_json=?)))
+        ORDER BY step DESC LIMIT 1`, ownerPath, from, to, state);
+      const anchor = row ? Number(row.step) : from - 1;
+      if (anchor < to && this.db.one('SELECT count(*) AS n FROM frames WHERE path=? AND step BETWEEN ? AND ?',
+        ownerPath, anchor + 1, to)?.n !== to - anchor) throw Error('Playtest range has a gap');
+      if (row || from === oldest) {
+        // The first matching full snapshot may itself be a legacy false-empty
+        // write. If the preceding state differs, let the page reader locate it.
+        const step = Math.max(oldest, anchor);
+        if (step === high || playtestJSON(this.frameAt(chain, step).frame.store) !== playtestJSON(idle.store)) return high;
+        return step;
+      }
     }
+    return high;
   }
 
   private planPosition(selector: PlaytestFrameSelector, named: boolean) {
@@ -2287,10 +2356,18 @@ export class PlaytestArchive {
     const project = this.project();
     if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
     copy.setProject(project);
-    for (let start = Math.max(1, copy.replayStart); start <= last; start += 32) {
+    const startStep = Math.max(1, copy.replayStart);
+    // The source can still prove a gap at the new root before its predecessor is omitted.
+    let previous = startStep === 1 ? this.header.initial.store
+      : startStep > this.startOf(chain) ? this.frameAt(chain, startStep - 1).frame.store : undefined;
+    for (let start = startStep; start <= last; start += 32) {
       check();
       const end = Math.min(last, start + 31);
       const batch = this.ownedFrames(chain, start, end);
+      for (const { frame } of batch) {
+        if (frame.storeCommits?.length === 0 && !validStoreTransition(frame, previous)) delete frame.storeCommits;
+        previous = frame.store;
+      }
       const ids = this.frameCoordinates(chain, start, end).map(item => item.frameId);
       transaction(db, () => copy.appendFrames('original', batch.map(item => item.frame), false,
         ids));
@@ -2298,7 +2375,8 @@ export class PlaytestArchive {
     }
     const requirement = this.header.contract.historyRequirement;
     if (needsCheckpoint && requirement && requirement !== 'diagnostic'
-      && !checkpointHistorySatisfies(requirement, copy.checkpointStoreHistory('original', first), first, this.header.storeHistoryDurationMs))
+      && !checkpointHistorySatisfies(requirement, copy.checkpointStoreHistory('original', first), first, this.header.storeHistoryDurationMs,
+        this.header.contract.variableDelta ? undefined : playtestSimulationStep(copy.frameTarget('original', first).frame)))
       throw new PlaytestArchiveError('checkpoint_unavailable', 'Insufficient checkpoint history at step ' + first);
     await this.copyClipObservations(db, chain, first, last, lastObservationId, check, yieldPage,
       preview && new Set(preview.notes.map(note => note.id)));
@@ -2536,8 +2614,9 @@ export class PlaytestArchive {
     if (first > timeline.through + 1) throw Error('Playtest frame gap');
     const committed = first <= timeline.through ? this.readOwnFrames(path, first, Math.min(last, timeline.through)) : [];
     let tail: StoreTail | undefined;
-    let previous = this.header.contract.inputFrames && first > 1 && first > this.startOf(chain)
-      ? this.frameAt(chain, first - 1).frame : undefined;
+    const replayStart = timeline.retainedFrom ?? clipReplayStart(this.header.clip);
+    let previous = first > 1 && first > replayStart && (this.header.contract.inputFrames || frames[0]?.storeCommits !== undefined)
+      ? this.ownedFrames(chain, first - 1, first - 1)[0].frame : undefined;
     if (this.storeDeltas && last > timeline.through && timeline.through > timeline.cut) {
       const base = committed.at(-1) ?? (previous?.step === timeline.through
         ? previous : this.readOwnFrames(path, timeline.through, timeline.through)[0]);
@@ -2547,6 +2626,7 @@ export class PlaytestArchive {
       const step = first + index;
       const json = this.validatedFrameJSON(frame, step);
       this.validateInputClock(frame, previous);
+      if (step > timeline.through) requireStoreTransition(frame, step === 1 ? this.header.initial.store : previous?.store);
       previous = frame;
       if (step <= timeline.through) {
         if (playtestJSON(committed[index]) !== json) throw Error('Playtest frame conflicts with committed data');
