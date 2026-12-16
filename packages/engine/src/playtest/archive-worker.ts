@@ -629,7 +629,9 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           throw Error('归档已切换，请重新选择时间线');
         return archive.timelineDigest(request.path, request.through, () => check(id), request.from);
       case 'frames': return archive.frames(request.path, request.first, request.last, request.anchor);
-      case 'replay-frames': return archive.replayFrames(request.path, request.first, request.last, request.anchor);
+      case 'replay-frames': return db.transaction(() => request.compareCommits === true
+        ? archive.checkedReplayFrames(request.path, request.first, request.last, request.anchor, request.expectedRevision)
+        : archive.replayFrames(request.path, request.first, request.last, request.anchor, request.expectedRevision));
       case 'clip-checkpoint': return archive.clipCheckpoint(request.timeline);
       case 'continuation-expectation': return archive.continuationExpectation(request.timeline, request.step, request.frameId);
       case 'prepare-fork':

@@ -2,10 +2,10 @@ import {prepareWorkerRelease} from '@godot-js/engine/browser/release-adapter';
 import {DEFAULT_DEADLINES,type BrowserArtifact} from '@godot-js/engine/browser/protocol';
 import type {VerifiedRelease} from '@godot-js/engine/browser/verified-loader';
 import {assertArtifactReceipt,canonicalIdentityJson} from '@godot-js/engine/identities';
-import {samePlaytestRuntime,type PlaytestReleaseDocument,type PlaytestSiteDocument} from '@godot-js/engine/playtest/archive';
-import {validPlaytestContract,validPlaytestState,type PlaytestObject} from '@godot-js/engine/playtest/game';
-import type {PlaytestSession} from '@godot-js/engine/playtest/session';
-import {assertArtifactTarget,assertCompiledRelease,assertSameRelease,type ReleaseContext} from './release-context';
+import {samePlaytestRuntime,type PlaytestHeader,type PlaytestReleaseDocument,type PlaytestSiteDocument} from '@godot-js/engine/playtest/archive';
+import {playtestJSON,validPlaytestContract,validPlaytestState,type PlaytestObject} from '@godot-js/engine/playtest/game';
+import {checkPlaytestWrite,PlaytestCommandRejected,type PlaytestSession,type PlaytestSessionEvent} from '@godot-js/engine/playtest/session';
+import {assertArtifactTarget,assertCompiledRelease,assertSameRelease,type ReleaseContext} from './release-context.ts';
 
 export interface PlaytestReleaseInputs {
  descriptorBytes:Uint8Array;
@@ -16,7 +16,16 @@ export interface PlaytestPreviewRelease extends VerifiedRelease {
  playtestReleaseInputs:PlaytestReleaseInputs;
 }
 
-export async function readPlaytestBaseline(session:PlaytestSession,signal?:AbortSignal,capture=false,initialStorage?:PlaytestObject){
+// Older drivers report the current position in describe but omit it on fork and takeover.
+// The caller has already matched describe against the selected parked frame.
+export function confirmsPlaytestPosition(driver:PlaytestSessionEvent,receipt:PlaytestSessionEvent){
+ if(receipt.positionId===undefined)return !driver.compareCommits&&!driver.inputHandoff;
+ return receipt.positionId===(driver.positionId??0);
+}
+
+export async function readPlaytestBaseline(session:PlaytestSession,signal?:AbortSignal,capture=false,initialStorage?:PlaytestObject,
+ intent?:{mode:'write'|'park';header?:PlaytestHeader;inputHandoff?:'script'}){
+ // Capture discovery and write intent are independent. A parked replay can start in a preview run.
  const deadline=performance.now()+DEFAULT_DEADLINES.starting;
  let seed=initialStorage;
  while(performance.now()<deadline){
@@ -28,13 +37,25 @@ export async function readPlaytestBaseline(session:PlaytestSession,signal?:Abort
    if(validPlaytestContract(status.contract)&&validPlaytestState(status.initial,status.contract)){
     if(status.step!==0)throw Error('录制和重跑需要新启动的运行');
     if(status.controlled===true&&(!capture||status.recording==='eligible')){
+     let compareCommits=false;
+     if(intent){
+      try{compareCommits=checkPlaytestWrite(status,intent.header,intent.inputHandoff);}
+      catch(error){
+       // Old builds can still park for inspection. A subsequent write needs a new, verified position.
+       if(intent.mode==='write'||!(error instanceof PlaytestCommandRejected)
+        || !['store-commit-comparison-unavailable','store-history-duration-mismatch'].includes(error.message))throw error;
+      }
+     }
      if(seed!==undefined){
       await session.send('seed-storage',{storage:seed});
       signal?.throwIfAborted();
       seed=undefined;
       continue;
      }
+     if(initialStorage!==undefined&&intent&&playtestJSON(status.initial.storage??null)!==playtestJSON(initialStorage))
+      throw Error('初始 KV 与请求不一致');
      return {contract:status.contract,initial:status.initial,controlled:true,recording:status.recording,
+      compareCommits,...(status.inputHandoff==='script'&&{inputHandoff:status.inputHandoff}),
       ...(status.takeoverValidation===true&&{takeoverValidation:true}),
       rollingCapture:status.rollingCapture===true,storeHistoryDurationMs:status.storeHistoryDurationMs};
     }

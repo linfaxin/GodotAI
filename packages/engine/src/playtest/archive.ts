@@ -42,7 +42,7 @@ export interface PlaytestHistoryReceipt {
   history?: string;
   coverage: {
     status: 'complete' | 'partial' | 'unavailable';
-    mode: 'inline' | 'detailed';
+    mode: 'inline' | 'detailed' | 'dense';
     reasons: HistoryLimit[];
     fromStep: number;
     toStep: number;
@@ -899,7 +899,7 @@ export class PlaytestArchive {
           const frames = this.readOwnFrames(entry.id, first, Math.min(first + 127, to));
           if (previous) this.validateInputClock(frames[0], previous);
           for (const frame of frames) {
-            if (!validStoreTransition(frame, frame.step === 1 ? this.header.initial.store : previous?.store)) historyGaps++;
+            if (!this.hasHistory(entry.id, frame, frame.step === 1 ? this.header.initial.store : previous?.store)) historyGaps++;
             previous = frame;
           }
           await yieldPage();
@@ -1493,8 +1493,7 @@ export class PlaytestArchive {
   }
 
   frames(path: string, first: number, last: number, anchor?: Pick<PlaytestFramePosition, 'step' | 'frameId'>): PlaytestFrame[] {
-    if (anchor?.frameId !== undefined) this.resolvePosition({ timeline: path, step: anchor.step, frameId: anchor.frameId });
-    return this.readFrames(path, first, last, 'visible');
+    return this.readFrames(path, first, last, 'visible', anchor);
   }
 
   /** List the selected path's frame coordinates without loading frame payloads. */
@@ -1541,25 +1540,34 @@ export class PlaytestArchive {
     return items;
   }
 
-  replayFrames(path: string, first: number, last: number, anchor?: Pick<PlaytestFramePosition, 'step' | 'frameId'>): PlaytestFrame[] {
-    if (anchor?.frameId !== undefined) this.resolvePosition({ timeline: path, step: anchor.step, frameId: anchor.frameId });
-    return this.readFrames(path, first, last, 'replay');
+  replayFrames(path: string, first: number, last: number, anchor?: Pick<PlaytestFramePosition, 'step' | 'frameId'>,
+    expectedRevision?: string): PlaytestFrame[] {
+    return this.readFrames(path, first, last, 'replay', anchor, expectedRevision);
   }
 
-  private readFrames(path: string, first: number, last: number, range: 'visible' | 'replay') {
+  /** Playback may only compare provable receipts. The source and its logical digest retain the original frames. */
+  checkedReplayFrames(path: string, first: number, last: number, anchor?: Pick<PlaytestFramePosition, 'step' | 'frameId'>,
+    expectedRevision?: string): PlaytestFrame[] {
+    return this.readFrames(path, first, last, 'checked', anchor, expectedRevision);
+  }
+
+  private readFrames(path: string, first: number, last: number, range: 'visible' | 'replay' | 'checked',
+    anchor?: Pick<PlaytestFramePosition, 'step' | 'frameId'>, expectedRevision?: string) {
+    if (expectedRevision !== undefined) this.readOptions({ expectedRevision });
+    if (anchor?.frameId !== undefined) this.resolvePosition({ timeline: path, step: anchor.step, frameId: anchor.frameId });
     if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last - first >= 128)
       throw Error('Invalid playtest frame range');
     const chain = this.chain(path);
     const start = range === 'visible' ? this.startOf(chain) : chain.at(-1)!.retainedFrom ?? clipReplayStart(this.header.clip);
     this.requireStep(chain, first, start);
     this.requireStep(chain, last, start);
-    return this.ownedFrames(chain, first, last).map(({ frame }) => frame);
+    return this.framePage(chain, first, last, range === 'checked').map(({ frame }) => frame);
   }
 
   private frameAt(chain: PlaytestPath[], step: number) {
     this.requireStep(chain, step);
     if (!step) return { ownerPath: 'original', frame: { ...this.header.initial, step: 0 as const } };
-    return this.ownedFrames(chain, step, step)[0];
+    return this.framePage(chain, step, step)[0];
   }
 
   private hasFrameIds() {
@@ -1618,23 +1626,42 @@ export class PlaytestArchive {
   }
 
   frameStoreHistory(timeline: string, step?: number, frameId?: string) {
-    const target = this.frameTarget(timeline, step, frameId);
-    const detail = 'clock' in target.frame && target.frame.storeCommits;
-    const previous = target.step === 1 ? this.header.initial.store
-      : detail && (!detail.length || detail[0].operations) && target.step > this.visibleStartFor(timeline)
-        ? this.storeAt({ timeline, step: target.step - 1 }) : undefined;
-    const commits = 'clock' in target.frame ? checkedStoreCommits(target.frame, previous) : undefined;
-    return { ok: true as const, timeline, step: target.step, frameId: target.frameId, available: commits !== undefined,
+    const at = this.resolvePosition({ timeline, step, frameId });
+    const chain = this.chain(timeline);
+    this.requireStep(chain, at.step);
+    const row = at.step ? this.historyPage(chain, at.step, at.step)[0] : undefined;
+    const commits = row && this.historyCommits(row.ownerPath, row.frame, row.previous);
+    return { ok: true as const, timeline, step: at.step, frameId: this.idAt(row?.ownerPath ?? 'original', at.step), available: commits !== undefined,
       status: commits !== undefined ? 'complete' as const : 'unavailable' as const,
       mode: this.header.contract.storeHistoryMode ?? 'inline' as const, commits: commits ?? [] };
   }
 
+  // An isolated empty root can be copied, but cannot prove a zero-write step.
+  // A dense receipt that disagrees with a known predecessor is corruption.
+  private hasHistory(path: string, frame: PlaytestFrame, previous?: PlaytestObject, valid = validStoreTransition(frame, previous)) {
+    if (!valid && this.header.contract.storeHistoryMode === 'dense') throw new InvalidPlaytestFrame(path, frame.step);
+    return valid && (frame.storeCommits?.length !== 0 || previous !== undefined);
+  }
+
+  private historyCommits(path: string, frame: PlaytestFrame, previous?: PlaytestObject) {
+    const commits = checkedStoreCommits(frame, previous);
+    return this.hasHistory(path, frame, previous, commits !== undefined) ? commits : undefined;
+  }
+
+  private framePage(chain: PlaytestPath[], first: number, last: number, stripGaps = false) {
+    if (!stripGaps && this.header.contract.storeHistoryMode !== 'dense') return this.ownedFrames(chain, first, last);
+    return this.historyPage(chain, first, last).map(({ ownerPath, frame, previous }) => {
+      if (!this.hasHistory(ownerPath, frame, previous) && stripGaps) delete frame.storeCommits;
+      return { ownerPath, frame };
+    });
+  }
+
   /** One lookbehind per page, even across parent cuts. Never read below the selected root. */
   private historyPage(chain: PlaytestPath[], first: number, last: number) {
-    const start = Math.max(first - 1, this.startOf(chain), 1);
+    const start = Math.max(first - 1, chain.at(-1)!.retainedFrom ?? clipReplayStart(this.header.clip), 1);
     const rows = this.ownedFrames(chain, start, last);
-    return rows.slice(first - start).map(({ frame }, i) => ({
-      frame, previous: frame.step === 1 ? this.header.initial.store : rows[first - start + i - 1]?.frame.store,
+    return rows.slice(first - start).map(({ ownerPath, frame }, i) => ({
+      ownerPath, frame, previous: frame.step === 1 ? this.header.initial.store : rows[first - start + i - 1]?.frame.store,
     }));
   }
 
@@ -1685,10 +1712,10 @@ export class PlaytestArchive {
       offset += size;
       for (let i = 0; i < size; i++) {
         const at = delta > 0 ? i : size - 1 - i;
-        const { frame, previous } = frames[at];
+        const { ownerPath, frame, previous } = frames[at];
         const { step, frameId } = positions[at];
         if (!frameId) throw new PlaytestArchiveError('unsupported', 'Store history pages require stable frame IDs');
-        const history = checkedStoreCommits(frame, previous);
+        const history = this.historyCommits(ownerPath, frame, previous);
         const count = history?.length ?? 0;
         let index = delta > 0 ? 0 : count - 1;
         if (cursor?.step === step) {
@@ -1729,17 +1756,14 @@ export class PlaytestArchive {
     const initialState = this.header.initial.store;
     const frames: ArchiveHistoryFrame[] = [];
     let coveredFrom = start, bytes = 0, tickedTimeMs = 0;
-    let previous: PlaytestObject | undefined;
     if (anchor === 0 || anchor >= this.startOf(chain)) {
       const base = anchor ? this.frameAt(chain, anchor).frame : undefined;
-      previous = base?.store ?? initialState;
       tickedTimeMs = base ? playtestSimulationTimeMs(base) : 0;
-      frames.push({ state: previous, reason: base ? 'checkpoint' : 'init', tickedTimeMs, timestamp: 0 });
+      frames.push({ state: base?.store ?? initialState, reason: base ? 'checkpoint' : 'init', tickedTimeMs, timestamp: 0 });
       bytes = playtestBytes(playtestJSON(frames[0]));
     }
-    for (const { frame } of this.ownedFrames(chain, start, to)) {
-      const history = checkedStoreCommits(frame, previous);
-      previous = frame.store;
+    for (const { ownerPath, frame, previous } of this.historyPage(chain, start, to)) {
+      const history = this.historyCommits(ownerPath, frame, previous);
       tickedTimeMs = playtestSimulationTimeMs(frame);
       if (!history || !history.length && !frames.length) {
         frames.length = 1;
@@ -1794,6 +1818,7 @@ export class PlaytestArchive {
     const initialState = this.header.initial.store;
     const limits = new Set<HistoryLimit>();
     const gaps: number[] = [];
+    let syntheticStep: number | undefined;
     const entries: { json: string; bytes: number; step: number; index: number; hasOperations: boolean }[] = [];
     const budget = MAX_CHECKPOINT_HISTORY_BYTES - playtestBytes(JSON.stringify(initialState));
     let bytes = 0;
@@ -1820,13 +1845,14 @@ export class PlaytestArchive {
         const low = Math.max(oldest, high - 31);
         const page = this.historyPage(chain, low, high);
         for (let i = page.length - 1; i >= 0; i--) {
-          const { frame, previous } = page[i];
-          const commits = checkedStoreCommits(frame, previous);
-          if (!commits || !commits.length && !previous) {
-            if (!commits) {
-              limits.add('gap');
-              gaps.push(frame.step);
-            } else limits.add('retention');
+          const { ownerPath, frame, previous } = page[i];
+          const commits = this.historyCommits(ownerPath, frame, previous);
+          // A hidden predecessor can validate a receipt, never supply a visible checkpoint baseline.
+          if (!commits || !commits.length && frame.step === oldest && oldest > 1) {
+            if (!commits) gaps.push(frame.step);
+            // A retained idle root still provides the settled snapshot for diagnostic restoration.
+            limits.add(!commits && (previous || frame.storeCommits === undefined) ? 'gap' : 'retention');
+            syntheticStep = frame.step;
             push({ state: frame.store, reason: 'checkpoint', tickedTimeMs: playtestSimulationTimeMs(frame), timestamp: 0 }, frame.step);
             break scan;
           }
@@ -1866,7 +1892,7 @@ export class PlaytestArchive {
       }
       const coverage = strict ? {
         fromStep: base.step, fromIndex: base.index, toStep: at.step, toIndex: entries.at(-1)!.index,
-        gaps, entries: entries.length,
+        gaps, entries: entries.length, ...(base.step === syntheticStep && { synthetic: true }),
         // A clip starting at step 1 keeps its initial state outside the visible range.
         fromFrameId: base.step === 0 ? this.idAt('original', 0) : this.frameTarget(timeline, base.step).frameId,
         toFrameId,
@@ -1881,7 +1907,7 @@ export class PlaytestArchive {
     const fits = entries.length > 0;
     return { ...(fits && { history: prefix + entries.map(entry => entry.json).join(',') + suffix }), coverage: {
       mode: this.header.contract.storeHistoryMode ?? 'inline',
-      status: !fits || gaps.at(-1) === at.step ? 'unavailable' : limits.size ? 'partial' : 'complete',
+      status: !fits || limits.has('gap') && gaps.at(-1) === at.step ? 'unavailable' : limits.size ? 'partial' : 'complete',
       reasons: [...limits], gaps, fromStep: entries[0]?.step ?? at.step, toStep: at.step,
       entries: entries.length, bytes: fits ? size : 0,
     } };
@@ -1961,6 +1987,7 @@ export class PlaytestArchive {
     const invalid = (code: 'invalid_task' | 'read_failed' | 'frame_unavailable', error: unknown) => ({ ok: false as const, error: {
       code, message: error instanceof Error ? error.message : String(error),
     } });
+    let historyBytes = 0;
     const rows = Array.from(tasks, input => {
       let task: PlaytestStoreTask<PlaytestFrameSelector>;
       try { task = parseStoreTask(input, fallback); }
@@ -1973,6 +2000,13 @@ export class PlaytestArchive {
             const history = this.frameStoreHistory(at.timeline, at.step, at.frameId);
             if (ids && !history.available)
               return { op, ...history, ...invalid('read_failed', Error('No Store history was recorded for this frame')) };
+            if (this.header.contract.storeHistoryMode === 'dense') {
+              // Charge whole commit arrays in order, with a separator between successful tasks.
+              const size = playtestBytes(JSON.stringify(history.commits)) + (historyBytes ? 1 : 0);
+              if (historyBytes + size > MAX_PLAYTEST_EXCERPT_BYTES)
+                throw Error('Store history exceeds the plan budget. Use storeCommitPage for larger results.');
+              historyBytes += size;
+            }
             return { op, ...history };
           }
           if (op === 'evidence') return { ok: true as const, op, ...this.frameEvidence(at.timeline, at.step, at.frameId) };
@@ -2050,6 +2084,11 @@ export class PlaytestArchive {
       throw Error('Playtest input and simulation clocks do not follow the previous frame');
   }
 
+  private validArchivedFrame(frame: unknown, step: number): frame is PlaytestFrame {
+    return validPlaytestFrame(frame, this.header.contract, step)
+      && (this.header.contract.storeHistoryMode !== 'dense' || frame.storeCommits !== undefined);
+  }
+
   private readOwnFrames(path: string, first: number, last: number): PlaytestFrame[] {
     if (!this.storeDeltas) {
       const rows = this.db.all(`SELECT step, CASE WHEN typeof(json)='text' AND length(CAST(json AS BLOB))<=? THEN json END AS json
@@ -2061,7 +2100,7 @@ export class PlaytestArchive {
         try {
           if (typeof row.json !== 'string') throw Error();
           const frame: unknown = JSON.parse(row.json);
-          if (!validPlaytestFrame(frame, this.header.contract, step)) throw Error();
+          if (!this.validArchivedFrame(frame, step)) throw Error();
           this.validateInputClock(frame, result.at(-1));
           // A legacy or unusable checkpoint does not prevent reading and replaying this frame.
           if (playtestBytes(playtestJSON(frame)) > playtestFrameBudget(this.header.contract)) throw Error();
@@ -2099,7 +2138,7 @@ export class PlaytestArchive {
           || !Object.hasOwn(state, 'store') || !Object.hasOwn(state, 'storage'))) throw Error();
         const frame = combined ? { ...receipt, store: state.store, storage: state.storage } : { ...receipt, store: state };
         // A missing or unusable checkpoint can still be replayed from the start.
-        if (!validPlaytestFrame(frame, this.header.contract, step)) throw Error();
+        if (!this.validArchivedFrame(frame, step)) throw Error();
         this.validateInputClock(frame, previousFrame);
         previousFrame = frame;
         validateParsedPlaytestData(receipt);
@@ -2357,17 +2396,11 @@ export class PlaytestArchive {
     if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
     copy.setProject(project);
     const startStep = Math.max(1, copy.replayStart);
-    // The source can still prove a gap at the new root before its predecessor is omitted.
-    let previous = startStep === 1 ? this.header.initial.store
-      : startStep > this.startOf(chain) ? this.frameAt(chain, startStep - 1).frame.store : undefined;
     for (let start = startStep; start <= last; start += 32) {
       check();
       const end = Math.min(last, start + 31);
-      const batch = this.ownedFrames(chain, start, end);
-      for (const { frame } of batch) {
-        if (frame.storeCommits?.length === 0 && !validStoreTransition(frame, previous)) delete frame.storeCommits;
-        previous = frame.store;
-      }
+      // Normalize legacy gaps before dropping a predecessor. Dense clips must keep even an isolated empty receipt.
+      const batch = this.framePage(chain, start, end, this.header.contract.storeHistoryMode !== 'dense');
       const ids = this.frameCoordinates(chain, start, end).map(item => item.frameId);
       transaction(db, () => copy.appendFrames('original', batch.map(item => item.frame), false,
         ids));
@@ -2434,7 +2467,7 @@ export class PlaytestArchive {
     let bytes = playtestBytes(playtestExcerptJSON(excerpt));
     if (bytes > MAX_PLAYTEST_EXCERPT_BYTES) throw Error('回放超过 8 MiB，请缩短区间');
     for (let step = Math.max(1, first); step <= last; step += 32) {
-      const page = this.ownedFrames(chain, step, Math.min(last, step + 31));
+      const page = this.framePage(chain, step, Math.min(last, step + 31));
       for (const { frame, ownerPath } of page) {
         const { step, input, held, store, native, assertions, clock, kind, simulationStep, inputTimeMs, simulationTimeMs, deltaMs, storageOnly } = frame;
         const item = { step, input, held, store, native, assertions, clock, ownerPath: this.sourceOwnerPath(step) ?? ownerPath,
@@ -2450,7 +2483,7 @@ export class PlaytestArchive {
   }
 
   private validatedFrameJSON(frame: unknown, step: number) {
-    if (!validPlaytestFrame(frame, this.header.contract, step)) throw Error('Invalid playtest batch frame');
+    if (!this.validArchivedFrame(frame, step)) throw Error('Invalid playtest batch frame');
     if (this.header.contract.checkpointVersion === 1 && !this.header.clip?.replayPrefix && !validPlaytestCheckpointFields(frame, this.header.contract))
       throw Error('Invalid playtest batch checkpoint');
     const json = playtestJSON(frame);

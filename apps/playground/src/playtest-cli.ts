@@ -4,7 +4,7 @@ import { WorkerPreviewRunner, type GameProbeInput } from '@godot-js/engine/brows
 import type { PlaytestHeader, PlaytestSiteDocument } from '@godot-js/engine/playtest/archive';
 import type { PlaytestFrame, PlaytestState, PlaytestStepRequest } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
-import { PlaytestCandidateComparison, PlaytestSession, type PlaytestCandidateMode, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
+import { PlaytestCandidateComparison, PlaytestCommandRejected, PlaytestSession, type PlaytestCandidateMode, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
 import { prepareArchivedPlaytest, prepareBrowserArtifact } from '@godot-js/project-tools/browser';
 import { readPlaytestBaseline } from './playtest-preview-context';
 
@@ -19,7 +19,8 @@ const bytes = async (path: string) => new Uint8Array(await (await request(path))
 let runner: WorkerPreviewRunner | undefined;
 let session: PlaytestSession;
 let recorder: PlaytestRecording | undefined;
-let manualStep: { captureId: number; mode: 'record' | 'branch'; step?: number } | undefined;
+let manualStep: { captureId: number; mode: 'record' | 'branch'; step?: number; takeoverRequest?: number } | undefined;
+let write: { compareCommits: boolean; inputHandoff?: 'script' } | undefined;
 
 type SceneQuery = Pick<GameProbeInput, 'props' | 'tree'>;
 
@@ -60,7 +61,8 @@ const commitFrames = (frames: readonly PlaytestFrame[], captureId?: number) =>
   }).commitPlaytestFrames(frames, captureId);
 
 const playtestCLI = {
-  async open(root: string, archived: boolean, capture = false) {
+  async open(root: string, archived: boolean, capture = false, inputHandoff?: 'script') {
+    write = undefined;
     const [descriptorBytes, siteManifestBytes, header] = await Promise.all([
       bytes(root + 'engine-release.json'),
       bytes(root + 'manifest.json'),
@@ -97,11 +99,13 @@ const playtestCLI = {
       const run = await runner.run({ ...artifact, manifest: { ...manifest, releaseContext } },
         capture ? { playtestPurpose: 'capture' } : undefined);
       session = new PlaytestSession(runner, run.runId);
-      const { contract, initial, controlled, recording, rollingCapture, storeHistoryDurationMs, takeoverValidation } =
-        await readPlaytestBaseline(session, undefined, capture, header.initial?.storage);
+      const { contract, initial, controlled, recording, rollingCapture, storeHistoryDurationMs, takeoverValidation, compareCommits } =
+        await readPlaytestBaseline(session, undefined, capture, header.initial?.storage,
+          capture ? { mode: 'write', header: archived ? header : undefined, inputHandoff } : undefined);
+      if (capture) write = { compareCommits, inputHandoff };
       if (!controlled) throw Error('Playtest requires a controlled 60 Hz project and a matching Direct preview');
       const { runId, workerId, runConfigurationHash } = run;
-      return { contract, initial, recording, rollingCapture, storeHistoryDurationMs, takeoverValidation,
+      return { contract, initial, recording, rollingCapture, storeHistoryDurationMs, takeoverValidation, compareCommits, inputHandoff,
         identity: { runId, workerId, runConfigurationHash }, target: facts, releaseContext };
     } catch (error) {
       if (!recent.length) throw error;
@@ -109,7 +113,10 @@ const playtestCLI = {
     } finally { unsubscribe(); }
   },
 
-  async beginRecording(manual = false, branch?: { timeline: string; cut: number }, rolling = false) {
+  async beginRecording(manual = false, branch?: { timeline: string; cut: number }, rolling = false, inputHandoff?: 'script') {
+    if (!write || write.inputHandoff !== inputHandoff || inputHandoff && (!manual || !branch?.cut))
+      throw Error('Recording input handoff was not negotiated');
+    if (branch && write.compareCommits && !session.comparingCommits) throw Error('store-commit-comparison-unconfirmed');
     const command = branch ? 'takeover' : 'record';
     let captureId: number | undefined;
     const commit = (frames: readonly PlaytestFrame[]) => commitFrames(frames, captureId);
@@ -129,12 +136,18 @@ const playtestCLI = {
     });
     void capture.result.then(unsubscribe);
     try {
-      const receipt = await session.send(command, { manual, rolling });
+      const receipt = await session.send(command, { manual, rolling,
+        ...(write.compareCommits && { compareCommits: true }),
+        ...(branch && { step: branch.cut, positionId: 0 }), ...(inputHandoff && { inputHandoff }) });
+      if (branch && (write.compareCommits || inputHandoff) && (receipt.step !== branch.cut || receipt.positionId !== 0))
+        throw Error('takeover-position-unconfirmed');
+      if (inputHandoff && !receipt.request) throw Error('input-handoff-unconfirmed');
       if (branch && manual && receipt.manual !== true)
         throw Error('This archived build supports keyboard actions for branch recording. Use an actions script.');
       if (receipt.command !== command || !receipt.captureId || receipt.captureId !== captureId || manual && receipt.manual !== true || branch && manual && receipt.step !== branch.cut)
         throw Error('Recording did not receive the requested input capture identity');
-      if (manual) manualStep = { captureId: receipt.captureId, mode: branch ? 'branch' : 'record' };
+      if (manual) manualStep = { captureId: receipt.captureId, mode: branch ? 'branch' : 'record',
+        ...(inputHandoff && { step: branch!.cut, takeoverRequest: receipt.request }) };
     } catch (error) {
       await capture.end('recording-unconfirmed', String(error));
       throw error;
@@ -144,7 +157,8 @@ const playtestCLI = {
   async stepRecording(advance: PlaytestStepRequest) {
     const capture = recorder;
     if (!capture || capture.stopping) return;
-    const receipt = await session.captureStep(advance);
+    const script = manualStep?.takeoverRequest ? { takeoverRequest: manualStep.takeoverRequest, fromStep: manualStep.step! } : undefined;
+    const receipt = await session.captureStep(advance, script);
     if (manualStep && recorder === capture) manualStep.step = receipt.step;
     if (!capture.stopping) return receipt;
   },
@@ -179,12 +193,14 @@ const playtestCLI = {
     if (!capture) return undefined;
     if (capture.stopping || reason !== 'complete') return capture.end(reason, error);
     try {
-      const receipt = await session.send('end-recording');
+      const takeoverRequest = manualStep?.takeoverRequest;
+      const receipt = await session.send('end-recording', takeoverRequest ? { takeoverRequest } : {});
       if (receipt.command !== 'end-recording' || receipt.step !== capture.receivedThrough
         || manualStep && receipt.captureId !== undefined && receipt.captureId !== manualStep.captureId)
         return capture.end('recording-unconfirmed');
       return { ...await capture.end(), observedThrough: receipt.step };
     } catch (error) {
+      if (manualStep?.takeoverRequest && error instanceof PlaytestCommandRejected && error.message === 'capture-input-pending') throw error;
       return capture.end('recording-unconfirmed', String(error));
     }
   },
@@ -198,6 +214,7 @@ const playtestCLI = {
     candidate?: { assertion: string; preserveThrough: number; mode: PlaytestCandidateMode; initial: PlaytestState };
   }) {
     const plan = options.candidate;
+    const compareCommits = !plan && write?.compareCommits === true;
     const frames: PlaytestFrame[] = [];
     const flush = async () => {
       if (frames.length) await commitFrames(frames.splice(0));
@@ -233,11 +250,11 @@ const playtestCLI = {
     let restoredFrom: number | undefined;
     try {
       if (options.checkpoint) {
-        const receipt = await session.restore(options.checkpoint, target, readFrames, { signal, history: options.history });
+        const receipt = await session.restore(options.checkpoint, target, readFrames, { signal, history: options.history, compareCommits });
         restoredFrom = options.checkpoint.step;
         if (target === restoredFrom) return { event: receipt, restoredFrom };
         await session.send('resume');
-      } else await session.prepare(header, steps, target, readFrames, { candidate: !!comparison, signal, single: options.single });
+      } else await session.prepare(header, steps, target, readFrames, { candidate: !!comparison, signal, single: options.single, compareCommits });
       const event = await settled;
       const result = comparison?.report(target, event.kind === 'parked' ? event.step : undefined);
       if (result?.passed) await flush();
@@ -245,6 +262,8 @@ const playtestCLI = {
         ...(result && { comparison: result }) };
     } catch (error) {
       if (checkpointRejection) return { event: checkpointRejection };
+      if (options.checkpoint && restoredFrom === undefined && error instanceof PlaytestCommandRejected)
+        return { event: { kind: 'rejected', command: 'restore-checkpoint', reason: error.message } };
       throw error;
     } finally {
       dispose();
@@ -294,6 +313,8 @@ const playtestCLI = {
   async close() {
     if (recorder) await recorder.end('cancelled');
     session?.close();
+    write = undefined;
+    manualStep = undefined;
     await runner?.dispose();
   },
 };

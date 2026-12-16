@@ -36,7 +36,7 @@ test('history pages validate bounds and forward the complete cursor', async () =
 });
 
 test('immediate fork requires the exact parked identity and preserves a committed receipt after cancellation', async () => {
-  const input = { archiveId, timeline, frameId, step: 1, runId: 'parked' };
+  const input = { archiveId, timeline, frameId, step: 1, runId: 'parked', positionId: 2 };
   let calls = 0;
   const abort = new AbortController();
   const api = agent({ async forkFromCurrentFrame(args) {
@@ -45,7 +45,7 @@ test('immediate fork requires the exact parked identity and preserves a committe
     abort.abort();
     return { archiveId, ready: false, head: { timeline: 'new' } };
   } });
-  for (const patch of [{frameId: undefined}, {step: 0}, {runId: undefined}])
+  for (const patch of [{frameId: undefined}, {step: 0}, {runId: undefined}, {positionId: -1}, {positionId: 1.5}])
     assert.equal((await api.fork_playtest_from_current_frame({...input, ...patch})).ok, false);
   const response = await api.fork_playtest_from_current_frame(input, abort.signal);
   assert.equal(response.ok, true);

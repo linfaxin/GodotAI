@@ -6,10 +6,10 @@ import { PLAYTEST_EXTENSION, PLAYTEST_SCHEMA_VERSION, PlaytestArchiveError, isPl
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, PLAYTEST_TRIAL_STATE_VERSION, compatiblePlaytestCandidate, isPlaytestReplayRate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame, type PlaytestStepRequest } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError, type PlaytestRecordingResult } from '@godot-js/engine/playtest/recording';
 import { choosePlaytestCheckpoint, createPlaytestRecoveryEvidence, playtestParkedFrame } from '@godot-js/engine/playtest/recovery';
-import { PlaytestCandidateComparison, PlaytestCheckpointRolledBack, PlaytestCommandRejected, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
+import { requiresCommitComparison, checkPlaytestWrite, PlaytestCandidateComparison, PlaytestCheckpointRolledBack, PlaytestCommandRejected, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
-import { readPlaytestBaseline, type PlaytestReleaseInputs } from '../playtest-preview-context';
+import { confirmsPlaytestPosition, readPlaytestBaseline, type PlaytestReleaseInputs } from '../playtest-preview-context';
 import { listOnlinePlaytestFeedback, readOnlinePlaytestFeedback, readOnlinePlaytestProject,
   type PlaytestInbox, type PlaytestPublishedProject } from '../playtest-online-feedback';
 import { createPlaytestReplayHtml, type PlaytestReplayImage } from './playtest-replay';
@@ -62,7 +62,7 @@ function captureHeader(build: PlaytestBuildRun,
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 type FrameAnchor = Pick<PlaytestFrameTarget, 'step' | 'frameId'>;
-type ReplayPark = FrameAnchor & { runId: string };
+type ReplayPark = FrameAnchor & { runId: string; positionId?: number };
 type ReplayPhase = 'seek' | 'resume' | 'resume-recovery' | 'takeover' | 'pause' | 'step' | 'stop';
 type ReplayStatus = 'preparing' | 'playing' | 'buffering' | 'pausing' | 'paused' | 'stopped' | 'ended' | 'failed' | 'cancelled';
 export type PlaytestReplayState = Readonly<{
@@ -250,7 +250,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   let liveSharing = false;
   let captureId: number | undefined;
   let pending: { id: string; abort: AbortController; dismiss: boolean; selection: number } | undefined;
-  type ParkedFrame = FrameAnchor & { archiveId: string; path: string; clock: PlaytestFrame['clock']; checkpoint?: number; end?: FrameAnchor;
+  type ParkedFrame = FrameAnchor & { positionId: number; archiveId: string; path: string; clock: PlaytestFrame['clock']; checkpoint?: number; end?: FrameAnchor;
     firstDraw?: RenderedProbe }
     & Pick<PlaytestSessionEvent, 'renderSerial' | 'geometryEpoch'>;
   let parked: ParkedFrame | undefined;
@@ -278,7 +278,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     panelSteps?.abort.abort();
   }
   type ReplayVerification = ReturnType<typeof replayVerification> & { evidenceSaveError?: string };
-  type ReplayResult = { position: FrameAnchor | null; verification: ReplayVerification; recovery?: ReplayVerification; initialPause?: boolean };
+  type ReplayResult = { position: ReplayPark | null; verification: ReplayVerification; recovery?: ReplayVerification; initialPause?: boolean };
   type ReplayPublication = {
     memoryOnly?: boolean;
     canPublish?: () => boolean;
@@ -1143,8 +1143,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       checkpoint: checkpointAttempt?.step, checkpointReadback: checkpoint,
       baselineReadback: !!frame && target === 0, replayFrom: first - 1 });
     return {
-      // Replay packets omit storeCommits. Never claim the checkpoint prefix
-      // or intermediate Store commits were independently replayed.
+      // This watermark covers settled frames only. Takeover checks the visible history separately.
       storeVerification: { scope: 'frame-end' as const,
         replayed: first <= verifiedThrough && checkpoint !== target ? { first, last: verifiedThrough } : null },
       run: run?.identity ?? null, phase, outcome, input: { first, target, observedThrough: through }, verifiedThrough,
@@ -1215,7 +1214,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       signal?.throwIfAborted();
       return { position: null, verification: evidence };
     }
-    let position: FrameAnchor | null = null;
+    let position: ReplayPark | null = null;
     let published: ParkedFrame | undefined;
     if (frame && run) {
       const canContinue = active === run && session === owner && !!owner;
@@ -1223,7 +1222,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (canContinue) {
         owner.retainReplaySource();
         published = parked;
-        position = { step: target, frameId };
+        position = { step: target, frameId, runId: run.runId, ...(terminal.positionId && { positionId: terminal.positionId }) };
       }
     } else if (run && active === run) await stopPreview();
 
@@ -1308,11 +1307,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
   function showParked(source: PlaytestArchiveSummary, item: { id: string; through: number }, frame: PlaytestFrame, sourceEnd: boolean,
     canContinue: boolean, storeVerification: ReplayVerification['storeVerification'], checkpoint: number | undefined,
-    { renderSerial, geometryEpoch }: Pick<PlaytestSessionEvent, 'renderSerial' | 'geometryEpoch'>,
+    { renderSerial, geometryEpoch, positionId = 0 }: Pick<PlaytestSessionEvent, 'renderSerial' | 'geometryEpoch' | 'positionId'>,
     frameId?: string, end?: FrameAnchor) {
     if (canContinue) {
       if (pathControl.value !== item.id || Number(stepControl.value) !== frame.step) clearReplaySelection();
-      parked = { archiveId: source.id, path: item.id, step: frame.step, frameId, clock: frame.clock, checkpoint, renderSerial, geometryEpoch, end };
+      parked = { archiveId: source.id, path: item.id, positionId, step: frame.step, frameId, clock: frame.clock, checkpoint, renderSerial, geometryEpoch, end };
       pathControl.value = item.id;
       // A second drag can start before the previous seek finishes.
       if (!viewSlider.matches(':active')) {
@@ -1324,6 +1323,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     label(checkpoint !== undefined ? (frame.step === checkpoint ? '已恢复第 ' + frame.step + ' 步' : '已核验第 ' + (checkpoint + 1) + '–' + frame.step + ' 步')
       : !canContinue ? '已核验到第 ' + frame.step + ' 步 · 预览已停止'
       : sourceEnd ? '原记录已核验到末尾' : '已核验并停在第 ' + frame.step + ' 步');
+    if (!session?.comparingCommits) label(status.textContent + ' · 仅核对帧末');
     show({ ...frame, frameId, storeVerification, ...(checkpoint === undefined ? {} : { restoredFrom: checkpoint, renderSerial }) });
     refreshReplayControls();
   }
@@ -1457,7 +1457,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const run = await bindings.startCapture(signal);
       const next = listen(run);
       label('正在确认玩法 Store 和第 0 步…');
-      const declaration = await readPlaytestBaseline(next, signal, true);
+      const declaration = await readPlaytestBaseline(next, signal, true, undefined, { mode: 'write' });
       signal.throwIfAborted();
       const header = captureHeader(run, declaration);
       if (seconds) {
@@ -1477,7 +1477,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (session !== next) throw Error('录制启动时预览已停止');
       captureAssets = assets && { archiveId: document.id, assets };
       capture = beginRecording('original', 0, next, document.id, undefined, header.retentionSteps);
-      const receipt = await next.send('record', { commitBarrier: true, commitProgress: true, rolling: !!seconds && declaration.rollingCapture });
+      const receipt = await next.send('record', { ...(declaration.compareCommits && { compareCommits: true }),
+        commitBarrier: true, commitProgress: true, rolling: !!seconds && declaration.rollingCapture });
       signal.throwIfAborted();
       if (!receipt.captureId || session !== next) throw Error('录制启动未确认');
       update(document, 'original');
@@ -2268,11 +2269,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       renderSerial: probe.frame.renderSerial, properties: probe.properties, width: probe.image.width,
       height: probe.image.height, png: probe.image.bytes });
   });
-  async function checkArchiveRun(source: PlaytestArchiveSummary, owner: PlaytestSession, signal: AbortSignal) {
-    const declaration = await readPlaytestBaseline(owner, signal, false, source.header.initial.storage);
+  async function checkArchiveRun(source: PlaytestArchiveSummary, owner: PlaytestSession, signal: AbortSignal, mode?: 'write' | 'park') {
+    const declaration = await readPlaytestBaseline(owner, signal, false, source.header.initial.storage,
+      mode ? { mode, header: source.header } : undefined);
     if (!declaration.controlled || playtestJSON(declaration.contract) !== playtestJSON(source.header.contract)
       || playtestJSON(declaration.initial) !== playtestJSON(source.header.initial))
       throw Error('构建的试玩协议或起点不匹配');
+    return declaration.compareCommits;
   }
   function clearView() {
     const prior = viewing;
@@ -2504,15 +2507,19 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
   async function replayArchiveFrame(storage: BrowserPlaytestStore, source: PlaytestArchiveSummary,
     item: { id: string; through: number }, anchor: FrameAnchor, owner: PlaytestSession, signal: AbortSignal,
-    checkpoint?: PlaytestFrame, { beforePark, onRestore, progress, control, inPlace }: {
+    checkpoint?: PlaytestFrame, { beforePark, onRestore, progress, control, inPlace, compareCommits, sourceEnd }: {
+      compareCommits?: boolean; sourceEnd?: FrameAnchor;
       beforePark?: () => void; onRestore?: (step: number, coverage: HistoryCoverage) => void;
       inPlace?: { from: number; beforeCommit(): Promise<void> };
       progress?: (step: number, end: number) => void; control?: ReplayControl;
     } = {}): Promise<PlaytestSessionEvent> {
     const { step: target, frameId } = anchor;
-    const selection = { expectedArchiveId: source.id, anchor };
-    const read = (first: number, last: number) => storage.replayFrames(item.id, first, last, selection);
-    const options = { signal, progress };
+    // The page reader outlives this seek. Pin the end frame as well as the target so
+    // observations can advance the document revision without silently following a new suffix.
+    const read = (first: number, last: number) => storage.replayFrames(item.id, first, last, {
+      expectedArchiveId: source.id, compareCommits, anchor: last > target && sourceEnd?.frameId ? sourceEnd : anchor,
+    });
+    const options = { signal, progress, compareCommits };
     if (!checkpoint) return playbackTerminal(owner, signal, () => owner.prepare(source.header, item.through, target, read, {
       ...options, beforeSeek: beforePark, ...((control?.rate || control?.realTime) && { fast: false }),
     }), control);
@@ -2570,11 +2577,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     };
     let result: PlaytestSessionEvent;
     const previous = parked, previousRun = active, previousOwner = session;
+    const strictProject = requiresCommitComparison(source.header.contract);
+    const writing = phase === 'takeover';
     // Interactive checkpoint seeks already resolved the end frame. Explicit restores follow the site setting.
     const checkpointSeek = restore?.end !== undefined || bindings.checkpointSeekEnabled() === true;
     if (!publication?.memoryOnly && checkpointSeek && source.header.contract.checkpointInPlace && !captureFirstDraw
       && !source.header.clip && !source.header.retentionSteps && !retainedStart(source, item.id)
       && !recording && !viewing && !control && checkpoint?.step === target && previousRun && previousOwner
+      && (!strictProject || previousOwner.comparingCommits)
       && previous?.archiveId === source.id && previous.path === item.id && previous.frameId && frameId && sourceEnd.frameId) {
       const samePreview = () => active === previousRun && session === previousOwner && parked === previous
         && storage === archive();
@@ -2596,7 +2606,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       let replaced: PlaytestSessionEvent | undefined;
       try {
         replaced = await replayArchiveFrame(storage, source, item, anchor, previousOwner, signal, checkpoint, {
-          onRestore, inPlace: { from: previous.step, beforeCommit: async () => {
+          onRestore, compareCommits: previousOwner.comparingCommits, sourceEnd, inPlace: { from: previous.step, beforeCommit: async () => {
             if (!await canCommit()) throw Error('定位目标已改变');
           } },
         });
@@ -2609,13 +2619,17 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
             frameIdControl.value = '';
             syncStepRange();
           }
-        } else if (current() && operationError(error) !== 'checkpoint-unavailable') {
-          await stopPreview();
+          if (strictProject || operationError(error.cause) !== 'checkpoint-failed') throw error;
+        } else if (error instanceof PlaytestCommandRejected && error.message !== 'checkpoint-unavailable') {
+          // History was refused before projection. Keep the previous parked source usable.
+          throw error;
+        } else if (operationError(error) !== 'checkpoint-unavailable') {
+          if (current()) await stopPreview();
+          throw error;
         }
         signal.throwIfAborted();
         if (publication?.canPublish?.() === false) return superseded();
-        if (summary !== source || storage !== archive()) throw error;
-        // An unsupported driver or an unconfirmed rollback uses the ordinary fresh-run path.
+        if (!current()) throw error;
       }
       if (replaced) {
         if (current()) parked = undefined;
@@ -2630,23 +2644,25 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const next = await runArchive(source.header, signal, !!restore || checkpointSeek,
         () => readTarget(source, { timeline: item.id, step: target, frameId }, signal));
       run = active!;
-      await checkArchiveRun(source, next, signal);
+      const compareCommits = await checkArchiveRun(source, next, signal, writing ? 'write' : source.header.clip ? undefined : 'park');
       control?.report({ runId: run.runId });
       attemptedRequestedCheckpoint = !!checkpoint && fallback !== null;
       result = await replayArchiveFrame(storage, source, item, anchor, next, signal, checkpoint, {
-        control, beforePark: captureLifetime ? armFirstDraw : undefined,
+        control, compareCommits, sourceEnd, beforePark: captureLifetime ? armFirstDraw : undefined,
         progress: (step, end) => label('已核验 ' + step + ' / ' + end + ' 步'),
         onRestore,
       });
     } catch (error) {
       if (!run && unavailableFrame(error)) throw error;
+      attemptedRequestedCheckpoint &&= error instanceof PlaytestCommandRejected && restoredFrom === undefined;
       result = { channel: PLAYTEST_CHANNEL, kind: 'unavailable',
         reason: signal.aborted ? 'cancelled' : operationError(error) };
     }
     try {
       if (attemptedRequestedCheckpoint && checkpoint && result.kind !== 'parked' && !signal.aborted
         && publication?.canPublish?.() !== false
-        && (!restore?.end || result.reason === 'checkpoint-unavailable' || result.reason === 'checkpoint-failed' || result.reason === 'checkpoint-history-insufficient')) {
+        && restoredFrom === undefined && (result.reason === 'checkpoint-unavailable' || result.reason === 'checkpoint-history-insufficient'
+          || !strictProject && result.reason === 'checkpoint-failed')) {
         if (run && active === run) await stopPreview();
         await readTarget(source, { timeline: item.id, ...anchor }, signal);
         if (restore?.end?.frameId !== undefined)
@@ -2777,10 +2793,11 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       await showFrameLink(result, signal);
     });
   }
-  async function restoreArchive(source: PlaytestArchiveSummary, item: PlaytestPath, anchor: PlaytestFrameTarget, signal: AbortSignal) {
+  async function restoreArchive(source: PlaytestArchiveSummary, item: PlaytestPath, anchor: PlaytestFrameTarget, signal: AbortSignal,
+    phase: 'seek' | 'takeover' = 'seek') {
     const { frame } = anchor;
     const checkpoint = 'clock' in frame && validPlaytestCheckpoint(frame, source.header.contract) ? frame : undefined;
-    return seekArchive(source, item, anchor, signal, 'seek', undefined, { checkpoint });
+    return seekArchive(source, item, anchor, signal, phase, undefined, { checkpoint });
   }
 
   async function noteCheckpoint(source: PlaytestArchiveSummary, timeline: string, anchor: Pick<PlaytestFrameTarget, 'step' | 'frameId' | 'frame'>,
@@ -2810,7 +2827,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const replay = await restoreArchive(source, item, anchor, operationSignal);
       if (!replay.position || !active || !parked || !isParkedAt(source, item.id, anchor))
         throw new PlaytestArchiveError('not_ready', '无法恢复到指定录制帧');
-      const position = { runId: active.runId, step: parked.step, frameId: parked.frameId };
+      const position = { runId: active.runId, step: parked.step, frameId: parked.frameId,
+        ...(parked.positionId && { positionId: parked.positionId }) };
       const restoredFrom = parked.checkpoint ?? null;
       const { storeHistoryLength } = await session!.send('describe');
       return { archiveId: source.id, timeline: item.id, restoredFrom,
@@ -2829,7 +2847,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const status = await owner.send('describe');
     source = await recheckSummary(source, path, start, end, storage, signal);
     if (owner !== session || run !== active || parked !== anchor || summary !== source || status.mode !== 'parked'
-      || status.step !== step || !isParkedAt(source, path, { step, frameId }))
+      || status.step !== step || (status.positionId ?? 0) !== anchor.positionId || !isParkedAt(source, path, { step, frameId }))
       throw new PlaytestArchiveError('not_ready', '当前回放停帧已改变');
     return { item: { ...item, through: end.step }, end, rebuild: owner.replaySourceEnd !== end.step, source, driver: status };
   }
@@ -2848,7 +2866,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }
     const playback = await settleReplay(source, item, run, step + 1, end, 'resume', result, signal,
       { step: checkpoint, restoredFrom: checkpoint, end: sourceEnd ?? end }, control);
-    if (!source.header.clip && checkpoint !== undefined && result.kind === 'replay-ended' && result.reason === 'diverged'
+    if (!requiresCommitComparison(source.header.contract) && !source.header.clip && checkpoint !== undefined && result.kind === 'replay-ended' && result.reason === 'diverged'
       && !signal.aborted && summary?.id === source.id) {
       const recovery = await seekArchive(source, item, end, signal, 'resume-recovery', control);
       if (recovery.position?.step === item.through) label('检查点续跑不一致 · 已从起点重新核验至第 ' + item.through + ' 步');
@@ -2937,11 +2955,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const checkpointAllowed = !replayOnly && (intent === 'resume' || source.header.contract.checkpointTakeover === true);
     const owner = session, run = active, selectedPark = parked;
     if (!replayOnly && owner && run && selectedPark && isParkedAt(source, path, target)
+      && (intent !== 'takeover' || !requiresCommitComparison(source.header.contract) || owner.comparingCommits)
       && (selectedPark.checkpoint === undefined || checkpointAllowed)) {
       const status = await owner.send('describe');
       signal.throwIfAborted();
       if (owner !== session || run !== active || parked !== selectedPark || summary !== source
         || status.mode !== 'parked' || status.step !== target.step || status.pendingPosition !== undefined
+        || (status.positionId ?? 0) !== selectedPark.positionId
         // A new branch inherits the parent's parked frame, but never consumes its suffix.
         || status.pendingEventCount || owner.replaySourceEnd === undefined || owner.replaySourceEnd < target.step
         || intent === 'resume' && owner.replaySourceEnd !== head.through)
@@ -2949,7 +2969,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       return;
     }
     const result = checkpointAllowed && !source.header.clip
-      ? await restoreArchive(source, head, target, signal)
+      ? await restoreArchive(source, head, target, signal, intent === 'takeover' ? 'takeover' : 'seek')
       : await seekArchive(source, head, target, signal, intent === 'takeover' ? 'takeover' : 'seek');
     if (!result.position || !isParkedAt(source, path, target) || !checkpointAllowed && parked?.checkpoint !== undefined) {
       const message = intent === 'takeover' && !checkpointAllowed
@@ -2959,9 +2979,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }
   }
   function requireTakeoverValidation(source: PlaytestArchiveSummary, driver: PlaytestSessionEvent) {
-    const requirement = source.header.contract.historyRequirement;
-    if (requirement && requirement !== 'diagnostic' && driver.takeoverValidation !== true)
-      throw new PlaytestArchiveError('not_ready', '原驱动无法核验接管现场和可撤销历史，仅可回看');
+    const compareCommits = checkPlaytestWrite(driver, source.header);
+    if (compareCommits && driver.mode === 'parked' && !session?.comparingCommits)
+      throw new PlaytestArchiveError('not_ready', '当前停帧仅核对帧末，请重新定位后再接管');
+    return compareCommits;
   }
 
   async function startTakeover(source: PlaytestArchiveSummary, head: PlaytestPath, anchor: FrameAnchor, signal: AbortSignal,
@@ -2994,7 +3015,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (step === 0) {
       const initial = await runArchive(source.header, signal, false,
         () => readTarget(source, { timeline: path, step, frameId }, signal, true), true);
-      try { await checkArchiveRun(source, initial, signal); }
+      try { await checkArchiveRun(source, initial, signal, 'write'); }
       catch (error) { if (session === initial) await stopPreview(); throw error; }
     }
     const owner = session, run = active, selectedPark = parked, restoredFrom = selectedPark?.checkpoint;
@@ -3004,9 +3025,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     await readTarget(source, { timeline: path, step, frameId }, signal, true);
     signal.throwIfAborted();
     if (owner !== session || run !== active || parked !== selectedPark || summary?.id !== source.id
-      || status.mode !== (step ? 'parked' : 'idle') || status.step !== step || status.recording !== 'eligible')
+      || status.mode !== (step ? 'parked' : 'idle') || status.step !== step || status.recording !== 'eligible'
+      || status.pendingPosition !== undefined || step && (status.positionId ?? 0) !== selectedPark?.positionId)
       throw new PlaytestArchiveError('not_ready', '接管录制需要已就绪的玩法 Store');
-    requireTakeoverValidation(source, status);
+    const compareCommits = requireTakeoverValidation(source, status);
     if (checkpointPolicy === 'replay-required' && restoredFrom !== undefined)
       throw new PlaytestArchiveError('not_ready', '指定接管需要完整输入重放');
     const rolling = checkpointBacked && status.rollingCapture === true;
@@ -3016,8 +3038,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       { path, frameId, restoredFrom, head: replace, fork, onFirstWrite }, window);
     try {
       signal.throwIfAborted();
-      const receipt = await owner.send(step ? 'takeover' : 'record', { rolling, commitBarrier: true, commitProgress: true });
-      if (receipt.command !== (step ? 'takeover' : 'record') || !receipt.captureId || receipt.captureId !== captureId)
+      const receipt = await owner.send(step ? 'takeover' : 'record', { rolling, commitBarrier: true, commitProgress: true,
+        ...(compareCommits && { compareCommits }), ...(step && { step, positionId: selectedPark!.positionId }) });
+      if (receipt.command !== (step ? 'takeover' : 'record') || !receipt.captureId || receipt.captureId !== captureId
+        || step && !confirmsPlaytestPosition(status, receipt))
         throw Error('接管未取得输入代次');
       if (current.receivedThrough === step) signal.throwIfAborted();
     } catch (error) {
@@ -3468,7 +3492,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
   function currentPosition(): ReplayPositionOrigin | undefined {
     if (!parked || parked.archiveId !== summary?.id || !active || !session) return undefined;
-    return { timeline: parked.path, from: { step: parked.step, frameId: parked.frameId, runId: active.runId } };
+    return { timeline: parked.path, from: { step: parked.step, frameId: parked.frameId, runId: active.runId,
+      ...(parked.positionId && { positionId: parked.positionId }) } };
   }
 
   async function parkReplay(source: PlaytestArchiveSummary, target: PlaytestFrameSelector, phase: 'seek' | 'step' | 'stop',
@@ -4274,7 +4299,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
 
       // The owned capture is already closed. Finish restoring the committed frame even if the caller aborts.
       const replaySignal = new AbortController().signal;
-      let position: (FrameAnchor & { runId: string }) | null = null;
+      let position: ReplayPark | null = null;
       let parkingError: string | undefined;
       try {
         if (committedThrough > 0) {
@@ -4286,7 +4311,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
             if (!ready) throw Error('无法恢复最后提交的录制帧');
           }
           if (!active || !isParkedAt(source, item.id, anchor)) throw Error('停帧预览已失效');
-          position = { step: anchor.step, ...(anchor.frameId === undefined ? {} : { frameId: anchor.frameId }), runId: active.runId };
+          position = { step: anchor.step, ...(anchor.frameId === undefined ? {} : { frameId: anchor.frameId }), runId: active.runId,
+            ...(parked?.positionId && { positionId: parked.positionId }) };
           label('录制结束 · 已停在第 ' + anchor.step + ' 步');
         } else if (active?.runId === runId) await stopPreview();
       } catch (error) {
@@ -4318,25 +4344,27 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   async function forkFromCurrentFrame(input: { archiveId: string; timeline: string; step: number; frameId: string;
-    runId: string; name?: string; expectedRevision?: string }, signal?: AbortSignal, retentionSteps?: number) {
-    const { archiveId, timeline, step, frameId, runId, name, expectedRevision } = input;
+    runId: string; positionId?: number; name?: string; expectedRevision?: string }, signal?: AbortSignal, retentionSteps?: number) {
+    const { archiveId, timeline, step, frameId, runId, positionId = 0, name, expectedRevision } = input;
     return hostReplay(archiveId, async (source, operationSignal) => {
       const { anchor, owner, run, checkpoint } = pausedReplay();
       const window = retentionSteps ?? source.header.retentionSteps ?? 0;
-      if (viewing || liveSharing || source.header.clip || step < 1 || !frameId || run.runId !== runId
+      if (viewing || liveSharing || source.header.clip || step < 1 || !frameId || run.runId !== runId || positionId !== anchor.positionId
         || !isParkedAt(source, timeline, { step, frameId })
         || checkpoint !== undefined && !source.header.contract.checkpointTakeover)
         throw new PlaytestArchiveError('not_ready', '当前停帧不可接管，请先完整回放或恢复到目标帧');
       await readTarget(source, { timeline, step, frameId }, operationSignal);
       const status = await owner.send('describe');
       if (status.recording !== 'eligible' || status.mode !== 'parked' || status.step !== step || status.pendingPosition !== undefined
+        || (status.positionId ?? 0) !== positionId || owner.replaySourceEnd === undefined || owner.replaySourceEnd < step
         || step >= (status.rollingCapture && (window || retainedStart(source, timeline))
           ? Number.MAX_SAFE_INTEGER : MAX_PLAYTEST_STEPS))
         throw new PlaytestArchiveError('not_ready', '停帧驱动尚未就绪');
-      requireTakeoverValidation(source, status);
-      const verified = await owner.send('verify-parked-fork', { step });
+      const compareCommits = requireTakeoverValidation(source, status);
+      const verified = await owner.send('verify-parked-fork', { step, positionId, ...(compareCommits && { compareCommits }) });
       operationSignal.throwIfAborted();
-      if (verified.command !== 'verify-parked-fork' || verified.mode !== 'parked' || verified.step !== step || owner !== session || active !== run
+      if (verified.command !== 'verify-parked-fork' || verified.mode !== 'parked' || verified.step !== step
+        || !confirmsPlaytestPosition(status, verified) || owner !== session || active !== run
         || parked !== anchor || summary !== source)
         throw new PlaytestArchiveError('not_ready', '回放停帧已改变');
       // Don't abandon a dispatched write if the panel closes while SQLite commits.
@@ -4366,9 +4394,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   get<HTMLButtonElement>('playtest-fork-current').onclick = async () => {
     const name = get<HTMLInputElement>('playtest-branch-name');
     try {
-      const { run, source, path, step, frameId } = pausedSelection();
+      const { run, source, path, step, frameId, positionId } = pausedSelection();
       if (!frameId) throw Error('需要稳定的停帧 ID');
-      const result = await forkFromCurrentFrame({ archiveId: source.id, timeline: path, step, frameId, runId: run.runId,
+      const result = await forkFromCurrentFrame({ archiveId: source.id, timeline: path, step, frameId, positionId, runId: run.runId,
         name: name.value.trim() || undefined }, undefined, selectedContinuationWindow(source));
       if (result) {
         name.value = '';

@@ -224,8 +224,8 @@ test('old workers, non-staged projects and missing declarations keep fresh-run-o
 test('a repositioned takeover cancels inherited pointers and releases held actions before new input', async t => {
   const h = harness(t);
   await h.install();
-  await h.session.restoreInPlace(2, { ...frame(5), pointers: [pointer] }, 8, h.read('unused'));
-  const { captureId } = await h.session.send('takeover');
+  const { step, positionId } = await h.session.restoreInPlace(2, { ...frame(5), pointers: [pointer] }, 8, h.read('unused'));
+  const { captureId } = await h.session.send('takeover', { step, positionId });
   assert.equal((await h.session.send('capture-state', { captureId })).pendingEventCount, 1);
   await assert.rejects(h.session.send('end-recording', { forSeek: true }), /capture-input-pending/);
   h.game.input('stop', true);
@@ -286,7 +286,7 @@ for (const staged of [true, false]) {
 
 test('explicit fork checks the committed projection under the checkpoint barrier', async t => {
   const h = harness(t, { asyncPresentation: true });
-  const verify = step => h.session.send('verify-parked-fork', { step });
+  const verify = (step, positionId) => h.session.send('verify-parked-fork', { step, positionId });
   await assert.rejects(verify(1), /fork-unavailable/);
   await h.install();
   assert.equal((await verify(2)).mode, 'parked');
@@ -302,13 +302,51 @@ test('explicit fork checks the committed projection under the checkpoint barrier
   }), PlaytestCheckpointRolledBack);
   assert.deepEqual(h.state(), [2, 2, 2, 2, 2]);
   assert.equal((await verify(2)).step, 2);
-  await h.session.restoreInPlace(2, frame(5), 7, h.read('accepted'), {
+  const { positionId } = await h.session.restoreInPlace(2, frame(5), 7, h.read('accepted'), {
     async beforeCommit() { await assert.rejects(verify(5), /fork-unavailable/); },
   });
   assert.deepEqual(h.state(), [5, 5, 5, 5, 5]);
-  assert.equal((await verify(5)).step, 5);
-  await h.session.send('takeover');
-  await assert.rejects(verify(5), /fork-unavailable/);
+  assert.equal((await verify(5, positionId)).step, 5);
+  await h.session.send('takeover', { step: 5, positionId });
+  await assert.rejects(verify(5, positionId), /fork-unavailable/);
+});
+
+test('a fresh position at the same step invalidates earlier fork and takeover requests', async t => {
+  const h = harness(t);
+  await h.install();
+  const { positionId: old } = await h.session.restoreInPlace(2, frame(5), 8, h.read('first'));
+  const { step, positionId } = await h.session.restoreInPlace(5, frame(5), 8, h.read('second'));
+  assert.notEqual(old, positionId);
+  for (const stale of [{ step }, { step, positionId: old }, { step: 4, positionId }]) {
+    await assert.rejects(h.session.send('verify-parked-fork', stale), /fork-unavailable/);
+    await assert.rejects(h.session.send('takeover', stale), /takeover-unavailable/);
+  }
+  await assert.rejects(h.session.send('takeover', { positionId }), /takeover-unavailable/);
+  assert.equal((await h.session.send('verify-parked-fork', { step, positionId })).positionId, positionId);
+  assert.equal((await h.session.send('takeover', { step, positionId })).positionId, positionId);
+});
+
+test('an earlier script cannot advance or end a new capture at the same parked position', async t => {
+  const h = harness(t);
+  await h.install(frame(5));
+  const command = { manual: true, inputHandoff: 'script', step: 5, positionId: 0 };
+  const first = await h.session.send('takeover', command);
+  await h.session.send('end-recording', { takeoverRequest: first.request, forSeek: true });
+  const second = await h.session.send('takeover', command);
+  assert.notEqual(first.captureId, second.captureId);
+  const advance = { steps: 1, input: [{ action: 'go', pressed: false }] };
+  for (const takeoverRequest of [undefined, first.request]) {
+    await assert.rejects(h.session.send('capture-step', { takeoverRequest, fromStep: 5, advance }), /stale-capture/);
+    await assert.rejects(h.session.send('end-recording', { takeoverRequest }), /stale-capture/);
+  }
+  assert.equal(h.events.some(event => event.kind === 'started-branch'), false);
+  const active = { takeoverRequest: second.request, fromStep: 5 };
+  const writing = h.session.captureStep(advance, active);
+  h.tick(6);
+  assert.equal((await writing).step, 6);
+  await assert.rejects(h.session.captureStep(advance, active), /stale-step/);
+  assert.deepEqual(h.events.filter(event => event.kind === 'frame').map(event => event.captureId), [second.captureId]);
+  assert.equal((await h.session.send('end-recording', { takeoverRequest: second.request })).step, 6);
 });
 
 test('initial recording and both takeover modes recheck the actual host binding before touching input', async t => {
