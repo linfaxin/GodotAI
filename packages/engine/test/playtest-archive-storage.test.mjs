@@ -343,6 +343,13 @@ test('Worker serializes history, preview and writes, and can cancel between hist
     await assert.rejects(checkpoint(controller.signal), /cancelled/);
     assert.equal((await reads).step, 11);
     assert.equal((await checkpoint()).history, history);
+
+    db.exec("UPDATE frames SET json=json_set(json,'$.storeCommits',json('[]')) WHERE path='original' AND step=9");
+    const selection = { expectedArchiveId: name, anchor: { step: 9, frameId: ref.frameId }, expectedRevision: archive.revision };
+    const replay = options => storage.replayFrames('saved', 9, 9, { ...selection, ...options });
+    assert.deepEqual((await replay())[0].storeCommits, []);
+    assert.equal((await replay({ compareCommits: true }))[0].storeCommits, undefined);
+    await assert.rejects(replay({ compareCommits: true, expectedRevision: crypto.randomUUID() }), /revision/);
   } finally {
     storage?.close();
     db.close();

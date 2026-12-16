@@ -246,8 +246,9 @@ node scripts/playtest-archive.mjs branches FILE delete --timeline ID [--out NEW_
 node scripts/playtest-archive.mjs branches FILE truncate --timeline ID --step N [--out NEW_FILE.godotrecord]
 node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline ID] [--dry-run] [--replay-prefix] [--timeout MS] [--godot EXECUTABLE]
 node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--godot EXECUTABLE] [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json] [--store-delta]
-node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
-node scripts/playtest-archive.mjs step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix] [--check-render [--render-props PROPS.json]]
+node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
+node scripts/playtest-archive.mjs step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix] [--check-render [--render-props PROPS.json]]
+  --input-handoff script continues held actions and pointers from a nonzero frame for manual branch or step scripts.
   --check-render accepts manual Web steps only. Compare the final scene tree and selected properties on an independent replay.
   PROPS.json overrides compatible contract probes with up to 16 {path,property} entries (visible, position or rotation).
   Check renderCheck.status separately from step success. A failed comparison does not undo committed inputs.
@@ -297,13 +298,13 @@ async function executePlaytest(operation, filename, args) {
     const { values } = parseArgs({ args, options: {
       timeline: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' }, name: { type: 'string' },
       input: { type: 'string' }, out: { type: 'string' }, timeout: { type: 'string' }, 'replay-prefix': { type: 'boolean' },
-      'retain-seconds': { type: 'string' }, godot: { type: 'string' },
+      'retain-seconds': { type: 'string' }, godot: { type: 'string' }, 'input-handoff': { type: 'string' },
     } });
     if (!values.input || !values.out?.endsWith('.godotrecord'))
       throw Error('branch requires FILE.godotrecord --input SCRIPT.json --out NEW_FILE.godotrecord');
     if (values.godot === '') throw Error('--godot requires an executable');
     const { branchPlaytest } = await import('./playtest-run.mjs');
-    return branchPlaytest(filename, { ...values, frameId: values['frame-id'], replayPrefix: values['replay-prefix'],
+    return branchPlaytest(filename, { ...values, frameId: values['frame-id'], replayPrefix: values['replay-prefix'], inputHandoff: values['input-handoff'],
       step: integerOption(values, 'step'), timeout: timeoutOption(values), retentionSeconds: retentionOption(values) });
   }
   if (operation === 'step') {
@@ -311,7 +312,7 @@ async function executePlaytest(operation, filename, args) {
       timeline: { type: 'string' }, from: { type: 'string' }, 'frame-id': { type: 'string' }, 'expect-head': { type: 'string' },
       input: { type: 'string' }, ms: { type: 'string' }, repeat: { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'replay-prefix': { type: 'boolean' },
       'check-render': { type: 'boolean' }, 'render-props': { type: 'string' },
-      'retain-seconds': { type: 'string' }, godot: { type: 'string' },
+      'retain-seconds': { type: 'string' }, godot: { type: 'string' }, 'input-handoff': { type: 'string' },
     } });
     if (Boolean(values.input) === (values.ms !== undefined) || values.repeat !== undefined && values.ms === undefined)
       throw Error('Choose --input SCRIPT.json or --ms MS with optional --repeat N');
@@ -322,7 +323,7 @@ async function executePlaytest(operation, filename, args) {
     });
     const { stepPlaytest } = await import('./playtest-run.mjs');
     return stepPlaytest(filename, { timeline: values.timeline, input: values.input, script, godot: values.godot, dryRun: values['dry-run'], replayPrefix: values['replay-prefix'],
-      checkRender: values['check-render'], verify: verifyPlaytestArchive,
+      inputHandoff: values['input-handoff'], checkRender: values['check-render'], verify: verifyPlaytestArchive,
       renderProps: values['render-props'] === undefined ? undefined : JSON.parse(await readFile(values['render-props'], 'utf8')),
       from: integerOption(values, 'from'), frameId: values['frame-id'], expectHead: integerOption(values, 'expect-head'),
       timeout: timeoutOption(values), retentionSeconds: retentionOption(values) });

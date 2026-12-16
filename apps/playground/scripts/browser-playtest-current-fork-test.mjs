@@ -71,13 +71,26 @@ try {
   const restored = unwrap(await call('restore_playtest_checkpoint', { ...address, step: 3 }));
   assert.equal(restored.parked.step, 3);
   phase = 'check rejected requests';
-  const request = { ...address, ...restored.parked, name: '  立即   分支 ' };
+  // The same run can present the very same frame again. Its old request is stale even
+  // though step, timeline, archive and stable frame ID are identical.
+  let current = restored.parked;
+  if (!existing) {
+    const again = unwrap(await call('restore_playtest_checkpoint', { ...address, step: 3 }));
+    assert.equal(again.inPlace, true);
+    assert.equal(again.parked.runId, current.runId);
+    assert.equal(again.parked.frameId, current.frameId);
+    assert(again.parked.positionId > (current.positionId ?? 0));
+    current = again.parked;
+  }
+  const request = { ...address, ...current, name: '  立即   分支 ' };
   const branches = async () => unwrap(await call('list_playtest_branches', { archiveId }));
   const before = await branches();
   assert.equal(before.branches.length, 1);
   const originalEnd = before.branches[0].through;
   const fork = 'fork_playtest_from_current_frame';
-  for (const invalid of [{ runId: 'stale' }, { frameId: crypto.randomUUID() }, { expectedRevision: crypto.randomUUID() }, { name: ' ' }]) {
+  const invalidRequests = [{ runId: 'stale' }, { frameId: crypto.randomUUID() }, { expectedRevision: crypto.randomUUID() }, { name: ' ' }];
+  if (!existing) invalidRequests.push({ positionId: undefined }, { positionId: 0 });
+  for (const invalid of invalidRequests) {
     assert.equal((await call(fork, { ...request, ...invalid })).ok, false);
     assert.deepEqual(await branches(), before);
   }
@@ -178,7 +191,7 @@ try {
   const verification = command('verify', exported, '--timeline', timeline);
   assert.equal(verification.ok, true);
   const receipt = { archiveId, timeline, runId: request.runId, frameId: request.frameId, step: request.step,
-    invalidRequestsRejected: 4, beforeInput: branch.through, confirmedBeforeFinish, countAtFirstWrite: 1, originalCount: 0,
+    invalidRequestsRejected: invalidRequests.length, beforeInput: branch.through, confirmedBeforeFinish, countAtFirstWrite: 1, originalCount: 0,
     paths: reopened.branches, verifiedThrough: verification.through };
   await writeFile(path.join(out, 'result.json'), JSON.stringify(receipt, null, 2));
   console.log(JSON.stringify(receipt));

@@ -837,9 +837,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       !isId(input?.archiveId) ? fail('invalid_input', '需要归档 ID')
         : archivedEvidence(() => actions.playtestArchive?.()?.branches(input.archiveId, signal), signal)),
     fork_playtest_from_current_frame: tool('fork_playtest_from_current_frame',
-      (input: {archiveId: string; timeline: string; step: number; frameId: string; runId: string; name?: string; expectedRevision?: string},
+      (input: {archiveId: string; timeline: string; step: number; frameId: string; runId: string; positionId?: number; name?: string; expectedRevision?: string},
         signal?: AbortSignal) =>
         !validRecordedPosition(input) || !isRevision(input.step) || !isPlaytestFrameId(input.frameId) || !isId(input.runId)
+          || input.positionId !== undefined && !isRevision(input.positionId)
           || input.name !== undefined && !isId(input.name) || input.expectedRevision !== undefined && !isId(input.expectedRevision)
           ? fail('invalid_input', '需要归档、时间线、停帧步数、帧 ID 和运行 ID')
           : archivedEvidence(() => actions.playtestArchive?.()?.forkFromCurrentFrame(input, signal), signal, () => true)),

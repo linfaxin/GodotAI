@@ -43,7 +43,8 @@ async function readInitialStart(launch: ReplayLaunch) {
 }
 
 async function checkInitialStart(session: PlaytestSession, capture: boolean, start: PlaytestHeader) {
-  const baseline = await readPlaytestBaseline(session, undefined, capture, start.initial.storage);
+  const baseline = await readPlaytestBaseline(session, undefined, capture, start.initial.storage,
+    capture ? { mode: 'write', header: start } : undefined);
   if (playtestJSON(baseline.contract) !== playtestJSON(start.contract)
     || playtestJSON(baseline.initial) !== playtestJSON(start.initial)
     || start.storeHistoryDurationMs !== undefined && baseline.storeHistoryDurationMs !== start.storeHistoryDurationMs)
@@ -395,10 +396,10 @@ function setupPlayer(start: HTMLButtonElement) {
         await closeCapture();
         await closeReview?.();
       };
-      let baseline = origin ? await checkInitialStart(session, true, origin) : await readPlaytestBaseline(session, undefined, true);
+      let baseline = origin ? await checkInitialStart(session, true, origin) : await readPlaytestBaseline(session, undefined, true, undefined, { mode: 'write' });
       if (baseline.contract.storage && !origin) {
         const saved = await readSavedStorage();
-        if (saved) baseline = await readPlaytestBaseline(session, undefined, true, saved);
+        if (saved) baseline = await readPlaytestBaseline(session, undefined, true, saved, { mode: 'write' });
       }
       const { contract, initial, rollingCapture, storeHistoryDurationMs } = baseline;
       // Online feedback retains the initial input prefix for a candidate on a different build.
@@ -510,7 +511,7 @@ function setupPlayer(start: HTMLButtonElement) {
       });
       let archiveId: string;
       try {
-        const receipt = await session.send('record', { rolling: window > 0, commitBarrier: true, commitProgress: true });
+        const receipt = await session.send('record', { ...(baseline.compareCommits && { compareCommits: true }), rolling: window > 0, commitBarrier: true, commitProgress: true });
         if (receipt.captureId === undefined) throw Error('未收到录制启动回执');
         start.hidden = true;
         viewport.inert = false;

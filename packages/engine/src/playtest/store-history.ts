@@ -25,8 +25,10 @@ export type StoreHistorySlice<State> = Omit<StoreHistoryDump<State>, 'initialSta
 export type StoreCommit<State> = Omit<StoreHistoryFrame<State>, 'tickedTimeMs'>;
 
 export const MAX_STORE_COMMITS_PER_STEP = 64;
-/** Detailed archives still share the normal 32 KiB frame transport limit. */
 export const MAX_DETAILED_STORE_COMMITS_PER_STEP = 128;
+/** Only experimental v9 dense frames may use these per-step limits. */
+export const MAX_DENSE_STORE_COMMITS_PER_STEP = 256;
+export const MAX_DENSE_STORE_HISTORY_BYTES = 8 * 1024 * 1024;
 export const MAX_STORE_HISTORY_FRAMES = 8192;
 /** Leave room for the checkpoint frame and JSON escaping in the project command. */
 export const MAX_CHECKPOINT_HISTORY_INLINE_BYTES = 96 * 1024;

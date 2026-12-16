@@ -335,7 +335,8 @@ export class BrowserPlaytestStore {
     return this.request<PlaytestFrame[]>('frames', { path, first, last, ...fields }, signal);
   }
 
-  replayFrames(path: string, first: number, last: number, selection: { expectedArchiveId: string; anchor: { step: number; frameId?: string } }) {
+  replayFrames(path: string, first: number, last: number, selection: { expectedArchiveId: string;
+    anchor: { step: number; frameId?: string }; compareCommits?: boolean; expectedRevision?: string }) {
     return this.request<PlaytestFrame[]>('replay-frames', { path, first, last, ...selection });
   }
 

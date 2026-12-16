@@ -10,7 +10,7 @@ import { recordPlaytest } from '../../../scripts/playtest-run.mjs';
 import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 
-const { values } = parseArgs({ options: { site: { type: 'string' }, out: { type: 'string' }, archive: { type: 'string' }, refresh: { type: 'boolean' } } });
+const { values } = parseArgs({ options: { site: { type: 'string' }, out: { type: 'string' }, archive: { type: 'string' }, refresh: { type: 'boolean' }, strict: { type: 'boolean' } } });
 const site = path.resolve(values.site ?? defaultTestDirectory());
 const out = path.resolve(values.out ?? '.artifacts/playtest-panel-control');
 await mkdir(out, { recursive: true });
@@ -31,6 +31,11 @@ if (!values.archive) {
     `).replace('checkpointRetention: true,', 'storage: true, scopedStorage: true, checkpointRetention: true,')
       .replace('draft.count += count;', 'draft.count += 1 + count * 1000;')
       .replace('count * 1000; });', "count * 1000; }); this.store.writeStorage('slot', this.store.read().count);");
+  if (values.strict) {
+    const source = project.files['/src/Counter.ts'];
+    assert(source.includes("historyRequirement: 'diagnostic'"));
+    project.files['/src/Counter.ts'] = source.replace("historyRequirement: 'diagnostic'", "historyRequirement: { commits: 3 }");
+  }
   // Hold the first tick of this three-frame resume until the real pause request arrives.
   // The normal driver's postStep then verifies and parks frame 4.
   const budget = 'budget(): number {';
@@ -126,7 +131,7 @@ try {
   page.setDefaultTimeout(120_000);
   await page.addInitScript(() => {
     const WorkerClass = Worker;
-    globalThis.captureTrace = { writes: [], finishes: [], positions: [], firstWriteBytes: [] };
+    globalThis.captureTrace = { verifiedPages: 0, writes: [], finishes: [], positions: [], firstWriteBytes: [] };
     globalThis.Worker = class extends WorkerClass {
       constructor(url, ...args) {
         super(url, ...args);
@@ -143,6 +148,7 @@ try {
       postMessage(request, ...args) {
         if (this.archive) {
           const trace = globalThis.captureTrace;
+          if (request.op === 'replay-frames' && request.compareCommits) trace.verifiedPages++;
           if (request.op === 'frame-target' && globalThis.blockFrames?.delete(request.step)) {
             globalThis.releaseFrame = () => {
               delete globalThis.releaseFrame;
@@ -222,6 +228,7 @@ try {
   const trace = await page.evaluate(() => globalThis.captureTrace);
   assert.deepEqual(trace.writes, [['original', 5, child, 6]]);
   assert.equal(trace.finishes.length, 1);
+  if (values.strict) assert.ok(trace.verifiedPages > 0);
   const steps = trace.positions.filter(item => item.path === child);
   assert.deepEqual(steps.map(item => item.step), [5,4,3]);
   assert.deepEqual(steps.map(item => item.restoredFrom), [5,4,3]);

@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { MAX_PLAYTEST_FILE_BYTES } from '../packages/engine/dist/playtest/archive.js';
 import { PLAYTEST_TICK_RATE, playtestJSON } from '../packages/engine/dist/playtest/game.js';
 import { createPlaytestRecoveryEvidence, playtestParkedFrame } from '../packages/engine/dist/playtest/recovery.js';
+import { requiresCommitComparison } from '../packages/engine/dist/playtest/session.js';
 import { packProject, readPckIndex } from '../packages/project-tools/dist/pck.js';
 import { buildPlaytestNativeDriver } from './playtest-browser-build.mjs';
 
@@ -37,7 +38,7 @@ export async function nativePlaytestBinaryDigest(binary) {
 }
 
 async function nativeDriver({ godot, pack, resources = [], loadResource, through, checkpoint, history, contract, initial, initialStorage,
-  expected, readFrames, screenshot, hit, advances, rolling, signal, timeout = 90_000 }, use) {
+  expected, readFrames, screenshot, hit, advances, rolling, storeHistoryDurationMs, inputHandoff, signal, timeout = 90_000 }, use) {
   const first = checkpoint ? checkpoint.step + 1 : 1;
   const check = () => signal?.throwIfAborted();
   const binary = path.resolve(godot);
@@ -80,7 +81,7 @@ async function nativeDriver({ godot, pack, resources = [], loadResource, through
     const config = path.join(scratch, 'playtest.json');
     await writeFile(config, JSON.stringify({
       contract, initial, initialStorage, framesDirectory, result, first, target: through, expected, checkpoint,
-      history, screenshot: imageFile, hit, advances, capturedFrames, rolling,
+      history, storeHistoryDurationMs, screenshot: imageFile, hit, advances, capturedFrames, rolling, inputHandoff,
     }));
     const child = spawn(binary, [...(screenshot ? [] : ['--headless']), '--audio-driver', 'Dummy', '--main-pack', boot, '--script', script,
       '--fixed-fps', String(contract?.tickRate ?? PLAYTEST_TICK_RATE)], {
@@ -127,7 +128,7 @@ async function consumeCapture(file, through, end, signal, acceptFrames) {
 }
 
 function captureReason(native) {
-  if (native.captureReason !== 'complete' && native.captureReason !== 'state-condition-not-met')
+  if (!['complete', 'state-condition-not-met', 'frame-capacity'].includes(native.captureReason))
     throw Error('Invalid native recording completion');
   return native.captureReason;
 }
@@ -142,17 +143,20 @@ export async function recordNativePlaytest(pack, { godot, initialStorage, advanc
 }
 
 export async function verifyNativePlaytest(archive, { godot, timeline: requestedTimeline, step, frameId, timeout = 90_000,
-  screenshot = false, hit, expectedFrame, checkpointStep, takeoverCheckpoint = false, advances, rolling = false, signal, acceptFrames } = {}) {
+  screenshot = false, hit, expectedFrame, checkpointStep, takeoverCheckpoint = false, advances, inputHandoff, rolling = false, signal, acceptFrames } = {}) {
   const timeline = archive.resolveTimeline(requestedTimeline);
   const track = archive.paths().find(item => item.id === timeline);
   if (!track) throw Error('Choose an available playtest branch');
   const { step: through, frame: expected, frameId: resolvedId } = archive.frameTarget(timeline, step ?? (frameId ? undefined : track.through), frameId);
   if (through < 1 && !advances) throw Error('Native verification requires a recorded frame');
+  if (inputHandoff !== undefined && (inputHandoff !== 'script' || !advances || through < 1))
+    throw Error('--input-handoff script requires manual steps from a nonzero frame');
   if (expectedFrame !== undefined && expectedFrame !== playtestJSON(expected)) throw Error('Frame changed before native replay');
   const check = () => signal?.throwIfAborted();
   await archive.validateExecution({ check });
 
   const header = archive.header;
+  const compareCommits = !!advances && requiresCommitComparison(header.contract);
   const replayStart = archive.replayStartFor(timeline);
   const retained = archive.clipCheckpoint(timeline);
   if (checkpointStep !== undefined && (retained || header.clip || header.contract.checkpointVersion !== 1
@@ -163,9 +167,10 @@ export async function verifyNativePlaytest(archive, { godot, timeline: requested
   const loadResource = async sha => (await archive.asset('packs/' + sha + '.pck')).bytes;
   const pack = await loadResource(header.artifactSet?.bootstrap.sha256 ?? header.packs[0]);
   return nativeDriver({ godot, pack, resources: header.artifactSet?.resources, loadResource, through, checkpoint,
-    history: checkpoint && archive.checkpointStoreHistory(timeline, checkpoint.step),
-    contract: header.contract, initial: header.initial, expected, screenshot, hit, advances, rolling, signal, timeout,
-    readFrames: (first, last) => archive.replayFrames(timeline, first, last),
+    history: checkpoint && archive.checkpointStoreHistoryReceipt(timeline, checkpoint.step).history,
+    contract: header.contract, initial: header.initial, storeHistoryDurationMs: header.storeHistoryDurationMs,
+    expected, screenshot, hit, advances, inputHandoff, rolling, signal, timeout,
+    readFrames: (first, last) => compareCommits ? archive.checkedReplayFrames(timeline, first, last) : archive.replayFrames(timeline, first, last),
   }, async (native, execution, image, capturedFrames) => {
     const reason = native.ok && advances ? captureReason(native) : undefined;
     const digestThrough = native.ok ? through : Math.max(checkpoint?.step ?? 0, native.event?.verifiedThrough ?? 0);

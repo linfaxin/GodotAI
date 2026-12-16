@@ -90,3 +90,53 @@ await withOpfsStore(async ({ directory, files, launch, version }) => {
   console.log(JSON.stringify({ browser: version(), tasks: expected.results.map(row => row.ok),
     coldReopen: true, staleRejected: true, checkedOut: created.label, score: 7 }));
 });
+
+// Three compact delta frames expand past the history budget. Reopen the actual
+// OPFS database before reading to avoid testing an in-memory cache.
+await withOpfsStore(async ({ directory, files, launch }) => {
+  const name = 'dense.godotrecord', file = join(directory, name);
+  const db = new DatabaseSync(file);
+  const state = v => ({ v, body: 'x'.repeat(24 * 1024) });
+  try {
+    const archive = await createPortableFixture(adaptPlaytestDatabase(db), 9, {
+      contract: { ...contract, archiveProtocol: 9, storeHistoryMode: 'dense', historyRequirement: { commits: 3 } },
+      initial: { ...playing(0), store: state(0) }, storeHistoryDurationMs: 10_000,
+    });
+    for (let step = 1; step <= 3; step++) {
+      const storeCommits = Array.from({ length: 129 }, (_, i) => ({
+        reason: 'increment', timestamp: step, ...(i < 128 && {
+          state: { kind: 'delta', json: JSON.stringify([['set', ['v'], (step - 1) * 129 + i + 1]]) },
+        }),
+      }));
+      archive.append('original', [{ ...frame(step, state(step * 129)), storeCommits }]);
+    }
+    archive.finish('original', 'complete');
+  } finally { db.close(); }
+  files.set('/' + name, ['application/octet-stream', await readFile(file)]);
+  const first = await launch();
+  const { id } = await first.evaluate(name => openRecord(name), name);
+  const second = await launch();
+  const result = await second.evaluate(async id => {
+    await store.reopen(id);
+    const timeline = 'original';
+    const { coverage } = await store.checkpointStoreHistoryReceipt(id, { timeline, step: 3 });
+    const { results } = await store.storePlan(id, [1, 2, 3, 2].map((step, i) => ({
+      taskId: 'task' + i, at: { timeline, step }, ...(i === 3 ? { op: 'query', field: '/v' } : { op: 'history' }),
+    })));
+    let cursor, pages = 0;
+    const values = [];
+    do {
+      const page = await store.storeCommitPage(id, timeline, { cursor, limit: 128 });
+      values.push(...page.commits.map(commit => commit.store.v));
+      cursor = page.next;
+      pages++;
+    } while (cursor);
+    return { coverage, values, pages, plan: results.map(r => [r.taskId, r.commits?.length ?? r.error?.code ?? r.value]) };
+  }, id);
+  assert.deepEqual(result.plan, [['task0', 129], ['task1', 129], ['task2', 'read_failed'], ['task3', 258]]);
+  assert.equal(result.coverage.status, 'partial');
+  assert.ok(result.coverage.reasons.includes('byte_limit'));
+  assert.equal(result.pages, 4);
+  assert.deepEqual(result.values, Array.from({ length: 387 }, (_, i) => i + 1));
+  console.log(JSON.stringify({ dense: true, pages: result.pages, commits: result.values.length, plan: result.plan }));
+});
