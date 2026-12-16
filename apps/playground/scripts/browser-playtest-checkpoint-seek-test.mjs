@@ -100,21 +100,25 @@ async function panelPosition(page, address, step) {
 }
 
 // Hold the actual read so Playwright cannot silently wait for a completed seek before clicking.
-async function queueResume(page, step, select) {
-  const control = name => page.locator('#playtest-' + name);
-  await page.evaluate(step => {
+async function holdRead(page, op, step, select) {
+  await page.evaluate(({ op, step }) => {
     const send = Worker.prototype.postMessage;
     Worker.prototype.postMessage = function (request, ...args) {
-      if (request?.op !== 'frame-target' || request.step !== step) return send.call(this, request, ...args);
+      if (request?.op !== op || request.step !== step) return send.call(this, request, ...args);
       Worker.prototype.postMessage = send;
       globalThis.releaseFrame = () => {
         delete globalThis.releaseFrame;
         send.call(this, request, ...args);
       };
     };
-  }, step);
+  }, { op, step });
   await select();
   await page.waitForFunction(() => !!globalThis.releaseFrame);
+}
+
+async function queueResume(page, step, select) {
+  const control = name => page.locator('#playtest-' + name);
+  await holdRead(page, 'frame-target', step, select);
   assert(await control('resume').isEnabled());
   await control('resume').click();
   assert.equal(await control('resume').textContent(), '取消待播');
@@ -158,6 +162,21 @@ async function checkPanel(page, address) {
   assert.equal(moved.parked.runId, first.parked.runId);
   assert.equal(moved.verification.inPlace, true);
 
+  // Supersede step 9 both before staging and while loading its history.
+  const slider = control('view-slider');
+  for (const [op, key, step] of [['frame-target', 'ArrowRight', 10], ['checkpoint-store-history', 'ArrowLeft', 8]]) {
+    await holdRead(page, op, 9, () => slider.press(key));
+    await slider.press(key);
+    assert.equal(await slider.inputValue(), String(step));
+    await page.evaluate(() => globalThis.releaseFrame());
+    await page.waitForFunction(() => !document.querySelector('#playtest-step').disabled);
+    assert(await control('takeover').isEnabled(), await control('status').textContent());
+    const latest = await panelPosition(page, address, step);
+    assert.equal(latest.parked.runId, first.parked.runId);
+    assert.equal(latest.verification.inPlace, true);
+  }
+  console.log('Overlapping panel scrubs kept the last target and the original preview');
+
   await seek(7);
   await queueSlider();
   const end = await releaseAndCheckResume();
@@ -198,7 +217,7 @@ async function checkPanel(page, address) {
   return seek(12);
 }
 
-async function checkTakeover(page, address, takeover, hasPlayback) {
+async function checkTakeover(page, address, takeover, fromHost) {
   restored(takeover, 12);
   assert.equal(await page.locator('#preview iframe').count(), 1);
   const continuation = call(page, 'continue_playtest_from_frame', { ...address, step: 12, mode: 'fork' });
@@ -210,7 +229,12 @@ async function checkTakeover(page, address, takeover, hasPlayback) {
     continuation.then(result => { throw Error('Takeover completed before player input: ' + JSON.stringify(result)); }),
   ]);
   const playback = unwrap(await call(page, 'get_playtest_replay_state', address));
-  if (hasPlayback) assert.deepEqual(playback?.parked, takeover.parked);
+  // Both panel and host now publish a shared replay. A bare seek in the
+  // takeover-only fixture still has no preceding playback to publish.
+  if (!takeoverOnly) {
+    assert.equal(playback?.status, 'paused');
+    assert.deepEqual(playback.parked, takeover.parked);
+  }
   else assert.equal(playback, null);
   await page.locator('#preview iframe').contentFrame().locator('canvas').focus();
   await page.keyboard.press('Space');
@@ -226,7 +250,7 @@ async function checkTakeover(page, address, takeover, hasPlayback) {
   assert(capture, JSON.stringify(recording));
   unwrap(await call(page, 'finish_playtest_capture', { archiveId: address.archiveId, ...capture }));
   assert.equal(unwrap(await call(page, 'get_playtest_replay_state', address)), null);
-  const branched = path.join(out, hasPlayback ? 'host-branched.godotrecord' : 'branched.godotrecord');
+  const branched = path.join(out, fromHost ? 'host-branched.godotrecord' : 'branched.godotrecord');
   const dialog = page.locator('#playtest-dialog');
   if (!await dialog.evaluate(value => value.open)) await page.locator('#playtest-toggle').click();
   const download = page.waitForEvent('download', { timeout: 60_000 });
@@ -495,17 +519,22 @@ try {
       const observed = await page.evaluateHandle(address => {
         const statuses = [];
         const subscription = globalThis.godotPlayground.subscribe_playtest_replay_state(address,
-          state => statuses.push(state?.status ?? null));
+          state => statuses.push([state?.status, state?.replayId]));
         return { statuses, unsubscribe: subscription.result.unsubscribe };
       }, address);
       await page.locator('#playtest-resume').click();
       await waitForPark(60);
-      assert.deepEqual(await observed.evaluate(({ statuses, unsubscribe }) => {
+      const transitions = await observed.evaluate(({ statuses, unsubscribe }) => {
         unsubscribe();
         return statuses;
-      }), ['paused', null, 'ended']);
+      });
       const ended = await state();
-      assert.equal(ended.replayId, beforeResume.replayId);
+      assert.notEqual(ended.replayId, beforeResume.replayId);
+      assert.deepEqual(transitions[0], ['paused', beforeResume.replayId]);
+      assert.deepEqual(transitions[1], ['preparing', ended.replayId]);
+      assert(transitions.slice(2, -1).some(([status]) => status === 'playing'));
+      assert(transitions.slice(1).every(([, id]) => id === ended.replayId));
+      assert.deepEqual(transitions.at(-1), ['ended', ended.replayId]);
       assert.equal(ended.status, 'ended');
       assert.equal(ended.rate, 1);
       assert.equal(ended.fromStep, 21);

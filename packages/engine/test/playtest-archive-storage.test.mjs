@@ -157,9 +157,21 @@ test('detailed Store recordings carry 100 commits through controller, SQLite, hi
   const { project, recorded, initial } = capture(true, 100);
   assert.equal(recorded.storeCommits.length, 100);
   assert(Buffer.byteLength(JSON.stringify(recorded)) <= MAX_FRAME_BYTES);
-  assert.equal(capture(false, 64).recorded.storeCommits.length, 64);
-  assert.equal(capture(false, 65).recorded.storeCommits, undefined);
-  assert.equal(capture(true, 129).recorded.storeCommits, undefined);
+  for (const [detailed, writes, recordedCount] of [[false, 64, 64], [false, 65, undefined], [true, 128, 128], [true, 129, undefined]]) {
+    const boundary = capture(detailed, writes);
+    assert.equal(boundary.recorded.storeCommits?.length, recordedCount);
+    const sql = new DatabaseSync(':memory:');
+    try {
+      const target = PlaytestArchive.create(adapt(sql), { ...header, initial: boundary.initial, contract: boundary.project });
+      target.append('original', [boundary.recorded]);
+      const { history, coverage } = target.checkpointStoreHistoryReceipt('original', 1);
+      assert.equal(target.schemaVersion, detailed ? 8 : 7);
+      assert.equal(coverage.status, recordedCount ? 'complete' : 'unavailable');
+      assert.deepEqual(coverage.gaps, recordedCount ? [] : [1]);
+      assert.equal(coverage.entries, (recordedCount ?? 0) + 1);
+      assert.equal(JSON.parse(history).frames.at(-1).state.count, writes);
+    } finally { sql.close(); }
+  }
   const db = new DatabaseSync(':memory:'), clip = new DatabaseSync(':memory:');
   try {
     const connection = adapt(db);
@@ -1660,7 +1672,7 @@ for (const version of [PLAYTEST_SCHEMA_VERSION, 8]) test('deleting a non-leaf mo
     archive.finish('original', 'complete');
     const heal = [{ kind: 'set', path: ['count'], value: 2 }];
     const second = { ...frame(2), storeCommits: [
-      { reason: 'damage', timestamp: 100, state: { kind: 'full', json: '{"count":1}' } },
+      { reason: 'damage', timestamp: 100, state: { kind: 'full', json: JSON.stringify(playing(1).store) } },
       { reason: 'heal', timestamp: 101, operations: heal },
     ] };
     const origin = { run: archive.header.recordingRun, captureId: 1 };

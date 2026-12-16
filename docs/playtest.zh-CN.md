@@ -22,6 +22,13 @@
 - **替换独占后续**会先显示预计删除的帧和反馈数。确认后到首帧落盘前，归档仍保留原后缀。尾部接管会续写，存在共享引用时会新建分支。接管前后的归档代次或受影响内容发生变化时需要重新定位。
 - **创建可续玩副本**适用于可执行的只读片段。工作台先用原构建独立恢复到选中帧，然后另存为可写归档。副本保留来源、绝对步号、反馈和可见范围。工作台和 CLI 可以重放可见起点之前的输入。续玩和结束录制返回的范围均从可见首帧开始。若片段从中段开始且缺少输入前缀，必须具备可独立恢复并接管的起始检查点，且声明 `checkpointTakeover` 和 `checkpointRetention`。这类副本不能用于从开局验证候选。
 
+### 录制中单步、续播和临时试玩
+
+- 录制时拖动历史滑条只预览。点「上一帧」或「下一帧」会结束录制。面板按点击顺序执行一串单步，第一次从确认写入的末帧计算。例如，第 5 步建支、第 6 步正在写入，连点三次「上一帧」，第 6 步确认后依次定位到子线的 5、4、3。改选、换档或取消会清除尚未执行的单步。宿主发起的并发控制仍会收到占用提示。
+- 在已选帧点「继续原输入」，确认停帧后从下一步执行。播放期间重开面板即可调速或暂停。面板和宿主控制同一次播放。需要确认同一模拟时刻的输入顺序时，请暂停后逐帧查看。
+- 若运行时回执丢失，先核对已保存范围，再从原档恢复。连续接收、归档写入和发布完成分别对应 `acceptedThrough`、`committedThrough` 和 `publishedThrough`。最后一项落后时，已写数据仍可能可读。不要自动重试步进或接管。
+- 在工作台打开由当前内置 SavePointer 模板生成的完整归档，选中初始帧或后续帧，点击「只试玩（不录制）」。点击「结束试玩并返回原帧」会恢复进入试玩时的画面。直接点击工作台的「停止」或「运行」会结束试玩并执行所选操作，归档面板保持关闭。试玩使用独立内存存档，不建分支、不写观测。模板不匹配、驱动不支持或归档位置失效时不会进入试玩。其他项目继续使用新分支续玩。
+
 ### 玩家反馈和验证
 
 玩家可直接提交末帧，也可点「结束录制并选帧」拖动或逐帧定位。达到步数或输入容量上限时，玩家仍可为已保存部分选帧和提交反馈。接收步号、结束步号与落盘步号必须一致，且归档结束写入已确认。无可用的原画面时页面会明确标明仅显示 Store。在线提交会发送输入、状态和反馈文本，保留从开局到选中帧的执行前缀。24 MiB 以上请使用便携下载。重试使用同一条反馈的原始文件，上传前先保存到当前浏览器，刷新回同一发布版本后可手动重试或移除。若浏览器无法保存待提交记录，请留在原页重试或下载。提交成功需要服务端回执的反馈 ID、帧 ID、步号和字节数都匹配。
@@ -79,6 +86,12 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 连续拖动或单步时，原画面会追到最后选中的帧。在画面恢复期间点击播放，会在这帧绘制完成后开始计时。
 
+### 在独立播放器只读回看完整归档
+
+在播放器选择「回看完整归档」，选取 `.godotrecord` 文件并点击「导入新副本」。每次显式导入都会在当前浏览器的同源存储中创建独立副本。以后用「打开副本」重开。可选填时间线、步数（含可用的第 0 步）、帧 ID、反馈 ID 或录制 ID。指定反馈时还需指定时间线。构建、资源或目标校验失败时保留当前副本。若另一页占用存储，请先关闭占用页，再重试打开原副本。
+
+回看可切换时间线、单步、暂停或变速，展示已录制的 Store 与反馈。原画面需要匹配的预览环境，无法显示时仍可读状态。此入口没有接管、修改反馈或导出分支功能。轻量反馈回放页面继续使用 `bundle-replay`。
+
 ## 按试玩区间交接
 
 录制中可在预览下方选择最近 10、30 或 60 秒，再点「分享刚才」下载独立的 `.godotrecord`。默认取最近 30 秒，录制时长较短时会导出已有的已提交帧。分享后可继续试玩。选区缺少检查点时，可明确选择「包含前序输入并下载」。
@@ -119,7 +132,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 回放核验结果、宿主 `restore_playtest_checkpoint` 的停帧回执以及 CLI 的核验结果包含 `godotai.playtest.recovery/1`。其中 `targetReadback` 说明目标帧的读回来源，`replayed` 记录本次实际核验过的输入区间，`visual` 记录绘制或截图，`takeover` 标记新输入接管资格。精确恢复目标检查点可以有读回和绘制证据，此时 `replayed` 为空。需要证明从开局输入可达时，使用完整前缀核验。
 
-工作台默认对声明 `checkpointTakeover: true`、从开局完整可见的 v7、v8 和实验性 v9 归档启用面板快跳。点击「快进到该步」或松开停帧滑条时，若目标帧 ID 稳定、检查点有效且运行构建匹配，会优先恢复目标检查点。跳跃和移动平台等模板新建运行，具备原地恢复能力的模板可复用停帧。选段、滚动录制和隐藏开头的副本不自动开启。
+工作台默认对声明 `checkpointTakeover: true`、从开局完整可见的 v7、v8 和实验性 v9 归档启用面板快跳。点击「快进到该步」、松开停帧滑条或用「上一帧」「下一帧」逐帧定位时，若目标帧 ID 稳定、检查点有效且运行构建匹配，会优先恢复目标检查点。跳跃和移动平台等模板新建运行，具备原地恢复能力的模板可复用停帧。选段、滚动录制和隐藏开头的副本不自动开启。
 
 默认情况下，宿主对完整归档发起定位仍从开局核验输入。面板滑条与宿主 `scrub_playtest_replay` 的拖动请求若采用不同的核验方式，会分批依次执行。点击「快进到该步」后，若定位尚未完成，宿主发起的定位请求可能返回 `busy`。
 
@@ -217,7 +230,7 @@ Playground 的「新建 React 项目」从受控 Store 计数示例起步。预�
 
 需要更高的单步提交上限时，在试玩契约中显式声明 `storeHistoryMode: 'detailed'`。新录制使用 v8，单步最多 128 次提交，沿用 v7 的帧内编码保存提交及可选操作。单帧仍受 32 KiB 的限制。缺失历史的步骤只保留可用的结算状态。工作台「查看 Store 历史」按需读取恢复窗口，显示覆盖范围、最近 10 条记录、缺口和裁剪原因。SDK 的 `checkpointStoreHistoryReceipt` 返回 `coverage` 和可用的 `history`，覆盖状态分 `complete`、`partial`、`unavailable`，原因包括缺失、保留窗口、条数和字节上限。请勿把回退到结算快照的记录计为完整提交历史。
 
-在试玩捕获或回放之外，可使用 `onSeek`、`travelToIndex`、`restoreFromDump` 和 `mergeFrom` 操作本地 Store。定位后的新写入会替换本地历史后缀。`mergeFrom` 将兼容的初始字段变更带入已有历史，提交过的字段保留记录值。试玩中的完整运行恢复通过宿主检查点接口执行。
+在试玩捕获或回放之外，可使用 `onSeek`、`travelToIndex`、`restoreFromDump` 和 `mergeFrom` 操作本地 Store。同一时刻有多笔提交时，`onSeek` 选中最后一笔。定位后的新写入会替换本地历史后缀。`mergeFrom` 将兼容的初始字段变更带入已有历史，提交过的字段保留记录值。同一笔提交内先创建对象再修改其字段时，合并会按记录顺序应用这些操作。试玩中的完整运行恢复通过宿主检查点接口执行。
 
 Store 默认保留提交快照。采集用于跨构建迁移的操作时，在 `ControlledPlaytestStore` 选项中设 `recordOperations: true`，通过 SDK 的 `storeHistory.dump()` 或 `dumpRange()` 获取 `operations`，区分字段写入、删除、显式替换和数组结构编辑。产生状态变更的提交也会保留其中显式赋予原值的字段。新试玩归档保存结算快照和提交快照，已有归档中的操作记录仍可读取。`mergeFrom(source)` 兼容仅含快照的旧历史。`mergeFrom(source, { requireOperations: true })` 要求变更有操作记录，数组位置无法校验时返回 `false`。带操作记录的数组元素迁移要求同序且唯一的 `id`，结构编辑要求旧数组内容与目标基线一致。
 
@@ -371,6 +384,8 @@ node scripts/playtest-archive.mjs frame evidence trial.godotrecord --step 12
 
 Playground 和 CLI 均可打开可执行片段、回放和添加反馈。在 Playground 快进到检查点片段的中间步后，继续回放会从起始检查点重新核验到片段末尾。接管和分支续录使用源档。含完整输入前缀的片段支持候选比较。
 
+如果旧档中某帧的 Store 已变化，提交列表却为空，导出的片段会保留该帧的结算状态，并将提交明细标为缺失。即使该帧位于片段开头，也会用源档中可用的前一帧核对。导出不会改写源档。
+
 对于依赖先前物理步骤的场景，可以显式加入 `--replay-prefix`。例如已有原生 `CharacterBody2D` 录制的检查点只恢复了姿态，需要原输入来重建接地缓存。
 
 ```sh
@@ -467,6 +482,32 @@ node scripts/playtest-archive.mjs dry-run discard branched.godotrecord
 
 旧版 CLI 创建的旁档需要重新试跑才能采纳，原旁档仍可查看或用 `recover` 导出。运行前请停止用外部 SQLite 工具读写相关归档并关闭连接。遇到占用或未收束的 SQLite 日志会返回 `E_PLAYTEST_HEAD_BUSY`，释放后可重试。旁档已被采纳、丢弃或尚未创建时返回 `E_PLAYTEST_SWAP_MISSING`。
 
+### 手动步进后的场景比较
+
+在支持 `gameProbe` 的 Full/debug 站点上，可用 Chromium Direct 比较手动步进末帧和独立重演的场景树、顺序及选定属性。默认只从契约取支持的属性。自定义 `props.json` 使用数组，如 `[{"path":"/root/PlaygroundEngineBootstrap/Front","property":"visible"}]`。最多 16 个不同探针，属性支持 `visible`、`position`、`rotation`。
+
+```sh
+node scripts/playtest-archive.mjs step run.godotrecord --input input.json --check-render --render-props props.json
+```
+
+追加或替换后看 `committedFrameId` 与 `committedRevision` 确定实际提交位置。原 `frameId` 仍指步进起点。检查 `renderCheck.status` 区分一致（`match`）、有差异（`mismatch`）、证据不足（`unavailable`）和没有新增帧（`skipped`）。场景诊断不改变步进原有结果或回滚已提交帧，也不代表像素一致。省略 `--check-render` 不做额外采样。
+
+在 `frame plan` 的任务数组中，一项 `hit-render` 只恢复一次，在同一停帧取点击命中、场景和可选的实时 Store 字段。坐标是根视口内的归一化值，范围为左闭右开 `[0,1)`。省略 `field` 可跳过读取，传空字符串则读取整个 Store。替换下例帧 ID 后保存为 `plan.json`。
+
+```json
+[
+  {"taskId":"saved","op":"query","at":{"frameId":"FRAME_ID"},"field":"/count"},
+  {"taskId":"scene","op":"hit-render","at":{"frameId":"FRAME_ID"},"field":"/count",
+   "point":{"x":0.02,"y":0.02},"render":{"tree":{"depth":4}}}
+]
+```
+
+```sh
+node scripts/playtest-archive.mjs frame plan run.godotrecord --plan-file plan.json --compat
+```
+
+逐项检查 `results`。某项失败时仍可使用其他离线结果。旧版可能拒绝新任务并正常退出。
+
 ## 归档格式与写入恢复
 
 新归档记录 UTC 格式的 `updatedAt`。写入帧、切换或维护分支、编辑反馈等操作在提交事务时更新它。`inspect`、工作台归档摘要和回放选段可读取该值。导出回放页面沿用源归档的时间，裁剪为独立可执行归档时记录新文件的时间。旧归档在首次成功写入前可以没有该字段。
@@ -477,12 +518,27 @@ CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。�
 
 分支和首帧在同一事务落盘。首帧写入回执丢失时，Playground 重开原归档并核对是否已提交，无法确认时报告写入状态未知，避免重新创建用户已删除的分支。
 
+### Store 历史如何影响恢复
+
+归档帧、模拟步和 Store 提交分别计数。同一步可有多笔提交，纯输入帧不推进模拟时间。历史窗口以模拟时间计算，窗口起点的基线不计入可撤销笔数。新增帧若声明 `storeCommits: []`，帧末 Store 必须等于前态。旧档缺明细或空步改变状态时只保留可信末态，从缺口后重新计算连续历史。已知操作和记录状态矛盾时拒绝安装。
+
+普通预览中，`storeHistory.onSeek()` 和 `restoreFromDump()` 只调整 Store 历史，不会移动物理模拟步。下一帧从调整后的历史时间继续，窗口裁剪也按这个时间计算。
+
+检查点历史不足时优先用可执行前缀重演。接管前复核停帧、Store、同帧存档和待处理效果，无法证明严格历史要求时拒绝接管。回放证据中的 `restoredFrom` 标记安装点，`storeVerification.replayed` 标记实际重演范围。核验粒度为帧末，跳过的前缀及每步内部提交不在该证据范围。
+
+默认每步保留至多 64 笔明细，支持详细历史的版本至多 128 笔，还受字节预算限制。严格历史仍需完整录制。滚动裁剪只用于诊断历史。按下鼠标期间若在不同画布位置或尺寸下采集了移动，录制交接会取消旧按压，避免误点。新的按压与仍按住的按键分别处理。
+
 ## 验收
 
 ```sh
 pnpm --filter @godot-js/engine test
 node apps/playground/scripts/browser-playtest-test.mjs --site /path/to/full-debug-site --out /path/to/evidence
 node apps/playground/scripts/browser-playtest-store-test.mjs --site /path/to/full-debug-site --out /path/to/store-evidence
+node apps/playground/scripts/browser-playtest-panel-control-test.mjs --refresh --site /path/to/full-debug-site --out /path/to/panel-control
+node apps/playground/scripts/browser-playtest-trial-test.mjs --site /path/to/full-debug-site --out /path/to/trial
+node apps/playground/scripts/browser-playtest-pointer-test.mjs --site /path/to/full-debug-site --out /path/to/pointer
+node apps/playground/scripts/browser-playtest-cli-hit-test.mjs --site /path/to/full-debug-site --out /path/to/cli-hit
+node apps/playground/scripts/browser-playtest-archive-review-test.mjs
 node apps/playground/scripts/browser-playtest-store-test.mjs --store-delta --site /path/to/full-debug-site --out /path/to/store-delta-evidence
 node apps/playground/scripts/browser-playtest-joints-test.mjs --site /path/to/full-debug-site --out /path/to/joint-evidence
 node apps/playground/scripts/browser-playtest-react-test.mjs --site /path/to/full-debug-site --out /path/to/react-evidence

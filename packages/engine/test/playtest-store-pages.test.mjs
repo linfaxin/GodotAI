@@ -24,7 +24,7 @@ function create(sql, db = adaptPlaytestDatabase(sql)) {
   return archive;
 }
 function frame(step, count) {
-  const final = state(step * 100);
+  const final = state((count === 0 ? step - 1 : step) * 100);
   const storeCommits = count === undefined ? undefined : Array.from({ length: count }, (_, index) => {
     const timestamp = step * 100 - count + index + 1;
     return { reason: 'increment', timestamp, ...(index === count - 1 ? {} : { state: encodePlaytestStore({ count: timestamp }, final.store) }) };
@@ -40,6 +40,11 @@ test('Store pages cover 8200 commits in either direction independently of checkp
   for (let step = 1; step <= 82; step++) archive.append('original', [frame(step, 100)]);
   archive.finish('original', 'complete');
   archive.createBranch('shared', { timeline: 'original', step: 82 });
+  const { history, coverage } = archive.checkpointStoreHistoryReceipt('shared', 82);
+  assert.deepEqual(coverage.reasons, ['entry_limit']);
+  assert.equal(coverage.entries, 8192);
+  assert.equal(coverage.fromStep, 1);
+  assert.equal(JSON.parse(history).frames[0].state.count, 9);
   for (const direction of ['forward', 'backward']) {
     const result = [];
     let cursor;

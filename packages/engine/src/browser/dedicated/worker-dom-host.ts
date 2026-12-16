@@ -32,14 +32,24 @@ export function createInputHost(options: InputHostOptions) {
   const utterances = new Map<number, SpeechSynthesisUtterance>();
   const mouseButtons = new Map<number, Record<string, unknown>>();
   const pointerButtons = new Map<number, Record<string, unknown>>();
-  const physicalInput = options.sendPhysicalInput && createPhysicalInputSource(options.sendPhysicalInput);
+  const physicalInput = options.sendPhysicalInput && createPhysicalInputSource(
+    options.sendPhysicalInput, undefined, undefined, () => canvas.getBoundingClientRect()
+  );
   const contacts = new Map<number, Record<string,unknown>>();
   let suspended = false;
+  let trial = false, trialBlurred = false;
+  function restoreTrialFocus() {
+    if (trialBlurred && !suspended && !document.hidden && document.hasFocus() && document.activeElement === canvas) {
+      trialBlurred = false;
+      forwardFields('canvas','focus',{});
+    }
+  }
   let focusDeadline:ReturnType<typeof setTimeout>|undefined;
   function editorFocus(focused:boolean) {
     clearTimeout(focusDeadline);
     suspended=!focused;
     if (!focused && !closed && !draining) { releaseHeld(); clearGamepads(); }
+    if (focused) restoreTrialFocus();
   }
   const pressedKeys = new Map<string, {target:string;fields:Record<string,unknown>}>();
   const dropAborter=new AbortController();let dropSerial=0,dropBusy:number|undefined;
@@ -52,13 +62,12 @@ export function createInputHost(options: InputHostOptions) {
     target.addEventListener(event,callback,{ passive:false });
     (local ?? listeners).push(() => target.removeEventListener(event,callback));
   }
-  function serialize(event: Event, target: string): Record<string, unknown> {
+  function serialize(event: Event, target: string, rect = canvas.getBoundingClientRect()): Record<string, unknown> {
     const input = event as unknown as Record<string, any>, fields: Record<string, unknown> = {};
     for (const key of ['key','code','repeat','isComposing','shiftKey','ctrlKey','altKey','metaKey','button','buttons','movementX','movementY','deltaX','deltaY','deltaZ','deltaMode','pointerId','pointerType','pressure','data','inputType']) {
       if (typeof input[key] === 'string') fields[key] = input[key].slice(0,65536);
       else if (typeof input[key] === 'number' && Number.isFinite(input[key]) || typeof input[key] === 'boolean') fields[key] = input[key];
     }
-    const rect = canvas.getBoundingClientRect();
     if (input.gamepad) fields.gamepad = { index:input.gamepad.index,id:String(input.gamepad.id).slice(0,256),mapping:input.gamepad.mapping };
     function point(value: any) { return { identifier: value.identifier, clientX:value.clientX, clientY:value.clientY,
       normalizedX:rect.width ? (value.clientX-rect.left)/rect.width : 0, normalizedY:rect.height ? (value.clientY-rect.top)/rect.height : 0,
@@ -74,7 +83,7 @@ export function createInputHost(options: InputHostOptions) {
   function forward(target: string, event: Event) {
     if (closed || draining) return;
     const capturedAtMs=options.benchmarkTimings?(options.benchmarkClock??benchmarkNow)():undefined;
-    const fields=serialize(event,target);
+    const rect=canvas.getBoundingClientRect(), fields=serialize(event,target,rect);
     if (event.type.startsWith('touch') && Array.isArray(fields.changedTouches)) {
       const ending = event.type === 'touchend' || event.type === 'touchcancel';
       const changed = fields.changedTouches.filter(point => {
@@ -91,7 +100,7 @@ export function createInputHost(options: InputHostOptions) {
       // for the entire contact, including individual pointercancel events.
       if (event.type.startsWith('touch') && 'PointerEvent' in window) {
         if (physicalInput.ownsPointers()) return;
-      } else if (physicalInput.event(event.type,fields,true)) return;
+      } else if (physicalInput.event(event.type,fields,true,rect)) return;
     }
     forwardFields(target,event.type,fields,capturedAtMs===undefined?undefined:{capturedAtMs,forwardedAtMs:(options.benchmarkClock??benchmarkNow)(),trusted:event.isTrusted});
   }
@@ -119,7 +128,20 @@ export function createInputHost(options: InputHostOptions) {
   }
   function releaseMouse():void {
     physicalInput?.cancelMouse();
-    for (const [button,fields] of mouseButtons) { mouseButtons.delete(button); if (button!==0 || !physicalInput?.ownsPointers()) forwardFields('window','mouseup',{...fields,button,buttons:0}); }
+    for (const [button,fields] of mouseButtons) {
+      mouseButtons.delete(button);
+      if (button === 0) {
+        if (physicalInput?.ownsPointers()) continue;
+        if (trial) {
+          // Notify SavePointer before the compatibility mouseup clears the
+          // native button mask. Blurring the real canvas would also drop keys.
+          forwardFields('canvas','blur',{});
+          trialBlurred = true;
+          restoreTrialFocus();
+        }
+      }
+      forwardFields('window','mouseup',{...fields,button,buttons:0});
+    }
   }
   function releaseHeld():void {
     releaseKeys();
@@ -244,7 +266,7 @@ export function createInputHost(options: InputHostOptions) {
     forward('window',event);
     if (type === 'pointerup') { try { canvas.releasePointerCapture((event as PointerEvent).pointerId); } catch { /* Already released. */ } }
   });
-  on(canvas,'focus',event => { sendState({focused:'canvas'}); forward('canvas',event); });
+  on(canvas,'focus',event => { trialBlurred=false; sendState({focused:'canvas'}); forward('canvas',event); });
   on(canvas,'blur',event => { releaseKeys(); sendState({focused:null}); forward('canvas',event); });
   on(window,'blur',event => {
     // The preview is an iframe. Focusing an editor slider also blurs the
@@ -261,6 +283,7 @@ export function createInputHost(options: InputHostOptions) {
   on(document,'visibilitychange',() => {
     if (document.visibilityState==='hidden') { releaseHeld(); clearGamepads(); }
     sendState({visible:document.visibilityState !== 'hidden'});
+    restoreTrialFocus();
   });
   on(document,'pointerlockchange',() => sendState({pointerLocked:document.pointerLockElement === canvas}));
   on(document,'fullscreenchange',() => sendState({fullscreen:document.fullscreenElement === canvas}));
@@ -315,6 +338,7 @@ export function createInputHost(options: InputHostOptions) {
     screen:{width:window.screen.width,height:window.screen.height}});
   return {
     releaseHeld, physicalInput, editorFocus,
+    setTrial(active:boolean) { trial=active; trialBlurred=false; },
     conflictsWithGesture(gesture: import('./worker-interaction.js').GameGesture): boolean {
       return gesture.kind === 'key_tap' ? pressedKeys.has(gesture.code) : mouseButtons.has(0) || pointerButtons.size > 0;
     },

@@ -9,6 +9,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { mixedFramePlan, readPlaytestArchive, withPlaytestSnapshot } from '../../../scripts/playtest-archive.mjs';
+import { checkStepRender, verifyPlaytest } from '../../../scripts/playtest-run.mjs';
+import { stepSceneQuery } from '../../../scripts/playtest-render.mjs';
 import { runProjectPlaytests } from '../../../scripts/playtest-project-tests.mjs';
 import { runPlaytestSuite } from '../../../scripts/playtest-suite.mjs';
 import { publishPlaytestArchive, publishPlaytestCopy, publishPlaytestRecording, recoverPlaytestRecording, withPlaytestArchiveCopy, writePlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
@@ -293,6 +295,144 @@ test('CLI mixed plans pin one snapshot, preserve order and use only the parked S
   assert.equal(plain.ok, true);
   assert.equal('runtimeStore' in plain, false);
   await assert.rejects(stat(snapshot), { code: 'ENOENT' });
+});
+
+const visible = { path: '/root/Button', property: 'visible' };
+
+test('step rejects invalid render options before starting a capture or creating a trial', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-render-args-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'archive.godotrecord'), input = path.join(directory, 'script.json');
+  await writeThreeFrameFixture(file);
+  const bytes = await readFile(file);
+  const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+  const step = (...args) => promisify(execFile)(process.execPath, [cli, 'step', file, '--dry-run', '--input', input, ...args]);
+  await writeFile(input, JSON.stringify({ steps: [{ steps: 1 }] }));
+  await assert.rejects(step('--render-props', input), /requires --check-render/);
+  await assert.rejects(step('--check-render', '--render-props', input), /render probes/);
+  await assert.rejects(step('--check-render', '--godot', 'unused'), /manual Web steps/);
+  await writeFile(input, JSON.stringify({ actions: [{ key: 'Space', holdSteps: 1 }] }));
+  await assert.rejects(step('--check-render'), /manual Web steps/);
+  assert.deepEqual(await readFile(file), bytes);
+  await assert.rejects(stat(file + '.swp'), { code: 'ENOENT' });
+});
+
+function sceneFixture(header, runId, step = 3) {
+  const run = { ...header.recordingRun, runId, buildKey: header.buildKey };
+  return { step, run, releaseId: header.releaseId, requestId: runId + ':probe:1', mode: 'state', image: null,
+    frame: { iteration: 10 }, viewport: { width: 600, height: 300, dpr: 2 },
+    properties: [{ ...visible, status: 'value', value: true, instanceId: '2' }],
+    tree: { status: 'sampled', truncated: false, nodes: [
+      { path: '/root', parentPath: null, name: 'root', type: 'Window', instanceId: '1' },
+      { path: visible.path, parentPath: '/root', name: 'Button', type: 'Button', instanceId: '2' },
+    ] } };
+}
+
+test('step scene checks bind the recording and replay to different runs and the committed revision', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-step-scene-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'archive.godotrecord');
+  const frameId = (await writeThreeFrameFixture(file))[3];
+  const reader = await readPlaytestArchive(file);
+  const { header, revision } = reader.archive;
+  reader.close();
+  const render = stepSceneQuery(header.contract, [visible]);
+  assert.throws(() => stepSceneQuery(header.contract, [{ ...visible, property: 'scale' }]), /render probes/);
+  const before = sceneFixture(header, 'before');
+  const sample = { captureId: 1, render: before };
+  const capture = { run: before.run, captureId: 1, committedThrough: 3 };
+  const committed = { committedFrameId: frameId, committedRevision: revision };
+  let calls = 0;
+  const after = sceneFixture(header, 'after');
+  const verify = async (filename, request) => {
+    calls++;
+    return { ok: filename === file && request.expectedRevision === revision && request.render === render,
+      timeline: request.timeline, through: request.step, frameId: request.frameId, original: { run: after.run, render: after } };
+  };
+  const check = changes => checkStepRender(file, { header, timeline: 'original', start: 2, capture, sample, committed, render, verify, ...changes });
+  assert.equal((await check({ start: 3 })).status, 'skipped');
+  assert.equal((await check({ sample: { ...sample, captureId: 2 } })).status, 'unavailable');
+  assert.equal((await check({ sample: { ...sample, render: { ...before, step: 2 } } })).status, 'unavailable');
+  assert.equal(calls, 0);
+  assert.equal((await check()).status, 'match');
+  after.viewport.dpr = 1;
+  assert.equal((await check()).reason, 'viewport');
+  after.viewport.dpr = 2;
+  Object.assign(after.tree, { truncated: true, truncationReason: 'node_limit' });
+  assert.equal((await check()).reason, 'tree-coverage');
+  after.properties[0].value = false;
+  assert.equal((await check()).status, 'mismatch');
+  after.run.buildKey = 'different';
+  assert.equal((await check()).status, 'unavailable');
+  delete after.run.buildKey;
+  assert.equal((await check()).status, 'unavailable');
+  after.run = before.run;
+  after.requestId = before.requestId;
+  assert.equal((await check()).reason, 'run-identity');
+
+  await writePlaytestArchive(file, archive => archive.addFeedback('original', 3, 'metadata only', frameId));
+  const current = await readPlaytestArchive(file);
+  try {
+    assert.equal(current.archive.frameTarget('original', 3).frameId, frameId);
+    const changed = await check({ verify: (_, request) => verifyPlaytest(current.archive, directory, request) });
+    assert.equal(changed.status, 'unavailable');
+    assert.match(changed.reason, /revision changed/);
+  } finally { current.close(); }
+});
+
+test('hit-render preflights budgets and validates each joint receipt against its single restored frame', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-joint-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'archive.godotrecord');
+  const ids = await writeThreeFrameFixture(file);
+  const { header } = await fixture();
+  const at = { frameId: ids[3] }, point = { x: 1 / 3, y: 0.999999 };
+  const task = { op: 'hit-render', at, point, render: { tree: { depth: 4 }, props: [visible] } };
+  const cases = [
+    ['fraction', { field: '' }], ['missing', { field: '/missing' }], ['null', { field: '/nullable' }],
+    ['wrong-run'], ['wrong-position'], ['lost-property'], ['lost-hit'], ['offset'], ['rounded-out', { point: { x: 1 - Number.EPSILON, y: 0 } }],
+    ['not-ready'], ['wrong-source'],
+  ];
+  const tasks = [
+    { taskId: 'offline', op: 'query', at, field: '/count' },
+    { ...task, taskId: 'limit', render: { tree: { limit: 501 } } },
+    { ...task, taskId: 'duplicates', render: { tree: {}, props: [visible, visible] } },
+    { ...task, taskId: 'override', render: { tree: {}, screenshot: true } },
+    ...cases.map(([taskId, changes]) => ({ ...task, taskId, ...changes })),
+  ];
+  let calls = 0;
+  const verify = async (_, request) => {
+    const [id] = cases[calls++];
+    const { timeline, step, frameId, hitField: field } = request;
+    const render = sceneFixture(header, 'web');
+    const hit = { point: { x: 100, y: 149.99984741210938 }, viewport: { x: 300, y: 150 }, target: null };
+    const { buildKey, artifactId, releaseId } = header;
+    const source = { buildKey, artifactId, releaseId, path: timeline, digestThrough: step };
+    const runtimeStore = field === '/missing' ? { field, found: false, storeRevision: 1 }
+      : { field, found: true, value: field === '' ? { count: 3 } : null, storeRevision: 1 };
+    if (id === 'not-ready') throw Error('not_ready');
+    if (id === 'offset') hit.point.x++;
+    if (id === 'rounded-out') hit.point = { x: 300, y: 0 };
+    if (id !== 'lost-hit') render.hit = hit;
+    if (id === 'lost-property') render.properties = [];
+    if (id === 'wrong-source') source.artifactId = 'unrelated';
+    return { ok: request.render.screenshot === false && !!request.expectedRevision, timeline, through: step,
+      frameId: id === 'wrong-position' ? ids[2] : frameId, source, original: { buildKey, artifactId, releaseId, runtimeStore,
+        run: { ...render.run, runId: id === 'wrong-run' ? 'other' : 'web' }, render, hit: { ...hit, runId: 'web', releaseId, step } } };
+  };
+  await assert.rejects(mixedFramePlan(file, tasks, { expectedRevision: 'stale' }, verify), /revision/);
+  assert.equal(calls, 0);
+  const plan = await mixedFramePlan(file, tasks, { compatibility: '1game' }, verify);
+  assert.equal(calls, cases.length);
+  assert.deepEqual(plan.failures, ['limit', 'duplicates', 'override', ...cases.slice(3).map(([id]) => id)]);
+  assert.equal(plan.results[0].value, 3);
+  const [fraction, missing, nullable] = plan.results.slice(4);
+  assert.equal(fraction.hit.target, null);
+  assert.equal(fraction.render.properties[0].value, true);
+  assert.deepEqual(fraction.runtimeStore.value, { count: 3 });
+  assert.equal('value' in missing.runtimeStore, false);
+  assert.equal(nullable.runtimeStore.value, null);
+  assert.match(plan.results.find(row => row.taskId === 'not-ready').error.message, /not_ready/);
 });
 
 test('CLI frame plans return offline results in order without execution assets', async t => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultTestDirectory } from './browser-harness.mjs';
@@ -46,7 +46,13 @@ export function start({ mount, entry }: { mount: Node; entry?: PlaytestEntry }) 
   paint();
 
   const channel = entry?.bindPlaytest?.(value => { counter.playtest.command(value); });
-  if (channel) counter.publish = value => channel.emit(value as PlaytestObject);
+  if (channel) counter.publish = value => {
+    const event = value as PlaytestObject;
+    // Deliberate capture-only presentation bug. Store and replay still agree.
+    if (event.kind === 'ack' && event.command === 'capture-step' && counter.reader.getSnapshot().count === 2)
+      front.visible = true;
+    return channel.emit(event);
+  };
   counter.playtest.ready({ pause: false });
   channel?.ready();
   return unsubscribe;
@@ -82,22 +88,26 @@ if (process.argv.includes('--expect-unavailable')) {
 }
 const plan = path.join(output, 'plan.json');
 const at = { frameId: first.frameId }, field = '/count';
+const props = [{ path: '/root/PlaygroundEngineBootstrap/Front', property: 'visible' }];
+const joint = { taskId: 'joint', op: 'hit-render', at, point: { x: 0.02, y: 0.02 }, render: { tree: { depth: 4 }, props } };
 await writeFile(plan, JSON.stringify([
   { taskId: 'saved', op: 'query', at, field },
   { taskId: 'live', op: 'hit', at, field, point: { x: 0.02, y: 0.02 } },
+  { ...joint, field: '' },
 ]));
 const planned = run('frame', 'plan', recording, '--plan-file', plan, '--compat');
 assert.equal(planned.status, 0, planned.error?.message ?? planned.stderr);
 const mixed = JSON.parse(planned.stdout);
-const [saved, live] = mixed.results;
+const [saved, live, front] = mixed.results;
 assert.equal(saved.frameId, first.frameId);
 assert.equal(saved.value, 0);
 assert.equal(live.frameId, first.frameId);
 assert.equal(live.step, 1);
 assert.equal(live.timeline, 'original');
 if (rejected) {
-  assert.deepEqual(mixed.failures, ['live']);
+  assert.deepEqual(mixed.failures, ['live', 'joint']);
   assert.match(live.error.message, /viewport hit support: unsupported/);
+  assert.match(front.error.message, /unsupported/);
 } else {
   assert.equal(mixed.ok, true, JSON.stringify(mixed));
   assert(live.runId);
@@ -106,6 +116,12 @@ if (rejected) {
   assert.equal(live.runtimeStore.found, true);
   assert.equal(live.runtimeStore.value, saved.value);
   assert(Number.isSafeInteger(live.runtimeStore.storeRevision));
+  assert.equal(front.hit.target.path, props[0].path);
+  assert.equal(front.render.run.runId, front.runId);
+  assert.equal(front.render.step, live.step);
+  assert.equal(front.render.tree.truncated, false);
+  assert.equal(front.render.properties[0].value, true);
+  assert.deepEqual(front.runtimeStore.value, { count: 0 });
 }
 const hits = [];
 for (const backend of backends) {
@@ -122,5 +138,71 @@ for (const backend of backends) {
   hits.push({ backend:backend.length ? 'native' : 'web', before, after, miss });
   console.log(JSON.stringify({ before, after, miss }));
 }
+const checks = [];
+let edges;
+if (!rejected) {
+  const copy = path.join(output, 'checked.godotrecord'), propsFile = path.join(output, 'props.json');
+  await writeFile(plan, JSON.stringify([
+    { ...joint, taskId: 'third', point: { x: 1 / 3, y: 1 / 3 } },
+    { ...joint, taskId: 'inside', point: { x: 0.999999, y: 0 } },
+    { ...joint, taskId: 'rounded', point: { x: 0.9999999999999999, y: 0 } },
+    { taskId: 'offline', op: 'query', at, field },
+  ]));
+  const edgeRun = run('frame', 'plan', recording, '--plan-file', plan);
+  assert.equal(edgeRun.status, 0, edgeRun.stderr);
+  edges = JSON.parse(edgeRun.stdout);
+  assert.deepEqual(edges.failures, ['rounded'], edgeRun.stdout);
+  const [third, inside, rounded, offline] = edges.results;
+  assert.equal(third.hit.point.x, Math.fround(Math.fround(1 / 3) * third.hit.viewport.x));
+  assert.equal(inside.hit.target, null);
+  assert.match(rounded.error.message, /not_ready|root viewport position/);
+  assert.equal(offline.value, 0);
+  await copyFile(recording, copy);
+  await writeFile(propsFile, JSON.stringify(props));
+  const step = async (steps, through, expected, { args = [], exitCode = 0 } = {}) => {
+    await writeFile(input, JSON.stringify({ steps }));
+    const response = run('step', copy, '--input', input, '--check-render', '--render-props', propsFile, ...args);
+    assert.equal(response.status, exitCode, response.error?.message ?? response.stderr);
+    const receipt = JSON.parse(response.stdout);
+    assert.equal(receipt.committedThrough, through);
+    assert.equal(receipt.renderCheck.step, through);
+    assert.equal(receipt.renderCheck.status, expected, response.stdout);
+    assert(receipt.renderCheck.replayRunId && receipt.renderCheck.replayRunId !== receipt.run.runId);
+    const head = check('frame', 'list', copy, '--from', String(through), '--to', String(through)).items[0];
+    assert.equal(receipt.committedFrameId, head.frameId);
+    assert.equal(receipt.committedRevision, JSON.parse(run('inspect', copy).stdout).revision);
+    checks.push(receipt);
+    return receipt;
+  };
+  const replaced = await step([{ steps: 2 }], 3, 'match', { args: ['--frame-id', first.frameId] });
+  assert.equal(replaced.frameId, first.frameId);
+  assert.notEqual(replaced.committedFrameId, first.frameId);
+  const increment = [{ action: 'increment', pressed: true }, { action: 'increment', pressed: false }];
+  const appended = await step([{ steps: 5, input: increment, until: { field, equals: 1 } }], 4, 'match');
+  assert.equal(appended.frameId, undefined);
+  assert.notEqual(appended.committedRevision, replaced.committedRevision);
+
+  await writeFile(plan, JSON.stringify([{ ...joint, at: { frameId: appended.committedFrameId }, field }]));
+  const [back] = check('frame', 'plan', copy, '--plan-file', plan, '--revision', appended.committedRevision).results;
+  assert.match(back.hit.target.path, /\/Back$/);
+  assert.equal(back.render.properties[0].value, false);
+  assert.equal(back.runtimeStore.value, 1);
+
+  const mismatch = await step([{ steps: 1, input: increment }], 5, 'mismatch');
+  assert.equal(mismatch.ok, true);
+  assert.deepEqual(mismatch.renderCheck.differences, [{ kind: 'property', path: props[0].path + ':visible' }]);
+  await writeFile(propsFile, JSON.stringify([{ path: '/root/Missing', property: 'visible' }]));
+  const miss = await step([{ steps: 1, until: { field, equals: 9 } }, { steps: 8 }], 6, 'unavailable', { exitCode: 1 });
+  assert.equal(miss.reason, 'state-condition-not-met');
+  assert.equal(miss.renderCheck.reason, 'property-coverage');
+  assert.equal(check('frame', 'query', copy, '--step', '6', '--field', field).value, 2);
+  await writeFile(input, JSON.stringify({ steps: [{ steps: 1 }] }));
+  const trial = check('step', copy, '--dry-run', '--from', '0', '--input', input, '--check-render');
+  assert.equal(trial.renderCheck.status, 'match');
+  assert.equal(trial.committedThrough, 1);
+  assert.equal(trial.committedRevision, JSON.parse(run('inspect', copy, '--dry-run').stdout).revision);
+  assert.equal(miss.committedRevision, JSON.parse(run('inspect', copy).stdout).revision);
+  checks.push(trial);
+}
 assert.equal(await digest(recording), original);
-await writeFile(path.join(output, 'result.json'), JSON.stringify({ hits, mixed, rejected, sourceUnchanged:true }, null, 2) + '\n');
+await writeFile(path.join(output, 'result.json'), JSON.stringify({ hits, mixed, edges, checks, rejected, sourceUnchanged:true }, null, 2) + '\n');

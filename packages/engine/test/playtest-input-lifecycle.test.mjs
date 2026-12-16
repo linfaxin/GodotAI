@@ -86,7 +86,7 @@ function project(origin = frame, manual = false, commitBarrier = false) {
     },
   };
 }
-function setup(t, origin = frame) {
+function setup(t, origin = frame, readMouseRect) {
   let current = project(origin),
     now = 8,
     generation = 1;
@@ -98,7 +98,8 @@ function setup(t, origin = frame) {
       assert(current.deliver(batch));
     },
     () => now,
-    'source-a'
+    'source-a',
+    readMouseRect
   );
   source.begin(1);
   source.activate(1, 1, map);
@@ -417,6 +418,57 @@ test('handoff reports a full buffer instead of silently discarding a partial ges
   source.begin(1);
   for (let i = 0; i < 26; i++) for (const kind of ['keydown', 'keyup']) source.event(kind, { code: 'Space' }, true);
   assert.equal(source.activate(1, 1, map), false);
+});
+
+for (const change of ['roundtrip', 'sampled', 'shift', 'full', 'repressed']) {
+  test('mouse handoff uses the observed canvas mapping and the original press only: ' + change, t => {
+    const rect = { left: 0, top: 0, width: 400, height: 200 };
+    const h = setup(t, frame, () => ({ ...rect }));
+    const mouse = (type, x = 240) => h.source.event(type, { button: 0, normalizedX: x / rect.width, normalizedY: .5 }, true);
+    mouse('mousedown');
+    h.key('keydown');
+    const first = h.current.tick();
+    const old = first.inputEvidence.held.find(s => s.device === 'mouse');
+    h.restore(first, () => {
+      rect.width = 800;
+      if (change === 'sampled' || change === 'full') {
+        for (let i = 0; i < (change === 'full' ? 48 : 1); i++) mouse('mousemove');
+      }
+      if (change === 'repressed') { mouse('mouseup'); mouse('mousedown'); }
+      rect.width = 400;
+      if (change === 'shift') rect.left = 40;
+    });
+    const next = h.current.tick();
+    assert.deepEqual(next.held, ['hold']);
+    const retained = next.inputEvidence.held.find(s => s.device === 'mouse');
+    const phases = next.effects.map(e => e.value.phase);
+    if (change === 'roundtrip') {
+      assert.equal(retained.pressId, old.pressId);
+      assert.deepEqual(phases, []);
+    } else if (change === 'repressed') {
+      assert.notEqual(retained.pressId, old.pressId);
+      assert.deepEqual(phases, ['cancel', 'down']);
+    } else {
+      assert.equal(retained, undefined);
+      assert.deepEqual(phases, ['cancel']);
+    }
+    if (change === 'full') assert.equal(h.batches.at(-1).samples.length, 48);
+    mouse('mouseup');
+    assert.deepEqual(h.current.tick().effects.map(e => e.value.phase), retained ? ['up'] : []);
+  });
+}
+
+test('a rejected handoff leaves a resized live drag intact', t => {
+  let width = 400;
+  const h = setup(t, frame, () => ({left: 0, top: 0, width, height: 200}));
+  const mouse = type => h.source.event(type, {button: 0, normalizedX: 240 / width, normalizedY: .5}, true);
+  mouse('mousedown');
+  width = 800;
+  h.source.begin(5);
+  mouse('mousemove');
+  h.source.reject(5);
+  mouse('mouseup');
+  assert.deepEqual(h.current.tick().effects.map(e => e.value.phase), ['down', 'move', 'up']);
 });
 
 for (const paused of [false, true]) test('a release during the first write preserves the prior pause on stop, paused=' + paused, async t => {

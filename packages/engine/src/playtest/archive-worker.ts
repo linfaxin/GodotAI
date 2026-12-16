@@ -13,7 +13,7 @@ import { PlaytestCaptureChangedError } from './capture-writes.js';
 import { CaptureReceiver, captureScope } from './capture-transfer.js';
 import { PlaytestCaptureLedger } from './capture-ledger.js';
 import { PlaytestWriteUnconfirmedError } from './recording.js';
-import type { PlaytestCaptureFrame } from './browser-store.js';
+import type { PlaytestArchiveBuild, PlaytestArchiveSelection, PlaytestCaptureFrame } from './browser-store.js';
 
 type SQLite = Awaited<ReturnType<typeof sqlite3InitModule>>;
 type Scope = {
@@ -155,6 +155,38 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     const target = archive.frameTarget(path, undefined, frameId);
     const feedback = feedbackId === undefined ? undefined : archive.feedbackById(path, feedbackId, { frameId });
     return { target, ...(feedback && { feedback }) };
+  }
+
+  // Resolve against the staged file. Looking up an address after switchArchive would
+  // replace the reader's current archive even when the requested position is invalid.
+  async function selectFullArchive(opened: OpenArchive, id: number, identity?: PlaytestArchiveBuild,
+    selection?: PlaytestArchiveSelection, playhead?: PlaytestFrameTarget) {
+    const { archive } = opened;
+    const { header } = archive;
+    if (header.clip) throw new PlaytestArchiveError('invalid_archive', '需要完整试玩归档');
+    if (identity && (header.buildKey !== identity.buildKey || header.artifactId !== identity.artifactId
+      || identity.releaseId !== undefined && header.releaseId !== identity.releaseId
+      || identity.descriptorHash !== undefined && header.descriptorHash !== identity.descriptorHash
+      || identity.candidateId !== undefined && header.candidateId !== identity.candidateId))
+      throw new PlaytestArchiveError('invalid_identity', '归档与指定发布构建不匹配');
+    await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask,
+      assetsAlreadyVerified: opened.executionVerified });
+    check(id);
+    opened.executionVerified = true;
+    const document = summary(opened);
+    if (selection !== undefined) {
+      const { recordingRunId, timeline, step, frameId, feedbackId } = selection;
+      if (!timeline) throw new PlaytestArchiveError('frame_unavailable', '请指定时间线');
+      if (recordingRunId !== undefined && recordingRunId !== header.recordingRun.runId)
+        throw new PlaytestArchiveError('invalid_identity', '归档与指定录制身份不匹配');
+      const feedback = feedbackId === undefined ? undefined : archive.feedbackById(timeline, feedbackId, { step, frameId });
+      const through = document.paths.find(path => path.id === timeline)?.through;
+      const target = archive.frameTarget(timeline, feedback?.step ?? step ?? (frameId === undefined ? through : undefined),
+        feedback?.frameId ?? frameId);
+      return { summary: document, target, ...(feedback && { feedback }) };
+    }
+    const branch = document.paths.find(path => path.id === document.activeTimeline);
+    return { summary: document, target: playhead ?? (branch && archive.frameTarget(branch.id, branch.through)) };
   }
 
   async function findFeedbackArchive(pool: SAHPoolUtil, selection: PlaytestFeedbackLinkTarget, hint: string, id: number) {
@@ -375,17 +407,10 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         } catch (error) { await discard(name); throw error; }
       } else if (!validName.test(name) || !pool.getFileNames().includes(name)) throw Error('Unknown local playtest archive');
       const select = (target: OpenArchive, playhead?: PlaytestFrameTarget) => {
+        if (request.openFullArchive)
+          return selectFullArchive(target, id, request.expectedBuild, request.selection, playhead);
         if (request.selection !== undefined)
           return { summary: summary(target), ...selectFrame(target.archive, request.selection) };
-        if (request.openFullArchive) {
-          const identity = request.expectedBuild;
-          if (identity && (target.archive.header.buildKey !== identity.buildKey || target.archive.header.artifactId !== identity.artifactId))
-            throw new PlaytestArchiveError('invalid_identity', '归档与指定发布构建不匹配');
-          if (target.archive.header.clip) throw new PlaytestArchiveError('invalid_archive', '需要完整试玩归档');
-          const document = summary(target);
-          const branch = document.paths.find(path => path.id === document.activeTimeline);
-          return { summary: document, target: playhead ?? (branch && target.archive.frameTarget(branch.id, branch.through)) };
-        }
         if (request.openCaptureClip) {
           const clip = target.archive.header.clip;
           if (!clip) throw new PlaytestArchiveError('invalid_archive', '需要有效的试玩片段');
@@ -411,8 +436,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         const archive = readArchive(db);
         const opened: OpenArchive = { name, db, archive };
         const playhead = op === 'open' ? archive.exportedPlayhead() : undefined;
-        const result = select(opened, playhead);
-        if (request.requireSharedFeedback || request.openCaptureClip || request.openFullArchive) {
+        const result = await select(opened, playhead);
+        if (request.requireSharedFeedback || request.openCaptureClip) {
           await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask });
           opened.executionVerified = true;
         }

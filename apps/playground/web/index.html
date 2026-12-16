@@ -239,6 +239,8 @@
     <button id="playtest-seek" data-playtest-operation type="button">快进到该步</button>
     <button id="playtest-resume" data-playtest-operation type="button">继续原输入</button>
     <button id="playtest-fork-current" data-playtest-operation type="button">从停帧立即分支并接管</button>
+    <button id="playtest-trial" data-playtest-operation type="button" hidden disabled
+      title="只在临时预览中游玩，退出后返回当前帧，不录制、不保存进度">只试玩（不录制）</button>
     <button id="playtest-takeover" data-playtest-operation type="button">从这里继续玩（新分支）</button>
     <button id="playtest-derive-clip" data-playtest-operation type="button" hidden>创建可续玩副本</button>
     <button id="playtest-continue-here" data-playtest-operation type="button"
@@ -257,6 +259,7 @@
     <button id="playtest-view-previous" type="button">上一帧</button>
     <button id="playtest-view-play" type="button">播放</button>
     <button id="playtest-view-next" type="button">下一帧</button>
+    <span id="playtest-step-warning" hidden>单步定位将结束录制</span>
     <button id="playtest-view-stop" type="button" title="停止并回到可见起点">停止</button>
     <select id="playtest-view-rate" aria-label="浏览速度">
       <option value="0">0×</option><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>

@@ -141,6 +141,80 @@ test('moved draft entries reconstruct every commit and cannot overwrite incompat
   assert.throws(() => restored.storeHistory.restoreFromDump(history), /do not reconstruct/);
 });
 
+test('migration replays a child edit after its parent is created, preserving unrelated defaults', () => {
+  const source = new ControlledPlaytestStore('v1', { round: 0 }, undefined, { recordOperations: true });
+  source.begin(1);
+  source.commitChangeCompat('spawn', draft => {
+    draft.player = { hp: 10 };
+    source.update(child => { child.player.hp--; });
+  });
+  source.finish();
+  const updated = new ControlledPlaytestStore('v2', { round: 0, music: true });
+  assert.equal(updated.storeHistory.mergeFrom(source.storeHistory, { requireOperations: true }), true);
+  assert.deepEqual(updated.value, { round: 0, music: true, player: { hp: 9 } });
+  updated.storeHistory.travelToIndex(0);
+  assert.deepEqual(updated.value, { round: 0, music: true });
+});
+
+test('compatibility operations see prior batches during replay and migration', () => {
+  const initial = { items: [], old: { n: 1 } };
+  const source = new ControlledPlaytestStore('compat', initial, undefined, { recordOperations: true });
+  source.begin(1);
+  source.commitChangeCompat('nested', root => {
+    root.parent = { score: 1, temporary: 2 };
+    root.items.push({ id: 'one', hp: 2 });
+    delete root.old;
+    source.update(child => {
+      child.parent.score++;
+      delete child.parent.temporary;
+      child.items[0].hp--;
+      child.old = { n: 3 };
+    });
+  });
+  source.finish();
+  const dump = source.storeHistory.dump();
+  assert.equal(dump.frames.length, 2);
+  assert.ok(dump.frames[1].operations.length > 1);
+  const copy = new ControlledPlaytestStore('compat', { old: { n: 1 }, items: [] });
+  copy.storeHistory.restoreFromDump(dump);
+  assert.deepEqual(copy.value, { items: [{ id: 'one', hp: 1 }], old: { n: 3 }, parent: { score: 2 } });
+  assert.equal(copy.storeHistory.mergeFrom(dump, { requireOperations: true }), true);
+  assert.deepEqual(copy.storeHistory.dump(), dump);
+  const added = new ControlledPlaytestStore('added', { ...initial, music: true });
+  assert.equal(added.storeHistory.mergeFrom(dump, { requireOperations: true }), true);
+  assert.deepEqual(added.value, { ...copy.value, music: true });
+  const changed = new ControlledPlaytestStore('different', { ...initial, items: [{ id: 'other' }] });
+  const prior = changed.value;
+  assert.equal(changed.storeHistory.mergeFrom(dump, { requireOperations: true }), false);
+  assert.equal(changed.value, prior);
+  delete dump.frames[1].operations;
+  assert.equal(copy.storeHistory.mergeFrom(dump, { requireOperations: true }), false);
+});
+
+test('each array edit must preserve density even when the final state is dense', () => {
+  const store = new ControlledPlaytestStore('dense', {});
+  const dump = store.storeHistory.dump();
+  const set = (path, value) => ({ kind: 'set', path, value });
+  const whole = set([], { a: [1, 2] });
+  const fill = set(['a', '0'], 1), next = set(['a', '1'], 2);
+  const install = operations => store.storeHistory.restoreFromDump({
+    ...dump, currentFrameIndex: 1,
+    frames: [...dump.frames, { ...dump.frames[0], reason: 'edit', state: whole.value, operations }],
+  });
+  for (const invalid of [
+    [set(['a'], []), next, fill],
+    [set(['a'], [0, 2]), { kind: 'delete', path: ['a', '0'] }, fill],
+    [whole, next], [next, whole], [set(['a'], [0, 2])],
+  ]) {
+    assert.throws(() => install(invalid));
+    assert.deepEqual(store.value, {});
+  }
+  install([set(['a'], []), fill, next]);
+  assert.deepEqual(store.value, whole.value);
+  install([whole]);
+  assert.deepEqual(store.value, whole.value);
+});
+
 test('legacy array commits merge by default and strict migration requires operation evidence', () => {
   const original = new ControlledPlaytestStore('v1', {rooms:['intro']});
   original.begin(1);

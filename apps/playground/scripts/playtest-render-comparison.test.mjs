@@ -27,6 +27,8 @@ test('render comparison ignores remount IDs and detects structural and property 
 test('comparison requires independent runs with matching viewport and complete sampled trees', () => {
   const left = evidence('left'), right = evidence('right');
   assert.deepEqual(comparePlaytestRender(left, left), { status: 'unavailable', reason: 'run-identity' });
+  const incomplete = runId => ({ ...evidence(runId), buildKey: 'build', run: { runId } });
+  assert.deepEqual(comparePlaytestRender(incomplete('left'), incomplete('right')), { status: 'unavailable', reason: 'run-identity' });
   right.viewport.dpr = 2;
   assert.deepEqual(comparePlaytestRender(left, right), { status: 'unavailable', reason: 'viewport' });
   right.viewport.dpr = 1;

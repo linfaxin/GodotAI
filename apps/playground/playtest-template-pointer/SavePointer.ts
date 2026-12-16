@@ -1,17 +1,18 @@
 import { Color, Engine, InputEvent, InputEventKey, InputEventMouseButton, InputEventMouseMotion, InputEventScreenDrag,
   InputEventScreenTouch, Key, Label, Node, Node2D, NodePath, Rect2, Vector2 } from 'godot';
-import { ControlledPlaytestStore, PLAYTEST_GROUP, PlaytestController, type PlaytestObject, type PlaytestPointer } from './Playtest';
+import { ControlledPlaytestStore, PLAYTEST_GROUP, PLAYTEST_TRIAL_STATE_VERSION, PlaytestController, type PlaytestObject, type PlaytestPointer } from './Playtest';
 
 type State = { count: number; x: number; y: number };
 const center = { count: 0, x: 0.5, y: 0.5 };
 
 export default class SavePointer extends Node2D {
-  private readonly store = new ControlledPlaytestStore<State>('pointer-save-v1', center, undefined, { storage: { slot: 0 } });
+  private readonly store = new ControlledPlaytestStore<State>(PLAYTEST_TRIAL_STATE_VERSION, center, undefined, { storage: { slot: 0 } });
   private shown: Readonly<State> = center;
   private label!: Label;
   publish: (message: PlaytestObject) => boolean = () => false;
 
   readonly playtest = new PlaytestController({
+    trial: true,
     inputMap: {keys:{ Space:'inspect', 'Gamepad0.Button0':'inspect' }, canvasPointers:true},
     contract: { version: 1, tickRate: 60, stateVersion: this.store.stateVersion, storage: true, pointers: true,
       checkpointVersion: 1, historyRequirement: 'diagnostic', checkpointRetention: true, checkpointTakeover: true, checkpointInPlace: true,

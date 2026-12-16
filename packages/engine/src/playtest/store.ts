@@ -331,26 +331,37 @@ export function applyStoreOperations<State extends StoreObject>(before: StoreSna
       throw Error('Invalid Store root replacement');
     return snapshotStore(root.value as State, base);
   }
-  for (const operation of operations) {
-    let previous: unknown = before;
-    let current: unknown = base;
-    for (const key of operation.path) {
-      if (!isContainer(previous) || !isContainer(current) || Array.isArray(previous) !== Array.isArray(current)
-        || Array.isArray(previous) && (!Array.isArray(current) || !arrayIndex(key) || !sameArrayOrder(previous, current)))
-        throw Error('Incompatible Store operation path');
-      previous = Object.hasOwn(previous, key) ? Reflect.get(previous, key) : undefined;
-      current = Object.hasOwn(current, key) ? Reflect.get(current, key) : undefined;
-    }
-    if (operation.kind === 'array' && (!Array.isArray(previous) || !equalStoreValue(previous, current)))
-      throw Error('Incompatible Store array edit');
-  }
-  return applyStoreRecipe(base, draft => {
+  function replay(source: State, target: State) {
     for (const operation of operations) {
+      let previous: unknown = source;
+      let current: unknown = target;
+      if (!operation.path.length) throw Error('Invalid Store root replacement');
+      for (const key of operation.path) {
+        if (!isContainer(previous) || !isContainer(current) || Array.isArray(previous) !== Array.isArray(current)
+          || Array.isArray(previous) && (!Array.isArray(current) || !arrayIndex(key) || !sameArrayOrder(previous, current)))
+          throw Error('Incompatible Store operation path');
+        previous = Object.hasOwn(previous, key) ? Reflect.get(previous, key) : undefined;
+        current = Object.hasOwn(current, key) ? Reflect.get(current, key) : undefined;
+      }
+      if (operation.kind === 'array' && (!Array.isArray(previous) || !equalStoreValue(previous, current)))
+        throw Error('Incompatible Store array edit');
       const key = operation.path.at(-1)!;
-      const parent = scopeAt(draft, operation.path.slice(0, -1));
-      if (operation.kind === 'delete') Reflect.deleteProperty(parent, key);
-      else Reflect.set(parent, key, operation.value);
+      const path = operation.path.slice(0, -1);
+      const write = (parent: Container) => {
+        if (Array.isArray(parent) && (!arrayIndex(key) || operation.kind === 'delete' || Number(key) > parent.length))
+          throw Error('Store arrays must be dense');
+        if (operation.kind === 'delete') Reflect.deleteProperty(parent, key);
+        else Reflect.set(parent, key, operation.value);
+      };
+      write(scopeAt(target, path));
+      if (source !== target) write(scopeAt(source, path));
     }
+  }
+  return applyStoreRecipe<State>(base, target => {
+    // During migration, compare both trees at the same point in the batch.
+    // Earlier writes can create a parent or append an item used by a later edit.
+    if (before === base) replay(target, target);
+    else applyStoreRecipe<State>(before, source => replay(source, target));
   });
 }
 
