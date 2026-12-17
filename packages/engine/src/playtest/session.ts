@@ -1,12 +1,16 @@
 import { isProjectData } from '../browser/protocol.js';
 import { CAPTURE_FRAME_BYTES, frameChecksum, splitCaptureFrame } from './capture-frame-parts.js';
 import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_BYTES, MAX_CHECKPOINT_HISTORY_INLINE_BYTES } from './store-history.js';
-import { checkpointHistorySatisfies, playtestSimulationStep, MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON, validPlaytestCheckpoint, type PlaytestCaptureStatus, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
+import { checkpointHistorySatisfies, playtestSimulationStep, MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON,
+  requiresCommitComparison, validPlaytestCheckpoint, validPlaytestContract,
+  type PlaytestCaptureStatus, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
+export { requiresCommitComparison };
 import type { PlaytestHeader } from './archive.js';
 import { diffStoreValues } from './frame-selection.js';
 
 export interface PlaytestSessionEvent {
   channel: typeof PLAYTEST_CHANNEL;
+  contractVersion?: PlaytestContract['version'];
   checkpointHistory?: true;
   takeoverValidation?: true;
   compareCommits?: true;
@@ -30,6 +34,7 @@ export interface PlaytestSessionEvent {
   reason?: string;
   step?: number;
   frame?: PlaytestFrame;
+  candidateFrame?: true;
   initial?: PlaytestState;
   contract?: PlaytestContract;
   sourceEnd?: boolean;
@@ -62,6 +67,7 @@ export type PlaytestRunnerEvent = { type: string; runId?: string; state?: string
 export interface PlaytestTransport {
   command(data: Record<string, unknown>): boolean;
   subscribe(listener: (event: PlaytestRunnerEvent) => void): () => void;
+  stop?(): Promise<unknown>;
 }
 
 type ReadFrames = (first: number, last: number) => Promise<PlaytestFrame[]>;
@@ -175,11 +181,7 @@ export class PlaytestCheckpointRolledBack extends Error {
  * A timeout, a transport error or a stale acknowledgement leaves its outcome unknown. */
 export class PlaytestCommandRejected extends Error {}
 
-export function requiresCommitComparison(contract?: PlaytestContract) {
-  return !!contract?.historyRequirement && contract.historyRequirement !== 'diagnostic';
-}
-
-/** Call on the first live declaration, before seeding private storage. Read-only replay never opts in implicitly. */
+/** Check the first live declaration before seeding private storage. */
 export function checkPlaytestWrite(driver: PlaytestSessionEvent,
   header?: Pick<PlaytestHeader, 'contract' | 'storeHistoryDurationMs'>, inputHandoff?: 'script') {
   if (!driver.contract || header && playtestJSON(driver.contract) !== playtestJSON(header.contract))
@@ -187,7 +189,7 @@ export function checkPlaytestWrite(driver: PlaytestSessionEvent,
   if (inputHandoff && driver.inputHandoff !== inputHandoff)
     throw new PlaytestCommandRejected('input-handoff-unavailable');
   const strict = requiresCommitComparison(driver.contract);
-  if (strict && (!driver.compareCommits || !Number.isFinite(driver.storeHistoryDurationMs) || driver.storeHistoryDurationMs! < 0))
+  if (strict && (driver.compareCommits !== true || !Number.isFinite(driver.storeHistoryDurationMs) || driver.storeHistoryDurationMs! < 0))
     throw new PlaytestCommandRejected('store-commit-comparison-unavailable');
   if (strict && header?.storeHistoryDurationMs !== undefined && driver.storeHistoryDurationMs !== header.storeHistoryDurationMs)
     throw new PlaytestCommandRejected('store-history-duration-mismatch');
@@ -197,14 +199,16 @@ export function checkPlaytestWrite(driver: PlaytestSessionEvent,
 export class PlaytestSession {
   private nextRequest = 0;
   private cancelled = false;
-  private readonly unbind: () => void;
-  private readonly pending = new Map<number, { command: string; finish: (message?: PlaytestSessionEvent) => void }>();
+  private readonly unbind?: () => void;
+  private captureRequest?: number;
+  private readonly pending = new Map<number, (message?: PlaytestSessionEvent) => boolean>();
   private readonly listeners = new Set<(event: PlaytestSessionEvent) => void>();
   private source?: { end: number; compareCommits: boolean; release(): void; retain(): void };
   private positionId = 0;
   private nextPosition = 0;
   private replacing = false;
   private archiveProtocol?: 9;
+  private contract?: PlaytestContract;
   private transfer = 0;
 
   get comparingCommits() { return this.source?.compareCommits === true; }
@@ -212,26 +216,45 @@ export class PlaytestSession {
 
   constructor(private readonly runner: PlaytestTransport, private readonly runId: string) {
     this.unbind = runner.subscribe(event => {
-      if ((event.type === 'exit' ? event.report?.runId : event.runId) !== runId) return;
-      if (event.type === 'exit' || event.type === 'state' && event.state === 'exited') {
-        for (const observe of this.listeners) observe({ channel: PLAYTEST_CHANNEL, kind: 'run-exited' });
-        this.close();
-        return;
-      }
+      if (this.cancelled || (event.type === 'exit' ? event.report?.runId : event.runId) !== runId) return;
+      if (event.type === 'exit' || event.type === 'state' && event.state === 'exited') return this.runExited();
       const message = event.data as PlaytestSessionEvent | null;
       if (event.type !== 'project' || message?.channel !== PLAYTEST_CHANNEL || typeof message.kind !== 'string') return;
-      if (message.contract?.archiveProtocol === 9) this.archiveProtocol = 9;
+      if (message.kind === 'ready' && !this.acceptContract(message)) return this.abortTransport();
+      if (message.kind === 'frame' && this.captureRequest !== undefined) return this.abortTransport();
       if (['source-needed', 'parked', 'replay-ended', 'replay-progress'].includes(message.kind)
         && (message.positionId ?? 0) !== this.positionId) return;
       if (message.kind === 'ack' || message.kind === 'rejected') {
         const pending = typeof message.request === 'number' && this.pending.get(message.request);
-        if (!pending) return;
-        pending.finish(message);
-        // A late or unrelated reply must never install a capture identity in an observer.
-        if (message.command !== pending.command) return;
+        if (!pending) {
+          if (this.captureRequest !== undefined && (message.command === 'record' || message.command === 'takeover')) this.abortTransport();
+          return;
+        }
+        // An observer may bind a capture ID and consume a frame in the same turn.
+        if (!pending(message)) return this.abortTransport();
+      }
+      // Preserve the candidate stream's frame-before-parked order from one wire payload.
+      if (this.contract?.version === 2 && message.kind === 'parked' && message.candidateFrame === true
+        && message.frame && message.frame.step === message.step) {
+        const frame = { channel: PLAYTEST_CHANNEL, kind: 'frame', frame: message.frame } as const;
+        for (const observe of this.listeners) observe(frame);
       }
       for (const observe of this.listeners) observe(message);
     });
+    if (this.cancelled) this.unbind();
+  }
+
+  private runExited() {
+    // Detach first so stopping the runner cannot deliver a second terminal event.
+    const observers = [...this.listeners];
+    this.close();
+    for (const observe of observers) observe({ channel: PLAYTEST_CHANNEL, kind: 'run-exited' });
+  }
+
+  private abortTransport() {
+    if (this.cancelled) return;
+    try { this.runExited(); }
+    finally { void this.runner.stop?.().catch(() => {}); }
   }
 
   close() {
@@ -239,8 +262,8 @@ export class PlaytestSession {
     this.cancelled = true;
     this.source?.release();
     this.source = undefined;
-    this.unbind();
-    for (const call of this.pending.values()) call.finish();
+    this.unbind?.();
+    for (const finish of this.pending.values()) finish();
     this.listeners.clear();
   }
 
@@ -254,13 +277,35 @@ export class PlaytestSession {
     this.source?.retain();
   }
 
+  private acceptContract(message: PlaytestSessionEvent) {
+    const { contract, contractVersion } = message;
+    if (!validPlaytestContract(contract) || this.contract && playtestJSON(this.contract) !== playtestJSON(contract)
+      || contractVersion !== undefined && contractVersion !== contract.version
+      || message.kind === 'ack' && contract.version === 2 && contractVersion !== 2) return false;
+    // Observers receive the live event. Pin a separate copy for future version checks.
+    this.contract ??= JSON.parse(playtestJSON(contract)) as PlaytestContract;
+    this.archiveProtocol = contract.archiveProtocol;
+    return true;
+  }
+
+  private acceptsReceipt(message: PlaytestSessionEvent) {
+    if (message.command === 'describe' && (message.recording !== 'unsupported' || message.contract || this.contract))
+      return this.acceptContract(message);
+    return this.contract?.version === 2 ? message.contractVersion === 2
+      : message.contractVersion === undefined || message.contractVersion === 1;
+  }
+
+  private packet(command: string, payload: Record<string, unknown>, request = this.nextRequest + 1) {
+    return { ...payload, channel: PLAYTEST_CHANNEL, command, request, ...(this.contract?.version === 2 && { contractVersion: 2 }) };
+  }
+
   private async sendLarge(command: string, payload: Record<string, unknown>, timeout: number) {
     const { initial, frame, frames, store, native, ...envelope } = payload;
     const body = command === 'source' ? (frames as PlaytestFrame[])[0]
       : command === 'view-frame' ? { store, ...(native !== undefined && { native }) } : frame ?? initial;
     const { pieces } = splitCaptureFrame(body, CAPTURE_FRAME_BYTES);
     if (pieces.length === 1) {
-      if (isProjectData({ ...payload, channel: PLAYTEST_CHANNEL, command, request: this.nextRequest + 1 }))
+      if (isProjectData(this.packet(command, payload)))
         return this.dispatch(command, payload, timeout);
       // A small frame can exceed the channel depth/node budget once wrapped in a command.
       // The existing receiver requires two non-empty parts. The opening JSON brace is ASCII.
@@ -300,25 +345,46 @@ export class PlaytestSession {
     if (command === 'takeover' && (this.replacing || !this.source))
       return Promise.reject(Error(this.replacing ? 'presentation-unconfirmed' : 'replay-source-unavailable'));
     const request = ++this.nextRequest;
+    if (this.contract?.version === 2 && (command === 'record' || command === 'takeover')) this.captureRequest = request;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => finish(), timeout);
       const finish = (message?: PlaytestSessionEvent) => {
         clearTimeout(timer);
         this.pending.delete(request);
-        if (message?.kind === 'rejected' && message.command === command && message.request === request)
-          reject(new PlaytestCommandRejected(message.reason ?? 'playtest-command-rejected'));
-        else if (!message || message.command !== undefined && message.command !== command)
+        const capture = this.captureRequest === request;
+        if (capture) this.captureRequest = undefined;
+        if (!message || message.command !== command || message.request !== request) {
           reject(Error('Playtest command unconfirmed'));
-        else if (message.kind === 'rejected') reject(Error(message.reason ?? 'Playtest command unconfirmed'));
-        else if (['record', 'takeover', 'verify-parked-fork'].includes(command)
-          && (payload.compareCommits === true && message.compareCommits !== true
-            || payload.inputHandoff === 'script' && message.inputHandoff !== 'script'))
-          reject(Error('playtest-capability-unconfirmed'));
-        else resolve(message);
+          if (capture) this.abortTransport();
+          return false;
+        }
+        if (message.kind === 'rejected') {
+          if (message.contractVersion !== undefined && message.contractVersion !== this.contract?.version) {
+            reject(Error('incompatible-contract'));
+            return false;
+          }
+          reject(new PlaytestCommandRejected(message.reason ?? 'playtest-command-rejected'));
+          return true;
+        }
+        if (payload.manual === true && message.manual !== true || capture && payload.manual !== true && message.manual === true
+          || capture && message.captureId !== undefined && (!Number.isSafeInteger(message.captureId) || message.captureId < 1)
+          || capture && command === 'takeover' && (payload.step !== undefined && message.step !== payload.step
+            || payload.positionId !== undefined && message.positionId !== payload.positionId)
+          || payload.compareCommits === true && message.compareCommits !== true
+          || payload.inputHandoff === 'script' && message.inputHandoff !== 'script') {
+          reject(Error(command === 'prepare' ? 'store-commit-comparison-unconfirmed' : 'playtest-capability-unconfirmed'));
+          return false;
+        }
+        if (!this.acceptsReceipt(message)) {
+          reject(Error('incompatible-contract'));
+          return false;
+        }
+        resolve(message);
+        return true;
       };
-      this.pending.set(request, { command, finish });
+      this.pending.set(request, finish);
       try {
-        if (!this.runner.command({ ...payload, channel: PLAYTEST_CHANNEL, command, request })) finish();
+        if (!this.runner.command(this.packet(command, payload, request))) finish();
       } catch (error) {
         finish({ channel: PLAYTEST_CHANNEL, kind: 'rejected', reason: String(error) });
       }
@@ -364,13 +430,15 @@ export class PlaytestSession {
     if (this.replacing || this.source) throw Error('replay-source-already-installed');
     this.replacing = true;
     try {
-      this.archiveProtocol = header.contract.archiveProtocol;
-      const compareCommits = !options.candidate && options.compareCommits === true;
+      if (!this.contract && header.contract.version === 2) await this.send('describe');
+      if (this.contract && header.contract.version !== this.contract.version) throw Error('incompatible-contract');
+      this.archiveProtocol = this.contract?.archiveProtocol ?? header.contract.archiveProtocol;
+      const compareCommits = !options.candidate && (options.compareCommits === true
+        || header.contract.version === 2 && requiresCommitComparison(header.contract));
       const declaration = await this.send('prepare', {
         ...(compareCommits && { compareCommits }),
         contract: header.contract, initial: header.initial, mode: options.candidate ? 'candidate' : 'verify', steps,
       });
-      if (compareCommits && !declaration.compareCommits) throw Error('store-commit-comparison-unconfirmed');
       if (!declaration.streaming) throw Error('Playtest execution requires a driver with windowed replay');
       const load = this.attachSource(0, steps, target, read, { ...options, compareCommits });
       await load(Math.min(32, target));
@@ -417,27 +485,26 @@ export class PlaytestSession {
         driver.initial.store)) throw new PlaytestCommandRejected('checkpoint-history-insufficient');
     }
     if (history === undefined) return {};
-    if (history.length > MAX_CHECKPOINT_HISTORY_BYTES) throw Error('Invalid checkpoint Store history');
+    if (history.length > MAX_CHECKPOINT_HISTORY_BYTES || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES)
+      throw Error('Invalid checkpoint Store history');
     if (history.length <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES &&
       playtestBytes(JSON.stringify(history)) <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES) return { history };
     const capabilities = driver ?? await this.send('describe');
     if (capabilities.checkpointHistory !== true) return {};
-    let index = 0, bytes = 0;
+    let index = 0;
     for (let start = 0; start < history.length;) {
       signal?.throwIfAborted();
       let end = Math.min(start + CHECKPOINT_HISTORY_CHUNK_CHARS, history.length);
       // Keep surrogate pairs in one message so the payload's UTF-8 length stays exact.
       if (end < history.length && /[\uD800-\uDBFF]/.test(history[end - 1])) end--;
       const chunk = history.slice(start, end);
-      bytes += playtestBytes(chunk);
-      if (bytes > MAX_CHECKPOINT_HISTORY_BYTES) throw Error('Invalid checkpoint Store history');
       const ack = await this.send('checkpoint-history-chunk', { index, chunk,
         ...(positionId !== undefined && { positionId }) });
       if (ack.positionId !== positionId) throw Error('Checkpoint history belongs to another position');
       start = end;
       index++;
     }
-    return { stagedHistory: true };
+    return { stagedHistory: true, ...(this.contract?.version === 2 && { historyChecksum: frameChecksum([history]) }) };
   }
 
   restore(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions = {}) {
@@ -457,19 +524,23 @@ export class PlaytestSession {
         !driver.checkpointInPlace || !driver.checkpointDrawCommit || driver.positionId !== this.positionId ||
         !driver.contract?.checkpointInPlace || driver.controlled !== true) throw Error('checkpoint-unavailable');
       const positionId = ++this.nextPosition;
+      if (driver.contract.version === 2 && requiresCommitComparison(driver.contract)) options = { ...options, compareCommits: true };
       const history = await this.checkpointHistoryPayload(frame, options, driver, positionId);
       options.signal?.throwIfAborted();
       let drawn: PlaytestSessionEvent;
       try {
         drawn = await this.show('restore-checkpoint', frame.step, { frame, steps, ...history,
           fromStep, previousPosition: this.positionId, positionId, ...(options.compareCommits && { compareCommits: true }) });
-        if (options.compareCommits && !drawn.compareCommits) throw Error('store-commit-comparison-unconfirmed');
         options.signal?.throwIfAborted();
         await options.beforeCommit?.();
         options.signal?.throwIfAborted();
       } catch (error) {
-        // The driver rejects these checks before staging a replacement. There is nothing to roll back.
-        if (error instanceof PlaytestCommandRejected && ['checkpoint-history-insufficient', 'checkpoint-unavailable', 'baseline-differs'].includes(error.message)) throw error;
+        // The driver hasn't staged a replacement, but the Worker is awaiting a draw.
+        if (error instanceof PlaytestCommandRejected && ['checkpoint-history-insufficient', 'checkpoint-unavailable',
+          'invalid-checkpoint-history', 'baseline-differs'].includes(error.message)) {
+          if (driver.contract.version === 2) await this.confirmParkedDraw(fromStep);
+          throw error;
+        }
         let previous: PlaytestSessionEvent;
         try { previous = await this.show('rollback-checkpoint', fromStep, { step: fromStep, positionId }); }
         catch {
@@ -480,7 +551,8 @@ export class PlaytestSession {
       }
       // Once submitted, finish the source swap even if the caller cancels during the acknowledgement.
       try {
-        const committed = await this.send('commit-checkpoint', { positionId });
+        const committed = await this.send('commit-checkpoint', { positionId,
+          ...(this.contract?.version === 2 && options.compareCommits && { compareCommits: true }) });
         if (committed.positionId !== positionId || committed.step !== frame.step || options.compareCommits && !committed.compareCommits) throw Error('checkpoint-commit-unconfirmed');
         this.positionId = positionId;
         this.attachSource(frame.step, steps, frame.step, read, options);
@@ -501,7 +573,11 @@ export class PlaytestSession {
     options.signal?.throwIfAborted();
     if (!frame || !Number.isSafeInteger(frame.step) || frame.step < 1 || !Number.isSafeInteger(steps)
       || steps < frame.step) throw Error('Invalid playtest checkpoint');
-    const driver = options.compareCommits || !validPlaytestCheckpoint(frame) ? await this.send('describe') : undefined;
+    const driver = options.compareCommits || !this.contract || !validPlaytestCheckpoint(frame) ? await this.send('describe') : undefined;
+    if (this.contract?.version === 2) {
+      if (!this.contract.checkpointTakeover) throw new PlaytestCommandRejected('checkpoint-unavailable');
+      if (requiresCommitComparison(this.contract)) options = { ...options, compareCommits: true };
+    }
     if (driver && (!driver.contract || !validPlaytestCheckpoint(frame, driver.contract))) throw Error('Invalid playtest checkpoint');
     options.signal?.throwIfAborted();
     if (this.replacing || this.source) throw Error('checkpoint-unavailable');
@@ -526,7 +602,7 @@ export class PlaytestSession {
     } finally { this.replacing = false; }
   }
 
-  private attachSource(start: number, steps: number, target: number, read: ReadFrames, options: SourceOptions) {
+  private attachSource(start: number, steps: number, target: number, read: ReadFrames, options: SourceOptions & { candidate?: boolean }) {
     const compareCommits = options.compareCommits === true;
     this.source?.release();
     const position = this.positionId ? { positionId: this.positionId } : {};
@@ -539,43 +615,48 @@ export class PlaytestSession {
       preparation?.signal?.throwIfAborted();
       if (!current) throw Error('Playtest source replaced');
     };
+    const paceInputs = options.candidate && this.contract?.version === 2 && this.contract.inputFrames;
+    let pending: PlaytestFrame[] = [];
     const load = async (through: number) => {
-      while (sent < through) {
-        check();
-        const first = sent + 1;
-        const end = Math.min(first + 31, through);
-        const frames = await read(first, end);
-        if (frames.length !== end - first + 1 || frames.some((frame, index) => frame.step !== first + index))
+      check();
+      const first = sent + 1;
+      if (!pending.length) {
+        pending = await read(first, through);
+        if (pending.length !== through - sent || pending.some((frame, index) => frame.step !== first + index))
           throw Error('Incomplete playtest source');
-        let packet: PlaytestFrame[] = [];
-        let size = 0;
-        const flush = async () => {
-          const fits = packet.length === 1 || isProjectData({
-            channel: PLAYTEST_CHANNEL, command: 'source', request: this.nextRequest + 1, frames: packet, ...position,
-          });
-          for (const batch of fits ? [packet] : packet.map(frame => [frame])) {
-            check();
-            if (this.archiveProtocol !== 9 && batch.length === 1
-              && !isProjectData({ channel: PLAYTEST_CHANNEL, command: 'source', request: this.nextRequest + 1, frames: batch, ...position }))
-              throw Error('playtest-source-capacity');
-            const receipt = await this.send('source', { frames: batch, ...position });
-            sent += batch.length;
-            if (receipt.step !== sent) throw Error('Unexpected playtest source acknowledgement');
-          }
-          packet = [];
-          size = 0;
-        };
-        // Keep diagnostic history in the archive so pinned drivers also verify settled frames.
-        for (const original of frames) {
-          const frame = compareCommits ? original : { ...original };
-          if (!compareCommits) delete frame.storeCommits;
-          const length = playtestBytes(JSON.stringify(frame)) + 1;
-          if (packet.length && (size + length > 120 * 1024 || packet.length >= 24)) await flush();
-          packet.push(frame);
-          size += length;
-        }
-        if (packet.length) await flush();
       }
+      // The driver drains input-only frames synchronously. Give each candidate result
+      // a host round trip to return fragment credit, while reading the archive by page.
+      const input = paceInputs ? pending.findIndex(frame => frame.kind === 'input-only') : -1;
+      const count = Math.min(through - sent, input < 0 ? pending.length : Math.max(1, input));
+      const frames = pending.slice(0, count);
+      pending = pending.slice(count);
+      let packet: PlaytestFrame[] = [];
+      let size = 0;
+      const flush = async () => {
+        const fits = packet.length === 1 || isProjectData(this.packet('source', { frames: packet, ...position }));
+        for (const batch of fits ? [packet] : packet.map(frame => [frame])) {
+          check();
+          if (this.archiveProtocol !== 9 && batch.length === 1
+            && !isProjectData(this.packet('source', { frames: batch, ...position })))
+            throw Error('playtest-source-capacity');
+          const receipt = await this.send('source', { frames: batch, ...position });
+          sent += batch.length;
+          if (receipt.step !== sent) throw Error('Unexpected playtest source acknowledgement');
+        }
+        packet = [];
+        size = 0;
+      };
+      // Keep diagnostic history in the archive so pinned drivers also verify settled frames.
+      for (const original of frames) {
+        const frame = compareCommits ? original : { ...original };
+        if (!compareCommits) delete frame.storeCommits;
+        const length = playtestBytes(JSON.stringify(frame)) + 1;
+        if (packet.length && (size + length > 120 * 1024 || packet.length >= 24)) await flush();
+        packet.push(frame);
+        size += length;
+      }
+      if (packet.length) await flush();
     };
     const unsubscribe = this.subscribe(event => {
       if (event.kind !== 'source-needed') return;

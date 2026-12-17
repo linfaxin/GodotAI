@@ -1,3 +1,4 @@
+import type { PlaytestArchive } from './archive.js';
 import type { PlaytestSessionEvent } from './session.js';
 
 export type PlaytestRecoveryAttempt = Readonly<
@@ -8,6 +9,21 @@ export type PlaytestRecoveryAttempt = Readonly<
 export function choosePlaytestCheckpoint(replayStart: number, preferred?: number) {
   const from = preferred ?? replayStart;
   return { from, fallback: from !== replayStart ? replayStart : null };
+}
+
+// CLI reads a single SQLite snapshot for the entire operation. Keep the selected
+// checkpoint and its history together, especially when the checkpoint is hidden.
+export function retainedPlaytestSource(archive: PlaytestArchive, timeline: string, target: number,
+  includeTarget: boolean) {
+  if (!archive.replayStartFor(timeline)) return;
+  if (archive.strictRolling) {
+    const source = archive.recoveryFor(timeline, target, undefined, undefined, includeTarget);
+    if (!source) throw Error('No independently recoverable checkpoint in the retained range');
+    return source;
+  }
+  const frame = archive.clipCheckpoint(timeline);
+  if (!frame) throw Error('Missing retained checkpoint');
+  return { frame, history: archive.checkpointStoreHistory(timeline, frame.step) };
 }
 
 export type PlaytestRecoveryVisual = Readonly<

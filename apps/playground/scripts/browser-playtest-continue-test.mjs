@@ -128,7 +128,7 @@ try {
     await status('续玩已就绪');
   };
   const download = async name => {
-    const event = page.waitForEvent('download');
+    const event = page.waitForEvent('download', { timeout: 180_000 }); // The snapshot embeds the Web runtime.
     await click('export');
     const file = path.join(out, name + '.godotrecord');
     await (await event).saveAs(file);
@@ -276,7 +276,8 @@ try {
   currentLinkParams.delete('recordingRunId');
   await page.evaluate(hash => { location.hash = hash; }, currentLinkParams.toString());
   // Finishing during the first-write barrier can leave exactly one new frame.
-  await status(replaced.committedThrough === cut + 1 ? '原记录已核验到末尾' : '已核验并停在第 ' + (cut + 1) + ' 步');
+  const playheadStatus = replaced.committedThrough === cut + 1 ? '原记录已核验到末尾' : '已核验并停在第 ' + (cut + 1) + ' 步';
+  await status(playheadStatus);
   assert.equal(JSON.parse(await control('evidence').textContent()).frameId, newId);
   result.selectedFeedback = { feedbackId, bundleAnchor: bundled.range.anchor, localLink: true,
     missingFeedbackRejected: true, frameOnlyLinkStillOpens: true };
@@ -308,7 +309,8 @@ try {
     assert.equal(archive.observations(timeline.id).filter(note => note.kind === 'branch-origin').length, 1);
   });
 
-  await page.reload();
+  // Verify all original inputs on each reopened timeline, even when checkpoint seek is the default.
+  await page.goto(origin(editor) + '/?playtestCheckpointSeek=0');
   await workbenchReady();
   await panel();
   await click('recover-list');
@@ -384,7 +386,8 @@ try {
     await sharedPage.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
     await sharedControl('toggle').click();
     await importFile(replacedFile);
-    await sharedStatus('归档已打开');
+    await sharedStatus(playheadStatus);
+    assert.equal(JSON.parse(await sharedControl('evidence').textContent()).frameId, newId);
     assert.notEqual(await archiveId(), importedId);
     await sharedPage.evaluate(url => history.replaceState(history.state, '', url), currentLink);
     await sharedPage.reload();
@@ -515,6 +518,50 @@ try {
   await page.waitForFunction(() => !document.getElementById('playtest-takeover').disabled);
   assert(await control('continue-here').isDisabled());
   assert(await control('continue-hint').isVisible());
+  await click('takeover');
+  await status('分支已就绪');
+  await finishHostCapture();
+
+  // Strict rolling keeps the original immutable and allows only one level of branches.
+  const counter = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+  counter.files['/src/Counter.ts'] = counter.files['/src/Counter.ts']
+    .replace('version: 1, stateVersion:', "version: 2, archiveProtocol: 9, storeHistoryMode: 'dense', stateVersion:")
+    .replace("historyRequirement: 'diagnostic'", 'historyRequirement: { commits: 3 }');
+  const project = path.join(out, 'strict-counter.json');
+  const strictFile = path.join(out, 'strict-rolling.godotrecord');
+  await writeFile(project, JSON.stringify(counter));
+  command('record', project, '--site', site, '--input', rollingInput, '--out', strictFile);
+  const strictDb = new DatabaseSync(strictFile);
+  try { strictDb.exec("UPDATE header SET json=json_set(json,'$.retentionSteps',600) WHERE id=1"); }
+  finally { strictDb.close(); }
+  await open(strictFile);
+  await control('frame-id').fill((await browserFrame({ step: 0 })).result.frameId);
+  assert(await control('create-branch').isDisabled());
+  await control('step').fill('0');
+  assert(await control('create-branch').isDisabled());
+  await control('step').fill('2');
+  await control('branch-name').fill('child');
+  await click('create-branch');
+  await status('创建分支 child');
+  const checkout = await page.evaluate(() => {
+    const api = globalThis.godotPlayground;
+    return api.checkout_playtest_branch({ archiveId: api.get_playtest_archive().result.archiveId, timeline: 'child' });
+  });
+  assert(checkout.ok, JSON.stringify(checkout));
+  assert.equal(checkout.result.parked.step, 2);
+  assert.equal(JSON.parse(await control('evidence').textContent()).restoredFrom, 2);
+  for (const [timeline, step] of [['original', 3], ['child', 1], ['child', 2], ['original', 3]]) {
+    await control('path').selectOption(timeline);
+    await control('step').fill(String(step));
+    await click('restore');
+    await status('已恢复第 ' + step + ' 步');
+    await page.waitForFunction(() => !document.getElementById('playtest-restore').disabled);
+    for (const name of ['takeover', 'fork-current', 'create-branch'])
+      assert.equal(await control(name).isEnabled(), timeline === 'original', name);
+    assert.equal(await control('continue-here').isVisible(), timeline === 'child');
+    assert.equal(await control('continue-here').isEnabled(), timeline === 'child' && step >= 2);
+  }
+  assert(await control('takeover').isVisible());
   await click('takeover');
   await status('分支已就绪');
   await finishHostCapture();

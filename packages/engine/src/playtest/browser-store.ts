@@ -21,6 +21,7 @@ export interface PlaytestArchiveSummary {
   paths: PlaytestPath[];
   updatedAt?: string;
   retainedFrom?: number;
+  visibleStart?: number;
   activeTimeline?: string;
 }
 export interface PlaytestFrameLinkResult {
@@ -313,14 +314,14 @@ export class BrowserPlaytestStore {
   forkAndAppendFirst(expectedArchiveId: string, path: string, parent: string, cut: number, frame: PlaytestFrame,
     origin: PlaytestBranchOrigin, frameId: string | undefined, window: number, lease: PlaytestCaptureWriteLease,
     expected: PlaytestForkExpectation, receiptOnly: boolean) {
-    return this.capturePayload<{ through: number; retainedFrom: number }>('fork-and-append-first',
+    return this.capturePayload<{ through: number; retainedFrom: number; visibleStart: number }>('fork-and-append-first',
       { expectedArchiveId, path, parent, cut, origin, frameId, window, lease, expected, receiptOnly }, 'frame', frame,
       captureScope('fork-and-append-first', expectedArchiveId, lease.epoch, path, cut + 1));
   }
 
   continueAndAppendFirst(expectedArchiveId: string, head: PlaytestContinuationExpectation, fallback: string,
     frame: PlaytestFrame, origin: PlaytestBranchOrigin, window: number, lease: PlaytestCaptureWriteLease, receiptOnly: boolean) {
-    return this.capturePayload<{ path: string; through: number; retainedFrom: number }>('continue-and-append-first',
+    return this.capturePayload<{ path: string; through: number; retainedFrom: number; visibleStart: number }>('continue-and-append-first',
       { expectedArchiveId, head, fallback, origin, window, lease, receiptOnly }, 'frame', frame,
       captureScope('continue-and-append-first', expectedArchiveId, lease.epoch, fallback, lease.cut + 1));
   }
@@ -342,6 +343,11 @@ export class BrowserPlaytestStore {
 
   clipCheckpoint(expectedArchiveId: string, signal?: AbortSignal, timeline?: string) {
     return this.request<PlaytestFrame | undefined>('clip-checkpoint', { expectedArchiveId, timeline }, signal);
+  }
+
+  recoveryFor(expectedArchiveId: string, at: PlaytestFrameSelector, signal?: AbortSignal, expectedRevision?: string, includeTarget = false) {
+    return this.request<ReturnType<PlaytestArchive['recoveryFor']>>('recovery-checkpoint',
+      { expectedArchiveId, ...at, expectedRevision, includeTarget }, signal);
   }
 
   checkpointStoreHistory(expectedArchiveId: string, at: PlaytestFrameSelector, signal?: AbortSignal) {

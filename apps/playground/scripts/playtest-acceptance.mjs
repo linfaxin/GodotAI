@@ -18,7 +18,7 @@ export function waitForStarterPreview(page) {
 }
 
 /** Isolated editor and preview origins. Always write the failing candidate and diagnostics as well. */
-export async function runStoreCase({ site, out, name }, run) {
+export async function runStoreCase({ site, out, name, hasTouch = false }, run) {
   await mkdir(out, {recursive:true});
   const { payloads, ...release } = await siteIdentity(site);
   const report = { name, release, status: 'failed', errors: [] };
@@ -35,7 +35,7 @@ export async function runStoreCase({ site, out, name }, run) {
     await Promise.all([editor, preview].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
     browser = await launchBrowser({ browser:'chromium', args:['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
     report.browser = browser.version();
-    page = await browser.newPage({viewport:{width:1440, height:960}});
+    page = await browser.newPage({viewport:{width:1440, height:960}, hasTouch});
     page.on('pageerror', error => report.errors.push(error.message));
     page.setDefaultTimeout(90_000);
     const control = id => page.locator('#playtest-' + id);

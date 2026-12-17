@@ -8,6 +8,7 @@ export default class Counter extends Node {
   present: () => void | Promise<void> = () => {};
 
   readonly playtest = new PlaytestController({
+    trial: true,
     inputMap: {keys:{ Space:'increment', 'Gamepad0.Button0':'increment' }},
     contract: {
       version: 1, stateVersion: this.store.stateVersion, tickRate: 60, checkpointVersion: 1, checkpointTakeover: true,

@@ -24,7 +24,7 @@ export async function reviewPlayerRecording(store: BrowserPlaytestStore, archive
   const summary = await store.summary();
   const original = summary.paths.find(path => path.id === 'original');
   if (summary.id !== archiveId || original?.through !== last) throw Error('录制结束位置与归档不一致');
-  const first = Math.max(1, original.retainedFrom ?? summary.retainedFrom ?? 0);
+  const first = Math.max(1, original.visibleStart ?? original.retainedFrom ?? summary.retainedFrom ?? 0);
   const { tickRate } = summary.header.contract;
   let viewer = await openViewer().catch(() => undefined);
   viewport.hidden = !viewer;

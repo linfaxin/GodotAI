@@ -7,6 +7,7 @@ import { BrowserPlaytestStore } from '@godot-js/engine/playtest/browser-store';
 import { discardFeedback, otherFeedbackVersions, pendingFeedback, readLocalFeedback, prepareFeedback, saveFeedback, sendFeedback, type PendingFeedback } from './playtest-feedback-outbox';
 import { canSubmitRecording, reviewPlayerRecording, type PlayerSelection } from './playtest-player-review';
 import { setupArchiveReview } from './playtest-archive-review';
+import { approvedPlaytestBuild, approvedPlaytestContract, type ApprovedPlaytestBuild } from './playtest-approval';
 import { playtestJSON, supportsPlaytestRetention, validPlaytestStorage } from '@godot-js/engine/playtest/game';
 import { createViewTimeline, lastDueStep, viewTimeMs } from './workbench/playtest-view-timeline.ts';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError } from '@godot-js/engine/playtest/recording';
@@ -19,6 +20,7 @@ interface ReplayLaunch extends Pick<PlaytestHeader, 'releaseId' | 'descriptorHas
   | 'artifactId' | 'sourceRevision' | 'compiled' | 'packs'> {
   version: 1 | 2;
   previewBase: string;
+  continuation?: ApprovedPlaytestBuild;
   startAsset?: { bytes: number; sha256: string; frameId: string };
   artifactSet?: ArtifactSetManifest;
   onlineFeedback?: { contract: PlaytestHeader['contract'] };
@@ -44,7 +46,7 @@ async function readInitialStart(launch: ReplayLaunch) {
 
 async function checkInitialStart(session: PlaytestSession, capture: boolean, start: PlaytestHeader) {
   const baseline = await readPlaytestBaseline(session, undefined, capture, start.initial.storage,
-    capture ? { mode: 'write', header: start } : undefined);
+    { mode: capture ? 'write' : 'park', header: start });
   if (playtestJSON(baseline.contract) !== playtestJSON(start.contract)
     || playtestJSON(baseline.initial) !== playtestJSON(start.initial)
     || start.storeHistoryDurationMs !== undefined && baseline.storeHistoryDurationMs !== start.storeHistoryDurationMs)
@@ -54,12 +56,12 @@ async function checkInitialStart(session: PlaytestSession, capture: boolean, sta
 }
 
 function element<T extends HTMLElement = HTMLElement>(id: string) { return document.getElementById(id) as T; }
-async function read(url: URL | string) {
-  const response = await fetch(url, { redirect: 'error', cache: 'no-cache' });
+async function read(url: URL | string, signal?: AbortSignal) {
+  const response = await fetch(url, { redirect: 'error', cache: 'no-cache', signal });
   if (!response.ok) throw Error('无法读取 ' + response.url + ' (' + response.status + ')');
   return response;
 }
-async function bytes(url: URL) { return new Uint8Array(await (await read(url)).arrayBuffer()); }
+async function bytes(url: URL, signal?: AbortSignal) { return new Uint8Array(await (await read(url, signal)).arrayBuffer()); }
 
 const status = element('status'), viewport = element('viewport');
 const slider = element<HTMLInputElement>('step'), play = element<HTMLButtonElement>('play');
@@ -81,12 +83,14 @@ async function startViewer(launch: ReplayLaunch, clip: PlaytestExcerpt) {
   }
 }
 
-async function startPinnedRun(launch: ReplayLaunch, capture = false) {
+async function startPinnedRun(launch: ReplayLaunch, { capture = false, continuation, signal }: {
+  capture?: boolean; continuation?: PlaytestHeader; signal?: AbortSignal;
+} = {}) {
   if (launch.version !== 1 && !(launch.version === 2 && launch.startAsset)) throw Error('不支持的试玩发布格式');
   const root = new URL(launch.previewBase);
   if (root.origin === location.origin) throw Error('原画面需要单独的预览源');
   const [descriptorBytes, siteManifestBytes] = await Promise.all([
-    bytes(new URL('engine-release.json', root)), bytes(new URL('manifest.json', root)),
+    bytes(new URL('engine-release.json', root), signal), bytes(new URL('manifest.json', root), signal),
   ]);
   const { facts, release } = await prepareWorkerRelease({ descriptorBytes, siteManifestBytes, previewBaseUrl: root.href,
     presentationBackend: 'direct', allowedOrigins: [root.origin], cachePolicy: 'revalidate' });
@@ -96,27 +100,41 @@ async function startPinnedRun(launch: ReplayLaunch, capture = false) {
     || new Set(launch.packs).size !== launch.packs.length
     || !launch.artifactSet && (launch.packs.length !== 1 || launch.packs[0] !== launch.compiled.packSha256))
     throw Error('无效的游戏包清单');
-  const packs = new Map(await Promise.all(launch.packs.map(async hash => [hash, await bytes(new URL('./packs/' + hash + '.pck', location.href))] as const)));
+  const packs = new Map(await Promise.all(launch.packs.map(async hash =>
+    [hash, await bytes(new URL('./packs/' + hash + '.pck', location.href), signal)] as const)));
   const output = launch.artifactSet ? {
     variant: 'pack-set' as const, manifest: launch.compiled, artifactSet: { schemaVersion: 1 as const, manifest: launch.artifactSet, packs },
   } : { variant: 'single-pack' as const, manifest: launch.compiled, pack: packs.get(launch.packs[0])! };
   const artifact = await prepareBrowserArtifact({ output, target: facts, revision: launch.sourceRevision, generation: crypto.randomUUID() });
   if (artifact.buildKey !== launch.buildKey || artifact.artifactId !== launch.artifactId)
     throw Error('已校验的游戏包与归档身份不一致');
+  if (continuation) {
+    const record = launch.continuation;
+    const approved = record && approvedPlaytestBuild([record], record, continuation);
+    if (!capture || !approved || !approvedPlaytestContract(approved.template, continuation.contract)
+      || !approvedPlaytestBuild([approved], approved, launch))
+      throw Error('当前播放器未核准此构建的续玩');
+  }
   const manifest = artifact.manifest as Record<string, unknown>;
   const releaseContext = { ...manifest.releaseContext as Record<string, unknown>, releaseRoot: root.href };
   const previewRelease = { ...release, releaseContext };
+  signal?.throwIfAborted();
   viewport.hidden = false;
   const runner = new WorkerPreviewRunner({ container: viewport, previewUrl: new URL('preview.html', root).href,
     release: previewRelease });
   const pinned = { ...artifact, manifest: { ...manifest, releaseContext } };
+  const cancel = () => { void runner.dispose(); };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
-    const run = await runner.run(pinned, capture ? { playtestPurpose: 'capture' } : undefined);
+    const run = await runner.run(pinned, { signal, ...(capture && { playtestPurpose: 'capture' }) });
+    signal?.throwIfAborted();
     return { runner, session: new PlaytestSession(runner, run.runId), run, root, descriptorBytes, siteManifestBytes, packs,
       playWithoutRecording: () => runner.run(pinned) };
   } catch (error) {
     await runner.dispose();
     throw error;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
   }
 }
 
@@ -219,12 +237,13 @@ function openArchiveStore() {
   return new BrowserPlaytestStore(new Worker(new URL('./playtest-archive.worker.js', location.href), { type: 'module' }));
 }
 
-async function openReviewViewer(launch: ReplayLaunch, { contract, initial }: Pick<PlaytestHeader, 'contract' | 'initial'>) {
+async function openReviewViewer(launch: ReplayLaunch, header: Pick<PlaytestHeader, 'contract' | 'initial' | 'storeHistoryDurationMs'>, signal?: AbortSignal) {
+  const { contract, initial } = header;
   if (contract.checkpointVersion !== 1) return;
-  const viewer = await startPinnedRun(launch);
+  const viewer = await startPinnedRun(launch, { signal });
   const close = async () => { viewer.session.close(); await viewer.runner.dispose(); };
   try {
-    const check = await readPlaytestBaseline(viewer.session, undefined, false, initial.storage);
+    const check = await readPlaytestBaseline(viewer.session, signal, false, initial.storage, { mode: 'park', header });
     if (playtestJSON(check.contract) !== playtestJSON(contract) || playtestJSON(check.initial) !== playtestJSON(initial))
       throw Error('回放基准状态不同');
     return { session: viewer.session, close };
@@ -320,11 +339,17 @@ async function showOutbox(launch: ReplayLaunch) {
 function setupPlayer(start: HTMLButtonElement) {
   const mode = element<HTMLSelectElement>('player-mode');
   const reviewArchive = element<HTMLButtonElement>('archive-open');
-  setupArchiveReview(openArchiveStore, async () => {
-    const launch = await (await read('./launch.json')).json() as ReplayLaunch;
+  setupArchiveReview(openArchiveStore, async signal => {
+    const launch = await (await read('./launch.json', signal)).json() as ReplayLaunch;
     const { buildKey, artifactId, releaseId, descriptorHash, candidateId } = launch;
     return { build: { buildKey, artifactId, releaseId, descriptorHash, candidateId },
-      openViewer: header => openReviewViewer(launch, header) };
+      openViewer: header => openReviewViewer(launch, header, signal),
+      openCapture: launch.continuation && launch.version === 1 ? async (header: PlaytestHeader) => {
+        const { runner, session, run } = await startPinnedRun(launch, { capture: true, continuation: header, signal });
+        const { runId, workerId, runConfigurationHash } = run;
+        return { session, run: { runId, workerId, runConfigurationHash },
+          async close() { session.close(); await runner.dispose(); } };
+      } : undefined };
   });
   void read('./launch.json').then(response => response.json()).then((launch: ReplayLaunch) => {
     const option = mode.querySelector<HTMLOptionElement>('option[value=online]')!;
@@ -383,7 +408,7 @@ function setupPlayer(start: HTMLButtonElement) {
         return;
       }
       if (choice === 'online' && !launch.onlineFeedback) throw Error('当前版本不支持在线反馈');
-      const { runner, session, run, root, descriptorBytes, siteManifestBytes, packs, playWithoutRecording } = await startPinnedRun(launch, true);
+      const { runner, session, run, root, descriptorBytes, siteManifestBytes, packs, playWithoutRecording } = await startPinnedRun(launch, { capture: true });
       let store = openArchiveStore();
       let stopped: Promise<void> | undefined, closeReview: (() => Promise<void>) | undefined;
       const closeCapture = () => {
@@ -407,7 +432,7 @@ function setupPlayer(start: HTMLButtonElement) {
       const window = seconds * contract.tickRate;
       if (seconds !== 0 && (![10, 30, 60].includes(seconds) || !rollingCapture || !supportsPlaytestRetention(contract) || window < 64 || window > 36_000))
         throw Error('当前项目不支持所选滚动窗口。请明确选择从开局录制或关闭录制。');
-      const { version: _version, previewBase: _previewBase, onlineFeedback: online, artifactSet, startAsset: _startAsset, ...build } = launch;
+      const { version: _version, previewBase: _previewBase, onlineFeedback: online, artifactSet, startAsset: _startAsset, continuation: _continuation, ...build } = launch;
       const onlineFeedback = choice === 'online' && online;
       const header: PlaytestHeader = { ...build, contract, initial, ...(artifactSet && { artifactSet: { ...artifactSet } }),
         recordingRun: { runId: run.runId, workerId: run.workerId, runConfigurationHash: run.runConfigurationHash },
@@ -470,7 +495,7 @@ function setupPlayer(start: HTMLButtonElement) {
           { generation, runId: run.runId, captureId, requestedPath: 'original', destination: 'original', cut: 0 });
       }
       const recording = new PlaytestRecording({
-        chunked: true,
+        chunked: true, contractVersion: contract.version,
         async publish(frame, barrier, progress) {
           if (!lease || lease.captureId !== captureId) throw Error('玩家录制已切换');
           if (barrier) await session.confirmCapture(lease.captureId, frame.step);
@@ -581,7 +606,7 @@ function setupPlayer(start: HTMLButtonElement) {
           const last = await finalize();
           await closeCapture();
           closeReview = await reviewPlayerRecording(store, archiveId, last,
-            () => openReviewViewer(launch, { contract, initial }), position => {
+            () => openReviewViewer(launch, { contract, initial, storeHistoryDurationMs }), position => {
               selection = position;
               submit.disabled = !position;
             });

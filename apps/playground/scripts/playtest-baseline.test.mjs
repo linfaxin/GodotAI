@@ -61,3 +61,37 @@ test('an in-place park accepts a legacy omitted echo but never a stale or missin
     assert.equal(confirmsPlaytestPosition(modern, { command, positionId: 1 }), true);
   }
 });
+
+test('v2 parking and candidate compatibility are checked before injecting private storage', async () => {
+  const contract = { ...header.contract, version: 2, storeHistoryMode: 'dense', archiveProtocol: 9 };
+  const strict = { mode: 'park', header: { ...header, contract } };
+  for (const patch of [{ compareCommits: undefined }, { storeHistoryDurationMs: 42 }]) {
+    const driver = preview({ contract, ...patch });
+    await assert.rejects(readPlaytestBaseline(driver, undefined, false, saved, strict), /comparison-unavailable|duration-mismatch/);
+    assert.deepEqual(driver.calls, ['describe']);
+  }
+  const driver = preview();
+  await assert.rejects(readPlaytestBaseline(driver, undefined, false, saved, { mode: 'candidate', contract }), /候选/);
+  assert.deepEqual(driver.calls, ['describe']);
+  const matching = preview({ contract });
+  const result = await readPlaytestBaseline(matching, undefined, false, saved, { mode: 'candidate', contract });
+  assert.equal(result.compareCommits, false);
+  assert.deepEqual(result.initial.storage, saved);
+});
+
+test('a delayed v2 describe is retried with the same contract before seeding KV', async () => {
+  const contract = { ...header.contract, version: 2, storeHistoryMode: 'dense', archiveProtocol: 9 };
+  const driver = preview({ contract });
+  const send = driver.send;
+  let attempts = 0;
+  driver.send = async (command, input) => {
+    if (command === 'describe') {
+      assert.equal(input.contractVersion, 2);
+      if (!attempts++) throw Error('Playtest command unconfirmed');
+    }
+    return send(command, input);
+  };
+  await readPlaytestBaseline(driver, undefined, false, saved, { mode: 'park', header: { ...header, contract } });
+  assert.equal(attempts, 3);
+  assert.deepEqual(driver.calls, ['describe', 'seed-storage', 'describe']);
+});

@@ -138,7 +138,8 @@ export async function buildShell(dist,options={}){
   // mutable build-workspace directory surviving deployment.
   await buildDemoRuntime(dist,{project:path.join(dist,'resource-inputs'),runtimeProfile});
  }
- await buildFrontend(dist,undefined,{runtimeProfile,executionModel:(existing?.execution??existing?.engine?.execution)?.executionModel,
+ await buildFrontend(dist,undefined,{runtimeProfile,engineTarget:existing?.build?.resolvedBuildOptions?.target,
+  executionModel:(existing?.execution??existing?.engine?.execution)?.executionModel,
   playtest:existing?.runtimeAbi?.playtest===1,...(existing?.engine?.host?{previewHost:existing.engine.host}:{})});
  await fs.writeFile(path.join(dist,'shell-profile.json'),JSON.stringify({schemaVersion:2,runtimeProfile,shellOnly}));
  if(!shellOnly)await assertWorkerSdkBuildFrozen(repository,existing.build.sdkBuild);

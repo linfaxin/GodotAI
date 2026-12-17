@@ -12,11 +12,14 @@ const site = path.resolve(values.site ?? defaultTestDirectory());
 const out = path.resolve(values.out ?? '.artifacts/playtest-trial');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 await runStoreCase({ site, out, name:'trial' }, async ({ page, start, control, press, status, panel, canvas, call, open, download, report }) => {
+  page.setDefaultTimeout(180_000); // OPFS snapshots include the full Web runtime.
   const file = path.join(out, 'pointer.godotrecord');
   const input = path.join(out, 'input.json');
   const pointer = (phase, x) => ({ steps:1, pointers:[{device:'mouse', id:0, phase, x, y:0.5}] });
   await writeFile(input, JSON.stringify({steps:[pointer('down',0.25), pointer('up',0.25), pointer('down',0.75), pointer('up',0.75)]}));
-  const recorded = await recordPlaytest(path.join(site, 'playtest/pointer-template.json'), { site, input, out:file });
+  const approvals = JSON.parse(await readFile(path.join(site, 'playtest/approved.json'), 'utf8'));
+  const artifactSet = approvals.find(item => item.template === 'pointer').variant === 'pack-set';
+  const recorded = await recordPlaytest(path.join(site, 'playtest/pointer-template.json'), { site, input, out:file, artifactSet });
   assert.equal(recorded.committedThrough, 4);
   await start();
   const address = await open(file);
@@ -127,6 +130,41 @@ await runStoreCase({ site, out, name:'trial' }, async ({ page, start, control, p
       await control('view-slider').fill('3');
       await status('正在浏览第 3 步');
     }
+  }
+  const counter = path.join(out, 'counter.godotrecord');
+  const increment = {steps:1, input:[{action:'increment', pressed:true},{action:'increment', pressed:false}]};
+  await writeFile(input, JSON.stringify({steps:[increment, increment, increment]}));
+  await recordPlaytest(path.join(site, 'playtest/native-template.json'), { site, input, out:counter, artifactSet });
+  const counterAddress = await open(counter);
+  report.counter = [];
+  for (const step of [0,3]) {
+    const target = await call('read_playtest_frame', { ...counterAddress, step });
+    assert.equal(target.frame.store.count, step);
+    if (step) {
+      // Normal interactive seek can save replay evidence and advance the revision before trial.
+      const sought = await call('seek_playtest_frame', { ...counterAddress, step });
+      assert.equal(sought.parked.frameId, target.frameId);
+    } else {
+      await control('step').fill('0');
+      await press('view');
+      await status('正在浏览第 0 步');
+    }
+    const before = await call('list_playtest_branches', { archiveId:counterAddress.archiveId });
+    assert(before.revision);
+    await enterTrial();
+    await canvas.focus();
+    const original = digest(await canvas.screenshot());
+    await page.keyboard.press('Space', { delay:75 });
+    await page.waitForTimeout(250);
+    assert.notEqual(digest(await canvas.screenshot()), original, 'Space should change the displayed counter');
+    await panel();
+    await status('已返回第 ' + step + ' 步');
+    assert.deepEqual(await page.evaluate(() => globalThis.trialWrites), []);
+    assert.deepEqual(await call('list_playtest_branches', { archiveId:counterAddress.archiveId }), before);
+    const restored = await call('read_playtest_frame', { ...counterAddress, step });
+    assert.equal(restored.frameId, target.frameId);
+    assert.equal(restored.frame.store.count, step);
+    report.counter.push({ step, frameId:target.frameId, revision:before.revision });
   }
   // Only the explicit return button may reopen the archive and restore its frame.
   for (const action of ['stop', 'run']) {

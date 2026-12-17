@@ -24,6 +24,11 @@ export type StoreHistorySlice<State> = Omit<StoreHistoryDump<State>, 'initialSta
 
 export type StoreCommit<State> = Omit<StoreHistoryFrame<State>, 'tickedTimeMs'>;
 
+type PendingHistory<State> = {
+  readonly value: StoreSnapshot<State>;
+  readonly commits: readonly StoreCommit<State>[] | undefined;
+};
+
 export const MAX_STORE_COMMITS_PER_STEP = 64;
 export const MAX_DETAILED_STORE_COMMITS_PER_STEP = 128;
 /** Only experimental v9 dense frames may use these per-step limits. */
@@ -57,27 +62,54 @@ export class StoreHistory<State extends StoreObject> {
   private cursor = 0;
   private time = 0;
   private epoch = 0;
+  private gameplay?: { draft: PendingHistory<State>; time: number };
   // -1 includes the real initial state. Otherwise the entry is a baseline, not an undo.
   private continuousStart = -1;
 
   constructor(initial: StoreSnapshot<State>, private readonly apply: (state: StoreSnapshot<State>) => void,
-    private readonly assertWritable: () => void, readonly retentionMs = 10_000) {
+    private readonly assertWritable: () => void, readonly retentionMs = 10_000,
+    private readonly tracksReplacements: () => boolean = () => false) {
     if (!Number.isFinite(retentionMs) || retentionMs < 0) throw Error('Invalid Store history retention');
     this.initial = initial;
     this.frames = [{ state: initial, reason: 'init', tickedTimeMs: 0, timestamp: Date.now() }];
   }
 
-  getTickedTimeMs() { return this.time; }
-  getCurrentFrameIndex() { return this.cursor; }
+  /** @internal Expose the pending prefix only during synchronous project code.
+   * The draft advances between compatibility rounds; the cursor advances once
+   * the whole outer call succeeds. Settlement still owns pruning and publication. */
+  withGameplayReads<T>(draft: PendingHistory<State>, time: number, run: () => T): T {
+    const previous = this.gameplay;
+    this.gameplay = { draft, time };
+    try { return run(); }
+    finally { this.gameplay = previous; }
+  }
+
+  /** @internal Host requests can arrive synchronously while gameplay is active. */
+  settledPosition() {
+    return { index: this.cursor, length: this.frames.length, pruneEpoch: this.epoch };
+  }
+
+  getTickedTimeMs() { return this.gameplay?.time ?? this.time; }
+  getCurrentFrameIndex() { return this.cursor + (this.gameplay?.draft.commits?.length ?? 0); }
   /** @internal Only the controller decides whether diagnostic history permits takeover. */
   getContinuousStart() { return this.continuousStart; }
-  getCurrentStateDetail(): StoreSnapshot<State> { return copy(this.frames[this.cursor].state); }
+  getCurrentStateDetail(): StoreSnapshot<State> { return copy(this.gameplay?.draft.value ?? this.frames[this.cursor].state); }
   getInitialState(): StoreSnapshot<State> { return copy(this.initial); }
-  getHistoryLength() { return this.frames.length; }
+  getHistoryLength() {
+    return this.gameplay?.draft.commits?.length ? this.getCurrentFrameIndex() + 1 : this.frames.length;
+  }
   getPruneEpoch() { return this.epoch; }
-  getHistoryDuration() { return this.frames.at(-1)!.tickedTimeMs - this.frames[0].tickedTimeMs; }
+  getHistoryDuration() { return this.frameAt(this.getHistoryLength() - 1)!.tickedTimeMs - this.frames[0].tickedTimeMs; }
+
+  private frameAt(index: number): StoreHistoryFrame<State> | undefined {
+    const commits = this.gameplay?.draft.commits;
+    if (!commits?.length || index <= this.cursor) return this.frames[index];
+    const commit = commits[index - this.cursor - 1];
+    if (commit) return { ...commit, tickedTimeMs: Math.max(this.getTickedTimeMs(), this.frames[this.cursor].tickedTimeMs) };
+  }
+
   getFrameInfoAt(index: number) {
-    const frame = this.frames[index];
+    const frame = this.frameAt(index);
     return frame && copy(frame);
   }
 
@@ -87,16 +119,19 @@ export class StoreHistory<State extends StoreObject> {
   }
 
   dump(): StoreHistoryDump<State> {
-    return { frames: copy(this.frames), initialState: this.getInitialState(),
-      currentFrameIndex: this.cursor, tickedTimeMs: this.time };
+    return { frames: this.dumpRange(0).frames, initialState: this.getInitialState(),
+      currentFrameIndex: this.getCurrentFrameIndex(), tickedTimeMs: this.getTickedTimeMs() };
   }
 
   dumpRange(index: number): StoreHistorySlice<State> {
     if (!Number.isSafeInteger(index) || index < 0) throw RangeError('Invalid Store history start');
-    const length = this.frames.length;
+    const length = this.getHistoryLength();
     const fromIndex = Math.min(index, length);
-    return { frames: copy(this.frames.slice(fromIndex)), fromIndex, length,
-      currentFrameIndex: this.cursor, tickedTimeMs: this.time, pruneEpoch: this.epoch };
+    const frames = this.gameplay?.draft.commits?.length
+      ? Array.from({ length: length - fromIndex }, (_, i) => this.frameAt(fromIndex + i)!)
+      : this.frames.slice(fromIndex);
+    return { frames: copy(frames), fromIndex, length,
+      currentFrameIndex: this.getCurrentFrameIndex(), tickedTimeMs: this.getTickedTimeMs(), pruneEpoch: this.epoch };
   }
 
   onSeek(timeMs: number) {
@@ -172,8 +207,11 @@ export class StoreHistory<State extends StoreObject> {
       let previous = original.initial;
       // The first retained entry may already include writes made before pruning.
       let migrated = this.initial;
-      const frames = original.frames.map(frame => {
-        if (options?.requireOperations && !frame.operations && JSON.stringify(previous) !== JSON.stringify(frame.state))
+      const frames = original.frames.map((frame, index) => {
+        // In v2 even equal values may represent different targets. Only the
+        // original initial frame can be migrated without operation evidence.
+        if (options?.requireOperations && !frame.operations && (JSON.stringify(previous) !== JSON.stringify(frame.state)
+          || this.tracksReplacements() && (index !== 0 || frame.reason !== 'init' || frame.tickedTimeMs !== 0)))
           throw Error('Store operation history is incomplete');
         if (sameInitial) {
           previous = frame.state;

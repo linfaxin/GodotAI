@@ -28,12 +28,13 @@ test('publishing a checkpoint retains its replay source after the seek request e
       command(packet) {
         commands.push(packet.command);
         const step = packet.command === 'source' ? packet.frames.at(-1).step : 7;
-        emit({ kind: 'ack', request: packet.request, step, renderSerial: 1, geometryEpoch: 1 });
+        emit({ kind: 'ack', command: packet.command, request: packet.request, step, renderSerial: 1, geometryEpoch: 1 });
         return true;
       },
       subscribe(observe) { listener = observe; return () => { listener = undefined; }; },
     }, runId);
-    const checkpoint = { ...frame(7), checkpoint: { timers: [], pending: [], heldOrder: [] } };
+    emit({ kind: 'ready', contract: { ...contract, checkpointVersion: 1 }, initial: state(0) });
+    const checkpoint = { ...frame(7), checkpoint: { timers: [], pending: [], heldOrder: [], rng: contract.seed } };
     try {
       await session.restore(checkpoint, 9, async (first, last) => {
         reads.push([first, last]);

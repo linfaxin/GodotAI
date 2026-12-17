@@ -15,7 +15,7 @@ const checkpoint = {
 
 // Use the real Worker command gate, Session and controller. Simulate the
 // compositor and input callback in the built-in pointer template.
-function setup(t, {purpose, version='pointer-save-v1', trial=true, external=false}={}) {
+function setup(t, {purpose, keyboard=false, version=keyboard?'counter-v1':'pointer-save-v1', trial=true, external=false}={}) {
   const owner={}, runId='preview', events=[], pointers=[], keys=[];
   let listener, serial=0, paused, iteration=0;
   const worker=createWorkerPlaytest(purpose,{
@@ -30,12 +30,12 @@ function setup(t, {purpose, version='pointer-save-v1', trial=true, external=fals
   const draw=()=>worker.rendered(++serial,iteration,1);
   const store=new ControlledPlaytestStore(version,{count:0},undefined,external
     ? {storageBinding:{snapshot:()=>({slot:0}),replace(){assert.fail('unexpected write');}}}
-    : {storage:{slot:0}});
+    : keyboard ? undefined : {storage:{slot:0}});
   const controller=new PlaytestController({
-    trial, store, inputMap:{keys:{Space:'inspect'},canvasPointers:true}, staged:{},
-    contract:{version:1,tickRate:60,stateVersion:version,storage:true,pointers:true,
+    trial, store, inputMap:keyboard ? {keys:{Space:'increment'}} : {keys:{Space:'inspect'},canvasPointers:true}, staged:{},
+    contract:{version:1,tickRate:60,stateVersion:version,...(!keyboard&&{storage:true,pointers:true}),
       checkpointVersion:1,checkpointInPlace:true,checkpointTakeover:true,historyRequirement:'diagnostic',
-      actions:['inspect'],assertions:{saved:'target'}},
+      actions:[keyboard?'increment':'inspect'],assertions:{saved:'target'}},
     pause(value){paused=value;},
     publish(data){
       if(data.afterDraw)queueMicrotask(draw);
@@ -43,6 +43,10 @@ function setup(t, {purpose, version='pointer-save-v1', trial=true, external=fals
     },
     advance(step,input,held){
       keys.push([...held]);
+      if(keyboard){
+        if(input.some(edge=>edge.pressed))store.commit({count:store.read().count+1});
+        return;
+      }
       for(const p of store.pointerEvents()){
         pointers.push(p.phase);
         if(p.phase==='up'){
@@ -101,8 +105,31 @@ for(const step of [0,3]) test('memory trial waits for input, preserves keys and 
   assert(!h.events.some(e=>'captureId' in e || e.kind==='frame'||e.kind==='started-branch'));
 });
 
+for(const step of [0,3]) test('keyboard trial returns to the original Counter at step '+step,async t=>{
+  const open=async()=>{
+    const h=setup(t,{keyboard:true});
+    h.tick();
+    if(step){
+      const {pointers,storage,...state}=checkpoint;
+      await h.session.restore({...state,store:{count:3}},step,async()=>[]);
+    }
+    assert.equal(h.store.read().count,step);
+    assert.equal(h.store.storageSnapshot(),undefined);
+    return h;
+  };
+  const h=await open();
+  assert.equal((await h.describe()).trialReady,true);
+  await h.enter(step);
+  h.controller.input('increment',true);
+  h.tick(); h.tick();
+  assert.equal(h.store.read().count,step+1);
+  assert(!h.events.some(e=>'captureId' in e || e.kind==='frame'||e.kind==='started-branch'));
+  h.session.close();
+  await open();
+});
+
 test('trials reject other templates, bound saves, capture and verification runs',async t=>{
-  for(const options of [{version:'other'},{external:true},{trial:false},{purpose:'capture'},{purpose:'verify'}]){
+  for(const options of [{version:'other'},{version:'counter-v1'},{keyboard:true,trial:false},{external:true},{trial:false},{purpose:'capture'},{purpose:'verify'}]){
     const h=setup(t,options);
     h.tick();
     assert.equal((await h.describe()).trialReady,undefined);

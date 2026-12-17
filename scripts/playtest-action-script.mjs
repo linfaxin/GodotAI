@@ -15,7 +15,8 @@ export function parsePlaytestActions(script, { ui = false } = {}) {
   const { actions, steps } = script;
   if (steps !== undefined) {
     if (actions !== undefined || !Array.isArray(steps) || !steps.length
-      || !steps.every(item => item && Object.hasOwn(item, 'click') ? ui && uiStep(item) : validPlaytestStep(item))
+      // The driver checks the contract version before admitting logical touch IDs.
+      || !steps.every(item => item && Object.hasOwn(item, 'click') ? ui && uiStep(item) : validPlaytestStep(item, true))
       || steps.reduce((total, item) => total + (item.click === undefined ? item.steps : 1), 0) > MAX_PLAYTEST_STEPS)
       throw Error('Invalid controlled steps or step budget');
     return { kind: 'manual', steps };

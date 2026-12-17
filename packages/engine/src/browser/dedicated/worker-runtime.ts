@@ -1,4 +1,6 @@
 import {createWorkerPlaytest} from './worker-playtest.js';
+import {projectEventCharge} from './worker-project-channel.js';
+import {CAPTURE_FRAME_BYTES} from '../../playtest/capture-frame-parts.js';
 import {readParkedDrawProof, validParkedProbeStep, type ParkedDrawProof} from './worker-parked-probe.js';
 import { createRuntimeBinding, installRuntimeHost, type RuntimeBinding } from '../../runtime-host.js';
 import { isProjectData, previewDiagnostic, type RunPhase } from '../protocol.js';
@@ -363,8 +365,8 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       acknowledgeData(sequence, true);
     }
   }
-  let projectSequence = 0, pendingProjectBytes = 0, droppedProjectMessages = 0;
-  const pendingProjects = new Map<number, number>();
+  let projectSequence = 0, pendingProjectBytes = 0, pendingFragmentBytes = 0, droppedProjectMessages = 0;
+  const pendingProjects = new Map<number, ReturnType<typeof projectEventCharge>>();
   const playtest=createWorkerPlaytest(boot.configuration.playtestPurpose,{
     status:()=>binding?.playtestStatus(),
     startupComplete:()=>nativeStarted&&!!binding&&binding.snapshotSummary().entries.every(entry=>entry.state!=='starting'),
@@ -378,15 +380,17 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
   });
   function postProject(data: Record<string, unknown>, serialized = JSON.stringify(data)) {
     if (!lease.active) return false;
-    const bytes = new TextEncoder().encode(serialized).byteLength;
-    if (pendingProjects.size >= boot.configuration.budgets.maxProjectEvents
-      || pendingProjectBytes + bytes > boot.configuration.budgets.maxProjectBytes) {
+    const { maxProjectBytes, maxProjectEvents } = boot.configuration.budgets;
+    const charge = projectEventCharge(data, serialized, maxProjectBytes);
+    if (pendingProjects.size >= maxProjectEvents || pendingProjectBytes + charge.bytes > maxProjectBytes
+      || pendingFragmentBytes + charge.fragmentBytes > CAPTURE_FRAME_BYTES) {
       droppedProjectMessages++;
       return false;
     }
     const sequence = ++projectSequence;
-    pendingProjects.set(sequence, bytes);
-    pendingProjectBytes += bytes;
+    pendingProjects.set(sequence, charge);
+    pendingProjectBytes += charge.bytes;
+    pendingFragmentBytes += charge.fragmentBytes;
     post({ type: 'project', data, projectSequence: sequence });
     return true;
   }
@@ -468,7 +472,7 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       wasmMemoryCapacityBytes: wasmBytes, wasmMemoryCapacityPeakBytes: memoryPeak || null,
       jsHeapUsedBytes: heap, jsHeapUsedPeakBytes: heap === null ? null : heapPeak,
       memoryBufferKind: buffer instanceof ArrayBuffer ? 'ArrayBuffer' : 'unavailable',
-      projectChannel: { pending: pendingProjects.size, bytes: pendingProjectBytes, dropped: droppedProjectMessages }, presentation: presentation?.stats(), xr: xr?.snapshot(), ...(benchmark?{benchmark:benchmark.snapshot()}:{}) };
+      projectChannel: { pending: pendingProjects.size, bytes: pendingProjectBytes + pendingFragmentBytes, dropped: droppedProjectMessages }, presentation: presentation?.stats(), xr: xr?.snapshot(), ...(benchmark?{benchmark:benchmark.snapshot()}:{}) };
   }
   const heartbeat = setInterval(() => {
     if (closed || !lease.active) return;
@@ -545,7 +549,12 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
     } else if (!closed && (m.type === 'game-probe-request' || m.type === 'game-probe-cancel')) {
       receiveGameProbe(m);
     } else if (!closed && m.type === 'project-receipt' && Number.isSafeInteger(m.projectSequence)) {
-      const bytes = pendingProjects.get(m.projectSequence); if(bytes!==undefined){pendingProjects.delete(m.projectSequence);pendingProjectBytes-=bytes;}
+      const charge = pendingProjects.get(m.projectSequence);
+      if (charge) {
+        pendingProjects.delete(m.projectSequence);
+        pendingProjectBytes -= charge.bytes;
+        pendingFragmentBytes -= charge.fragmentBytes;
+      }
     } else if (!closed && m.type === 'project-command' && isProjectData(m.data)) {
       if(!Number.isSafeInteger(m.commandSequence)||m.commandSequence<=lastProjectCommand)return;
       lastProjectCommand=m.commandSequence;

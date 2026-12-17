@@ -1,6 +1,6 @@
 # GodotAI Store 回放对齐实施方案
 
-> 本文保留早期实现记录。#68 对应[第九版实施方案](store-replay-alignment-v9.zh-CN.md)。后续恢复一致性工作见[第十五版实施方案](store-replay-alignment-v15.zh-CN.md)。
+> 余下十项差异的修订、实现及回归结果见[第二十二版实施方案](store-replay-alignment-v22.zh-CN.md)。本文保留早期实现记录。#68 对应[第九版](store-replay-alignment-v9.zh-CN.md)，#69 对应[第十五版](store-replay-alignment-v15.zh-CN.md)。
 
 2026-12-15 · 第三轮联合评审后实施。基线为 [GodotAI 2a82c971](https://github.com/linfaxin/GodotAI/tree/2a82c971) 和 [1game-engine cf8ba3e7](https://github.com/1GameEngine/1game-engine/tree/cf8ba3e7)。本文取代上一版，当前行为见[试玩归档手册](../playtest.zh-CN.md)。
 

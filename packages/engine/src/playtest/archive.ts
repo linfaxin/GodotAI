@@ -10,7 +10,7 @@ import { diffStoreValues, isPlaytestFrameId, type PlaytestFramePosition, type Pl
 import { applyStoreOperations, selectStoreValue, type StoreOperation } from './store.js';
 import { fixedHistoryCutoffStep, MAX_CHECKPOINT_HISTORY_BYTES, MAX_STORE_HISTORY_FRAMES } from './store-history.js';
 import {
-  checkpointHistorySatisfies,
+  checkpointHistorySatisfies, assertPlaytestPointerFrame, playtestPointerRoot, supportsStrictPlaytestRetention,
   declaresCheckpointRetention, supportsPlaytestRetention, playtestFrameBudget, MAX_PLAYTEST_STEPS, followsPlaytestFrame, playtestBytes, playtestJSON, playtestSimulationStep, playtestSimulationTimeMs, readPlaytestStoreCommits, validPlaytestCheckpoint, validPlaytestCheckpointFields, validPlaytestContract, validPlaytestFrame, validPlaytestState,
   type PlaytestContract, type PlaytestFrame, type PlaytestObject, type PlaytestState, type PlaytestValue,
 } from './game.js';
@@ -262,7 +262,11 @@ export interface PlaytestPath {
   state: string;
   through: number;
   retainedFrom?: number;
+  /** Derived from the confirmed tail. Hidden frames are retained only for recovery. */
+  visibleStart?: number;
 }
+
+type PlaytestContinuationHead = PlaytestPath & { source?: { revision: string; frameId: string } };
 
 export interface PlaytestForkExpectation {
   source: PlaytestFramePosition;
@@ -560,8 +564,14 @@ export function verifyPlaytestHeader(data: unknown): asserts data is PlaytestHea
       throw Error('Invalid derived playtest archive');
   }
   if (value.retentionSteps !== undefined && (value.clip !== undefined || !declaresCheckpointRetention(value.contract)
+    || value.contract.version === 2 && value.contract.historyRequirement !== undefined
+      && value.contract.historyRequirement !== 'diagnostic' && !isStrictRolling(value)
     || !Number.isSafeInteger(value.retentionSteps) || value.retentionSteps < MAX_PLAYTEST_APPEND_FRAMES || value.retentionSteps > MAX_PLAYTEST_STEPS))
     throw Error('Rolling retention requires a valid window and independently replayable checkpoints');
+}
+
+export function isStrictRolling(header: PlaytestHeader) {
+  return !!header.retentionSteps && (header.storeHistoryDurationMs ?? 0) > 0 && supportsStrictPlaytestRetention(header.contract);
 }
 
 // Old rolling archives remain readable even when their contract precludes new cuts.
@@ -701,6 +711,7 @@ export class PlaytestArchive {
   }
   get updatedAt() { return readArchiveUpdatedAt(this.db); }
   get committedUpdatedAt() { return this.committedTime; }
+  get strictRolling() { return isStrictRolling(this.header); }
   get hasRollingRetention() {
     return this.version >= PLAYTEST_SCHEMA_VERSION
       ? !this.header.clip && declaresCheckpointRetention(this.header.contract)
@@ -713,7 +724,17 @@ export class PlaytestArchive {
   }
 
   private get stepLimit() {
+    if (!this.header.clip && !this.header.derivedFrom && !this.header.retentionSteps
+      && supportsStrictPlaytestRetention(this.header.contract)) return MAX_PLAYTEST_STEPS;
     return this.hasRollingRetention || this.header.clip ? Number.MAX_SAFE_INTEGER : MAX_PLAYTEST_STEPS;
+  }
+
+  branchWindow(override?: number) {
+    if (this.strictRolling) {
+      if (override !== undefined && override !== 0) throw Error('Strict rolling branches must retain their entire suffix');
+      return 0;
+    }
+    return this.continuationWindow(override);
   }
 
   continuationWindow(override?: number) {
@@ -723,6 +744,8 @@ export class PlaytestArchive {
       throw Error('Invalid playtest retention window');
     if (this.header.clip) throw Error('Rolling retention requires independently replayable checkpoints');
     requireRollingRetention(this.header.contract);
+    if (supportsStrictPlaytestRetention(this.header.contract) && (!this.strictRolling || steps !== this.header.retentionSteps))
+      throw Error('Strict rolling requires a fixed recording window and Store retention period');
     return steps;
   }
 
@@ -762,7 +785,7 @@ export class PlaytestArchive {
   }
 
   visibleStartFor(path: string) {
-    return this.header.clip?.first ?? Math.max(this.header.derivedFrom?.first ?? 0, this.replayStartFor(path));
+    return this.startOf(this.chain(path));
   }
 
   static create(db: PlaytestDatabase, header: PlaytestHeader, schemaVersion?: PlaytestArchiveVersion) {
@@ -871,6 +894,12 @@ export class PlaytestArchive {
       WHERE p.id IS NULL OR typeof(r.first)<>'integer' OR r.first<=1 OR r.first>p.through LIMIT 1`))
       throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest timeline retention');
     for (const entry of paths) archive.chain(entry.id, paths);
+    if (archive.strictRolling) {
+      const root = paths.find(path => path.id === 'original')!;
+      if (root.cut !== 0 || paths.some(path => path !== root && (path.parent !== root.id || root.state !== 'complete'
+        || path.retainedFrom !== root.retainedFrom || path.cut < root.visibleStart!)))
+        throw new PlaytestArchiveError('invalid_archive', 'Invalid strict rolling timeline');
+    }
     const target = header.clip?.feedbackTarget;
     if (target) {
       try { archive.feedbackById('original', target.feedbackId, target); }
@@ -897,8 +926,14 @@ export class PlaytestArchive {
         for (let first = start; first <= to; first += 128) {
           check();
           const frames = this.readOwnFrames(entry.id, first, Math.min(first + 127, to));
+          if (this.header.contract.version === 2) {
+            const ids = this.frameCoordinates(this.chain(entry.id, paths), first, frames.at(-1)!.step);
+            if (ids.length !== frames.length || ids.some(item => item.ownerPath !== entry.id || !item.frameId))
+              throw new PlaytestArchiveError('invalid_archive', 'Missing or misplaced recorded frame identity');
+          }
           if (previous) this.validateInputClock(frames[0], previous);
           for (const frame of frames) {
+            assertPlaytestPointerFrame(this.header.contract, this.header.initial, frame, previous);
             if (!this.hasHistory(entry.id, frame, frame.step === 1 ? this.header.initial.store : previous?.store)) historyGaps++;
             previous = frame;
           }
@@ -938,7 +973,15 @@ export class PlaytestArchive {
     if (!project) throw new PlaytestArchiveError('invalid_archive', 'Playtest project snapshot is missing');
     try { const parsed: unknown = JSON.parse(project); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error(); }
     catch { throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest project snapshot'); }
-    if (this.version >= PLAYTEST_BRANCH_RETENTION_VERSION) {
+    if (this.strictRolling) {
+      // P is a physical Store baseline, never a public checkpoint.
+      const first = this.replayStart;
+      if (first) {
+        const root = this.replayFrames('original', first, first)[0];
+        if (!root.storeCommits?.length || !validPlaytestCheckpoint(root, this.header.contract) || !playtestPointerRoot(root))
+          throw new PlaytestArchiveError('invalid_archive', 'Invalid strict rolling baseline');
+      }
+    } else if (this.version >= PLAYTEST_BRANCH_RETENTION_VERSION) {
       for (const path of this.paths()) { check(); this.clipCheckpoint(path.id); }
     } else this.clipCheckpoint();
     await this.auditFrames({ check, yieldPage });
@@ -1032,11 +1075,12 @@ export class PlaytestArchive {
     const invalid = () => new PlaytestArchiveError('invalid_archive', 'Invalid playtest archive playhead');
     if (table.type !== 'table' || this.db.all('PRAGMA table_info(export_playhead)').map(column => column.name).join(' ') !== 'id timeline step frame_id')
       throw invalid();
-    const rows = this.db.all('SELECT id, substr(timeline,1,81) AS timeline, step, substr(frame_id,1,37) AS frameId FROM export_playhead LIMIT 2');
+    const rows = this.db.all('SELECT id, substr(timeline,1,81) AS timeline, step, substr(frame_id,1,89) AS frameId FROM export_playhead LIMIT 2');
     const [row] = rows;
     if (rows.length !== 1 || row.id !== 1 || typeof row.timeline !== 'string' || !pathPattern.test(row.timeline)
-      || typeof row.step !== 'number' || !Number.isSafeInteger(row.step) || row.step < 1
-      || row.frameId !== null && (!isPlaytestFrameId(row.frameId) || row.frameId.startsWith('initial:')))
+      || typeof row.step !== 'number' || !Number.isSafeInteger(row.step) || row.step < 0
+      || row.frameId !== null && !isPlaytestFrameId(row.frameId)
+      || (row.step === 0 ? row.frameId !== 'initial:' + this.header.recordingRun.runId : row.frameId?.startsWith('initial:')))
       throw invalid();
     return { timeline: row.timeline, step: row.step, frameId: row.frameId ?? undefined };
   }
@@ -1057,7 +1101,6 @@ export class PlaytestArchive {
 
   setExportedPlayhead({ timeline, step, frameId }: PlaytestFramePosition) {
     const target = this.frameTarget(timeline, step, frameId);
-    if (target.step === 0) throw new PlaytestArchiveError('frame_unavailable', 'Playtest archive playhead requires a recorded frame');
     this.db.exec('CREATE TABLE export_playhead (id INTEGER PRIMARY KEY CHECK(id=1), timeline TEXT NOT NULL, step INTEGER NOT NULL, frame_id TEXT)');
     this.db.exec('INSERT INTO export_playhead VALUES (1,?,?,?)', target.timeline, target.step, target.frameId ?? null);
   }
@@ -1285,6 +1328,17 @@ export class PlaytestArchive {
   }
 
   paths(): PlaytestPath[] {
+    const paths = this.storedPaths();
+    if (this.strictRolling) {
+      const original = paths.find(path => path.id === 'original');
+      if (!original) throw new PlaytestArchiveError('invalid_archive', 'Missing original timeline');
+      const visible = this.windowStart([original], this.header.retentionSteps!);
+      for (const path of paths) path.visibleStart = visible;
+    }
+    return paths;
+  }
+
+  private storedPaths(): PlaytestPath[] {
     const found = this.hasRollingRetention && this.version >= PLAYTEST_BRANCH_RETENTION_VERSION
       ? this.db.all('SELECT id,parent,cut,state,through,first AS retainedFrom FROM paths LEFT JOIN path_retention ON path=id ORDER BY id LIMIT 129')
       : this.db.all('SELECT id,parent,cut,state,through FROM paths ORDER BY id LIMIT 129');
@@ -1313,7 +1367,7 @@ export class PlaytestArchive {
     return cut > 0 ? cut + 1 : 0;
   }
 
-  private chain(id: string, entries = this.paths()) {
+  private chain(id: string, entries = this.storedPaths()) {
     const paths = new Map(entries.map(path => [path.id, path]));
     const chain: PlaytestPath[] = [];
     const seen = new Set<string>();
@@ -1367,7 +1421,13 @@ export class PlaytestArchive {
     return coverage;
   }
 
+  private requireForkParent(parent: string) {
+    if (this.strictRolling && (parent !== 'original' || this.chain(parent)[0].state !== 'complete'))
+      throw new PlaytestArchiveError('not_ready', 'Strict rolling requires a completed original timeline as the parent');
+  }
+
   private inheritRetention(id: string, parent: string) {
+    this.requireForkParent(parent);
     if (this.version < PLAYTEST_BRANCH_RETENTION_VERSION) return;
     const first = this.replayStartFor(parent);
     if (first > 1) this.db.exec('INSERT INTO path_retention VALUES (?,?)', id, first);
@@ -1451,6 +1511,7 @@ export class PlaytestArchive {
   prepareFork(timeline: string, step: number | undefined, frameId?: string): PlaytestForkExpectation {
     this.requireContinuable();
     return transaction(this.db, () => {
+      this.requireForkParent(timeline);
       const target = this.frameTarget(timeline, step, frameId);
       if (this.paths().length >= 128) throw Error('Branch exceeds capacity');
       const source = { timeline, step: target.step, ...(target.frameId && { frameId: target.frameId }) };
@@ -1481,6 +1542,7 @@ export class PlaytestArchive {
     const frame = JSON.parse(json) as PlaytestFrame;
     requireStoreTransition(frame, previous?.store ?? this.header.initial.store);
     if (this.header.contract.inputFrames) this.validateInputClock(frame, previous);
+    assertPlaytestPointerFrame(this.header.contract, this.header.initial, frame, previous);
     this.requireBranchSlot(id);
     this.db.exec("INSERT INTO paths VALUES (?,?,?,'recording',?)", id, parent, cut, first);
     this.inheritRetention(id, parent);
@@ -1540,6 +1602,7 @@ export class PlaytestArchive {
     return items;
   }
 
+  /** Execution-only range read. The anchor, when supplied, is the public target, not a hidden checkpoint. */
   replayFrames(path: string, first: number, last: number, anchor?: Pick<PlaytestFramePosition, 'step' | 'frameId'>,
     expectedRevision?: string): PlaytestFrame[] {
     return this.readFrames(path, first, last, 'replay', anchor, expectedRevision);
@@ -1558,6 +1621,7 @@ export class PlaytestArchive {
     if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last - first >= 128)
       throw Error('Invalid playtest frame range');
     const chain = this.chain(path);
+    if (anchor && anchor.frameId === undefined && this.strictRolling) this.requireStep(chain, anchor.step);
     const start = range === 'visible' ? this.startOf(chain) : chain.at(-1)!.retainedFrom ?? clipReplayStart(this.header.clip);
     this.requireStep(chain, first, start);
     this.requireStep(chain, last, start);
@@ -1582,7 +1646,7 @@ export class PlaytestArchive {
   }
 
   private storedFrameId(ownerPath: string, step: number, id: unknown) {
-    if (id === undefined) return undefined;
+    if (id === undefined && this.header.contract.version !== 2) return undefined;
     if (!isPlaytestFrameId(id) || id.startsWith('initial:'))
       throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest frame identity at ' + ownerPath + ':' + step);
     return id;
@@ -1788,7 +1852,10 @@ export class PlaytestArchive {
   }
 
   checkpointStoreHistoryReceipt(timeline: string, step: number, frameId?: string) {
-    const pages = this.checkpointHistoryPages(timeline, step, frameId);
+    return this.historyReceipt(this.checkpointHistoryPages(timeline, step, frameId));
+  }
+
+  private historyReceipt(pages: Generator<void, PlaytestHistoryReceipt>) {
     let part = pages.next();
     while (!part.done) part = pages.next();
     return part.value;
@@ -1805,13 +1872,14 @@ export class PlaytestArchive {
     return part.value;
   }
 
-  private *checkpointHistoryPages(timeline: string, step: number, frameId?: string): Generator<void, PlaytestHistoryReceipt> {
+  private *checkpointHistoryPages(timeline: string, step: number, frameId?: string,
+    recovery?: { frame: PlaytestFrame; ownerPath: string }): Generator<void, PlaytestHistoryReceipt> {
     const at = this.resolvePosition({ timeline, step, frameId });
     const chain = this.chain(timeline);
-    const { frame: target, ownerPath } = this.frameAt(chain, at.step);
+    const { frame: target, ownerPath } = recovery ?? this.frameAt(chain, at.step);
     const tickedTimeMs = playtestSimulationTimeMs(target);
     const duration = this.header.storeHistoryDurationMs;
-    const oldest = Math.max(1, this.startOf(chain));
+    const oldest = Math.max(1, this.strictRolling ? chain[0].retainedFrom ?? 0 : this.startOf(chain));
     const { variableDelta, tickRate, historyRequirement: requirement } = this.header.contract;
     const cutoff = duration === undefined || duration >= tickedTimeMs ? -Infinity : variableDelta
       ? tickedTimeMs - duration : fixedHistoryCutoffStep(playtestSimulationStep(target), duration, tickRate);
@@ -1894,7 +1962,7 @@ export class PlaytestArchive {
         fromStep: base.step, fromIndex: base.index, toStep: at.step, toIndex: entries.at(-1)!.index,
         gaps, entries: entries.length, ...(base.step === syntheticStep && { synthetic: true }),
         // A clip starting at step 1 keeps its initial state outside the visible range.
-        fromFrameId: base.step === 0 ? this.idAt('original', 0) : this.frameTarget(timeline, base.step).frameId,
+        fromFrameId: this.frameCoordinates(chain, base.step, base.step)[0].frameId,
         toFrameId,
       } : undefined;
       const tail = JSON.stringify({ currentFrameIndex: entries.length - 1, initialState, tickedTimeMs, coverage });
@@ -1928,7 +1996,7 @@ export class PlaytestArchive {
         // The first matching full snapshot may itself be a legacy false-empty
         // write. If the preceding state differs, let the page reader locate it.
         const step = Math.max(oldest, anchor);
-        if (step === high || playtestJSON(this.frameAt(chain, step).frame.store) !== playtestJSON(idle.store)) return high;
+        if (step === high || playtestJSON(this.ownedFrames(chain, step, step)[0].frame.store) !== playtestJSON(idle.store)) return high;
         return step;
       }
     }
@@ -2040,6 +2108,7 @@ export class PlaytestArchive {
   }
 
   private startOf(chain: PlaytestPath[]) {
+    if (this.strictRolling) return chain[0].visibleStart ?? this.windowStart([chain[0]], this.header.retentionSteps!);
     return this.header.clip?.first ?? Math.max(this.header.derivedFrom?.first ?? 0, chain.at(-1)!.retainedFrom ?? 0);
   }
 
@@ -2272,6 +2341,7 @@ export class PlaytestArchive {
   }
 
   clipCheckpoint(path = 'original') {
+    if (this.strictRolling) return undefined;
     const first = this.replayStartFor(path);
     return first ? this.checkpointAt(path, first) : undefined;
   }
@@ -2368,8 +2438,11 @@ export class PlaytestArchive {
     if (replayPrefix && this.replayStartFor(path) > 1)
       throw new PlaytestArchiveError('prefix_unavailable', this.hasRollingRetention
         ? 'Earlier playtest input was pruned by rolling retention' : 'Playtest input has no replay prefix; extract from its source archive');
-    const needsCheckpoint = first > 0 && !replayPrefix;
-    if (needsCheckpoint) this.checkpointAt(path, first);
+    const { contract, initial, storeHistoryDurationMs } = this.header;
+    const checkpoint = first > 0 && !replayPrefix ? this.checkpointAt(path, first) : undefined;
+    if (checkpoint && contract.version === 2 && (!contract.checkpointTakeover
+      || contract.pointers && first > 1 && !playtestPointerRoot(checkpoint)))
+      throw new PlaytestArchiveError('checkpoint_unavailable', 'Playtest clip requires the replay prefix at step ' + first);
     const source = this.header.clip;
     const inherited = source?.feedbackTarget;
     const target = feedbackTarget === undefined
@@ -2406,10 +2479,10 @@ export class PlaytestArchive {
         ids));
       await yieldPage();
     }
-    const requirement = this.header.contract.historyRequirement;
-    if (needsCheckpoint && requirement && requirement !== 'diagnostic'
-      && !checkpointHistorySatisfies(requirement, copy.checkpointStoreHistory('original', first), first, this.header.storeHistoryDurationMs,
-        this.header.contract.variableDelta ? undefined : playtestSimulationStep(copy.frameTarget('original', first).frame)))
+    const requirement = contract.historyRequirement;
+    if (checkpoint && requirement && requirement !== 'diagnostic'
+      && !checkpointHistorySatisfies(requirement, copy.checkpointStoreHistory('original', first), first, storeHistoryDurationMs,
+        contract.variableDelta ? undefined : playtestSimulationStep(checkpoint), contract.version === 2 ? initial.store : undefined))
       throw new PlaytestArchiveError('checkpoint_unavailable', 'Insufficient checkpoint history at step ' + first);
     await this.copyClipObservations(db, chain, first, last, lastObservationId, check, yieldPage,
       preview && new Set(preview.notes.map(note => note.id)));
@@ -2515,18 +2588,46 @@ export class PlaytestArchive {
     return { state, anchor: encoded.kind === 'full' ? step : tail!.anchor };
   }
 
-  append(path: string, frames: readonly PlaytestFrame[], window: number | boolean = false, fence?: PlaytestWriteFence) {
-    const retention = this.continuationWindow(typeof window === 'number' ? window : window ? undefined : 0);
+  private captureWindow(path: string, window: number | boolean) {
+    if (!this.strictRolling) return this.continuationWindow(typeof window === 'number' ? window : window ? undefined : 0);
+    if (window === false || window === 0) return 0; // A live export can temporarily pin the prefix.
+    if (path !== 'original' || window !== true && window !== this.header.retentionSteps)
+      throw Error('Strict rolling requires the fixed window on the original timeline only');
+    return this.header.retentionSteps!;
+  }
+
+  append(path: string, frames: readonly PlaytestFrame[], window: number | boolean = this.strictRolling && path === 'original',
+    fence?: PlaytestWriteFence) {
+    const retention = this.captureWindow(path, window);
     return this.write(() => {
       this.enableRetention(retention);
+      const before = retention && this.strictRolling ? this.chain(path).at(-1)!.through : 0;
       const receipt = this.appendFrames(path, frames);
-      if (retention) this.pruneWindow(path, retention, frames.at(-1));
+      if (retention && (!this.strictRolling
+        || Math.floor(receipt.through / MAX_PLAYTEST_APPEND_FRAMES) > Math.floor(before / MAX_PLAYTEST_APPEND_FRAMES)))
+        this.pruneWindow(path, retention, frames.at(-1));
       return receipt;
     }, fence);
   }
 
   private simulationPosition(frame: Pick<PlaytestFrame, 'step' | 'simulationStep' | 'simulationTimeMs'>) {
     return this.header.contract.variableDelta ? playtestSimulationTimeMs(frame) : playtestSimulationStep(frame);
+  }
+
+  private simulationPositionAt(chain: PlaytestPath[], step: number) {
+    if (!this.strictRolling || !this.header.contract.inputFrames || chain.length !== 1)
+      return this.simulationPosition(this.ownedFrames(chain, step, step)[0].frame);
+    // The fixed-tick rolling window needs only the receipt clock, never the Store delta chain.
+    const path = chain[0].id;
+    const row = this.db.one('SELECT json FROM frames WHERE path=? AND step=? AND length(CAST(json AS BLOB))<=?',
+      path, step, playtestFrameBudget(this.header.contract));
+    try {
+      if (typeof row?.json !== 'string') throw Error();
+      const frame = JSON.parse(row.json);
+      if (frame.step !== step || !Number.isSafeInteger(frame.simulationStep)
+        || frame.simulationStep < 0 || frame.simulationStep > step) throw Error();
+      return frame.simulationStep as number;
+    } catch { throw new InvalidPlaytestFrame(path, step); }
   }
 
   private simulationWindow(steps: number) {
@@ -2545,7 +2646,7 @@ export class PlaytestArchive {
     let high = end + 1;
     while (low < high) {
       const mid = low + Math.floor((high - low) / 2);
-      const at = this.simulationPosition(this.frameAt(chain, mid).frame);
+      const at = mid === 0 ? 0 : this.simulationPositionAt(chain, mid);
       if (at < position || exclusive && at === position) low = mid + 1;
       else high = mid;
       yield;
@@ -2570,7 +2671,66 @@ export class PlaytestArchive {
     const chain = this.chain(path);
     const first = Math.max(firstCaptureStep, this.startOf(chain));
     const target = this.simulationPosition(this.frameAt(chain, through).frame) - this.simulationWindow(simulationSteps);
-    return this.simulationBoundary(chain, first, through, target, true);
+    return this.simulationBoundary(chain, first, through, target, this.header.contract.version === 1);
+  }
+
+  private windowStart(chain: PlaytestPath[], steps: number) {
+    const { through, retainedFrom = 0 } = chain.at(-1)!;
+    if (!this.header.contract.inputFrames) return Math.max(retainedFrom, through - steps);
+    if (through === retainedFrom) return through;
+    const cutoff = this.simulationPositionAt(chain, through) - this.simulationWindow(steps);
+    return cutoff <= 0 ? retainedFrom : this.simulationBoundary(chain, Math.max(1, retainedFrom), through, cutoff);
+  }
+
+  /** A strict checkpoint needs all naturally retained commits, including the baseline's identity. */
+  private strictCheckpoint(chain: PlaytestPath[], step: number) {
+    const { contract, storeHistoryDurationMs, initial } = this.header;
+    const first = Math.max(1, chain[0].retainedFrom ?? 0, step - 1);
+    const rows = this.ownedFrames(chain, first, step);
+    const row = rows.at(-1)!;
+    const { frame, ownerPath } = row;
+    if (ownerPath !== 'original') throw new PlaytestArchiveError('invalid_archive', 'Unexpected rolling checkpoint owner');
+    const frameId = this.idAt(ownerPath, step);
+    if (!frameId) throw new PlaytestArchiveError('invalid_archive', 'Missing rolling checkpoint identity');
+    if (!validPlaytestCheckpoint(frame, contract)) return;
+    assertPlaytestPointerFrame(contract, initial, frame, rows.at(-2)?.frame);
+    const { history, coverage } = this.historyReceipt(this.checkpointHistoryPages(ownerPath, step, undefined, row));
+    if (!history || coverage.status !== 'complete' || coverage.gaps.length
+      || !checkpointHistorySatisfies(contract.historyRequirement, history, step, storeHistoryDurationMs,
+        playtestSimulationStep(frame), initial.store)) return;
+    return { frame, frameId, history, coverage };
+  }
+
+  // The old visible boundary may now be hidden. Its first matching simulation step
+  // is determined by the physical root and the Store duration, not the capture window.
+  private recoveryCheckpoint(chain: PlaytestPath[], root: number, visible: number,
+    verified?: ReturnType<PlaytestArchive['strictCheckpoint']>) {
+    const { contract, storeHistoryDurationMs } = this.header;
+    const { frame, ownerPath } = this.ownedFrames(chain, root, root)[0];
+    if (ownerPath !== 'original' || !this.idAt(ownerPath, root))
+      throw new PlaytestArchiveError('invalid_archive', 'Missing rolling root identity');
+    if (!frame.storeCommits?.length || !validPlaytestCheckpoint(frame, contract) || !playtestPointerRoot(frame)) return;
+    const ticks = -fixedHistoryCutoffStep(0, storeHistoryDurationMs!, contract.tickRate);
+    const target = playtestSimulationStep(frame) + ticks;
+    if (!Number.isSafeInteger(ticks) || ticks <= 0 || !Number.isSafeInteger(target)) return;
+    const step = contract.inputFrames ? this.simulationBoundary(chain, root, visible, target) : target;
+    if (step <= root || step > visible) return;
+    const result = step === visible && verified ? verified : this.strictCheckpoint(chain, step);
+    if (result && playtestSimulationStep(result.frame) === target && result.coverage.fromStep === root) return result;
+  }
+
+  /** Recovery requires a strictly earlier checkpoint. Verification can include the boundary itself. */
+  recoveryFor(timeline: string, target: number | undefined, frameId?: string, expectedRevision?: string, includeTarget = false) {
+    if (expectedRevision !== undefined) this.readOptions({ expectedRevision });
+    const at = this.resolvePosition({ timeline, step: target, frameId });
+    const chain = this.chain(timeline);
+    const visible = this.startOf(chain);
+    this.requireStep(chain, at.step, visible);
+    const root = chain[0].retainedFrom;
+    if (!this.strictRolling || !root || visible <= root) return;
+    if (!at.frameId) this.frameCoordinates(chain, at.step, at.step); // Numeric targets also require a recorded ID.
+    const result = this.recoveryCheckpoint(chain, root, visible);
+    if (result && (result.frame.step < at.step || includeTarget && result.frame.step === at.step)) return result;
   }
 
   /** Runs in the same transaction as the write that advanced this timeline. */
@@ -2581,11 +2741,20 @@ export class PlaytestArchive {
     // the replacement checkpoint itself lies in the visible range.
     const previous = this.replayStartFor(path);
     const through = chain.at(-1)!.through;
-    const firstRetained = Math.max(this.startOf(chain), 1);
+    const firstRetained = Math.max(previous, this.header.derivedFrom?.first ?? 0, 1);
     if (through <= firstRetained) return;
     let first = through - retentionSteps + 1;
     let nextRoot: { frame: PlaytestFrame; ownerPath: string } | undefined;
-    if (this.header.contract.inputFrames) {
+    if (this.strictRolling) {
+      const visible = this.startOf(chain);
+      if (visible <= firstRetained) return;
+      const checkpoint = this.strictCheckpoint(chain, visible);
+      if (!checkpoint) return;
+      first = checkpoint.coverage.fromStep;
+      if (first <= firstRetained || !this.recoveryCheckpoint(chain, first, visible, checkpoint)) return;
+    } else if (this.header.contract.version === 2) {
+      first = this.windowStart(chain, retentionSteps);
+    } else if (this.header.contract.inputFrames) {
       const head = appended?.step === through ? appended : this.frameAt(chain, through).frame;
       const cutoff = this.simulationPosition(head) - this.simulationWindow(retentionSteps);
       if (cutoff < 0 || cutoff < this.simulationPosition(this.frameAt(chain, firstRetained).frame)) return;
@@ -2598,7 +2767,8 @@ export class PlaytestArchive {
     }
     if (first <= firstRetained) return;
     const { frame, ownerPath } = nextRoot ?? this.ownedFrames(chain, first, first)[0];
-    if (!validPlaytestCheckpoint(frame, this.header.contract)) return;
+    if (!validPlaytestCheckpoint(frame, this.header.contract)
+      || this.header.contract.version === 2 && !playtestPointerRoot(frame)) return;
     const saved = this.savedPlayhead();
     if (saved?.timeline === path && saved.step < first) this.clearExportedPlayhead();
     // The new root must be readable even after its Store delta base is gone.
@@ -2638,8 +2808,8 @@ export class PlaytestArchive {
   private appendFrames(path: string, frames: readonly PlaytestFrame[], closedHead = false, frameIds?: readonly (string | undefined)[]) {
     if (!Array.isArray(frames) || !frames.length || frames.length > MAX_PLAYTEST_APPEND_FRAMES) throw Error('Invalid playtest batch');
     const first = frames[0]?.step;
-    const last = first + frames.length - 1;
-    if (!Number.isSafeInteger(first) || first < 1 || last > this.stepLimit) throw Error('Invalid playtest batch frame');
+    const last = first + (frames.length - 1);
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last > this.stepLimit) throw Error('Invalid playtest batch frame');
     const chain = this.chain(path);
     const timeline = chain.at(-1)!;
     if (!closedHead && last > timeline.through && timeline.state !== 'recording') throw Error('Playtest path is closed');
@@ -2659,7 +2829,10 @@ export class PlaytestArchive {
       const step = first + index;
       const json = this.validatedFrameJSON(frame, step);
       this.validateInputClock(frame, previous);
-      if (step > timeline.through) requireStoreTransition(frame, step === 1 ? this.header.initial.store : previous?.store);
+      if (step > timeline.through) {
+        assertPlaytestPointerFrame(this.header.contract, this.header.initial, frame, previous);
+        requireStoreTransition(frame, step === 1 ? this.header.initial.store : previous?.store);
+      }
       previous = frame;
       if (step <= timeline.through) {
         if (playtestJSON(committed[index]) !== json) throw Error('Playtest frame conflicts with committed data');
@@ -2676,6 +2849,8 @@ export class PlaytestArchive {
   }
 
   private requireContinuationStart(head: PlaytestPath, from: number, paths: readonly PlaytestPath[]) {
+    if (this.strictRolling && head.id === 'original')
+      throw new PlaytestArchiveError('not_ready', 'The strict rolling original is immutable. Create a branch instead.');
     if (head.state === 'recording')
       throw new PlaytestContinuationError('E_PLAYTEST_HEAD_BUSY', 'Playtest timeline is still recording');
     const first = Math.max(head.cut, head.retainedFrom ?? 0, this.header.derivedFrom?.first ?? 0);
@@ -2744,8 +2919,10 @@ export class PlaytestArchive {
       const headFrameId = this.frameTarget(timeline, head.through).frameId;
       if (!source.frameId || !headFrameId)
         throw new PlaytestArchiveError('unsupported', 'Replacement requires stable frame IDs. Fork from the frame instead.');
-      const intent: PlaytestContinuationExpectation['intent'] = source.step === 0 || source.step < head.cut || this.branchUsingSuffix(timeline, source.step, paths)
+      const intent: PlaytestContinuationExpectation['intent'] = this.strictRolling && head.id === 'original'
+        || source.step === 0 || source.step < head.cut || this.branchUsingSuffix(timeline, source.step, paths)
         ? 'fork' : source.step === head.through ? 'append' : 'replace';
+      if (intent === 'fork') this.requireForkParent(timeline);
       if (intent === 'fork' && paths.length >= 128) throw Error('Branch exceeds capacity');
       const plan = { head, source: { timeline, step: source.step, frameId: source.frameId }, headFrameId,
         dataVersion: this.dataVersion(), intent, ...this.suffixFeedback(timeline, source.step) };
@@ -2762,7 +2939,7 @@ export class PlaytestArchive {
     const id = mode === 'fork' ? request.id : request.fallback;
     const { timeline, step, frameId } = mode === 'fork'
       ? { timeline: request.parent, step: request.cut, frameId: request.frameId } : request.expected.source;
-    const window = this.continuationWindow(request.window ?? 0);
+    const window = this.branchWindow(request.window ?? 0);
     if (typeof id !== 'string' || !pathPattern.test(id) || typeof timeline !== 'string' || !pathPattern.test(timeline)
       || id === 'original' || id === timeline
       || !Number.isSafeInteger(step) || step < 0 || step >= (window ? Number.MAX_SAFE_INTEGER : this.stepLimit)
@@ -2925,24 +3102,34 @@ export class PlaytestArchive {
     if (!head) throw Error('Unknown playtest timeline');
     const start = frameId === undefined ? from ?? head.through : this.resolvePosition({ timeline: id, step: from, frameId }).step;
     this.requireContinuationStart(head, start, paths);
+    const expected: PlaytestContinuationHead = { ...head };
+    if (this.header.contract.version === 2) {
+      // Pin the original copy, including an implicit HEAD, before any capture writes change its revision.
+      const revision = this.revision;
+      const sourceId = this.frameTarget(id, start).frameId;
+      if (!revision || !sourceId) throw new PlaytestArchiveError('invalid_archive', 'Missing continuation source identity');
+      expected.source = { revision, frameId: sourceId };
+      // The execution audit runs after trimming and cannot check a discarded suffix.
+      if (start < head.through) await this.auditFrames({ check });
+    }
     const baseSha256 = start < head.through ? await this.continuationBaseDigest(id, start, head.through, check) : undefined;
     check();
-    const retention = this.continuationWindow(window);
+    const retention = this.branchWindow(window);
     this.write(() => {
       this.enableRetention(retention);
       if (start < head.through) this.trimSuffix(id, start);
       this.db.exec("UPDATE paths SET state='recording' WHERE id=?", id);
     });
-    return { head, start, baseSha256 };
+    return { head: expected, start, baseSha256 };
   }
 
   /** Verify the captured HEAD, then replace its exclusive suffix and append in the same transaction. */
-  async appendAtHead(expected: PlaytestPath, baseSha256: string, through: number,
+  async appendAtHead(expected: PlaytestContinuationHead, baseSha256: string, through: number,
     read: (first: number, last: number) => readonly PlaytestFrame[], origin: PlaytestBranchOrigin,
     check = () => {}, from = expected.through, frameId?: string, window?: number,
     terminalState: 'complete' | 'state-condition-not-met' = 'complete') {
     this.requireContinuable();
-    const retention = this.continuationWindow(window);
+    const retention = this.branchWindow(window);
     const { id, parent, cut, state, through: head } = expected;
     if (!Number.isSafeInteger(head) || head < 0 || state === 'recording' || !digestPattern.test(baseSha256)
       || !Number.isSafeInteger(through) || through <= from || through > (retention ? Number.MAX_SAFE_INTEGER : this.stepLimit)
@@ -2959,6 +3146,11 @@ export class PlaytestArchive {
       if (!current || current.through !== head || current.parent !== parent || current.cut !== cut || current.state !== state
         || (current.retainedFrom ?? 0) !== (expected.retainedFrom ?? 0))
         throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id + ' (expected ' + head + ', found ' + (current?.through ?? 'missing') + ')');
+      if (expected.source || this.header.contract.version === 2) {
+        if (!expected.source || expected.source.revision !== this.revision
+          || expected.source.frameId !== this.frameTarget(id, from).frameId)
+          throw new PlaytestHeadChangedError('Playtest continuation source changed at ' + id + ':' + from);
+      }
       if (frameId !== undefined) this.resolvePosition({ timeline: id, step: from, frameId });
       this.requireContinuationStart(current, from, paths);
       const replacing = from < head;
@@ -3002,7 +3194,7 @@ export class PlaytestArchive {
 
   finish(path: string, state: string, window: number | boolean = false, fence?: PlaytestWriteFence) {
     if (!/^[a-z-]{1,40}$/.test(state) || state === 'recording') throw Error('Invalid playtest terminal state');
-    const retention = this.continuationWindow(typeof window === 'number' ? window : window ? undefined : 0);
+    const retention = this.captureWindow(path, window) || (this.strictRolling && path === 'original' ? this.header.retentionSteps! : 0);
     return this.write(() => {
       const chain = this.chain(path);
       const { state: current, through } = chain.at(-1)!;
@@ -3226,6 +3418,7 @@ export class PlaytestArchive {
 
   observations(path: string, after = 0, step: number | null = null) {
     const first = this.hasRollingRetention ? this.visibleStartFor(path) : 0;
+    if (this.strictRolling && step !== null) this.requireStep(this.chain(path), step, first);
     return this.db.all('SELECT id,path,step,kind,json FROM observations WHERE path=? AND id>? AND step>=? AND (? IS NULL OR step=?) ORDER BY id LIMIT 64',
       path, after, first, step, step)
       .map(row => {

@@ -8,7 +8,7 @@ import { candidateFeedback, candidatePlan, candidateTarget } from '../apps/playg
 import { comparePlaytestRender } from '../apps/playground/src/workbench/playtest-render-comparison.ts';
 import { PlaytestArchive, PlaytestHeadChangedError, playtestDigest, playtestObservationJSON, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { MAX_PLAYTEST_STEPS, playtestDifferences, playtestJSON, validPlaytestCheckpoint, validPlaytestStorage } from '../packages/engine/dist/playtest/game.js';
-import { choosePlaytestCheckpoint, createPlaytestRecoveryEvidence, playtestParkedFrame } from '../packages/engine/dist/playtest/recovery.js';
+import { choosePlaytestCheckpoint, createPlaytestRecoveryEvidence, playtestParkedFrame, retainedPlaytestSource } from '../packages/engine/dist/playtest/recovery.js';
 import { requiresCommitComparison } from '../packages/engine/dist/playtest/session.js';
 import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
@@ -125,7 +125,7 @@ async function withPreview(site, input, execute, browser, signal) {
   }
 }
 
-async function readBuild(project, site, entry, captureSource = false) {
+async function readBuild(project, site, entry, captureSource = false, artifactSet = false) {
   const request = await prepareNodeProject({ project, release: path.join(site, 'engine-release.json'),
     ...(entry ? { launch: { kind: 'script', module: entry, export: 'start' } } : {}) },
   { skipPlaytestOutputs: true });
@@ -140,9 +140,13 @@ async function readBuild(project, site, entry, captureSource = false) {
       ...(request.preparation.importCacheObservations ? { importCacheObservations: request.preparation.importCacheObservations } : {}),
     });
   } catch (error) { request.releaseSnapshot(); throw error; }
-  const result = await compileProject(request);
-  const pack = result.pack;
+  const result = await compileProject({ ...request, artifactSet });
   const compiled = compileResultMetadata(result);
+  if (result.variant === 'pack-set') {
+    const { manifest, packs } = result.artifactSet;
+    return { source, header: { compiled, artifactSet: manifest, packs: [...packs.keys()] }, loadPack: hash => packs.get(hash) };
+  }
+  const pack = result.pack;
   return { source, header: { compiled, packs: [compiled.packSha256] }, loadPack: () => pack };
 }
 
@@ -166,16 +170,16 @@ function recordingHeader(build, { target, contract, initial, identity, releaseCo
 async function storeRecordingBuild(archive, build, site, { target }) {
   archive.setProject(build.source);
   await writeRuntime(archive, site, target);
-  const [sha256] = build.header.packs;
-  await archive.addAsset({ path: 'packs/' + sha256 + '.pck', sha256, bytes: build.loadPack() });
+  for (const sha256 of build.header.packs)
+    await archive.addAsset({ path: 'packs/' + sha256 + '.pck', sha256, bytes: build.loadPack(sha256) });
 }
 
-export async function runRecordingScript(page, script, tickRate, signal, archive) {
+export async function runRecordingScript(page, script, tickRate, signal, archive, firstScene) {
   const wait = task => interruptible(task, signal);
   const advance = step => wait(page.evaluate(step => globalThis.godotPlaytestCLI.stepRecording(step), step));
   const committed = () => wait(page.evaluate(() => globalThis.godotPlaytestCLI.commitRecording()));
   if (script.kind === 'manual') {
-    for (const step of script.steps) {
+    for (const [index, step] of script.steps.entries()) {
       signal.throwIfAborted();
       if (step.click !== undefined) {
         const before = await committed();
@@ -204,7 +208,9 @@ export async function runRecordingScript(page, script, tickRate, signal, archive
         }
         continue;
       }
-      const outcome = await advance(step);
+      const outcome = firstScene && index === script.steps.length - 1
+        ? await wait(page.evaluate(({ step, firstScene }) => globalThis.godotPlaytestCLI.stepRecording(step, firstScene), { step, firstScene }))
+        : await advance(step);
       if (!outcome) return 'capture-ended';
       if (step.until && !outcome.matched) return 'state-condition-not-met';
     }
@@ -269,7 +275,7 @@ async function recordWithGodot(build, site, { godot, script, initialStorage, out
   });
 }
 
-export async function recordPlaytest(project, { site, entry, input, script: preparedInput, out, feedback, storage, godot }) {
+export async function recordPlaytest(project, { site, entry, input, script: preparedInput, out, feedback, storage, godot, artifactSet = false }) {
   const output = path.resolve(out);
   const feedbackNote = feedback ? { text: feedback } : undefined;
   if (feedbackNote) playtestObservationJSON(feedbackNote);
@@ -285,7 +291,7 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
     const initialStorage = storage && JSON.parse(await readFile(storage, 'utf8'));
     if (storage && !validPlaytestStorage(initialStorage)) throw Error('Invalid initial playtest storage');
     signal.throwIfAborted();
-    const build = await readBuild(project, site, entry, true);
+    const build = await readBuild(project, site, entry, true, !godot && artifactSet);
     signal.throwIfAborted();
     if (godot) return await recordWithGodot(build, site, { godot, script, initialStorage, output, feedbackNote, signal });
     let capture;
@@ -414,7 +420,8 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
   const budget = script.kind === 'manual'
     ? script.steps.reduce((total, item) => total + item.steps, 0)
     : script.actions.reduce((total, item) => total + item.holdSteps + item.waitSteps, 0);
-  const checkpointBacked = window > 0 || archive.replayStartFor(parent.id) > 0;
+  const replayStart = archive.replayStartFor(parent.id);
+  const checkpointBacked = window > 0 || replayStart > 0 || archive.strictRolling;
   if (budget > (checkpointBacked ? Number.MAX_SAFE_INTEGER : MAX_PLAYTEST_STEPS) - cut)
     throw Error('Script exceeds the remaining playtest step budget');
   if (script.kind === 'manual' && !header.contract.variableDelta && script.steps.some(item => item.deltaMs !== undefined))
@@ -423,11 +430,10 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
     throw Error('Script contains an undeclared playtest action');
 
   const check = () => signal.throwIfAborted();
-  const retained = archive.clipCheckpoint(parent.id);
-  if (replayPrefix && retained) throw Error('Playtest input before step ' + retained.step + ' was pruned');
+  if (replayPrefix && replayStart) throw Error('Playtest input before step ' + replayStart + ' was pruned');
   const [anchor] = cut && header.contract.checkpointTakeover && !replayPrefix ? archive.frames(parent.id, cut, cut) : [];
   const requested = anchor && validPlaytestCheckpoint(anchor, header.contract) ? anchor : undefined;
-  const { from, fallback } = choosePlaytestCheckpoint(retained?.step ?? 0, requested?.step);
+  const { fallback } = choosePlaytestCheckpoint(replayStart, requested?.step);
   if (godot) {
     if (script.kind !== 'manual' || script.steps.some(item => item.click !== undefined))
       throw Error('Native continuation requires a controlled steps script');
@@ -435,20 +441,18 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
     const run = { runId: 'native-' + randomUUID(), workerId: 'native-godot' };
     const captureId = 1;
     let first = true;
-    const captureFrom = takeoverCheckpoint => verifyNativePlaytest(archive, {
-      godot, timeline: parent.id, step: cut, timeout, signal, takeoverCheckpoint, advances: script.steps, inputHandoff, rolling: checkpointBacked,
-      acceptFrames(frames, execution) {
+    const native = await verifyNativePlaytest(archive, {
+      godot, timeline: parent.id, step: cut, timeout, signal, advances: script.steps, inputHandoff, rolling: checkpointBacked,
+      takeoverCheckpoint: requested !== undefined, allowCheckpointFallback: fallback !== null,
+      acceptFrames(frames, execution, restoredFrom) {
         if (first && appendFirst) {
-          appendFirst(frames[0], { run: { ...run, runConfigurationHash: execution.binarySha256 }, captureId,
-            restoredFrom: takeoverCheckpoint ? cut : retained?.step });
+          appendFirst(frames[0], { run: { ...run, runConfigurationHash: execution.binarySha256 }, captureId, restoredFrom });
           frames = frames.slice(1);
         }
         first = false;
         if (frames.length) archive.append(timeline, frames, prune ? window : 0);
       },
     });
-    let native = await captureFrom(requested !== undefined);
-    if (!native.ok && fallback !== null && native.original.checkpointFailed) native = await captureFrom(false);
     if (!native.ok) throw continuationFailure(native.original);
     const { committedThrough, captureReason, execution, sourceTimelineSha256 } = native;
     const restoredFrom = native.original.restoredFrom;
@@ -464,7 +468,7 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
   try {
     const preview = path.join(scratch, 'preview');
     await materializePlaytest(archive, preview, false, signal);
-    const captureFrom = checkpoint => withPreview(preview, { header, archived: true, capture: true, inputHandoff,
+    const captureFrom = ({ frame: checkpoint, history } = {}) => withPreview(preview, { header, archived: true, capture: true, inputHandoff,
       readFrames: (first, last) => compareCommits ? archive.checkedReplayFrames(parent.id, first, last) : archive.replayFrames(parent.id, first, last),
       loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')),
     }, async (page, run) => {
@@ -477,7 +481,6 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
       }
       let sourceReplay;
       if (cut) {
-        const history = checkpoint && archive.checkpointStoreHistoryReceipt(parent.id, checkpoint.step).history;
         sourceReplay = await interruptible(page.evaluate(({ header, steps, cut, options }) =>
           globalThis.godotPlaytestCLI.replay(header, steps, cut, options),
         { header, steps: parent.through, cut, options: { timeout, checkpoint, history } }), signal);
@@ -508,17 +511,18 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
       await interruptible(page.evaluate(({ manual, timeline, cut, rolling, inputHandoff }) =>
         globalThis.godotPlaytestCLI.beginRecording(manual, cut === 0 ? undefined : { timeline, cut }, rolling, inputHandoff),
         { manual: script.kind === 'manual', timeline, cut, rolling, inputHandoff }), signal);
-      const termination = await runRecordingScript(page, script, header.contract.tickRate, signal);
+      const firstScene = render && !script.steps.some(step => step.until) ? { runId: run.identity.runId, query: render } : undefined;
+      const termination = await runRecordingScript(page, script, header.contract.tickRate, signal, undefined, firstScene);
       const settled = termination === 'complete' || termination === 'state-condition-not-met';
       let sample;
       if (render && settled) {
         // This is the last acknowledged manual step, before end-recording changes
         // the driver mode. A probe failure must not discard the captured input.
         try {
-          sample = await interruptible(page.evaluate(({ runId, query, cut }) => {
+          sample = await interruptible(page.evaluate(cut => {
             const cli = globalThis.godotPlaytestCLI;
-            if (cli.recordingThrough() > cut) return cli.recordingScene(runId, query);
-          }, { runId: run.identity.runId, query: render, cut }), signal);
+            if (cli.recordingThrough() > cut) return cli.recordingScene();
+          }, cut), signal);
         } catch (error) { sample = { error: String(error) }; }
       }
       // A predicate miss still completes the engine step. Require the same stop and write receipts as a successful run.
@@ -541,8 +545,11 @@ async function captureContinuation(archive, parent, cut, timeline, script, { tim
         ...(render && { sample }),
         run: run.identity, captureId, recoveryEvidence, ...(restoredFrom === undefined ? {} : { restoredFrom }) };
     }, undefined, signal);
-    const result = await captureFrom(requested?.step === from ? requested : retained);
-    return result.retryFromArchive ? await captureFrom(retained) : result;
+    if (requested) {
+      const result = await captureFrom({ frame: requested, history: archive.checkpointStoreHistory(parent.id, cut) });
+      if (!result.retryFromArchive) return result;
+    }
+    return await captureFrom(retainedPlaytestSource(archive, parent.id, cut, false));
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
@@ -555,13 +562,15 @@ export async function branchPlaytest(source, { timeline: requestedTimeline, step
   return withContinuationSignal('branch', timeout, signal =>
     publishPlaytestCopy(source, output, async archive => {
       archive.requireContinuable();
-      const window = archive.continuationWindow(retentionSeconds === undefined ? undefined : retentionSeconds * archive.header.contract.tickRate);
+      const window = archive.branchWindow(retentionSeconds === undefined ? undefined : retentionSeconds * archive.header.contract.tickRate);
       const timeline = archive.resolveTimeline(requestedTimeline);
       const { branches: paths } = archive.branchState();
       const parent = paths.find(path => path.id === timeline);
       const cut = frameId === undefined ? step ?? parent?.through : archive.frameTarget(timeline, step, frameId).step;
-      if (!parent || !Number.isSafeInteger(cut) || cut < 1 || cut > parent.through)
+      if (!parent || !Number.isSafeInteger(cut) || cut < Math.max(1, archive.visibleStartFor(timeline)) || cut > parent.through)
         throw Error('Branch step is outside the committed timeline');
+      if (archive.strictRolling && (timeline !== 'original' || parent.state !== 'complete'))
+        throw Error('Strict rolling requires a completed original timeline as the branch parent');
       if (paths.some(path => path.id === name || path.label === name)) throw Error('Playtest branch already exists: ' + name);
       if (paths.length >= 128) throw Error('Branch exceeds capacity');
       const capture = await captureContinuation(archive, parent, cut, name, script, { timeout, signal, replayPrefix,
@@ -588,13 +597,20 @@ export async function checkStepRender(filename, { header, timeline, start, captu
     if (!frameId || !expectedRevision || !captureId || sample?.captureId !== captureId)
       throw Error('Missing or mismatched recording identity');
     const before = verifiedScene(render, sample.render, { step, run, header });
+    if (before.mode !== 'rendered' || sample.clock?.source !== 'worker'
+      || !(before.frame.renderSerial > sample.clock.rendersBeforeStep && before.frame.iteration >= sample.clock.iteration))
+      throw Error('Recording first draw unavailable');
     // The CLI supplies its verifier to avoid importing its awaiting entry point.
     const replay = verify ?? (await import('./playtest-archive.mjs')).verifyPlaytestArchive;
     const report = await replay(filename, { timeline, step, frameId, expectedRevision, render, timeout, signal });
     if (!report.ok || report.timeline !== timeline || report.through !== step || report.frameId !== frameId)
       throw Error(report.original?.event?.reason ?? 'Replay did not reach the committed frame');
     const after = verifiedScene(render, report.original.render, { step, run: report.original.run, header });
-    return { ...scope, replayRunId: after.run.runId, ...comparePlaytestRender(before, after) };
+    const receipt = report.original.event;
+    if (report.original.restoredFrom !== step || receipt?.kind !== 'ack' || receipt.command !== 'restore-checkpoint'
+      || receipt.step !== step || receipt.iteration !== after.frame.iteration || receipt.renderSerial !== after.frame.renderSerial
+      || receipt.geometryEpoch !== after.viewport.epoch) throw Error('Restored first draw unavailable');
+    return { ...scope, replayRunId: after.run.runId, ...comparePlaytestRender(before, after, true) };
   } catch (error) {
     return { ...scope, status: 'unavailable', reason: error instanceof Error ? error.message : String(error) };
   }
@@ -639,7 +655,7 @@ export async function stepPlaytest(source, { timeline: requestedTimeline, from, 
       return await withPlaytestArchiveCopy(filename, path.join(scratch, 'capture.sqlite'), async archive => {
         const sourceVersion = archive.schemaVersion;
         const timeline = archive.resolveTimeline(requestedTimeline);
-        const window = archive.continuationWindow(retentionSeconds === undefined ? undefined : retentionSeconds * archive.header.contract.tickRate);
+        const window = archive.branchWindow(retentionSeconds === undefined ? undefined : retentionSeconds * archive.header.contract.tickRate);
         const { head, start, baseSha256 } = await archive.prepareContinuationCapture(timeline, { from, frameId, expectHead, check, window });
         const render = checkRender && (requestedScene ?? stepSceneQuery(archive.header.contract));
         const { sample, ...capture } = await captureContinuation(archive, { ...head, through: start }, start, timeline, script,
@@ -711,7 +727,11 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     const note = id && await candidateFeedback(cursor => archive.feedbackAt(timeline, feedbackStep, cursor), id);
     plan = await candidatePlan(header, timeline, through, target.frameId, await archive.timelineDigest(timeline, through), criteria, note);
   }
-  const retainedCheckpoint = archive.clipCheckpoint(timeline);
+  const firstDraw = render?.screenshot === true;
+  const retained = firstDraw ? undefined : retainedPlaytestSource(archive, timeline, through, true);
+  const retainedCheckpoint = firstDraw ? archive.frameTarget(timeline, through, frameId).frame : retained?.frame;
+  if (firstDraw && (header.contract.checkpointVersion !== 1 || header.contract.version === 2 && !header.contract.checkpointTakeover
+    || !validPlaytestCheckpoint(retainedCheckpoint, header.contract))) throw Error('Render target cannot be restored directly');
   let qualification;
   if (restoreFrom !== undefined) {
     if (candidate || retainedCheckpoint || header.clip || header.contract.checkpointVersion !== 1
@@ -722,23 +742,28 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
   }
   const reachedTarget = ({ event, restoredFrom }) => !!playtestParkedFrame(event, through)
     || (event.kind === 'ack' && event.command === 'restore-checkpoint' && event.step === through && restoredFrom === through);
-  const readFrames = (first, last) => archive.replayFrames(timeline, first, last);
+  const compareCommits = header.contract.version === 2 && requiresCommitComparison(header.contract);
+  const readFrames = (first, last) => compareCommits
+    ? archive.checkedReplayFrames(timeline, first, last) : archive.replayFrames(timeline, first, last);
   const execute = (root, input, options) => withPreview(root, { ...input, readFrames }, async (page, run) => {
     const checkpoint = options?.checkpoint;
     if ((checkpoint || hit || render) && (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial)))
       throw Error('Initial state differs from the playtest archive');
     const candidate = options?.candidate && { ...options.candidate, initial: run.initial };
-    const history = checkpoint && archive.checkpointStoreHistory(timeline, checkpoint.step);
+    if (checkpoint && header.contract.version === 2 && !header.contract.checkpointTakeover)
+      throw Error('This project requires replay from its initial state');
+    const history = checkpoint && (checkpoint === retained?.frame ? retained.history : archive.checkpointStoreHistory(timeline, checkpoint.step));
     const replay = async save => {
       const result = await interruptible(page.evaluate(({ header, steps, through, options }) =>
         globalThis.godotPlaytestCLI.replay(header, steps, through, options),
-      { header, steps: track.through, through, options: { timeout, single, candidate, checkpoint, history, save } }), signal);
+      { header, steps: track.through, through, options: { timeout, single, candidate, checkpoint, history, save,
+        ...(firstDraw && { firstScene: { runId: run.identity.runId, query: render } }) } }), signal);
       return { ...result, run: run.identity, releaseId: run.target.releaseId,
         buildKey: input.header.compiled.buildKey, artifactId: input.header.compiled.artifactId };
     };
     if (!options?.output) {
       const result = await replay(false);
-      if (result.event.kind === 'rejected' || !screenshot && !hit && !render) return result;
+      if (result.event.kind === 'rejected' || firstDraw || !screenshot && !hit && !render) return result;
       if (!reachedTarget(result)) throw Error('Frame observation requires a verified replay boundary');
       if (hit) {
         const { runtimeStore, render: scene, ...sample } = await page.evaluate(
@@ -778,7 +803,7 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
   const archived = { header, archived: true, loadPack: sha => readFile(path.join(preview, 'packs', sha + '.pck')) };
   const original = await execute(preview, archived, { checkpoint: retainedCheckpoint });
   const verified = reachedTarget(original);
-  const digestThrough = header.clip || replayStart
+  const digestThrough = header.contract.version === 2 || header.clip || replayStart
     ? (verified ? through : Math.max(replayStart, Math.min(through, original.event.verifiedThrough ?? 0)))
     : Math.min(through, original.event.step ?? original.event.verifiedThrough ?? 0);
   const sourceTimelineSha256 = plan && digestThrough === through
@@ -810,7 +835,7 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
   }
   if (!candidate) return report;
   const build = await readBuild(candidate, site, entry, !!candidateOutput);
-  const compared = await execute(site, { ...build, initialStorage: header.initial.storage }, {
+  const compared = await execute(site, { ...build, header: { ...build.header, contract: header.contract }, initialStorage: header.initial.storage }, {
     candidate: { assertion, preserveThrough, mode: candidateMode }, output: candidateOutput,
   });
   return { ...report, ok: compared.comparison?.passed === true, candidate: compared,

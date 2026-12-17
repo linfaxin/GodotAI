@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
-import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
+import { browserLaunchArgumentEvidence, defaultTestDirectory } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
@@ -34,10 +35,18 @@ editor.on('request', (request, response) => {
 });
 await Promise.all([editor, preview].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))));
 
-let browser;
+let context;
 try {
-  browser = await launchBrowser({headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
-  const page = await browser.newPage({viewport: {width: 1440, height: 960}});
+  // Use disk-backed OPFS for repeated full-database backups. Playwright owns and removes the temporary profile.
+  const playwright = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright');
+  const browser = process.env.BROWSER ?? 'chromium';
+  const executablePath = process.env['PLAYWRIGHT_' + browser.toUpperCase() + '_EXECUTABLE']
+    || (browser === 'chromium' && existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
+  const {launchArgs} = browserLaunchArgumentEvidence(['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'], {browser});
+  context = await playwright[browser].launchPersistentContext('', {headless: process.env.BROWSER_HEADLESS !== '0',
+    executablePath, args: launchArgs, viewport: {width: 1440, height: 960}});
+  const page = context.pages()[0] ?? await context.newPage();
+  page.setDefaultTimeout(120_000);
   const control = name => page.locator('#playtest-' + name);
   const call = (method, input) => page.evaluate(({method, input}) => globalThis.godotPlayground[method](input), {method, input});
   const unwrap = response => {
@@ -63,7 +72,7 @@ try {
 
   const timeline = 'manual';
   const sought = unwrap(await call('seek_playtest_frame', {archiveId, timeline, step: 4}));
-  assert.equal(sought.verification.outcome, 'verified');
+  assert.equal(sought.verification.outcome, 'verified', JSON.stringify(sought.verification));
   const {step, frameId, runId} = sought.parked;
   const playhead = {timeline, step, frameId};
   assert(frameId);
@@ -130,10 +139,52 @@ try {
     throw Error('Panel did not restore the exported frame: ' + await control('status').textContent(), {cause});
   });
   assert.equal(await control('path').inputValue(), timeline);
+
+  // The manual preview stays parked while the user reads another route's data.
+  // Neither export entry point may borrow the old route's position.
+  const exportSelection = async () => unwrap(await page.evaluate(async () => {
+    const api = globalThis.godotPlayground;
+    const {archiveId} = api.get_playtest_archive().result;
+    const response = await api.export_playtest_archive({archiveId});
+    if (!response.ok) return response;
+    globalThis.selectionFile = response.result.file;
+    return {ok: true, result: response.result.playhead};
+  }));
+  const readFrame = async step => {
+    await control('step').fill(String(step));
+    await control('read').click();
+    await page.waitForFunction(() => !document.getElementById('playtest-read').disabled);
+    const evidence = JSON.parse(await control('evidence').textContent());
+    assert.equal(evidence.timeline, 'original');
+    assert.equal(evidence.step, step);
+    return evidence;
+  };
+  await control('path').selectOption('original');
+  assert.equal(await exportSelection(), null);
+  const other = await readFrame(4);
+  assert.notEqual(other.frameId, frameId);
+  assert.deepEqual(await exportSelection(), {timeline: 'original', step: 4, frameId: other.frameId});
+  const switched = path.join(out, 'switched.godotrecord');
+  const switchedDownload = page.waitForEvent('download');
+  await control('export').click();
+  await (await switchedDownload).saveAs(switched);
+  const switchedFile = await readPlaytestArchive(switched, {stateOnly: true});
+  try {
+    assert.deepEqual(switchedFile.archive.exportedPlayhead(), switchedFile.archive.frameTarget('original', 4, other.frameId));
+  } finally { switchedFile.close(); }
+
+  await readFrame(0);
+  const initial = {timeline: 'original', step: 0, frameId: 'initial:' + snapshot.recordingRunId};
+  assert.deepEqual(await exportSelection(), initial);
+  const atStart = unwrap(await page.evaluate(() => globalThis.godotPlayground.open_playtest_archive({file: globalThis.selectionFile})));
+  assert.equal(atStart.parked, null);
+  assert.equal(atStart.verification, null);
+  assert.deepEqual(atStart.playhead, initial);
+  assert.deepEqual(await exportSelection(), initial);
   await writeFile(path.join(out, 'result.json'), JSON.stringify({snapshot, reopened}, null, 2) + '\n');
   console.log(JSON.stringify({paths: snapshot.paths.length, playhead, verifiedThrough: reopened.verification.verifiedThrough,
     fileBytes: snapshot.file.size, panelRestored: true}));
 } finally {
-  await browser?.close();
+  await context?.close();
   await Promise.all([editor, preview].map(server => new Promise(resolve => server.close(resolve))));
 }

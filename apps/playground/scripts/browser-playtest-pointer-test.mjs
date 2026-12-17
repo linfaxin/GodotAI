@@ -10,7 +10,7 @@ import { runStoreCase } from './playtest-acceptance.mjs';
 const {values} = parseArgs({options:{site:{type:'string'},out:{type:'string'},'expect-unavailable':{type:'boolean'}}});
 const site = path.resolve(values.site ?? defaultTestDirectory());
 const out = path.resolve(values.out ?? '.artifacts/playtest-pointer');
-await runStoreCase({site, out, name:'pointer'}, async ({page, start, report, panel, press, status, call, open, canvas, pixels, download, control, checkArchive}) => {
+await runStoreCase({site, out, name:'pointer', hasTouch:true}, async ({page, start, report, panel, press, status, call, open, canvas, pixels, download, control, checkArchive}) => {
   await start('?playtestCheckpointSeek=1');
   if (values['expect-unavailable']) {
     await panel();
@@ -22,6 +22,61 @@ await runStoreCase({site, out, name:'pointer'}, async ({page, start, report, pan
     report.capture = 'unsupported';
     return;
   }
+
+  // Exercise the real canvas and host controls. A visible dialog is not a commit barrier.
+  await panel();
+  await press('pointer-template');
+  await status('模板已打开');
+  await press('record');
+  await status('正在录制。');
+  const {archiveId, capture} = await call('get_playtest_archive');
+  const identity = {archiveId, ...capture};
+  const tap = async (fraction, expectedSlot) => {
+    const box = await canvas.boundingBox();
+    assert(box);
+    await page.touchscreen.tap(box.x + box.width * fraction, box.y + box.height / 2);
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      const { committedThrough: step } = await call('get_playtest_capture_state', identity);
+      if (step) {
+        const { frame } = await call('read_playtest_frame', { archiveId, timeline:'original', step });
+        if (frame.storage.slot === expectedSlot) return step;
+      }
+      await page.waitForTimeout(50);
+    }
+    throw Error('Touch was not committed to the expected storage slot ' + expectedSlot);
+  };
+  const firstTap = await tap(0.25, 2);
+  const paused = await call('pause_playtest_capture', identity);
+  assert.equal(paused.committedThrough, paused.step);
+  assert(paused.step >= firstTap);
+  await control('toggle').tap();
+  await control('close').tap();
+  const resumed = await call('resume_playtest_capture', identity);
+  assert.equal(resumed.step, paused.step);
+  const secondTap = await tap(0.75, 3);
+  const finished = await call('finish_playtest_capture', identity);
+  await panel();
+  // Read the confirmed archive via the host so a physical input test need not copy the runtime.
+  const through = finished.recording.committedThrough;
+  const deliveries = await page.evaluate(async ({ archiveId, through }) => {
+    const ticks = [];
+    for (let step = 1; step <= through; step++) {
+      const receipt = await globalThis.godotPlayground.read_playtest_frame({ archiveId, timeline:'original', step });
+      if (!receipt.ok) throw Error(JSON.stringify(receipt));
+      for (const effect of receipt.result.frame.effects) {
+        if (effect.name === 'playtest-pointer' && effect.value.phase === 'down') {
+          if (effect.value.device !== 'touch') throw Error('Unexpected synthetic pointer');
+          ticks.push(step);
+        }
+      }
+    }
+    return ticks;
+  }, { archiveId, through });
+  const counts = [firstTap, paused.step, resumed.step, secondTap].map(at => deliveries.filter(step => step <= at).length);
+  report.touch = {counts, deliveries, through, firstTap, paused: paused.step, resumed: resumed.step, secondTap};
+  assert.deepEqual(counts, [1, 1, 1, 2]);
+  assert.equal(deliveries.length, 2);
 
   const input = path.join(out, 'pointer.json');
   const point = (phase, x) => ({steps:1, pointers:[{device:'mouse',id:0,phase,x,y:0.5}]});

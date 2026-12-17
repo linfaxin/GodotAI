@@ -159,7 +159,7 @@ if (!rejected) {
   assert.equal(offline.value, 0);
   await copyFile(recording, copy);
   await writeFile(propsFile, JSON.stringify(props));
-  const step = async (steps, through, expected, { args = [], exitCode = 0 } = {}) => {
+  const step = async (steps, through, expected, { args = [], exitCode = expected === 'match' ? 0 : 1 } = {}) => {
     await writeFile(input, JSON.stringify({ steps }));
     const response = run('step', copy, '--input', input, '--check-render', '--render-props', propsFile, ...args);
     assert.equal(response.status, exitCode, response.error?.message ?? response.stderr);
@@ -174,11 +174,22 @@ if (!rejected) {
     checks.push(receipt);
     return receipt;
   };
+  await step([{ steps: 4 }], 5, 'match', { args: ['--frame-id', first.frameId] });
+  const branched = path.join(output, 'long-branch.godotrecord');
+  await writeFile(input, JSON.stringify({ steps: [{ steps: 51 }] }));
+  check('branch', recording, '--step', '1', '--name', 'probe', '--input', input, '--out', branched);
+  await writeFile(input, JSON.stringify({ steps: [{ steps: 4 }] }));
+  const branchDraw = check('step', branched, '--timeline', 'probe', '--expect-head', '52', '--input', input,
+    '--check-render', '--render-props', propsFile);
+  assert.equal(branchDraw.renderCheck.step, 56);
+  assert.equal(branchDraw.renderCheck.status, 'match');
+  assert.notEqual(branchDraw.renderCheck.replayRunId, branchDraw.run.runId);
+  checks.push(branchDraw);
   const replaced = await step([{ steps: 2 }], 3, 'match', { args: ['--frame-id', first.frameId] });
   assert.equal(replaced.frameId, first.frameId);
   assert.notEqual(replaced.committedFrameId, first.frameId);
   const increment = [{ action: 'increment', pressed: true }, { action: 'increment', pressed: false }];
-  const appended = await step([{ steps: 5, input: increment, until: { field, equals: 1 } }], 4, 'match');
+  const appended = await step([{ steps: 1, input: increment }], 4, 'match');
   assert.equal(appended.frameId, undefined);
   assert.notEqual(appended.committedRevision, replaced.committedRevision);
 
@@ -192,8 +203,8 @@ if (!rejected) {
   assert.equal(mismatch.ok, true);
   assert.deepEqual(mismatch.renderCheck.differences, [{ kind: 'property', path: props[0].path + ':visible' }]);
   await writeFile(propsFile, JSON.stringify([{ path: '/root/Missing', property: 'visible' }]));
-  const miss = await step([{ steps: 1, until: { field, equals: 9 } }, { steps: 8 }], 6, 'unavailable', { exitCode: 1 });
-  assert.equal(miss.reason, 'state-condition-not-met');
+  const miss = await step([{ steps: 1 }], 6, 'unavailable');
+  assert.equal(miss.ok, true);
   assert.equal(miss.renderCheck.reason, 'property-coverage');
   assert.equal(check('frame', 'query', copy, '--step', '6', '--field', field).value, 2);
   await writeFile(input, JSON.stringify({ steps: [{ steps: 1 }] }));
@@ -203,6 +214,13 @@ if (!rejected) {
   assert.equal(trial.committedRevision, JSON.parse(run('inspect', copy, '--dry-run').stdout).revision);
   assert.equal(miss.committedRevision, JSON.parse(run('inspect', copy).stdout).revision);
   checks.push(trial);
+  await writeFile(input, JSON.stringify({ steps: [{ steps: 1, until: { field, equals: 9 } }, { steps: 8 }] }));
+  const stopped = run('step', copy, '--dry-run', '--input', input, '--check-render');
+  assert.equal(stopped.status, 1);
+  const partial = JSON.parse(stopped.stdout);
+  assert.equal(partial.reason, 'state-condition-not-met');
+  assert.equal(partial.committedThrough, 2);
+  assert.equal(partial.renderCheck.status, 'unavailable');
 }
 assert.equal(await digest(recording), original);
 await writeFile(path.join(output, 'result.json'), JSON.stringify({ hits, mixed, edges, checks, rejected, sourceUnchanged:true }, null, 2) + '\n');

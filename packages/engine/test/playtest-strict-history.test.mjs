@@ -15,7 +15,8 @@ const write = (store, count, reason = 'write') => store.commitChange(reason, dra
 const insufficient = /checkpoint-history-insufficient/;
 
 // Use the real draw gate, including the two-phase replacement of a parked frame.
-function driver(t, { game = project, retention = 10_000, advance = write, staged = true, initial = { count: 0 }, storageBinding } = {}) {
+function driver(t, { game = project, retention = 10_000, advance = write, staged = true, initial = { count: 0 },
+  storageBinding, applyInput, apply, writeback, rebuild = () => true } = {}) {
   const store = new ControlledPlaytestStore(game.stateVersion, initial, undefined, {
     maxHistoryDuration: retention, storageBinding, ...(game.storage && !storageBinding && { storage: {} }),
   });
@@ -30,10 +31,10 @@ function driver(t, { game = project, retention = 10_000, advance = write, staged
     },
   });
   const controller = new PlaytestController({
-    contract: game, store, ...(staged && { staged: {} }), pause() {}, setPhysicsTimeScale() {},
+    contract: game, store, ...(staged && { staged: { apply, writeback } }), applyInput, pause() {}, setPhysicsTimeScale() {},
     advance(n) { advance(store, n); },
     observe: () => ({ native: {}, assertions: { reached: true } }),
-    restore: { validate: () => true, rebuild: () => true, present() {} },
+    restore: { validate: () => true, rebuild, present() {} },
     publish(data) {
       const sent = worker.event(data, '', owner);
       if (data.afterDraw) queueMicrotask(() => worker.rendered(++serial, serial, 1));
@@ -83,6 +84,125 @@ async function record(t, n, config = {}) {
   const { contract, initial } = events[0];
   return archiveOf(t, { contract, initial, storeHistoryDurationMs: config.retention ?? 10_000 }, rows);
 }
+
+const denseProject = { ...project, version: 2, archiveProtocol: 9, storeHistoryMode: 'dense',
+  inputFrames: true, historyRequirement: { commits: 1 } };
+
+for (const variableDelta of [false, true]) test('v2 exposes pending commits only during gameplay, variable=' + variableDelta, async t => {
+  const game = { ...denseProject, ...(variableDelta && { variableDelta }) };
+  const times = [], seen = [], projected = [];
+  const sample = () => {
+    const index = history.getCurrentFrameIndex();
+    times.push(history.getTickedTimeMs());
+    seen.push([index, history.getHistoryLength(), history.getCurrentStateDetail().count,
+      history.getFrameInfoAt(index).state.count, history.dumpRange(1).frames.length, store.reader.getSnapshot().count]);
+  };
+  const { store, session, capture } = driver(t, { game,
+    advance(s) {
+      write(s, 10);
+      s.commitChangeCompat('outer', draft => {
+        draft.count = 20;
+        s.update(next => {
+          sample();
+          next.count = 30;
+          s.update(last => { sample(); last.count = 50; });
+        });
+        s.update(next => { next.count += 10; });
+      });
+      sample();
+      projected.push(s.settledHistoryPosition().index);
+    },
+    apply() { projected.push(history.getCurrentFrameIndex()); },
+    writeback() { projected.push(history.getCurrentFrameIndex()); },
+    applyInput() {
+      write(store, 60);
+      sample();
+      const score = history.getFrameInfoAt(history.getCurrentFrameIndex() - 3).state.count;
+      write(store, score, 'up');
+    },
+  });
+  const history = store.storeHistory;
+  await session.send('record', { manual: true, ...strict });
+  const tick = await capture(1);
+  assert.deepEqual(tick.storeCommits.map(c => c.reason), ['write', 'outer']);
+  assert.deepEqual(projected, [0, 0, 0]);
+  await session.captureStep({ steps: 1, inputOnly: true, inputTimeMs: 100 });
+  assert.deepEqual(seen, [[1, 2, 20, 10, 1, 0], [1, 2, 40, 10, 1, 0], [2, 3, 50, 50, 2, 0], [3, 4, 60, 60, 3, 50]]);
+  const expectedTime = variableDelta ? 10 : 1000 / 60;
+  assert.deepEqual(times, Array(4).fill(expectedTime));
+  assert.equal(history.getTickedTimeMs(), expectedTime);
+  assert.deepEqual(history.dump().frames.map(f => f.state.count), [0, 10, 50, 60, 0]);
+});
+
+test('v2 strict recording and replay stop on a failed compatibility round before the gap can expire', async t => {
+  const config = { game: denseProject, retention: 20, initial: { count: 0, hero: { hp: 1 } } };
+  const advance = (s, n, fail) => {
+    if (n !== 2) return write(s, n);
+    try {
+      s.commitChangeCompat('replace', draft => {
+        draft.hero = { hp: 1 };
+        if (fail) s.update(() => { throw Error('inner'); });
+      });
+    } catch (error) { assert.match(error.message, /inner/); }
+  };
+  const source = await record(t, 5, { ...config, advance });
+  const broken = () => driver(t, { ...config, advance: (s, n) => advance(s, n, true) });
+  const capture = broken();
+  await capture.session.send('record', { manual: true, ...strict });
+  await capture.capture(1);
+  await assert.rejects(capture.capture(2), /store-history-gap/);
+  assert.deepEqual(capture.events.filter(e => e.kind === 'frame').map(e => e.frame.step), [1]);
+  for (const target of [2, 5]) {
+    const { session, tick, events } = broken();
+    await session.prepare(source.archive.header, 5, target, source.read, strict);
+    for (let step = 1; step <= target; step++) tick(step);
+    const failed = events.findLast(event => event.kind === 'replay-ended');
+    assert.deepEqual([failed.reason, failed.step, failed.verifiedThrough, failed.differences],
+      ['diverged', 2, 1, ['storeCommits.gap']]);
+    await assert.rejects(session.send('takeover', { step: target, manual: true, ...strict }), /takeover-unavailable/);
+  }
+});
+
+test('v2 fresh and in-place checkpoints restore only valid pending gameplay samples', async t => {
+  for (const valid of [true, false]) {
+    function config() {
+      let sample, projected;
+      return {
+        game: denseProject,
+        initial: { count: 0, left: { hp: 1 }, right: { hp: 1 }, pending: true },
+        rebuild(state) { projected = state.left; return true; },
+        advance(store, n) {
+          const left = store.createScope(s => s.left);
+          if (n === 1) {
+            sample = left.read();
+            write(store, n);
+          } else if (n === 2) {
+            store.update(d => { d[valid ? 'right' : 'left'] = { hp: 1 }; d.pending = valid; });
+          } else {
+            if (projected) {
+              assert.notEqual(left.read(), projected);
+              if (!store.read().pending) return;
+              sample = left.read();
+            }
+            left.writeback({ hp: 9 }, { expectedTarget: sample });
+          }
+        },
+      };
+    }
+    const source = await record(t, 3, config());
+    assert.equal(source.rows[2].store.left.hp, valid ? 9 : 1);
+    for (const inPlace of [false, true]) {
+      const { session, capture } = driver(t, config());
+      const target = n => [source.rows[n - 1], 3, source.read, source.options(n)];
+      await session.restore(...target(inPlace ? 1 : 2));
+      if (inPlace) await session.restoreInPlace(1, ...target(2));
+      await session.send('takeover', { step: 2, positionId: inPlace ? 1 : 0, manual: true, ...strict });
+      const frame = await capture(3);
+      assert.deepEqual(frame.store, source.rows[2].store);
+      assert.equal(frame.storeCommits.length, valid ? 1 : 0);
+    }
+  }
+});
 
 test('strict startup checks the actual initial state and provenance even when the settled Store agrees', async t => {
   const { archive, read, rows, options } = await record(t, 1);

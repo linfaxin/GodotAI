@@ -10,7 +10,12 @@ type Packet=Record<string,unknown>;
 type CaptureCommand='record'|'takeover';
 type DrawCommand='view-frame'|'restore-checkpoint'|'present-parked'|'rollback-checkpoint';
 type Operation={command:CaptureCommand|DrawCommand;request:number;owner:object|undefined};
-type ParkedProbe={step:number;owner:object;after?:number;proof?:ParkedDrawProof};
+type ActiveCapture={id:number;owner:object;manual:boolean;physical:boolean};
+type ParkedProbe={
+  step:number;owner:object;after?:number;proof?:ParkedDrawProof;
+  capture?:ActiveCapture;
+  batch?:{request:number;remaining:number;lastFrameSerial?:number};
+};
 const captureCommand=(value:unknown):value is CaptureCommand=>value==='record'||value==='takeover';
 const captureSessionCommand=(value:unknown)=>value==='confirm-capture'||value==='capture-state'||value==='pause-capture'||value==='resume-capture'||value==='capture-input-frame'||value==='capture-storage';
 const drawCommand=(value:unknown):value is DrawCommand=>value==='view-frame'||value==='restore-checkpoint'||value==='present-parked'||value==='rollback-checkpoint';
@@ -25,7 +30,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
   const fragments=new CaptureEventReceiver();
   let capture:Operation|undefined,draw:(Operation&{step:number;positionId?:number})|undefined;
   let prepared:{owner:object;id:number}|undefined;
-  let activeCapture:{id:number;owner:object;manual:boolean;physical:boolean}|undefined;
+  let activeCapture:ActiveCapture|undefined;
   let trialScene:{owner:object;step:number;after:number}|undefined;
   let trial:{owner:object;step:number;request:number;active:boolean}|undefined;
   let inputGeneration=purpose?0:undefined;
@@ -83,15 +88,29 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       command: {...command, owner:current.generation}}, admit)) return true;
     return failLive(request, current.generation, 'busy');
   }
+  function readyToDraw(probe:ParkedProbe) {
+    return parkedProbe===probe && probe.after===renderSerial && isCurrent(probe.owner)
+      && (!probe.capture || probe.capture===activeCapture);
+  }
+  function forwardFrame(packet:Packet) {
+    const sent=options.post(packet);
+    const probe=parkedProbe;
+    if(probe?.batch && probe.capture===activeCapture && packet.kind==='frame'){
+      // Count only accepted frame envelopes. A multi-part frame has just one.
+      if(!sent || --probe.batch.remaining<0)parkedProbe=undefined;
+      else if(!probe.batch.remaining)probe.batch.lastFrameSerial=renderSerial;
+    }
+    return sent;
+  }
   return {
-    // A probe observes the next verified park and has one draw to take its sample.
+    // A probe observes the next verified park or manual step and has one draw.
     armParkedProbe(step:number) {
       const status=options.status();
       if(!status?.ready||parkedProbe)return;
-      const probe:ParkedProbe={step,owner:status.identity};
+      const probe:ParkedProbe={step,owner:status.identity,capture:activeCapture?.manual?activeCapture:undefined};
       parkedProbe=probe;
       return {
-        ready:()=>parkedProbe===probe&&probe.after===renderSerial&&isCurrent(probe.owner),
+        ready:()=>readyToDraw(probe),
         proof:()=>parkedProbe===probe&&isCurrent(probe.owner)?probe.proof:undefined,
         cancel:()=>{if(parkedProbe===probe)parkedProbe=undefined;},
       };
@@ -154,7 +173,16 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         draw={command,request,owner,step,positionId};
         presentationUnconfirmed=true;
       }
+      // Input-only commands can synchronously emit both the frame and the ack.
+      if(command==='end-recording' && parkedProbe?.capture===activeCapture && parkedProbe?.batch && !parkedProbe.proof)
+        parkedProbe=undefined;
+      if(command==='capture-step' && parkedProbe?.capture && parkedProbe.capture===activeCapture && !parkedProbe.proof){
+        const advance=value.advance as Packet|undefined;
+        if(parkedProbe.batch || advance?.until!==undefined || typeof advance?.steps!=='number')parkedProbe=undefined;
+        else parkedProbe.batch={request,remaining:advance.steps};
+      }
       if(deliver(owner,value))return true;
+      if(command==='capture-step' && parkedProbe?.batch?.request===request)parkedProbe=undefined;
       if(command==='trial')trial=undefined;
       if(capture?.request===request)capture=undefined;
       if(draw?.request===request){draw=undefined;painted=undefined;}
@@ -186,9 +214,16 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       if(value.kind==='capture-fragment')return !!owner&&fragments.accept(owner,value)&&options.post(value,serialized);
       if(value.transferId!==undefined&&(!owner||!fragments.takeParts(owner,value.transferId,value.transferChecksum)
         ||value.transferField!=='frame'&&value.transferField!=='initial'||value.transferField in value))return false;
-      if(value.kind==='parked'&&parkedProbe&&parkedProbe.owner===owner&&parkedProbe.step===value.step)
+      if(value.kind==='parked'&&parkedProbe&&!parkedProbe.capture&&parkedProbe.owner===owner&&parkedProbe.step===value.step)
         parkedProbe.after??=renderSerial;
       const response=value.kind==='ack'||value.kind==='rejected';
+      if(response && value.command==='capture-step' && parkedProbe?.batch && parkedProbe.owner===owner
+        && parkedProbe.capture===activeCapture && parkedProbe.batch.request===value.request && parkedProbe.after===undefined){
+        // A premature ack and one arriving after the first draw are both terminal.
+        if(value.kind!=='ack'||value.step!==parkedProbe.step||parkedProbe.batch.lastFrameSerial!==renderSerial)
+          parkedProbe=undefined;
+        else parkedProbe.after=renderSerial;
+      }
       if(response && value.command==='trial'){
         if(!trial || trial.active || trial.owner!==owner || trial.request!==value.request)return false;
         if(value.kind==='rejected'){trial=undefined;return options.post(value,serialized);}
@@ -220,7 +255,7 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         painted={value,after:renderSerial,step:operation.step};
         if(trialScene && trialScene.owner===owner)
           trialScene={owner,step:operation.step,after:renderSerial};
-        if(operation.command==='restore-checkpoint'&&parkedProbe&&parkedProbe.owner===owner&&parkedProbe.step===operation.step)
+        if(operation.command==='restore-checkpoint'&&parkedProbe&&!parkedProbe.capture&&parkedProbe.owner===owner&&parkedProbe.step===operation.step)
           parkedProbe.after??=renderSerial;
         return true;
       }
@@ -251,16 +286,16 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
       const clock={iteration,rendersBeforeStep:renderSerial,source:'worker'};
       const captureFields=activeCapture===undefined?{}:{captureId:activeCapture.id};
       if(value.transferId!==undefined&&value.transferField==='frame')
-        return options.post({...value,...captureFields,transferClock:clock});
+        return forwardFrame({...value,...captureFields,transferClock:clock});
       if(frame&&typeof frame==='object'&&!Array.isArray(frame)&&'clock' in frame&&frame.clock&&typeof frame.clock==='object'){
-        return options.post({...value,...captureFields,frame:{...frame,clock:{...frame.clock,...clock}}});
+        return forwardFrame({...value,...captureFields,frame:{...frame,clock:{...frame.clock,...clock}}});
       }
       return options.post(value,serialized);
     },
     beginIteration(value:number) { iteration=value; },
     rendered(serial:number,atIteration:number,geometryEpoch:number) {
       if(!Number.isSafeInteger(serial)||serial<=renderSerial)return;
-      if(parkedProbe?.after===renderSerial&&isCurrent(parkedProbe.owner))
+      if(parkedProbe&&readyToDraw(parkedProbe))
         parkedProbe.proof={step:parkedProbe.step,iteration:atIteration,renderSerial:serial,geometryEpoch};
       renderSerial=serial;
       if(!draw||!painted||serial<=painted.after||!isCurrent(draw.owner))return;
