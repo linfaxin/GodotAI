@@ -897,7 +897,7 @@ export class PlaytestArchive {
     for (const entry of paths) archive.chain(entry.id, paths);
     if (archive.strictRolling) {
       const root = paths.find(path => path.id === 'original')!;
-      if (root.cut !== 0 || paths.some(path => path !== root && (path.parent !== root.id || root.state !== 'complete'
+      if (root.cut !== 0 || paths.some(path => path !== root && (root.state !== 'complete'
         || path.retainedFrom !== root.retainedFrom || path.cut < root.visibleStart!)))
         throw new PlaytestArchiveError('invalid_archive', 'Invalid strict rolling timeline');
     }

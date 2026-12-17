@@ -152,6 +152,37 @@ test('all input-only frames at a simulation boundary remain visible', async t =>
   assert.equal(a.replayStart, 0);
 });
 
+test('strict descendants share the original window even if the intermediate parent resumes', async t => {
+  const db = database(t);
+  const a = await createPortableFixture(db, 9, options);
+  append(a, 1, 192);
+  a.finish(original, 'complete');
+  a.forkAndAppendFirst('child', original, 160, tick(161));
+  append(a, 162, 220, tick, 'child');
+  a.finish('child', 'complete');
+  // Model a newer writer without relying on the local writer's eligibility checks.
+  db.exec("INSERT INTO paths VALUES ('nested','child',200,'complete',200)");
+  db.exec("INSERT INTO path_retention VALUES ('nested',68)");
+  const nested = PlaytestArchive.open(db);
+  const anchor = nested.frameTarget('child', 200);
+  await nested.prepareContinuationCapture('child', { from: 220, window: 0 });
+  for (const state of ['recording', 'interrupted']) {
+    if (state === 'interrupted') nested.finish('child', state);
+    const reopened = PlaytestArchive.open(db);
+    await reopened.validatePortable();
+    assert.equal(reopened.replayStartFor('nested'), 68);
+    assert.equal(reopened.visibleStartFor('nested'), 128);
+    assert.equal(reopened.recoveryFor('nested', 200, anchor.frameId).frame.step, 128);
+    assert.equal(reopened.frameTarget('nested', 200).frameId, anchor.frameId);
+    assert.throws(() => reopened.prepareFork('child', 200), { code: 'not_ready' });
+  }
+  db.exec("UPDATE path_retention SET first=69 WHERE path='nested'");
+  assert.throws(() => PlaytestArchive.open(db), /Invalid strict rolling timeline/);
+  db.exec("UPDATE path_retention SET first=68 WHERE path='nested'");
+  db.exec("UPDATE paths SET cut=127 WHERE id='nested'");
+  assert.throws(() => PlaytestArchive.open(db), /Invalid strict rolling timeline/);
+});
+
 test('a completed strict source stays immutable after child edits and deletion', async t => {
   const db = database(t);
   const a = await createPortableFixture(db, 9, options);
