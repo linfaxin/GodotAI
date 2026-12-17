@@ -439,3 +439,45 @@ test('8191 retained commits leave exactly one baseline slot across frames', asyn
     assert.equal(h.getFrameInfoAt(h.getCurrentFrameIndex() - 8191)?.state.count, value);
   }
 });
+
+test('same-time press after takeover inherits input time and sees the new held set', async t => {
+  const config = {
+    game: { ...denseProject, variableDelta: true }, deltaAt: () => 96,
+    initial: { score: 0, start: 0, motion: 0, pressedAt: 0 },
+    advance(store) {
+      store.commitChange('animate', d => { d.motion = store.storeHistory.getTickedTimeMs() - d.start; });
+    },
+    applyInput(store, step, edges, held, time) {
+      for (const edge of edges) {
+        if (!edge.pressed || !held.has(edge.action)) continue;
+        store.commitChange('press', d => {
+          d.score += 8;
+          d.elapsed = time - d.pressedAt;
+          d.pressedAt = time;
+          d.start = store.storeHistory.getTickedTimeMs();
+          d.motion = 0;
+        });
+      }
+    },
+  };
+  const key = (pressed, inputTimeMs) => ({ steps: 1, inputOnly: true, input: [{ action: 'right', pressed }],
+    ...(inputTimeMs !== undefined && { inputTimeMs }) });
+  const live = driver(t, config);
+  await live.session.send('record', { manual: true, ...strict });
+  await live.session.captureStep(key(true, 1000));
+  await live.capture(2);
+  await live.session.captureStep(key(false, 1096));
+  await live.session.captureStep(key(true, 1096));
+  const rows = live.events.filter(e => e.kind === 'frame').map(e => e.frame);
+  assert.deepEqual(rows.map(row => row.store.score), [8, 8, 8, 16]);
+  assert.deepEqual(rows.map(row => row.store.motion), [0, 96, 96, 0]);
+  assert.equal(rows[3].store.elapsed, 96);
+
+  const { archive } = archiveOf(t, { contract: config.game, initial: live.events[0].initial, storeHistoryDurationMs: 10_000 }, rows);
+  const cold = driver(t, config);
+  await cold.session.restore(...checkpoint(archive, 'original', 3));
+  const { request } = await cold.session.send('takeover', { step: 3, manual: true, inputHandoff: 'script', positionId: 0, ...strict });
+  await cold.session.captureStep(key(true), { fromStep: 3, takeoverRequest: request });
+  assert.deepEqual(cold.store.read(), rows[3].store);
+  assert.equal(cold.events.findLast(e => e.kind === 'frame').frame.inputTimeMs, 1096);
+});
