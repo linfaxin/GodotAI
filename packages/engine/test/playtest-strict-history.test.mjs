@@ -168,10 +168,10 @@ for (const route of ['replay', 'replace', 'rollback']) {
       await session.prepare(archive.header, 2, 2, read, strict);
       tick(1);
     } else {
-      await session.restore(rows[0], 2, read, route === 'replace' ? { history: options(1).history } : options(1));
+      await session.restore(rows[0], 2, read, { ...options(1), compareCommits: route !== 'replace' });
       if (route === 'replace') await session.restoreInPlace(1, rows[0], 2, read, options(1));
       if (route === 'rollback') await assert.rejects(session.restoreInPlace(1, rows[1], 2, read, {
-        history: options(2).history, async beforeCommit() { throw Error('cancelled'); },
+        ...options(2), compareCommits: false, async beforeCommit() { throw Error('cancelled'); },
       }), PlaytestCheckpointRolledBack);
       assert.equal(session.comparingCommits, true);
       await session.send('resume');

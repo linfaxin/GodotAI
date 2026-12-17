@@ -422,7 +422,8 @@ for (const [seconds, duration, entries] of [[9, 10_000, 5], [10, 10_000, 5], [11
         storeCommits: changed ? [{ reason: 'update', timestamp: step }] : [] };
     });
     archive.append('original', frames);
-    const { history, coverage } = archive.checkpointStoreHistoryReceipt('original', end);
+    const { frameId } = archive.frameTarget('original', end);
+    const { history, coverage } = archive.checkpointStoreHistoryReceipt('original', end, frameId);
     assert.equal(coverage.status, 'complete');
     assert.equal(coverage.entries, entries);
 
@@ -438,7 +439,8 @@ for (const [seconds, duration, entries] of [[9, 10_000, 5], [10, 10_000, 5], [11
     const clock = n => ({ physicsFrame: n, iteration: n, rendersBeforeStep: 0 });
     game.ready();
     game.postStep(clock(0));
-    game.command({ channel: PLAYTEST_CHANNEL, command: 'restore-checkpoint', request: 1, frame: frames.at(-1), steps: end, history });
+    game.command({ channel: PLAYTEST_CHANNEL, command: 'restore-checkpoint', request: 1,
+      frame: frames.at(-1), steps: end, history, expectedFrameId: frameId });
     await Promise.resolve();
     if (seconds >= 10) {
       assert.equal(events.at(-1).reason, 'checkpoint-history-insufficient');

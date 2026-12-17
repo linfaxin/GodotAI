@@ -289,7 +289,7 @@ test('large Store histories can replay from a hidden checkpoint past 36,000 acro
   append(source, 1, boundary);
   const anchor = source.frameTarget(original, boundary);
   await start.session.restore(anchor.frame, boundary, async () => [], {
-    history: source.checkpointStoreHistory(original, boundary), compareCommits: true,
+    history: source.checkpointStoreHistory(original, boundary, anchor.frameId), expectedFrameId: anchor.frameId, compareCommits: true,
   });
   await write(start, boundary + 1, end, row => source.append(original, [row]));
   source.finish(original, 'complete');
@@ -311,7 +311,7 @@ test('large Store histories can replay from a hidden checkpoint past 36,000 acro
     const run = largeState(t, boundary, drift);
     await run.session.restore(r.frame, target,
       async (first, last) => archive.checkedReplayFrames(path, first, last, at, revision),
-      { history: r.history, compareCommits: true });
+      { history: r.history, expectedFrameId: r.frameId, compareCommits: true });
     await run.session.send('resume');
     for (let n = boundary + 1; n <= target; n++) {
       await flush();
@@ -519,7 +519,7 @@ test('an 11-second Store restores 132 history entries across the hidden input of
     const { history, coverage } = b.checkpointStoreHistoryReceipt(original, step);
     assert.equal(coverage.entries, 132);
     const run = launch(), tail = [];
-    await run.session.restore(at.frame, step, async () => [], { history, compareCommits: true });
+    await run.session.restore(at.frame, step, async () => [], { history, expectedFrameId: at.frameId, compareCommits: true });
     await write(run, step + 1, step + 608, row => tail.push(row), n => n === step + 1 ? pointer('up') : {});
     assert.equal(tail[0].storage.score, 127);
     b.forkAndAppendFirst(path, original, step, tail[0], undefined, at.frameId);

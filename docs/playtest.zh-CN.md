@@ -993,7 +993,9 @@ node scripts/playtest-archive.mjs frame history-page converted.godotrecord --tim
 
 默认和 `diagnostic` 模式沿用帧末核验。声明 `commits`、`durationMs` 或 `full` 时，新录制及后续写入要求驱动支持逐笔核验，且归档已声明的保留时长必须匹配。严格重演会比较每笔的顺序、原因、模拟时间及状态，遇到差异会报告步号及从 0 开始的笔序。即使帧末值相同也会停止。v1 缺明细时仍核对帧末，缺口或合成基线尚在当前窗口内时禁止严格接管。v2 同构建严格重演一旦缺笔就在该步停止，缺口过期也不会恢复该次重演的接管资格。字节上限截短的历史不能代替自然裁剪。
 
-使用按笔保留时，SDK 调用方须从同一个归档快照读取恢复点的帧和历史。`restore`、`restoreState` 和 `restoreInPlace` 的选项中传入 `expectedFrameId`，取自 `frameTarget` 返回的恢复点。只要提供了历史，缺少此身份或历史属于另一帧就报 `invalid-checkpoint-history`，此时应停止并重新核对位置。带输入前缀的片段可能需要从开局重演。
+**严格历史的恢复身份。** 声明 `commits`（含 `retain`）、`durationMs` 或 `full` 时，SDK 调用方须从同一归档快照读取恢复点的帧和历史。调用 `restore`、`restoreState` 或 `restoreInPlace` 时，将 `frameTarget` 返回的恢复点 ID 传给 `expectedFrameId`。如果从较早的检查点重演到选中帧，传较早检查点的 ID。不要从待安装的历史反推这个 ID。
+
+v2 严格历史要求 `expectedFrameId` 和历史中的 `coverage.toFrameId` 同时存在且一致。v1 严格历史仅在旧档两侧均无 ID 时允许按步号恢复。已有 SDK 调用若只传了带 ID 的历史，需要补传 `expectedFrameId`。身份不符会报 `invalid-checkpoint-history`，应停止并重新核对目标。仅在明确未安装且历史不足时，才可利用可信输入前缀重演。
 
 ```ts
 const target = archive.frameTarget(timeline, step);

@@ -259,9 +259,10 @@ for (const kind of ['overflow', 'caught', 'transport']) {
       assert.equal(rows[gap - 1].storeCommits, undefined);
       archive.append('original', rows);
       for (const end of [6, 7, 8]) {
-        const history = archive.checkpointStoreHistory('original', end);
+        const { frameId } = archive.frameTarget('original', end);
+        const history = archive.checkpointStoreHistory('original', end, frameId);
         const direct = run(project, gap, kind, end === 6);
-        const installed = direct.send('restore-checkpoint', { frame: rows[end - 1], steps: end, history });
+        const installed = direct.send('restore-checkpoint', { frame: rows[end - 1], steps: end, history, expectedFrameId: frameId });
         const replay = run(project, gap, kind, end === 6);
         replay.send('prepare', { contract: project, initial: replay.events[0].initial, steps: end });
         replay.send('source', { frames: archive.frames('original', 1, end).map(({ storeCommits, ...row }) => row) });
