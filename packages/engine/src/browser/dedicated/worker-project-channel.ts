@@ -1,3 +1,18 @@
+import { CAPTURE_FRAME_BYTES } from '../../playtest/capture-frame-parts.js';
+import { PLAYTEST_CHANNEL } from '../../playtest/game.js';
+import { playtestBytes } from '../../playtest/playtest-data.js';
+
+// The port sends strings by structured clone. Counting the JSON-escaped packet
+// would charge quotes twice and reject a complete, legal v2 frame before its ACK.
+// Only validated fragments get this allowance. The envelope still uses the event budget.
+export function projectEventCharge(data: Record<string, unknown>, serialized: string, maxProjectBytes: number) {
+  if (maxProjectBytes >= CAPTURE_FRAME_BYTES && data.channel === PLAYTEST_CHANNEL
+    && data.kind === 'capture-fragment' && data.contractVersion === 2 && typeof data.text === 'string') {
+    return { bytes: playtestBytes(JSON.stringify({ ...data, text: '' })), fragmentBytes: playtestBytes(data.text) };
+  }
+  return { bytes: playtestBytes(serialized), fragmentBytes: 0 };
+}
+
 /** One direction of one immutable run. Credits cover queued JSON payload
  * bytes, not GC/RSS. Only its exact consumption receipt retires a ticket. */
 export class WorkerProjectCommandCredits {

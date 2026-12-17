@@ -93,13 +93,14 @@ export default class NativePlaytestDriver extends G.Node {
     if (!driver.controlled || !driver.contract || !driver.initial || driver.step !== 0
       || config.initial && playtestJSON(driver.contract) !== playtestJSON(config.contract))
       throw Error('Archive contract differs on the native runtime');
-    const compareCommits = !!config.advances && checkPlaytestWrite(driver, config.initial ? config : undefined, config.inputHandoff);
+    const checkContract = !!config.advances || driver.contract.version === 2;
+    const compareCommits = checkContract && checkPlaytestWrite(driver, config.initial ? config : undefined, config.inputHandoff);
     const storage = config.initial?.storage ?? config.initialStorage;
     let declaration = driver;
     if (storage !== undefined) {
       await session.send('seed-storage', { storage });
       declaration = await session.send('describe');
-      if (config.advances) checkPlaytestWrite(declaration,
+      if (checkContract) checkPlaytestWrite(declaration,
         { contract: driver.contract, storeHistoryDurationMs: driver.storeHistoryDurationMs }, config.inputHandoff);
       if (playtestJSON(declaration.initial?.storage ?? null) !== playtestJSON(storage))
         throw Error('Native initial storage differs after seeding');

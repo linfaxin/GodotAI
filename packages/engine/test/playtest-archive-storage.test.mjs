@@ -599,6 +599,12 @@ test('an exported playhead refers to the retained frame on its selected timeline
     db.exec('UPDATE export_playhead SET step=0 WHERE id=1');
     assert.throws(() => archive.exportedPlayhead(), {code: 'invalid_archive'});
     archive.clearExportedPlayhead();
+    const initial = archive.frameTarget('fork', 0);
+    archive.setExportedPlayhead(initial);
+    assert.deepEqual(PlaytestArchive.open(db).exportedPlayhead(), initial);
+    db.exec('UPDATE export_playhead SET frame_id=? WHERE id=1', 'initial:another-run');
+    assert.throws(() => archive.exportedPlayhead(), { code: 'invalid_archive' });
+    archive.clearExportedPlayhead();
     assert.equal(PlaytestArchive.open(db).exportedPlayhead(), undefined);
   } finally { sqlite.close(); }
 });

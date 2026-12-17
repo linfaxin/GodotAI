@@ -2,7 +2,7 @@ import { readGameProbeQuery, readGameProbeSequence, readGameProbeWireResult } fr
 import { playtestJSON } from '../packages/engine/dist/playtest/game.js';
 
 // Use the same limits and sample parser as the worker, including the combined
-// size of a hit + tree + properties request. Screenshots are never requested.
+// size of a hit + tree + properties request. Hit tests are state-only.
 export function sceneQuery(render, point) {
   if (!render?.tree || Object.keys(render).some(key => key !== 'tree' && key !== 'props')) return;
   return readGameProbeQuery({ ...render, ...(point && { hit: point }), screenshot: false });
@@ -10,7 +10,7 @@ export function sceneQuery(render, point) {
 
 const comparable = probe => ['visible', 'position', 'rotation'].includes(probe?.property);
 export function stepSceneQuery(contract, props = contract.probes?.filter(comparable) ?? []) {
-  const query = sceneQuery({ tree: { depth: 4 }, props });
+  const query = readGameProbeQuery({ tree: { depth: 4 }, props, screenshot: true, maxDimension: 16 });
   if (!query || !query.props.every(comparable))
     throw Error('Expected up to 16 unique render probes with path and property (visible, position or rotation)');
   return query;
@@ -29,8 +29,11 @@ function matchesRootPoint(normalized, hit) {
 }
 
 export function verifiedScene(query, raw, { step, run, header }, hit) {
+  if (query.screenshot && Array.isArray(raw?.image?.bytes))
+    raw = { ...raw, image: { ...raw.image, bytes: Uint8Array.from(raw.image.bytes).buffer } };
   const parsed = readGameProbeWireResult(query, { ok: true, result: raw });
-  if (!parsed?.ok || !parsed.result.viewport || raw.step !== step ||
+  const viewport = parsed?.ok && (parsed.result.mode === 'rendered' ? parsed.result.image.geometry : parsed.result.viewport);
+  if (!viewport || raw.step !== step ||
       parsed.result.tree.status === 'sampled' && parsed.result.tree.nodes[0]?.path !== (query.tree.path ?? '/root'))
     throw Error('Missing or mismatched scene result');
   if (!run?.runId || !raw.run?.buildKey || raw.run.buildKey !== header.buildKey || raw.releaseId !== header.releaseId
@@ -40,5 +43,5 @@ export function verifiedScene(query, raw, { step, run, header }, hit) {
   const { hit: observed, ...scene } = parsed.result;
   if (query.hit && (!observed || playtestJSON(observed) !== playtestJSON(hit) || !matchesRootPoint(query.hit, observed)))
     throw Error('Hit point does not match the requested root viewport position');
-  return { ...scene, step, run: raw.run, releaseId: raw.releaseId, requestId: raw.requestId };
+  return { ...scene, viewport, step, run: raw.run, releaseId: raw.releaseId, requestId: raw.requestId };
 }

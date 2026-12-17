@@ -54,3 +54,29 @@ test('missing property evidence blocks a match but preserves observed difference
     { kind: 'property', path: '/root/Panel:position' },
   ] });
 });
+
+test('first draw checks transforms only along the sampled local property path', () => {
+  const left = evidence('left'), right = evidence('right');
+  for (const sample of [left, right]) {
+    sample.tree.nodes[1].type = 'Node2D';
+    sample.tree.nodes.push({ path: '/root/Panel/Timer', name: 'Timer', type: 'Timer', parentPath: '/root/Panel', instanceId: '3' });
+  }
+  assert.equal(comparePlaytestRender(left, right, true).status, 'match');
+  for (const sample of [left, right]) {
+    sample.tree.nodes.push({ path: '/root/Panel/Icon', name: 'Icon', type: 'Sprite2D', parentPath: '/root/Panel', instanceId: '4' });
+    sample.properties.push({ path: '/root/Panel/Icon', property: 'visible', status: 'value', value: true, instanceId: '4' });
+  }
+  assert.equal(comparePlaytestRender(left, right, true).status, 'match');
+  right.properties[1].value = false;
+  assert.equal(comparePlaytestRender(left, right, true).status, 'mismatch');
+});
+
+test('a local property below a transformable parent cannot prove equal first draws', () => {
+  const left = evidence('left'), right = evidence('right');
+  for (const sample of [left, right]) {
+    sample.tree.nodes.push({ path: '/root/Panel/Child', name: 'Child', type: 'Node2D', parentPath: '/root/Panel', instanceId: '3' });
+    sample.properties[0].path = '/root/Panel/Child';
+    sample.properties[0].instanceId = '3';
+  }
+  assert.deepEqual(comparePlaytestRender(left, right, true), { status: 'unavailable', reason: 'parent-transform-coverage' });
+});

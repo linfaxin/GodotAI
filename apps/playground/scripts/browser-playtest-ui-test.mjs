@@ -19,14 +19,20 @@ try {
   const control = `
   private control!: Control;
   private uiHit: string | null = null;
+  private hits = { plus: 0, overlay: 0 };
   private dispatching = false;
 
   private addControl(id: string) {
     const node = new Control();
-    node.position = new Vector2(56, 58);
-    node.size = new Vector2(96, 72);
+    const size = this.get_viewport_rect().size;
+    node.position = new Vector2(size.x / 8, size.y / 8);
+    node.size = new Vector2(size.x / 4, size.y / 4);
     node.gui_input.connect(Callable.create((event: InputEvent) => {
-      if (this.dispatching && event instanceof InputEventMouseButton && !event.pressed) this.uiHit = id;
+      if (this.dispatching && event instanceof InputEventMouseButton && !event.pressed) {
+        this.uiHit = id;
+        if (id === 'counter.plus') this.hits.plus++;
+        else this.hits.overlay++;
+      }
     }));
     this.add_child(node);
     return node;
@@ -55,12 +61,13 @@ try {
   `;
   const template = project.files[file].replace('import { Color', 'import { Callable, Control, MouseButton, Color')
     .replace('  private present(', control + '  private present(')
-    .replace('native: { marker:', 'native: { uiTargets: this.uiTargets(), uiHit: this.uiHit, marker:')
+    .replace('native: { marker:', 'native: { uiTargets: this.uiTargets(), uiHit: this.uiHit, hits: { ...this.hits }, marker:')
     .replace('let state = this.store.read();', 'this.uiHit = null;\n      let state = this.store.read();')
     .replace("if (event.phase === 'cancel') continue;", "if (event.phase === 'cancel') continue;\n        this.dispatch(event);")
     .replace('this.present(center);', "this.present(center);\n    this.control = this.addControl('counter.plus');\n    // OVERLAY")
     .replace('_input(event: InputEvent) {', '_input(event: InputEvent) {\n    if (this.dispatching) return;');
-  for (const [name, overlay] of [['hit', ''], ['covered', "this.addControl('overlay');"], ['hidden', 'this.control.hide();']]) {
+  for (const [name, overlay] of [['hit', ''], ['covered', "this.addControl('overlay');"], ['hidden', 'this.control.hide();'],
+    ['pass', "this.addControl('overlay').mouse_filter = Control.MouseFilter.MOUSE_FILTER_IGNORE;"]]) {
     project.files[file] = template.replace('// OVERLAY', overlay);
     await writeFile(path.join(scratch, name + '.json'), JSON.stringify(project));
   }
@@ -68,7 +75,7 @@ try {
   await writeFile(suite, `const click = { click: 'counter.plus' };
 export default {
   version: 1,
-  tests: ['hit', 'covered', 'hidden'].map(name => ({
+  tests: ['hit', 'covered', 'hidden', 'pass'].map(name => ({
     name, project: name + '.json', steps: [{ steps: 1 }, click],
     ...(name === 'hit' && { checks: [{ at: 'last', field: '/count', equals: 2 }] }),
   })),
@@ -83,7 +90,7 @@ export default {
   const report = JSON.parse(await readFile(path.join(artifacts, 'result.json'), 'utf8'));
   const results = [];
   for (const [index, [reason, step, actual]] of [['complete', 2, 'counter.plus'], ['ui-hit-mismatch', 2, 'overlay'],
-    ['ui-target-unavailable', 1, null]].entries()) {
+    ['ui-target-unavailable', 1, null], ['complete', 2, 'counter.plus']].entries()) {
     const test = report.tests[index];
     assert.equal(test.capture?.reason, reason, JSON.stringify(test));
     assert.equal(test.replay?.ok, true, JSON.stringify(test.replay));
@@ -93,9 +100,12 @@ export default {
       const { items } = archive.observationsAt('original', step, null, frame.frameId);
       const annotation = items.find(item => item.kind === 'test-ui-click');
       assert.equal(annotation?.data.actual, actual, JSON.stringify(annotation));
-      assert.equal(annotation.data.passed, index === 0);
-      if (index !== 0) assert.equal(archive.feedbackAt('original', step, null, frame.frameId).items[0]?.frameId, frame.frameId);
-      results.push({ name: test.name, reason, step, frameId: frame.frameId, ...annotation.data, independentlyVerified: true });
+      assert.equal(annotation.data.passed, reason === 'complete');
+      if (reason !== 'complete') assert.equal(archive.feedbackAt('original', step, null, frame.frameId).items[0]?.frameId, frame.frameId);
+      // Last-hit identity alone cannot detect delivery to both overlapping controls.
+      const { hits } = frame.frame.native;
+      assert.deepEqual(hits, { plus: Number(actual === 'counter.plus'), overlay: Number(actual === 'overlay') });
+      results.push({ name: test.name, reason, step, frameId: frame.frameId, ...annotation.data, hits, independentlyVerified: true });
     } finally { close(); }
   }
   await writeFile(path.join(out, 'result.json'), JSON.stringify({ results }, null, 2) + '\n');

@@ -3,7 +3,7 @@ import {DEFAULT_DEADLINES,type BrowserArtifact} from '@godot-js/engine/browser/p
 import type {VerifiedRelease} from '@godot-js/engine/browser/verified-loader';
 import {assertArtifactReceipt,canonicalIdentityJson} from '@godot-js/engine/identities';
 import {samePlaytestRuntime,type PlaytestHeader,type PlaytestReleaseDocument,type PlaytestSiteDocument} from '@godot-js/engine/playtest/archive';
-import {playtestJSON,validPlaytestContract,validPlaytestState,type PlaytestObject} from '@godot-js/engine/playtest/game';
+import {compatiblePlaytestCandidate,playtestJSON,validPlaytestContract,validPlaytestState,type PlaytestContract,type PlaytestObject} from '@godot-js/engine/playtest/game';
 import {checkPlaytestWrite,PlaytestCommandRejected,type PlaytestSession,type PlaytestSessionEvent} from '@godot-js/engine/playtest/session';
 import {assertArtifactTarget,assertCompiledRelease,assertSameRelease,type ReleaseContext} from './release-context.ts';
 
@@ -24,25 +24,33 @@ export function confirmsPlaytestPosition(driver:PlaytestSessionEvent,receipt:Pla
 }
 
 export async function readPlaytestBaseline(session:PlaytestSession,signal?:AbortSignal,capture=false,initialStorage?:PlaytestObject,
- intent?:{mode:'write'|'park';header?:PlaytestHeader;inputHandoff?:'script'}){
+ intent?:{mode:'write'|'park';header?:Pick<PlaytestHeader,'contract'|'storeHistoryDurationMs'>;inputHandoff?:'script';trial?:true}
+  |{mode:'candidate';contract:PlaytestContract}){
  // Capture discovery and write intent are independent. A parked replay can start in a preview run.
  const deadline=performance.now()+DEFAULT_DEADLINES.starting;
+ // A slow first describe may already have reached the driver when the caller
+ // retries. For an existing v2 recording, identify its version on every attempt.
+ const expected=intent?.mode==='candidate'?intent.contract:intent?.header?.contract;
  let seed=initialStorage;
  while(performance.now()<deadline){
   signal?.throwIfAborted();
   try{
-   const status=await session.send('describe',{},300);
+   const status=await session.send('describe',expected?.version===2?{contractVersion:2}:{});
    signal?.throwIfAborted();
    if(capture&&status.recording==='unsupported')throw Error('仅已绑定玩法 Store 的项目支持新录制');
    if(validPlaytestContract(status.contract)&&validPlaytestState(status.initial,status.contract)){
     if(status.step!==0)throw Error('录制和重跑需要新启动的运行');
     if(status.controlled===true&&(!capture||status.recording==='eligible')){
      let compareCommits=false;
-     if(intent){
+     if(intent?.mode==='candidate'){
+      if(!compatiblePlaytestCandidate(intent.contract,status.contract))throw Error('候选输入或断言契约不兼容');
+     }else if(intent){
+      if(intent.trial&&(!status.trial||!status.checkpointInPlace||status.mode!=='idle'))
+       throw Error('此构建不支持隔离试玩');
       try{compareCommits=checkPlaytestWrite(status,intent.header,intent.inputHandoff);}
       catch(error){
        // Old builds can still park for inspection. A subsequent write needs a new, verified position.
-       if(intent.mode==='write'||!(error instanceof PlaytestCommandRejected)
+       if(status.contract.version===2||intent.mode==='write'||!(error instanceof PlaytestCommandRejected)
         || !['store-commit-comparison-unavailable','store-history-duration-mismatch'].includes(error.message))throw error;
       }
      }

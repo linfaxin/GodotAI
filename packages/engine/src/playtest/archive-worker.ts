@@ -83,7 +83,10 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
   let queue = Promise.resolve();
   const pending = new Set<number>();
   let pendingCaptureRead: number | undefined;
-  type OpenArchive = { name: string; db: OpfsSAHPoolDatabase; archive: PlaytestArchive; executionVerified?: boolean };
+  type OpenArchive = {
+    name: string; db: OpfsSAHPoolDatabase; archive: PlaytestArchive;
+    executionVerified?: boolean; verifiedRevision?: string;
+  };
   let current: OpenArchive | undefined;
   let staged: OpenArchive | undefined;
   let liveExport: { id: number; pinsFrames: boolean; done: Promise<void>; snapshotName?: string } | undefined;
@@ -92,13 +95,21 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
 
   const progress = (id: number, completed: number, total: number) => scope.postMessage({ id, progress: { completed, total } });
   const check = (id: number) => { if (cancelled.has(id)) throw Error('Playtest archive operation cancelled'); };
-  const summary = ({ name, archive }: OpenArchive) => {
-    const { branches: paths, activeTimeline } = archive.branchState();
+  function visiblePaths(archive: PlaytestArchive, paths = archive.branchState().branches) {
+    if (archive.hasRollingRetention) {
+      for (const path of paths) path.visibleStart ??= Math.max(path.retainedFrom ?? 0, archive.header.derivedFrom?.first ?? 0);
+    }
+    return paths;
+  }
+  const summary = ({ name, archive }: OpenArchive, state = archive.branchState()) => {
+    const { activeTimeline } = state;
+    const paths = visiblePaths(archive, state.branches);
     const updatedAt = archive.updatedAt;
+    const root = paths.find(path => path.id === 'original')!;
     return { id: name, schemaVersion: archive.schemaVersion, header: archive.header, paths, revision: archive.revision,
       ...(updatedAt !== undefined && { updatedAt }),
       ...(activeTimeline && activeTimeline !== 'original' && { activeTimeline }),
-      ...(archive.hasRollingRetention && { retainedFrom: archive.replayStart }) };
+      ...(archive.hasRollingRetention && { retainedFrom: root.retainedFrom, visibleStart: root.visibleStart }) };
   };
   const makeName = () => '/' + crypto.randomUUID() + PLAYTEST_EXTENSION;
   function switchArchive(next: OpenArchive) {
@@ -169,11 +180,17 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       || identity.descriptorHash !== undefined && header.descriptorHash !== identity.descriptorHash
       || identity.candidateId !== undefined && header.candidateId !== identity.candidateId))
       throw new PlaytestArchiveError('invalid_identity', '归档与指定发布构建不匹配');
-    await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask,
-      assetsAlreadyVerified: opened.executionVerified });
-    check(id);
-    opened.executionVerified = true;
-    const document = summary(opened);
+    // The OPFS handle owns this copy. A new handle or a changed revision must pass a fresh audit.
+    const revision = archive.revision;
+    if (!revision || revision !== opened.verifiedRevision) {
+      await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask,
+        assetsAlreadyVerified: opened.executionVerified });
+      check(id);
+      opened.executionVerified = true;
+      opened.verifiedRevision = revision ?? undefined;
+    }
+    const branches = archive.branchState();
+    const document = summary(opened, branches);
     if (selection !== undefined) {
       const { recordingRunId, timeline, step, frameId, feedbackId } = selection;
       if (!timeline) throw new PlaytestArchiveError('frame_unavailable', '请指定时间线');
@@ -185,8 +202,10 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         feedback?.frameId ?? frameId);
       return { summary: document, target, ...(feedback && { feedback }) };
     }
-    const branch = document.paths.find(path => path.id === document.activeTimeline);
-    return { summary: document, target: playhead ?? (branch && archive.frameTarget(branch.id, branch.through)) };
+    // An editor import without a saved position stays idle. The build-bound viewer opens at the active tail.
+    if (playhead || !identity) return { summary: document, target: playhead };
+    const branch = document.paths.find(path => path.id === branches.activeTimeline);
+    return { summary: document, target: branch && archive.frameTarget(branch.id, branch.through) };
   }
 
   async function findFeedbackArchive(pool: SAHPoolUtil, selection: PlaytestFeedbackLinkTarget, hint: string, id: number) {
@@ -428,7 +447,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         return { summary: summary(target), ...(feedback ? selectFrame(target.archive, { ...feedback, timeline: 'original' })
           : playhead && { target: playhead }) };
       };
-      if (current?.name === name) return select(current, current.archive.exportedPlayhead());
+      if (current?.name === name) return select(current);
       // Validate the staged database before publishing it as current.
       let db: OpfsSAHPoolDatabase | undefined;
       try {
@@ -440,6 +459,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         if (request.requireSharedFeedback || request.openCaptureClip) {
           await archive.validatePortable({ check: () => check(id), yieldPage: yieldTask });
           opened.executionVerified = true;
+        } else if (!request.openFullArchive && archive.header.contract.version === 2) {
+          await archive.validateRecording({ check: () => check(id), yieldPage: yieldTask });
         }
         db.exec('PRAGMA query_only=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;');
         db.exec('PRAGMA max_page_count=' + Math.floor(MAX_PLAYTEST_FILE_BYTES / Number(db.selectValue('PRAGMA page_size'))));
@@ -484,7 +505,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
     }
     if (!current) throw Error('Open a playtest archive first');
     if ((['feedback-at', 'add-feedback', 'excerpt', 'frame-target', 'capture-frame', 'continuation-expectation', 'checkpoint-store-history', 'store-commit-page', 'frame-evidence', 'frame-diff', 'store-plan', 'observations-at',
-      'require-execution', 'clip-checkpoint', 'replay-frames', 'preview-feedback-delivery', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share',
+      'require-execution', 'clip-checkpoint', 'recovery-checkpoint', 'replay-frames', 'preview-feedback-delivery', 'export-feedback-clip', 'export-feedback-share', 'export-capture-share',
       'export-live-capture-share', 'migrate-snapshot', 'export-snapshot', 'export-live-snapshot', 'prepare-live-assets'].includes(op)
       || (op === 'observe' || op === 'frames') && request.expectedArchiveId !== undefined)
       && request.expectedArchiveId !== current.name) throw Error('归档已切换，请重新选择时间线');
@@ -592,11 +613,13 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         }, request.receiptOnly);
         const receipt = prepared.saved ?? archive.append(request.path, request.frames,
           liveExport?.pinsFrames ? 0 : request.window, prepared.fence);
-        return archive.hasRollingRetention ? { ...receipt, rolling: { schemaVersion: archive.schemaVersion,
-          path: archive.paths().find(path => path.id === request.path)! } } : receipt;
+        if (!archive.hasRollingRetention) return receipt;
+        const path = archive.paths().find(path => path.id === request.path)!;
+        path.visibleStart ??= archive.visibleStartFor(request.path);
+        return { ...receipt, rolling: { schemaVersion: archive.schemaVersion, path } };
       }
       case 'finish': {
-        if (request.window && liveExport?.pinsFrames) await liveExport.done;
+        if ((request.window || archive.strictRolling) && liveExport?.pinsFrames) await liveExport.done;
         check(id);
         const prepared = await captureWrites.prepare(request.lease, {
           key: 'finish', path: request.path, first: request.through, through: request.through, finish: true,
@@ -622,7 +645,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           ? { path, ...archive.forkAndAppendFirst(path, parent, cut, request.frame, request.origin, request.frameId,
             request.window, request.expected, prepared.fence) }
           : archive.continueAndAppendFirst(request.head, path, request.frame, request.origin, request.window, prepared.fence));
-        return { ...receipt, retainedFrom: archive.visibleStartFor(receipt.path) };
+        return { ...receipt, retainedFrom: archive.replayStartFor(receipt.path), visibleStart: archive.visibleStartFor(receipt.path) };
       }
       case 'timeline-digest':
         if (request.expectedArchiveId !== undefined && request.expectedArchiveId !== current.name)
@@ -633,6 +656,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         ? archive.checkedReplayFrames(request.path, request.first, request.last, request.anchor, request.expectedRevision)
         : archive.replayFrames(request.path, request.first, request.last, request.anchor, request.expectedRevision));
       case 'clip-checkpoint': return archive.clipCheckpoint(request.timeline);
+      case 'recovery-checkpoint': return db.transaction(() =>
+        archive.recoveryFor(request.timeline, request.step, request.frameId, request.expectedRevision, request.includeTarget === true));
       case 'continuation-expectation': return archive.continuationExpectation(request.timeline, request.step, request.frameId);
       case 'prepare-fork':
         if (request.expectedArchiveId !== current.name) throw new PlaytestHeadChangedError('归档已切换');
@@ -699,10 +724,12 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
         const details = (copy: PlaytestArchive, playhead: PlaytestFramePosition | null) => {
           const updatedAt = copy.updatedAt;
           return { schemaVersion: copy.schemaVersion, recordingRunId: copy.header.recordingRun.runId,
-            paths: copy.paths(), ...(updatedAt !== undefined && { updatedAt }), playhead };
+            paths: visiblePaths(copy), ...(updatedAt !== undefined && { updatedAt }), playhead };
         };
         const filename = 'playtest' + PLAYTEST_EXTENSION;
-        if (op !== 'migrate-snapshot' && !live && !selection) return { ...details(archive, null), file: await copyFile(sqlite, db, id, filename) };
+        if (op !== 'migrate-snapshot' && !live && !selection
+          && !db.selectValue("SELECT count(*) FROM sqlite_schema WHERE name='export_playhead'"))
+          return { ...details(archive, null), file: await copyFile(sqlite, db, id, filename) };
         await pool.reserveMinimumCapacity(pool.getFileCount() + 4);
         const name = makeName();
         if (liveExport?.id === id) liveExport.snapshotName = name;
@@ -724,6 +751,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
               throw Error('Migration could not be verified after reopen');
             return { ...details(reopened, null), migration, file: await copyFile(sqlite, snapshot, id, filename) };
           }
+          copy.clearExportedPlayhead();
+          if (!live && !selection) return { ...details(copy, null), file: await copyFile(sqlite, snapshot, id, filename) };
           // SQLite incorporates writes on the source connection while the backup is in progress.
           // Choose the playhead from the backed-up database so it describes exactly those commits.
           const target = live ? copy.frameTarget(live.timeline, copy.paths().find(path => path.id === live.timeline)!.through)

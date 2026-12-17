@@ -26,6 +26,15 @@ test('manual scripts stop dispatching actions when recording ends during a batch
   assert.deepEqual(advances, [script.steps[0]]);
 });
 
+test('only the final manual command carries the first-draw request', async () => {
+  const advances = [];
+  const page = { async evaluate(_, advance) { advances.push(advance); return { matched: false }; } };
+  const script = { kind: 'manual', steps: [{ steps: 1 }, { steps: 4 }] };
+  const firstScene = { runId: 'capture', query: { tree: { depth: 4 } } };
+  assert.equal(await runRecordingScript(page, script, 60, new AbortController().signal, undefined, firstScene), 'complete');
+  assert.deepEqual(advances, [script.steps[0], { step: script.steps[1], firstScene }]);
+});
+
 test('oversized encoded feedback is rejected before opening a project or creating an archive', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'playtest-feedback-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

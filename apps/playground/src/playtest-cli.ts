@@ -1,10 +1,11 @@
 import { prepareWorkerRelease } from '@godot-js/engine/browser/release-adapter';
 import { assertCurrentWorkerRelease } from './release-context';
 import { WorkerPreviewRunner, type GameProbeInput } from '@godot-js/engine/browser/dedicated/worker-runner';
+import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
 import type { PlaytestHeader, PlaytestSiteDocument } from '@godot-js/engine/playtest/archive';
 import type { PlaytestFrame, PlaytestState, PlaytestStepRequest } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
-import { PlaytestCandidateComparison, PlaytestCommandRejected, PlaytestSession, type PlaytestCandidateMode, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
+import { PlaytestCandidateComparison, PlaytestCommandRejected, PlaytestSession, requiresCommitComparison, type PlaytestCandidateMode, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
 import { prepareArchivedPlaytest, prepareBrowserArtifact } from '@godot-js/project-tools/browser';
 import { readPlaytestBaseline } from './playtest-preview-context';
 
@@ -19,10 +20,22 @@ const bytes = async (path: string) => new Uint8Array(await (await request(path))
 let runner: WorkerPreviewRunner | undefined;
 let session: PlaytestSession;
 let recorder: PlaytestRecording | undefined;
-let manualStep: { captureId: number; mode: 'record' | 'branch'; step?: number; takeoverRequest?: number } | undefined;
-let write: { compareCommits: boolean; inputHandoff?: 'script' } | undefined;
+let manualStep: { captureId: number; step?: number; takeoverRequest?: number;
+  last?: Pick<PlaytestFrame, 'step' | 'clock'>; draw?: ReturnType<typeof firstScene> } | undefined;
+let write: { contractVersion: PlaytestHeader['contract']['version']; compareCommits: boolean; inputHandoff?: 'script' } | undefined;
 
 type SceneQuery = Pick<GameProbeInput, 'props' | 'tree'>;
+type FirstScene = { runId: string; query: SceneQuery };
+
+// The runner checks the draw proof, including its geometry epoch, before returning
+// the sample. Keep the PNG small and preserve its bytes across page.evaluate.
+async function firstScene({ runId, query }: FirstScene, step: number, signal?: AbortSignal) {
+  const capture = await runner?.gameProbe({ runId, tree: query.tree, props: query.props,
+    screenshot: true, maxDimension: 16, timeoutMs: 15_000 }, signal, step);
+  if (!capture?.ok || capture.result.mode !== 'rendered' || capture.result.run.runId !== runId) return;
+  const { image } = capture.result;
+  return { ...capture.result, step, image: { ...image, bytes: Array.from(new Uint8Array(image.bytes)) } };
+}
 
 // State probes do not imply a draw. Bind the sample to the same settled step on
 // both sides of the request, including any accompanying live Store read.
@@ -81,7 +94,10 @@ const playtestCLI = {
       ? await prepareArchivedPlaytest(header, prepared.facts, loadPack)
       : await prepareBrowserArtifact({
         target: prepared.facts, revision: 0, generation: crypto.randomUUID(),
-        output: { variant: 'single-pack', pack: await loadPack(header.packs[0]), manifest: header.compiled },
+        output: header.artifactSet ? {
+          variant: 'pack-set', manifest: header.compiled, artifactSet: { schemaVersion: 1, manifest: header.artifactSet as unknown as ArtifactSetManifest,
+            packs: new Map(await Promise.all(header.packs.map(async sha => [sha, await loadPack(sha)] as const))) },
+        } : { variant: 'single-pack', pack: await loadPack(header.packs[0]), manifest: header.compiled },
       });
     const release = { ...prepared.release, releaseContext };
     runner = new WorkerPreviewRunner({
@@ -101,8 +117,9 @@ const playtestCLI = {
       session = new PlaytestSession(runner, run.runId);
       const { contract, initial, controlled, recording, rollingCapture, storeHistoryDurationMs, takeoverValidation, compareCommits } =
         await readPlaytestBaseline(session, undefined, capture, header.initial?.storage,
-          capture ? { mode: 'write', header: archived ? header : undefined, inputHandoff } : undefined);
-      if (capture) write = { compareCommits, inputHandoff };
+          capture ? { mode: 'write', header: archived ? header : undefined, inputHandoff }
+            : archived ? { mode: 'park', header } : header.contract ? { mode: 'candidate', contract: header.contract } : undefined);
+      if (capture) write = { contractVersion: contract.version, compareCommits, inputHandoff };
       if (!controlled) throw Error('Playtest requires a controlled 60 Hz project and a matching Direct preview');
       const { runId, workerId, runConfigurationHash } = run;
       return { contract, initial, recording, rollingCapture, storeHistoryDurationMs, takeoverValidation, compareCommits, inputHandoff,
@@ -121,6 +138,7 @@ const playtestCLI = {
     let captureId: number | undefined;
     const commit = (frames: readonly PlaytestFrame[]) => commitFrames(frames, captureId);
     const capture = new PlaytestRecording({
+      contractVersion: write.contractVersion,
       chunked: true,
       append: (_, frames) => commit(frames),
       ...(branch && { appendInitial: (_timeline, _cut, frame) => commit([frame]) }),
@@ -130,7 +148,11 @@ const playtestCLI = {
     manualStep = undefined;
     const unsubscribe = session.subscribe(event => {
       if (event.kind === 'ack' && event.command === command) captureId = event.captureId;
-      if (event.kind === 'frame' && event.frame && captureId !== undefined && event.captureId === captureId) capture.frame(event.frame);
+      if (event.kind === 'frame' && event.frame && captureId !== undefined && event.captureId === captureId) {
+        capture.frame(event.frame);
+        if (manualStep?.captureId === captureId && recorder === capture)
+          manualStep.last = { step: event.frame.step, clock: event.frame.clock };
+      }
       if (event.kind === 'run-exited' || event.kind === 'capture-ended' && event.captureId === captureId)
         void capture.end(event.reason ?? event.kind);
     });
@@ -146,7 +168,7 @@ const playtestCLI = {
         throw Error('This archived build supports keyboard actions for branch recording. Use an actions script.');
       if (receipt.command !== command || !receipt.captureId || receipt.captureId !== captureId || manual && receipt.manual !== true || branch && manual && receipt.step !== branch.cut)
         throw Error('Recording did not receive the requested input capture identity');
-      if (manual) manualStep = { captureId: receipt.captureId, mode: branch ? 'branch' : 'record',
+      if (manual) manualStep = { captureId: receipt.captureId,
         ...(inputHandoff && { step: branch!.cut, takeoverRequest: receipt.request }) };
     } catch (error) {
       await capture.end('recording-unconfirmed', String(error));
@@ -154,25 +176,31 @@ const playtestCLI = {
     }
   },
 
-  async stepRecording(advance: PlaytestStepRequest) {
+  async stepRecording(advance: PlaytestStepRequest, first?: FirstScene) {
     const capture = recorder;
     if (!capture || capture.stopping) return;
     const script = manualStep?.takeoverRequest ? { takeoverRequest: manualStep.takeoverRequest, fromStep: manualStep.step! } : undefined;
+    // Both requests go through the same control port. Do not await the probe here.
+    if (manualStep) manualStep.draw = first && !advance.until
+      ? firstScene(first, capture.receivedThrough + advance.steps).catch(() => undefined) : undefined;
     const receipt = await session.captureStep(advance, script);
     if (manualStep && recorder === capture) manualStep.step = receipt.step;
     if (!capture.stopping) return receipt;
   },
 
-  async recordingScene(runId: string, query: SceneQuery) {
+  async recordingScene() {
     const capture = recorder, position = manualStep;
     const step = position?.step;
-    if (!capture || !position || !step || capture.stopping || capture.receivedThrough !== step)
+    if (!capture || !position?.draw || !step || capture.stopping || capture.receivedThrough !== step || position.last?.step !== step)
       throw Error('No settled manual step');
-    const { render } = await readScene(runId, step, query, position.mode);
+    const { clock } = position.last;
+    const render = await position.draw;
+    if (!render || render.step !== step || clock.source !== 'worker' || render.frame.iteration < clock.iteration
+      || render.frame.renderSerial <= clock.rendersBeforeStep) throw Error('Recording first draw unavailable');
     const through = await playtestCLI.commitRecording();
     if (recorder !== capture || capture.stopping || manualStep !== position || position.step !== step || through !== step)
       throw Error('Recording changed during scene probe');
-    return { render, captureId: position.captureId };
+    return { render, captureId: position.captureId, clock };
   },
 
   recordingThrough() { return recorder?.receivedThrough ?? 0; },
@@ -209,12 +237,14 @@ const playtestCLI = {
     timeout: number;
     single?: boolean;
     checkpoint?: PlaytestFrame;
+    firstScene?: FirstScene;
     history?: string;
     save?: boolean;
     candidate?: { assertion: string; preserveThrough: number; mode: PlaytestCandidateMode; initial: PlaytestState };
   }) {
     const plan = options.candidate;
-    const compareCommits = !plan && write?.compareCommits === true;
+    const compareCommits = !plan && (write?.compareCommits === true
+      || header.contract.version === 2 && requiresCommitComparison(header.contract));
     const frames: PlaytestFrame[] = [];
     const flush = async () => {
       if (frames.length) await commitFrames(frames.splice(0));
@@ -250,12 +280,22 @@ const playtestCLI = {
     let restoredFrom: number | undefined;
     try {
       if (options.checkpoint) {
+        const draw = options.firstScene && options.checkpoint.step === target
+          ? firstScene(options.firstScene, target, signal).catch(() => undefined) : undefined;
         const receipt = await session.restore(options.checkpoint, target, readFrames, { signal, history: options.history, compareCommits });
         restoredFrom = options.checkpoint.step;
+        if (draw) {
+          const render = await draw;
+          if (!render || receipt.step !== target || render.frame.iteration !== receipt.iteration
+            || render.frame.renderSerial !== receipt.renderSerial || render.image.geometry.epoch !== receipt.geometryEpoch)
+            throw Error('Restored first draw unavailable');
+          return { event: receipt, restoredFrom, render };
+        }
         if (target === restoredFrom) return { event: receipt, restoredFrom };
         await session.send('resume');
-      } else await session.prepare(header, steps, target, readFrames, { candidate: !!comparison, signal, single: options.single, compareCommits });
-      const event = await settled;
+      } else await session.prepare(header, target, target, readFrames, { candidate: !!comparison, signal, single: options.single, compareCommits });
+      const resultEvent = await settled;
+      const event = resultEvent.kind === 'parked' ? { ...resultEvent, sourceEnd: resultEvent.step === steps } : resultEvent;
       const result = comparison?.report(target, event.kind === 'parked' ? event.step : undefined);
       if (result?.passed) await flush();
       return { event, ...(restoredFrom === undefined ? {} : { restoredFrom }),

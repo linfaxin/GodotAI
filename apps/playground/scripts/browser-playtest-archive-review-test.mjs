@@ -113,6 +113,8 @@ try {
 
   await importFile('A');
   await checkFrame(102);
+  assert(await get('continue').isHidden(), 'Ordinary players do not grant continuation');
+  assert(await get('export').isHidden());
   const first = await get('copy').inputValue();
   assert.equal(await get('route').inputValue(), 'alternate');
   assert.equal(await get('feedback').innerText(), 'A feedback');

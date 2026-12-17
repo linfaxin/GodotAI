@@ -126,11 +126,9 @@ export async function materializePlaytest(archive, destination, executionOnly, s
         assets++;
       },
     };
-    if (executionOnly) await archive.validateExecution(extraction);
-    else {
-      await archive.validatePortable(extraction);
-      await writeFile(path.join(directory, 'project.json'), archive.project(), { flag: 'wx' });
-    }
+    if (!executionOnly || archive.header.contract.version === 2) await archive.validatePortable(extraction);
+    else await archive.validateExecution(extraction);
+    if (!executionOnly) await writeFile(path.join(directory, 'project.json'), archive.project(), { flag: 'wx' });
     await writeFile(path.join(directory, 'playtest-source.json'), JSON.stringify(archive.header, null, 2), { flag: 'wx' });
     return { directory, assets };
   } catch (error) {

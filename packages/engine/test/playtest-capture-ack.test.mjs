@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { adaptPlaytestDatabase } from '../../../scripts/playtest-sqlite.mjs';
+import { isProjectData } from '../dist/browser/protocol.js';
 import { createWorkerPlaytest } from '../dist/browser/dedicated/worker-playtest.js';
+import { projectEventCharge } from '../dist/browser/dedicated/worker-project-channel.js';
 import { DEFAULT_WORKER_RUN_CONFIGURATION } from '../dist/browser/dedicated/worker-protocol.js';
 import { PlaytestArchive } from '../dist/playtest/archive.js';
-import { CaptureEventReceiver } from '../dist/playtest/capture-frame-parts.js';
+import { CAPTURE_FRAME_BYTES, CaptureEventReceiver } from '../dist/playtest/capture-frame-parts.js';
 import { ControlledPlaytestStore, PlaytestController, PLAYTEST_CHANNEL } from '../dist/playtest/game.js';
 import { PlaytestRecording } from '../dist/playtest/recording.js';
 import { PlaytestCommandRejected, PlaytestSession } from '../dist/playtest/session.js';
@@ -113,6 +115,137 @@ test('a full byte budget cannot publish a partial frame', async t => {
   assert.deepEqual([result.acceptedThrough, result.committedThrough, result.publishedThrough], [0, 0, 0]);
 });
 
+function boundedChannel(t, purpose = 'capture', version = 2, inputFrames = false) {
+  const owner = {}, receiver = new CaptureEventReceiver(), packets = [], frames = [];
+  let receive, payload = '', bytes = 0, fragmentBytes = 0, wireBytes = 0;
+  const worker = createWorkerPlaytest(purpose, {
+    status: () => ({ identity: owner, ready: true }), startupComplete: () => true,
+    post(packet, serialized = JSON.stringify(packet)) {
+      const charge = projectEventCharge(packet, serialized, maxProjectBytes);
+      if (packets.length >= maxProjectEvents || bytes + charge.bytes > maxProjectBytes
+        || fragmentBytes + charge.fragmentBytes > CAPTURE_FRAME_BYTES) return false;
+      bytes += charge.bytes;
+      fragmentBytes += charge.fragmentBytes;
+      wireBytes += Buffer.byteLength(serialized);
+      packets.push(packet);
+      return receiver.deliver(owner, packet, data => receive(event(data)));
+    },
+  });
+  const contract = { version, ...(inputFrames && { inputFrames }), stateVersion: 'demo', tickRate: 60, actions: ['go'], assertions: { valid: 'invariant' },
+    archiveProtocol: 9, storeHistoryMode: 'dense', historyRequirement: { commits: 3 } };
+  const game = new PlaytestController({
+    contract, store: new ControlledPlaytestStore('demo', {}), staged: {}, pause() {}, advance() {},
+    applyInput() { payload = 'x'.repeat(600 * 1024); },
+    observe: () => ({ native: { payload }, assertions: { valid: true } }),
+    publish: value => isProjectData(value) && worker.event(value, JSON.stringify(value), owner),
+  });
+  const session = new PlaytestSession({
+    subscribe(fn) { receive = fn; return () => {}; },
+    command(msg) {
+      // A new source window arrives after the host has received the previous events.
+      if (msg.command === 'source-ready') bytes = fragmentBytes = 0;
+      return worker.command(msg, (_, value) => game.command(value));
+    },
+  }, 'run');
+  t.after(() => session.close());
+  session.subscribe(packet => { if (packet.kind === 'frame') frames.push(packet.frame); });
+  game.ready();
+  game.postStep(clock(0));
+  return { session, packets, frames, get wireBytes() { return wireBytes; }, get fragmentBytes() { return fragmentBytes; },
+    tick(step, value = '') {
+      payload = value;
+      worker.beginIteration(step);
+      game.advance(1 / 60);
+      game.postStep(clock(step));
+    },
+  };
+}
+
+test('v2 admits one escaped 1 MiB frame, its final packet and its step acknowledgement before any Worker receipt', async t => {
+  const channel = boundedChannel(t);
+  const { session, packets, frames } = channel;
+  await session.send('record', { manual: true, compareCommits: true });
+  const expected = { step: 1, input: [], held: [], store: {}, native: { payload: '' }, assertions: { valid: true },
+    effects: [], nativeSource: 'project', storeCommits: [], clock: { ...clock(1), rendersBeforeStep: 0, source: 'worker' } };
+  // Every backslash is escaped in the frame, then escaped again in the fragment envelope.
+  const space = CAPTURE_FRAME_BYTES - Buffer.byteLength(JSON.stringify(expected));
+  expected.native.payload = '\\'.repeat(Math.floor(space / 2)) + (space % 2 ? 'x' : '');
+  const tick = step => {
+    const reply = session.captureStep({ steps: 1 });
+    channel.tick(step, expected.native.payload);
+    return reply;
+  };
+  assert.equal((await tick(1)).step, 1);
+  assert.ok(channel.wireBytes > 2 * CAPTURE_FRAME_BYTES);
+  assert.equal(channel.fragmentBytes, CAPTURE_FRAME_BYTES - Buffer.byteLength(',"source":"worker"'));
+  assert.deepEqual(packets.slice(-2).map(p => p.kind), ['frame', 'ack']);
+  assert.equal(packets.at(-1).command, 'capture-step');
+  assert.equal(Buffer.byteLength(JSON.stringify(frames[0])), CAPTURE_FRAME_BYTES);
+  assert.deepEqual(frames, [expected]);
+  await assert.rejects(tick(2), /transport-capacity/);
+  assert.equal(frames.length, 1);
+});
+
+test('a small maximum-depth frame is split before the event envelope exceeds the channel depth', async t => {
+  const { session, tick, frames, packets } = boundedChannel(t);
+  await session.send('record', { manual: true, compareCommits: true });
+  let value = 1;
+  for (let i = 0; i < 14; i++) value = { child: value };
+  const reply = session.captureStep({ steps: 1 });
+  tick(1, value);
+  assert.equal((await reply).step, 1);
+  assert.deepEqual(frames[0].native.payload, value);
+  assert.equal(packets.filter(p => p.kind === 'capture-fragment').length, 2);
+});
+
+test('v2 parks a large candidate from one payload and preserves the v1 candidate stream', async t => {
+  for (const version of [1, 2]) {
+    const { session, frames, packets, tick } = boundedChannel(t, 'verify', version);
+    const baseline = await session.send('describe');
+    const events = [];
+    session.subscribe(e => { if (e.kind === 'frame' || e.kind === 'parked') events.push(e); });
+    await session.prepare(baseline, 2, 2, async () => [1, 2].map(step => ({
+      ...baseline.initial, step, input: [], held: [], effects: [], clock: clock(step),
+    })), { candidate: true });
+    tick(1);
+    const payload = 'x'.repeat(version === 2 ? 600 * 1024 : 32);
+    tick(2, payload);
+    assert.deepEqual(events.map(e => [e.kind, e.frame.step]), [['frame', 1], ['frame', 2], ['parked', 2]]);
+    assert.equal(frames[1].native.payload, payload);
+    assert.equal(events.at(-1).frame.clock.source, 'worker');
+    assert.deepEqual(packets.filter(p => p.kind === 'frame' || p.kind === 'parked').map(p => p.kind),
+      version === 1 ? ['frame', 'frame', 'parked'] : ['frame', 'parked']);
+    if (version === 2) assert.equal(events.at(-1).frame, frames[1]);
+  }
+});
+
+test('v2 candidate input frames share one archive read but return transport credit between frames', async t => {
+  const { session, frames, packets } = boundedChannel(t, 'verify', 2, true);
+  const baseline = await session.send('describe');
+  const reads = [];
+  await session.prepare(baseline, 2, 2, async (first, last) => {
+    reads.push([first, last]);
+    return [1, 2].map(step => ({ ...baseline.initial, step, kind: 'input-only', simulationStep: 0,
+      inputTimeMs: step, input: [], held: [], effects: [], clock: clock(0) }));
+  }, { candidate: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(reads, [[1, 2]]);
+  assert.deepEqual(frames.map(frame => frame.step), [1, 2]);
+  assert.ok(packets.some(packet => packet.kind === 'parked' && packet.step === 2));
+});
+
+test('fragment accounting charges UTF-8 and preserves v1, ordinary messages and smaller custom budgets', () => {
+  const part = { channel: PLAYTEST_CHANNEL, kind: 'capture-fragment', contractVersion: 2,
+    id: 1, index: 0, count: 2, text: '雪\\"' };
+  const size = p => Buffer.byteLength(JSON.stringify(p));
+  const charge = (p, limit = maxProjectBytes) => projectEventCharge(p, JSON.stringify(p), limit);
+  assert.deepEqual(charge(part), { bytes: size({ ...part, text: '' }), fragmentBytes: Buffer.byteLength(part.text) });
+  for (const packet of [{ ...part, contractVersion: 1 }, { ...part, contractVersion: undefined },
+    { ...part, channel: 'diagnostic' }, { ...part, kind: 'frame' }])
+    assert.deepEqual(charge(packet), { bytes: size(packet), fragmentBytes: 0 });
+  assert.deepEqual(charge(part, CAPTURE_FRAME_BYTES - 1), { bytes: size(part), fragmentBytes: 0 });
+});
+
 test('a parked driver cannot replace a missing stop acknowledgement', async t => {
   const { status, result } = await exercise(t, { loseStop: true });
   assert.equal(status.mode, 'parked');
@@ -147,5 +280,5 @@ test('late and unrelated receipts cannot relabel a new capture or trigger a stop
   await assert.rejects(session.send('record', {}, 10), /unconfirmed/);
   await assert.rejects(session.endCapture(2, {}, true), error => !(error instanceof PlaytestCommandRejected));
   assert.deepEqual(sent, ['record', 'end-recording']);
-  assert.deepEqual(observed, []);
+  assert.deepEqual(observed, [{ channel: PLAYTEST_CHANNEL, kind: 'run-exited' }]);
 });

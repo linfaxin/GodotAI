@@ -130,7 +130,8 @@ async function extractPlaytestRange(filename, args) {
 }
 
 export async function bundlePlaytestReplay(archive, { out, timeline: requestedTimeline, step, frameId, feedbackId,
-  before = 180, after = 120, previewBase, includeRuntime = false, playerCapture = false, onlineFeedback = false, initialOnly = false }) {
+  before = 180, after = 120, previewBase, includeRuntime = false, playerCapture = false, onlineFeedback = false, initialOnly = false, site }) {
+  if (site && (!playerCapture || initialOnly)) throw Error('--site requires bundle-player without --initial-only');
   if (onlineFeedback && !playerCapture) throw Error('Online feedback requires bundle-player');
   if (initialOnly && (!playerCapture || onlineFeedback || [requestedTimeline, step, frameId, feedbackId].some(v => v !== undefined)))
     throw Error('--initial-only requires a local player with no replay selection');
@@ -171,7 +172,12 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
   }
   const { releaseRoot: _originalRoot, ...releaseContext } = compiled.releaseContext ?? {};
   const { generation: _originalGeneration, ...manifest } = compiled;
-  const launch = { version: initialOnly ? 2 : 1, previewBase: root.href, ...(startAsset && { startAsset }),
+  let continuation;
+  if (site) {
+    const { approvePlayerContinuation } = await import('./playtest-player-approval.mjs');
+    continuation = await approvePlayerContinuation(archive, site, root);
+  }
+  const launch = { version: initialOnly ? 2 : 1, ...(continuation && { continuation }), previewBase: root.href, ...(startAsset && { startAsset }),
     releaseId, candidateId, descriptorHash, buildKey, artifactId, sourceRevision, packs,
     ...(artifactSet ? { artifactSet } : {}), ...(onlineFeedback && { onlineFeedback: { contract: archive.header.contract } }), compiled: { ...manifest, releaseContext } };
   const application = playtestApplication;
@@ -249,14 +255,14 @@ node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
 node scripts/playtest-archive.mjs step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix] [--check-render [--render-props PROPS.json]]
   --input-handoff script continues held actions and pointers from a nonzero frame for manual branch or step scripts.
-  --check-render accepts manual Web steps only. Compare the final scene tree and selected properties on an independent replay.
+  --check-render compares the first draw of the final fixed Web step with a fresh restore of the same checkpoint.
   PROPS.json overrides compatible contract probes with up to 16 {path,property} entries (visible, position or rotation).
-  Check renderCheck.status separately from step success. A failed comparison does not undo committed inputs.
+  A mismatch or unavailable check exits nonzero. Inspect renderCheck.status before retrying. Committed inputs stay committed.
 node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
 node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
 node scripts/playtest-archive.mjs verify FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
 node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair] [--feedback-id ID] [--step TARGET]
-node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--include-runtime] [--online-feedback | --initial-only]
+node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--site TRUSTED_DIRECTORY] [--include-runtime] [--online-feedback | --initial-only]
     --initial-only includes project source, initial storage and runtime. No historical input or feedback.
 node scripts/playtest-archive.mjs serve-player (--player DIR --preview DIR | --project PROJECT.json) --inbox DIR --origin URL [--editor-origin URL] [--host HOST] [--port PORT]
 node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline ID] [--before 180] [--after 120] [--include-runtime] [--dry-run]
@@ -353,14 +359,7 @@ export async function verifyPlaytestArchive(filename, options = {}) {
     const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: options.dryRun });
     try {
       const { verifyNativePlaytest } = await import('./playtest-native-run.mjs');
-      const report = await verifyNativePlaytest(archive, options);
-      if (!report.ok || options.restoreFrom === undefined) return withDryRun(report, trial);
-      try {
-        const { recoveryEvidence, ...replay } = await verifyNativePlaytest(archive, { ...options, checkpointStep: options.restoreFrom });
-        return withDryRun({ ...report, ok: replay.ok, checkpoint: { from: options.restoreFrom, matched: replay.ok, replay, recoveryEvidence } }, trial);
-      } catch (error) {
-        return withDryRun({ ...report, ok: false, checkpoint: { from: options.restoreFrom, matched: false, reason: String(error) } }, trial);
-      }
+      return withDryRun(await verifyNativePlaytest(archive, options), trial);
     } finally { close(); }
   }
   const { verifyPlaytest } = await import('./playtest-run.mjs');
@@ -825,7 +824,7 @@ async function main([operation, filename, ...args]) {
   if (filename && ['record', 'branch', 'step', 'verify'].includes(operation)) {
     const result = await executePlaytest(operation, filename, args);
     console.log(JSON.stringify(result));
-    if (!result.ok) process.exitCode = 1;
+    if (!result.ok || ['mismatch', 'unavailable'].includes(result.renderCheck?.status)) process.exitCode = 1;
     return;
   }
   if (['bundle-player', 'bundle-replay'].includes(operation) && filename) {
@@ -833,12 +832,12 @@ async function main([operation, filename, ...args]) {
       out: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' }, 'feedback-id': { type: 'string' },
       timeline: { type: 'string' }, before: { type: 'string' }, after: { type: 'string' },
       'preview-base': { type: 'string' }, 'include-runtime': { type: 'boolean' }, 'online-feedback': { type: 'boolean' }, 'dry-run': { type: 'boolean' },
-      'initial-only': { type: 'boolean' },
+      'initial-only': { type: 'boolean' }, site: { type: 'string' },
     } });
     const { archive, close, trial } = await readPlaytestArchive(filename, { stateOnly: true, dryRun: values['dry-run'] });
     try {
       const result = await bundlePlaytestReplay(archive, { out: values.out, timeline: values.timeline,
-        initialOnly: values['initial-only'],
+        initialOnly: values['initial-only'], site: values.site,
         previewBase: values['preview-base'], includeRuntime: values['include-runtime'], playerCapture: operation === 'bundle-player', onlineFeedback: values['online-feedback'], feedbackId: values['feedback-id'],
         step: integerOption(values, 'step'), frameId: values['frame-id'], before: integerOption(values, 'before'),
         after: integerOption(values, 'after') });

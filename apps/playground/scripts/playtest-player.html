@@ -69,9 +69,9 @@
     <a id="player-download" hidden>下载试玩片段</a>
   </form>
   </div>
-  <section id="archive-review" hidden aria-label="只读回看">
-    <div class="row bar"><h2>只读回看</h2><button id="archive-exit">退出回看</button></div>
-    <p>导入会在此浏览器保存一份副本。再次浏览时直接打开已有副本。回看不会修改存档或反馈。</p>
+  <section id="archive-review" hidden aria-label="回看完整归档">
+    <div class="row bar"><h2>回看完整归档</h2><button id="archive-exit">退出回看</button></div>
+    <p>导入会在此浏览器保存一份副本。回看不会修改原文件。<span id="archive-continuation-hint" hidden>续玩时，新操作会在副本中新建分支，不会保存到玩家进度。</span></p>
     <fieldset id="archive-controls">
       <details>
         <summary>打开到指定位置（可选）</summary>
@@ -106,10 +106,13 @@
             </select>
             <output id="archive-position" for="archive-step"></output>
             <button id="archive-preview">显示原画面</button>
+            <button id="archive-continue" hidden>从此帧续玩</button>
+            <button id="archive-export" hidden>导出完整副本</button>
           </div>
         </div>
       </div>
     </fieldset>
+    <button id="archive-finish" hidden>取消续玩</button>
     <p id="archive-status" role="status"></p>
     <div id="archive-detail" hidden>
       <h3>本帧反馈</h3>

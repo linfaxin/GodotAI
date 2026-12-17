@@ -1,4 +1,4 @@
-import type { PlaytestFrame } from './game.js';
+import type { PlaytestContract, PlaytestFrame } from './game.js';
 import { freezePlaytestData, playtestBytes, playtestJSON } from './playtest-data.js';
 import { CAPTURE_FRAME_BYTES, CAPTURE_STAGING_BYTES, CaptureCapacityError, splitCaptureFrame } from './capture-transfer.js';
 import { MAX_PLAYTEST_APPEND_FRAMES, PlaytestHeadChangedError } from './archive.js';
@@ -26,6 +26,8 @@ export class PlaytestWriteUnconfirmedError extends Error {
 }
 
 export interface PlaytestFrameWriter {
+  /** Legacy captures reported both byte limits as queue-capacity. */
+  readonly contractVersion?: PlaytestContract['version'];
   /** Chunked writers receive immutable snapshots for both append and publication. */
   readonly chunked?: boolean;
   /** Ordered irreversible effects are released only after a matching durable receipt. */
@@ -79,24 +81,24 @@ export class PlaytestRecording {
     if (this.terminal) return;
     if (frame.step !== this.acceptedThrough + 1) { this.end('sequence-gap'); return; }
     const available = (this.writer.chunked ? CAPTURE_STAGING_BYTES : 512 * 1024) - this.bytes;
-    if (this.queue.length + this.active >= 96 || available <= 0) { this.end('queue-capacity'); return; }
     let json: string;
     let bytes: number;
     try {
       if (this.writer.chunked) {
-        const encoded = splitCaptureFrame(frame, Math.min(available, CAPTURE_FRAME_BYTES));
+        // Clock fields may have been added by the host since the game published the frame.
+        const encoded = splitCaptureFrame(frame, CAPTURE_FRAME_BYTES);
         json = encoded.pieces.join('');
         bytes = encoded.bytes;
       } else {
         json = playtestJSON(frame);
         bytes = playtestBytes(json);
-        if (bytes > available) { this.end('queue-capacity'); return; }
       }
     } catch (error) {
-      if (error instanceof CaptureCapacityError) this.end('queue-capacity');
+      if (error instanceof CaptureCapacityError) this.end(this.writer.contractVersion === 2 ? 'frame-capacity' : 'queue-capacity');
       else this.end('invalid-frame', String(error));
       return;
     }
+    if (bytes > available || this.queue.length + this.active >= 96) { this.end('queue-capacity'); return; }
     if (!this.queue.length) this.queuedAt = performance.now();
     this.queue.push({ step: frame.step, json, bytes, barrier, progress });
     this.bytes += bytes;

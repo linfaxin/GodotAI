@@ -7,6 +7,7 @@ import {catalog} from '../src/catalog.ts';
 import {demoProject} from '../src/project-templates.ts';
 import {exportProject} from '../src/project-model.ts';
 import {profileCatalog} from './profile-resources.mjs';
+import {buildPlaytestApprovals} from './build-playtest-approvals.mjs';
 import {buildPreviewHost,assertPreviewHost,writePreviewHtml} from './build-preview-host.mjs';
 const app=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const readProjectFiles=async(directory,mapping)=>Object.fromEntries(await Promise.all(
@@ -93,6 +94,7 @@ export async function buildFrontend(dist,mainSource,options={}){
   launch:{kind:'script',module:'res://src/start.ts',export:'start'},editor:{selected:'/src/SavePointer.ts',mode:'production'},
   files:{...playtestFiles,...pointerFiles,'/package.json':JSON.stringify({private:true})},
  }));
+ await buildPlaytestApprovals(dist,options.engineTarget);
  const platformFiles=await readProjectFiles('playtest-template-platform',{
   '/project.godot':'project.godot','/main.tscn':'main.tscn','/src/MovingPlatform.ts':'MovingPlatform.ts','/src/start.ts':'start.ts','/README.md':'README.md',
  });

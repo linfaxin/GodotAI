@@ -12,15 +12,16 @@ export function splitCaptureFrame(frame: unknown, budget: number) {
   let bytes = 0;
   let text = '';
   let pending = 0;
+  function flush() {
+    pieces.push(text);
+    text = '';
+    pending = 0;
+  }
   function emit(token: string) {
     const size = playtestBytes(token);
     bytes += size;
     if (bytes > budget) throw new CaptureCapacityError('Capture frame exceeds staging budget');
-    if (pending + size > CAPTURE_PART_BYTES) {
-      pieces.push(text);
-      text = '';
-      pending = 0;
-    }
+    if (pending + size > CAPTURE_PART_BYTES) flush();
     text += token;
     pending += size;
   }
@@ -37,6 +38,8 @@ export function splitCaptureFrame(frame: unknown, budget: number) {
   }
   function write(value: unknown, depth: number) {
     if (depth > MAX_PLAYTEST_DATA_DEPTH) throw Error('Playtest data nested too deeply');
+    // A legal frame at maximum depth cannot travel inline inside an event.
+    if (depth === MAX_PLAYTEST_DATA_DEPTH && !pieces.length) flush();
     if (typeof value === 'string') return string(value);
     if (value === null || typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value))
       return emit(JSON.stringify(value));

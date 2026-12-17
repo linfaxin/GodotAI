@@ -328,6 +328,15 @@ function sceneFixture(header, runId, step = 3) {
     ] } };
 }
 
+function drawnScene(header, runId, renderSerial, epoch) {
+  const { viewport, ...scene } = sceneFixture(header, runId);
+  const frame = { iteration: 10, renderSerial };
+  return { ...scene, mode: 'rendered', frame, image: {
+    ...frame, geometry: { ...viewport, epoch }, sourceWidth: 1200, sourceHeight: 600, width: 16, height: 8,
+    mimeType: 'image/png', bytes: [...Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAYAAADwdn+XAAAAD0lEQVR4nGNgGAWjgIEBAAIIAAHpSvXHAAAAAElFTkSuQmCC', 'base64')],
+  } };
+}
+
 test('step scene checks bind the recording and replay to different runs and the committed revision', async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-step-scene-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -338,29 +347,40 @@ test('step scene checks bind the recording and replay to different runs and the 
   reader.close();
   const render = stepSceneQuery(header.contract, [visible]);
   assert.throws(() => stepSceneQuery(header.contract, [{ ...visible, property: 'scale' }]), /render probes/);
-  const before = sceneFixture(header, 'before');
-  const sample = { captureId: 1, render: before };
+  const before = drawnScene(header, 'before', 41, 2);
+  const sample = { captureId: 1, render: before, clock: { source: 'worker', iteration: 9, rendersBeforeStep: 40 } };
   const capture = { run: before.run, captureId: 1, committedThrough: 3 };
   const committed = { committedFrameId: frameId, committedRevision: revision };
   let calls = 0;
-  const after = sceneFixture(header, 'after');
+  const after = drawnScene(header, 'after', 3, 1);
+  const event = { kind: 'ack', command: 'restore-checkpoint', step: 3, ...after.frame, geometryEpoch: 1 };
   const verify = async (filename, request) => {
     calls++;
     return { ok: filename === file && request.expectedRevision === revision && request.render === render,
-      timeline: request.timeline, through: request.step, frameId: request.frameId, original: { run: after.run, render: after } };
+      timeline: request.timeline, through: request.step, frameId: request.frameId, original: { run: after.run, render: after, event, restoredFrom: 3 } };
   };
   const check = changes => checkStepRender(file, { header, timeline: 'original', start: 2, capture, sample, committed, render, verify, ...changes });
   assert.equal((await check({ start: 3 })).status, 'skipped');
   assert.equal((await check({ sample: { ...sample, captureId: 2 } })).status, 'unavailable');
   assert.equal((await check({ sample: { ...sample, render: { ...before, step: 2 } } })).status, 'unavailable');
+  assert.equal((await check({ sample: { ...sample, render: sceneFixture(header, 'before') } })).status, 'unavailable');
+  assert.equal((await check({ sample: { ...sample, clock: { ...sample.clock, rendersBeforeStep: 41 } } })).status, 'unavailable');
   assert.equal(calls, 0);
   assert.equal((await check()).status, 'match');
-  after.viewport.dpr = 1;
+  event.geometryEpoch = 2;
+  assert.equal((await check()).status, 'unavailable');
+  event.geometryEpoch = 1;
+  after.image.geometry.dpr = 1;
+  Object.assign(after.image, { sourceWidth: 600, sourceHeight: 300 });
   assert.equal((await check()).reason, 'viewport');
-  after.viewport.dpr = 2;
+  after.image.geometry.dpr = 2;
+  Object.assign(after.image, { sourceWidth: 1200, sourceHeight: 600 });
   Object.assign(after.tree, { truncated: true, truncationReason: 'node_limit' });
   assert.equal((await check()).reason, 'tree-coverage');
   after.properties[0].value = false;
+  assert.equal((await check()).reason, 'tree-coverage');
+  after.tree.truncated = false;
+  delete after.tree.truncationReason;
   assert.equal((await check()).status, 'mismatch');
   after.run.buildKey = 'different';
   assert.equal((await check()).status, 'unavailable');
@@ -769,6 +789,44 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
     const result = archive.observations(nextHead.id, 0, 6).find(note => note.kind === 'recording-result');
     assert.deepEqual(result.data, { ok: false, reason: 'state-condition-not-met', committedThrough: 6, acceptedThrough: 6, firstMissing: 7 });
   });
+});
+
+test('v2 continuation audits a discarded suffix and pins the implicit HEAD to its source revision', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-v2-head-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, 'source.godotrecord');
+  const data = await fixture();
+  Object.assign(data.header.contract, { version: 2, archiveProtocol: 9, storeHistoryMode: 'dense' });
+  const frame = step => ({ ...data.frame, step, storeCommits: [] });
+  const writer = await publishPlaytestRecording(filename, data.header, archive => storeFixture(archive, data));
+  try {
+    writer.archive.append('original', [1, 2, 3].map(frame));
+    writer.archive.finish('original', 'complete');
+  } finally { writer.close(); }
+
+  await withPlaytestArchiveCopy(filename, path.join(directory, 'damaged'), async (archive, db) => {
+    db.exec("DELETE FROM frame_ids WHERE path='original' AND step=3");
+    const revision = archive.revision;
+    await assert.rejects(archive.prepareContinuationCapture('original', { from: 1 }), /identity/);
+    assert.equal(archive.revision, revision);
+    assert.equal(archive.paths()[0].through, 3);
+  });
+
+  const prepare = name => withPlaytestArchiveCopy(filename, path.join(directory, name), async archive => ({
+    digest: await archive.timelineDigest('original', 3), id: archive.frameTarget('original', 3).frameId,
+    ...await archive.prepareContinuationCapture('original'),
+  }));
+  const commit = plan => writePlaytestArchive(filename, archive =>
+    archive.appendAtHead(plan.head, plan.digest, 4, () => [frame(4)], { run: data.header.recordingRun, captureId: 2 }));
+  const stale = await prepare('first');
+  const replaced = await replaceFinalFrame(filename, 0);
+  assert.notEqual(replaced, stale.id);
+  const next = await prepare('second');
+  assert.equal(next.digest, stale.digest);
+  await assert.rejects(commit(stale), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+  await writePlaytestArchive(filename, archive => archive.addObservation('original', 1, 'feedback', { text: 'changed' }));
+  await assert.rejects(commit(next), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+  assert.deepEqual(await commit(await prepare('fresh')), { through: 4 });
 });
 
 test('historical continuation replaces only an exclusive suffix and rolls back frames and observations together', async t => {

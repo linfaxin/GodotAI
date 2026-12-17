@@ -1,4 +1,4 @@
-import { CaptureEventReceiver } from '../../playtest/capture-frame-parts.js';
+import { CAPTURE_FRAME_BYTES, CaptureEventReceiver } from '../../playtest/capture-frame-parts.js';
 import { PLAYTEST_CHANNEL } from '../../playtest/game.js';
 import { createSessionFacts, isSessionFacts, sessionExitReason, type SessionFacts, type SessionExitReason } from '../../session-facts.js';
 import {isScriptDiagnosticWatermark, readScriptDiagnostic, ScriptDiagnosticBuffer, SCRIPT_DIAGNOSTICS_VERSION,
@@ -11,7 +11,7 @@ import { WORKER_PROTOCOL, prepareWorkerRunConfiguration, isWorkerEnvelope, sameW
   type WorkerRunIdentity, type WorkerRunConfiguration } from './worker-protocol.js';
 import { isWorkerEngineOutcome, isWorkerHostCleanupOutcome,
   type WorkerEngineOutcome, type WorkerHostCleanupOutcome } from './worker-session.js';
-import { WorkerProjectCommandCredits,workerProjectCommandBytes } from './worker-project-channel.js';
+import { WorkerProjectCommandCredits, workerProjectCommandBytes, projectEventCharge } from './worker-project-channel.js';
 import { WorkerLogBudget } from './worker-log.js';
 import { presentationPixelRatio } from './worker-presentation.js';
 import {LIVE_STORE_CHANNEL, MAX_LIVE_STORE_TIMEOUT_MS, liveStoreError, liveStoreSequence, readLiveStoreCommand, readLiveStoreReply,
@@ -140,7 +140,7 @@ interface Session {
   maxDpr: number;
   state: RunnerState; epoch: number; settled: boolean; lastWorkerBeat: number;
   beatSequence: number; resumeEpoch: number; logs: WorkerLogBudget;
-  projectQueue: Array<{ data: Record<string, unknown>; projectSequence?: number }>; projectBytes: number;
+  projectQueue: Array<{ data: Record<string, unknown>; projectSequence?: number }>; projectBytes: number; projectFragmentBytes: number;
   commands:WorkerProjectCommandCredits;commandSequence:number;
   liveStoreVersion?: number; liveStoreSequence: number;
   liveStore?: {id:number;command:LiveStoreCommand;deadline:number;finish(result:LiveStoreResult):void};
@@ -242,7 +242,7 @@ export class WorkerPreviewRunner {
     s.runtimeProperties?.retire(report.reason === 'forced-frame-disposal' || report.reason === 'crashed' ? 'transport_lost' : 'run_ended');
     s.runtimeMethod?.retire(report.reason === 'forced-frame-disposal' || report.reason === 'crashed' ? 'transport_lost' : 'run_ended');
     if (s.input) this.settleInput(s.input, {down: 'unconfirmed', up: 'unconfirmed', reason: 'run_ended'});
-    s.projectQueue.length=0;s.projectBytes=0;s.commands.clear();
+    s.projectQueue.length=0;s.projectBytes=s.projectFragmentBytes=0;s.commands.clear();
     clearTimeout(s.timer); clearInterval(s.watchdog);
     if(s.onVisibility)this.options.container.ownerDocument.removeEventListener?.('visibilitychange',s.onVisibility);
     if(s.onEditorFocus)for(const type of ['blur','focus'])this.options.container.ownerDocument.defaultView?.removeEventListener?.(type,s.onEditorFocus);
@@ -296,7 +296,7 @@ export class WorkerPreviewRunner {
     const exit = new Promise<WorkerRunnerExit>(resolve => { resolveExit = resolve; });
     const s: Session = { identity, frame, port: channel.port1, peer: channel.port2, state: 'loading-frame', epoch: 0, settled: false,
       maxDpr: frozen.configuration.budgets.maxDpr,
-      lastWorkerBeat: now(), beatSequence: -1, resumeEpoch: 0, logs: new WorkerLogBudget(frozen.configuration.budgets), projectQueue: [], projectBytes: 0,
+      lastWorkerBeat: now(), beatSequence: -1, resumeEpoch: 0, logs: new WorkerLogBudget(frozen.configuration.budgets), projectQueue: [], projectBytes: 0, projectFragmentBytes: 0,
       commands:new WorkerProjectCommandCredits(frozen.configuration.budgets.maxProjectEvents!,frozen.configuration.budgets.maxProjectBytes!),commandSequence:0,
       liveStoreSequence: 0, inputSequence: 0, inputScriptSequence: 0, observationSampleSeq: 0, accessSequence: 0, probeSequence: 0, resolveRun, rejectRun, exit, resolveExit };
     this.active = s;
@@ -513,7 +513,7 @@ export class WorkerPreviewRunner {
             receiveProject(queued.data);
             if(this.live(s)&&s.state==='running'&&queued.projectSequence!==undefined)s.port.postMessage({...identity,protocolVersion:WORKER_PROTOCOL,type:'project-receipt',projectSequence:queued.projectSequence});
           }
-          s.projectBytes=0;
+          s.projectBytes=s.projectFragmentBytes=0;
         }
       } else if (m.type === 'log') {
         if (!['log', 'warn', 'error'].includes(m.level) || typeof m.text !== 'string' || m.text.length > 4096 || !s.logs.admit(m.text)) return;
@@ -523,9 +523,17 @@ export class WorkerPreviewRunner {
           receiveProject(m.data);
           if(this.live(s)&&Number.isSafeInteger(m.projectSequence))s.port.postMessage({...identity,protocolVersion:WORKER_PROTOCOL,type:'project-receipt',projectSequence:m.projectSequence});
         } else if(RUN_PHASES.includes(s.state as typeof RUN_PHASES[number])){
-          const bytes=new TextEncoder().encode(JSON.stringify(m.data)).byteLength;
-          if(s.projectQueue.length>=frozen.configuration.budgets.maxProjectEvents||s.projectBytes+bytes>frozen.configuration.budgets.maxProjectBytes){this.beginStop(s,'project-backpressure','Startup project event budget exceeded');return;}
-          s.projectBytes+=bytes;s.projectQueue.push({data:m.data,projectSequence:Number.isSafeInteger(m.projectSequence)?m.projectSequence:undefined});
+          // Large ready.initial events can be queued before the run is published.
+          const {maxProjectEvents, maxProjectBytes} = frozen.configuration.budgets;
+          const charge = projectEventCharge(m.data, JSON.stringify(m.data), maxProjectBytes);
+          if (s.projectQueue.length >= maxProjectEvents || s.projectBytes + charge.bytes > maxProjectBytes
+            || s.projectFragmentBytes + charge.fragmentBytes > CAPTURE_FRAME_BYTES) {
+            this.beginStop(s,'project-backpressure','Startup project event budget exceeded');
+            return;
+          }
+          s.projectBytes += charge.bytes;
+          s.projectFragmentBytes += charge.fragmentBytes;
+          s.projectQueue.push({data:m.data,projectSequence:Number.isSafeInteger(m.projectSequence)?m.projectSequence:undefined});
         }
       }
       else if (m.type === 'exit-report') {

@@ -7,7 +7,7 @@ type SceneSample = Pick<Probe, 'run' | 'releaseId' | 'tree' | 'properties'> & {
 };
 
 /** Compare the observed scene, independently of transient node instance IDs. */
-export function comparePlaytestRender(before: SceneSample, after: SceneSample) {
+export function comparePlaytestRender(before: SceneSample, after: SceneSample, firstDraw = false) {
   if (!before.releaseId || !before.run.buildKey || !before.run.runId || !after.run.runId
     || before.releaseId !== after.releaseId || before.run.buildKey !== after.run.buildKey || before.run.runId === after.run.runId)
     return { status: 'unavailable' as const, reason: 'run-identity' as const };
@@ -31,8 +31,10 @@ export function comparePlaytestRender(before: SceneSample, after: SceneSample) {
   }
   const beforeTree = before.tree, afterTree = after.tree;
   const completeTree = beforeTree.status === 'sampled' && afterTree.status === 'sampled' && !beforeTree.truncated && !afterTree.truncated;
-  if (completeTree) {
-    const beforeNodes = scene(beforeTree), afterNodes = scene(afterTree);
+  if (firstDraw && !completeTree) return { status: 'unavailable' as const, reason: 'tree-coverage' as const };
+  const beforeNodes = completeTree ? scene(beforeTree) : undefined;
+  if (completeTree && beforeNodes) {
+    const afterNodes = scene(afterTree);
     for (const path of new Set([...beforeNodes.keys(), ...afterNodes.keys()])) {
       if (playtestJSON(beforeNodes.get(path) ?? null) !== playtestJSON(afterNodes.get(path) ?? null))
         recordDifference('node', path);
@@ -46,7 +48,21 @@ export function comparePlaytestRender(before: SceneSample, after: SceneSample) {
     else if (playtestJSON(left.value) !== playtestJSON(right.value)) recordDifference('property', path);
   }
   if (differenceCount) return { status: 'mismatch' as const, differenceCount, differences };
-  if (!completeTree) return { status: 'unavailable' as const, reason: 'tree-coverage' as const };
+  if (!beforeNodes) return { status: 'unavailable' as const, reason: 'tree-coverage' as const };
   if (missingProperty) return { status: 'unavailable' as const, reason: 'property-coverage' as const };
+  if (firstDraw) {
+    // ABI 1 cannot prove ancestor scale for local transforms. Only the
+    // sampled node's ancestors matter, and visibility is independent of scale.
+    for (const { path, property } of before.properties) {
+      let node = beforeNodes.get(path);
+      if (!node) return { status: 'unavailable' as const, reason: 'property-coverage' as const };
+      if (property !== 'position' && property !== 'rotation') continue;
+      while (node.parentPath !== null) {
+        node = beforeNodes.get(node.parentPath);
+        if (!node || (node.type !== 'Node' && node.type !== 'Window'))
+          return { status: 'unavailable' as const, reason: 'parent-transform-coverage' as const };
+      }
+    }
+  }
   return { status: 'match' as const, differenceCount, differences };
 }

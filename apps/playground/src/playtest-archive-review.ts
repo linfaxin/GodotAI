@@ -2,10 +2,13 @@ import type { PlaytestFeedback, PlaytestFrameTarget, PlaytestHeader } from '@god
 import type { BrowserPlaytestStore, PlaytestArchiveBuild, PlaytestArchiveOpenResult,
   PlaytestArchiveSelection, PlaytestArchiveSummary } from '@godot-js/engine/playtest/browser-store';
 import type { PlayerViewer } from './playtest-player-review';
+import { MAX_PLAYTEST_STEPS } from '@godot-js/engine/playtest/game';
+import { canContinueArchive, continuePlayerArchive, type OpenContinuation } from './playtest-player-continuation';
 import { createViewTimeline, pagedDueStep, viewTimeMs } from './workbench/playtest-view-timeline.ts';
 
 type Release = {
   build: PlaytestArchiveBuild;
+  openCapture?: OpenContinuation;
   openViewer(header: PlaytestHeader): Promise<PlayerViewer | undefined>;
 };
 type Draw = PlaytestFrameTarget & { timeMs: number; feedback: PlaytestFeedback[]; next: number | null };
@@ -30,13 +33,14 @@ function requestedPosition(): PlaytestArchiveSelection | undefined {
 }
 
 // The archive reader and the recording UI must not hold the same OPFS pool concurrently.
-export function setupArchiveReview(openStore: () => BrowserPlaytestStore, readRelease: () => Promise<Release>) {
+export function setupArchiveReview(openStore: () => BrowserPlaytestStore, readRelease: (signal: AbortSignal) => Promise<Release>) {
   const home = element('player-home'), panel = element('archive-review'), viewport = element('viewport');
   const controls = element<HTMLFieldSetElement>('archive-controls'), status = element('archive-status');
   const copies = element<HTMLSelectElement>('archive-copy'), route = element<HTMLSelectElement>('archive-route');
   const file = input('file'), slider = input('step'), rate = element<HTMLSelectElement>('archive-rate');
   const detail = element('archive-detail'), playback = element('archive-playback'), documentInfo = element('archive-document');
   const previous = button('previous'), next = button('next'), play = button('play'), preview = button('preview');
+  const resume = button('continue'), finish = button('finish'), download = button('export');
   const feedbackText = element('archive-feedback'), more = button('more');
   const message = (text: string, error = false) => {
     status.textContent = text;
@@ -47,8 +51,9 @@ export function setupArchiveReview(openStore: () => BrowserPlaytestStore, readRe
     home.hidden = true;
     panel.hidden = false;
     viewport.inert = true;
-    viewport.hidden = documentInfo.hidden = detail.hidden = true;
-    controls.disabled = false;
+    viewport.hidden = documentInfo.hidden = detail.hidden = element('archive-continuation-hint').hidden = true;
+    controls.disabled = button('exit').disabled = false;
+    finish.hidden = true;
     const lifetime = new AbortController();
     const { signal } = lifetime;
     let store: BrowserPlaytestStore | undefined, release: Release | undefined;
@@ -135,7 +140,7 @@ export function setupArchiveReview(openStore: () => BrowserPlaytestStore, readRe
     async function showRoute(summary: PlaytestArchiveSummary, target: PlaytestFrameTarget, selected?: PlaytestFeedback) {
       const { timeline: path } = target;
       const branch = summary.paths.find(p => p.id === path)!;
-      const first = Math.max(summary.header.derivedFrom?.first ?? 0, branch.retainedFrom ?? summary.retainedFrom ?? 0);
+      const first = Math.max(summary.header.derivedFrom?.first ?? 0, branch.visibleStart ?? branch.retainedFrom ?? summary.retainedFrom ?? 0);
       const last = branch.through, { tickRate } = summary.header.contract;
       const db = store!, expectedArchiveId = summary.id;
       stopReading();
@@ -144,6 +149,8 @@ export function setupArchiveReview(openStore: () => BrowserPlaytestStore, readRe
       route.value = path;
       playback.hidden = false;
       preview.disabled = !!viewer || summary.header.contract.checkpointVersion !== 1;
+      element('archive-continuation-hint').hidden = resume.hidden = download.hidden = !release?.openCapture || !canContinueArchive(summary, target);
+      resume.disabled = download.disabled = true;
       Object.assign(slider, { min: String(first), max: String(last), disabled: first === last });
       const anchor = { step: target.step, frameId: target.frameId };
       timeline = createViewTimeline<Draw>({
@@ -153,7 +160,8 @@ export function setupArchiveReview(openStore: () => BrowserPlaytestStore, readRe
           return frames.map(frame => viewTimeMs(frame, tickRate));
         }),
         async draw({ step, frameId }) {
-          const position = await db.frameTarget(expectedArchiveId, { timeline: path, step, frameId }, active);
+          const position = step === target.step && frameId === target.frameId ? target
+            : await db.frameTarget(expectedArchiveId, { timeline: path, step, frameId }, active);
           const page = await db.feedbackAt(expectedArchiveId, path, step, null, active, position.frameId);
           active.throwIfAborted();
           if (viewer) {
@@ -173,6 +181,10 @@ export function setupArchiveReview(openStore: () => BrowserPlaytestStore, readRe
         },
         changed(state) {
           if (active.aborted) return;
+          const settled = !state.playing && (state.status === 'paused' || state.status === 'ended')
+            && state.visible?.step === state.target.step && !!state.visible.frameId;
+          download.disabled = !settled;
+          resume.disabled = !settled || !state.visible || state.visible.step >= MAX_PLAYTEST_STEPS || !canContinueArchive(summary, state.visible);
           slider.value = String(state.target.step);
           previous.disabled = state.target.step === first;
           next.disabled = state.target.step === last;
@@ -198,7 +210,7 @@ export function setupArchiveReview(openStore: () => BrowserPlaytestStore, readRe
       if (importFile && !source) throw Error('请先选择要导入的完整归档');
       if (!importFile && !copies.value) throw Error('请选择本机副本');
       message('正在校验归档与游戏构建…');
-      release ??= await readRelease();
+      release ??= await readRelease(signal);
       signal.throwIfAborted();
       const db = useStore();
       const result: PlaytestArchiveOpenResult = importFile
@@ -217,23 +229,86 @@ export function setupArchiveReview(openStore: () => BrowserPlaytestStore, readRe
       setCopies(names, summary.id);
       element('archive-current').textContent = '正在查看 ' + summary.id.slice(1) + ' · 录制 ' + summary.header.recordingRun.runId;
       documentInfo.hidden = false;
-      route.replaceChildren(...summary.paths.map(p => new Option(p.label ? p.label + ' (' + p.id + ')' : p.id, p.id)));
-      let target = result.target;
-      if (!target) {
-        const branches = await db.branches(summary.id, signal);
-        signal.throwIfAborted();
-        if (branches.needsRepair || !branches.activeTimeline) {
-          route.selectedIndex = -1;
-          message('当前时间线已失效。请选择要浏览的时间线。', true);
-          return;
-        }
-        const path = summary.paths.find(p => p.id === branches.activeTimeline)!;
-        target = await db.frameTarget(summary.id, { timeline: path.id, step: path.through }, signal);
+      setRoutes(summary);
+      if (!result.target) {
+        route.selectedIndex = -1;
+        message('当前时间线已失效。请选择要浏览的时间线。', true);
+        return;
       }
-      signal.throwIfAborted();
-      message('已打开只读副本。');
-      await showRoute(summary, target, result.feedback);
+      message('已打开本机副本。');
+      await showRoute(summary, result.target, result.feedback);
     }
+
+    function setRoutes(summary: PlaytestArchiveSummary) {
+      route.replaceChildren(...summary.paths.map(p => new Option(p.label ? p.label + ' (' + p.id + ')' : p.id, p.id)));
+    }
+
+    download.onclick = () => run(async () => {
+      if (!current || !visible?.frameId || !release?.openCapture) return;
+      const { timeline, step, frameId } = visible;
+      const { file } = await useStore().exportSnapshot(current.id, { timeline, step, frameId }, signal);
+      signal.throwIfAborted();
+      const link = document.createElement('a');
+      link.download = 'playtest-' + timeline + '-' + step + '.godotrecord';
+      link.href = URL.createObjectURL(file);
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+      message('已导出完整副本，包含所有时间线。');
+    });
+
+    resume.onclick = () => run(async () => {
+      if (!visible || !current || !release?.openCapture || !canContinueArchive(current, visible)) return;
+      const source = current, target = visible;
+      const leave = button('exit');
+      try {
+        await closeViewer();
+        signal.throwIfAborted();
+        preview.disabled = false;
+        message('正在核验原始构建和目标帧…');
+        finish.textContent = '取消续玩';
+        const branch = await continuePlayerArchive(useStore, source, target, release.openCapture, signal, step => {
+          if (signal.aborted) return;
+          finish.textContent = '结束续玩并回看';
+          message('正在录制新分支，已保存至第 ' + step + ' 步。');
+        });
+        signal.throwIfAborted();
+        leave.disabled = true;
+        viewport.inert = false;
+        finish.hidden = finish.disabled = false;
+        finish.onclick = async () => {
+          finish.disabled = true;
+          try { await branch.finish(); }
+          catch (error) { if (!signal.aborted) { finish.disabled = false; message(String(error), true); } }
+        };
+        message('点击游戏并操作即可建立分支。输入前可取消。');
+        const result = await branch.result;
+        signal.throwIfAborted();
+        const active = store?.available;
+        const db = useStore();
+        const summary = active ? await db.summary() : (await db.reopenFullArchive(source.id, release.build, undefined, signal)).summary;
+        if (!summary || summary.id !== source.id) throw Error('工作副本已切换，请重开后核对实际保存范围。');
+        const saved = summary.paths.find(item => item.id === branch.path);
+        const position = saved ? { timeline: saved.id, step: saved.through }
+          : { timeline: target.timeline, step: target.step, frameId: target.frameId };
+        const draw = await db.frameTarget(summary.id, position, signal);
+        signal.throwIfAborted();
+        current = summary;
+        setRoutes(summary);
+        await showRoute(summary, draw);
+        const complete = result.reason === 'complete' && result.acceptedThrough === result.publishedThrough
+          && result.confirmedThrough === (saved?.through ?? target.step) && !result.finalizationError;
+        if (!complete) message('续玩已停止，' + (saved ? '副本留有分支至第 ' + saved.through + ' 步' : '未发现新分支')
+          + '。请核对后再继续。' + (result.error ?? result.reason), true);
+        else message(saved ? '新分支已保存，可切换时间线或导出完整副本。' : '已取消续玩，未建立分支。');
+      } finally {
+        if (!signal.aborted) {
+          viewport.inert = true;
+          viewport.hidden = finish.hidden = true;
+          finish.onclick = null;
+          leave.disabled = false;
+        }
+      }
+    });
 
     route.onchange = () => run(async () => {
       const path = current!.paths.find(p => p.id === route.value)!;

@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { MAX_PLAYTEST_FILE_BYTES } from '../packages/engine/dist/playtest/archive.js';
 import { PLAYTEST_TICK_RATE, playtestJSON } from '../packages/engine/dist/playtest/game.js';
-import { createPlaytestRecoveryEvidence, playtestParkedFrame } from '../packages/engine/dist/playtest/recovery.js';
+import { createPlaytestRecoveryEvidence, playtestParkedFrame, retainedPlaytestSource } from '../packages/engine/dist/playtest/recovery.js';
 import { requiresCommitComparison } from '../packages/engine/dist/playtest/session.js';
 import { packProject, readPckIndex } from '../packages/project-tools/dist/pck.js';
 import { buildPlaytestNativeDriver } from './playtest-browser-build.mjs';
@@ -142,8 +142,27 @@ export async function recordNativePlaytest(pack, { godot, initialStorage, advanc
   });
 }
 
-export async function verifyNativePlaytest(archive, { godot, timeline: requestedTimeline, step, frameId, timeout = 90_000,
-  screenshot = false, hit, expectedFrame, checkpointStep, takeoverCheckpoint = false, advances, inputHandoff, rolling = false, signal, acceptFrames } = {}) {
+// The caller holds one read snapshot or an isolated capture copy. A retry is
+// possible only before accepting any captured frames into that copy.
+export async function verifyNativePlaytest(archive, options = {}) {
+  const check = () => options.signal?.throwIfAborted();
+  if (archive.header.contract.version === 2) await archive.validateRecording({ check });
+  await archive.validateExecution({ check });
+  const report = await replayNativePlaytest(archive, options, check);
+  if (!report.ok && options.allowCheckpointFallback && report.original.checkpointFailed)
+    return replayNativePlaytest(archive, { ...options, takeoverCheckpoint: false }, check);
+  const from = options.restoreFrom;
+  if (!report.ok || options.advances || from === undefined) return report;
+  try {
+    const { recoveryEvidence, ...replay } = await replayNativePlaytest(archive, { ...options, checkpointStep: from }, check);
+    return { ...report, ok: replay.ok, checkpoint: { from, matched: replay.ok, replay, recoveryEvidence } };
+  } catch (error) {
+    return { ...report, ok: false, checkpoint: { from, matched: false, reason: String(error) } };
+  }
+}
+
+async function replayNativePlaytest(archive, { godot, timeline: requestedTimeline, step, frameId, timeout = 90_000,
+  screenshot = false, hit, expectedFrame, checkpointStep, takeoverCheckpoint = false, advances, inputHandoff, rolling = false, signal, acceptFrames }, check) {
   const timeline = archive.resolveTimeline(requestedTimeline);
   const track = archive.paths().find(item => item.id === timeline);
   if (!track) throw Error('Choose an available playtest branch');
@@ -152,22 +171,21 @@ export async function verifyNativePlaytest(archive, { godot, timeline: requested
   if (inputHandoff !== undefined && (inputHandoff !== 'script' || !advances || through < 1))
     throw Error('--input-handoff script requires manual steps from a nonzero frame');
   if (expectedFrame !== undefined && expectedFrame !== playtestJSON(expected)) throw Error('Frame changed before native replay');
-  const check = () => signal?.throwIfAborted();
-  await archive.validateExecution({ check });
-
   const header = archive.header;
-  const compareCommits = !!advances && requiresCommitComparison(header.contract);
+  const compareCommits = (!!advances || header.contract.version === 2) && requiresCommitComparison(header.contract);
   const replayStart = archive.replayStartFor(timeline);
-  const retained = archive.clipCheckpoint(timeline);
-  if (checkpointStep !== undefined && (retained || header.clip || header.contract.checkpointVersion !== 1
+  const retained = takeoverCheckpoint ? undefined : retainedPlaytestSource(archive, timeline, through, !advances);
+  if (checkpointStep !== undefined && (replayStart || header.clip || header.contract.checkpointVersion !== 1
     || !Number.isSafeInteger(checkpointStep) || checkpointStep < 1 || checkpointStep >= through))
     throw Error('Native checkpoint qualification requires a full archive and a preceding frame');
   const checkpoint = takeoverCheckpoint ? expected
-    : checkpointStep === undefined ? retained : archive.frameTarget(timeline, checkpointStep).frame;
+    : checkpointStep === undefined ? retained?.frame : archive.frameTarget(timeline, checkpointStep).frame;
+  if (checkpoint && header.contract.version === 2 && !header.contract.checkpointTakeover)
+    throw Error('This project requires replay from its initial state');
   const loadResource = async sha => (await archive.asset('packs/' + sha + '.pck')).bytes;
   const pack = await loadResource(header.artifactSet?.bootstrap.sha256 ?? header.packs[0]);
   return nativeDriver({ godot, pack, resources: header.artifactSet?.resources, loadResource, through, checkpoint,
-    history: checkpoint && archive.checkpointStoreHistoryReceipt(timeline, checkpoint.step).history,
+    history: retained ? retained.history : checkpoint && archive.checkpointStoreHistory(timeline, checkpoint.step),
     contract: header.contract, initial: header.initial, storeHistoryDurationMs: header.storeHistoryDurationMs,
     expected, screenshot, hit, advances, inputHandoff, rolling, signal, timeout,
     readFrames: (first, last) => compareCommits ? archive.checkedReplayFrames(timeline, first, last) : archive.replayFrames(timeline, first, last),
@@ -176,7 +194,7 @@ export async function verifyNativePlaytest(archive, { godot, timeline: requested
     const digestThrough = native.ok ? through : Math.max(checkpoint?.step ?? 0, native.event?.verifiedThrough ?? 0);
     const sourceTimelineSha256 = await archive.timelineDigest(timeline, digestThrough, check);
     const committedThrough = native.ok && advances
-      ? await consumeCapture(capturedFrames, through, native.capturedThrough, signal, frames => acceptFrames(frames, execution)) : undefined;
+      ? await consumeCapture(capturedFrames, through, native.capturedThrough, signal, frames => acceptFrames(frames, execution, checkpoint?.step)) : undefined;
     const terminal = native.differences
       ? { kind: 'replay-ended', reason: 'diverged', step: native.event?.step, differences: native.differences } : native.event;
     const recoveryEvidence = createPlaytestRecoveryEvidence({ host: 'native', checkpoint: checkpoint?.step, target: through, terminal,

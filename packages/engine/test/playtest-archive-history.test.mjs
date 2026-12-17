@@ -135,6 +135,55 @@ test('a clipped multi-commit root supplies its own baseline, never a phantom und
   }
 });
 
+const dense = { ...contract, version: 2, archiveProtocol: 9, storeHistoryMode: 'dense' };
+
+test('v2 clip roots need the same Store window as restore-checkpoint even when three undos fit', async t => {
+  const project = { ...dense, checkpointTakeover: true, historyRequirement: { commits: 3 } };
+  const source = await createPortableFixture(database(t), 9, { contract: project, initial, storeHistoryDurationMs: 1000 });
+  source.append(original, [row(1), row(2, 5, [2, 3, 4, 5]), row(3, 5, [])]);
+  source.finish(original, 'complete');
+  await assert.rejects(source.extractClip(database(t), original, 2, 3), { code: 'checkpoint_unavailable' });
+  const output = database(t);
+  await source.extractClip(output, original, 1, 3);
+  const clip = PlaytestArchive.open(output);
+  await clip.validatePortable();
+  assert.ok(checkpointHistorySatisfies(project.historyRequirement, clip.checkpointStoreHistory(original, 1),
+    1, 1000, 1, initial.store));
+});
+
+test('v2 view-only checkpoints cannot start clips without the replay prefix', async t => {
+  const source = await createPortableFixture(database(t), 9, { contract: dense, initial });
+  source.append(original, [row(1), row(2)]);
+  source.finish(original, 'complete');
+  await assert.rejects(source.extractClip(database(t), original, 2, 2), { code: 'checkpoint_unavailable' });
+  const output = database(t);
+  await source.extractClip(output, original, 2, 2, { replayPrefix: true });
+  const clip = PlaytestArchive.open(output);
+  await clip.validatePortable();
+  assert.equal(clip.replayStart, 0);
+});
+
+test('v2 clips cutting through a gesture request the replay prefix, including a release frame', async t => {
+  const source = await createPortableFixture(database(t), 9, { contract: { ...dense, pointers: true, checkpointTakeover: true },
+    initial: { ...initial, pointers: [] } });
+  const down = { device: 'touch', id: 1, phase: 'down', x: 0.5, y: 0.5 };
+  const effect = value => ({ kind: 'external', name: 'playtest-pointer', value });
+  source.append(original, [
+    { ...row(1), pointers: [down], effects: [effect(down)] },
+    { ...row(2), pointers: [down] },
+    { ...row(3), pointers: [], effects: [effect({ ...down, phase: 'up' })] },
+    { ...row(4), pointers: [] },
+  ]);
+  source.finish(original, 'complete');
+  for (const first of [2, 3])
+    await assert.rejects(source.extractClip(database(t), original, first, 4), { code: 'checkpoint_unavailable' });
+  for (const first of [1, 2, 4]) {
+    const output = database(t);
+    await source.extractClip(output, original, first, 4, { replayPrefix: first === 2 });
+    await PlaytestArchive.open(output).validatePortable();
+  }
+});
+
 test('wrong empty commits fail atomically at initial, batch, append and branch boundaries', t => {
   const archive = PlaytestArchive.create(database(t), { ...header, initial });
   const unchanged = operation => {

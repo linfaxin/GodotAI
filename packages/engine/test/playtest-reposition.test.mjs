@@ -15,13 +15,14 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 
 // Exercise the actual Session, Worker presentation gate, controller and Store using an in-process port.
 // Only the native ticks, compositor and optional host storage are simulated.
-function harness(t, { staged = true, declared = true, oldWorker = false, asyncPresentation = false, seed, historyRequirement, archiveProtocol } = {}) {
+function harness(t, { staged = true, declared = true, oldWorker = false, asyncPresentation = false, seed, historyRequirement, archiveProtocol, version = 1 } = {}) {
   const owner = {}, runId = 'reposition';
   const events = [], reads = [], commands = [];
   let listener, serial = 0, host = { score: 0 }, shown = 0;
   const faults = { present: new Set(), storage: false };
   const contract = {
-    version: 1, tickRate: 60, stateVersion: 'counter', actions: ['go', 'stop'], storage: true, pointers: true,
+    version, tickRate: 60, stateVersion: 'counter', actions: ['go', 'stop'], storage: true, pointers: true,
+    ...(version === 2 && { archiveProtocol: 9, storeHistoryMode: 'dense' }),
     checkpointVersion: 1, checkpointTakeover: true, ...(declared && { checkpointInPlace: true }),
     ...(seed && { seed, randomAlgorithm: 'xorshift32-v1' }), ...(historyRequirement && { historyRequirement }), ...(archiveProtocol && { archiveProtocol }),
     assertions: { valid: 'invariant' },
@@ -72,6 +73,7 @@ function harness(t, { staged = true, declared = true, oldWorker = false, asyncPr
     subscribe(callback) { listener = callback; return () => { listener = undefined; }; },
     command(packet) {
       commands.push(packet);
+      if (faults.corruptHistory && packet.historyChecksum !== undefined) packet.historyChecksum++;
       return worker.command(packet, (_, message) => game.command(message));
     },
   }, runId);
@@ -192,13 +194,31 @@ test('a failed rollback or unconfirmed KV commit retires the session', async t =
   }
 });
 
+function chunkedHistory(next) {
+  return JSON.stringify({ initialState: { count: 0 }, tickedTimeMs: playtestSimulationTimeMs(next), currentFrameIndex: 1199,
+    frames: Array.from({ length: 1200 }, (_, i) => ({ reason: '编辑 ' + i, timestamp: i, tickedTimeMs: 0,
+      state: i === 1199 ? next.store : { count: i, text: '🚀'.repeat(16) } })) });
+}
+
+test('a rejected v2 history transfer leaves the prior parked frame resumable', async t => {
+  const h = harness(t, { version: 2 });
+  await h.install();
+  h.faults.corruptHistory = true;
+  const next = frame(4);
+  await assert.rejects(h.session.restoreInPlace(2, next, 8, h.read('new'), { history: chunkedHistory(next) }),
+    /invalid-checkpoint-history/);
+  assert.deepEqual(h.state(), [2, 2, 2, 2, 2]);
+  await h.session.send('resume');
+  await flush();
+  h.tick(3);
+  assert.equal(h.store.step, 3);
+});
+
 test('chunked history and draw receipts bind to one replacement generation', async t => {
   const h = harness(t);
   await h.install();
   const next = frame(4);
-  const history = JSON.stringify({ initialState: { count: 0 }, tickedTimeMs: 4 * (1000 / 60), currentFrameIndex: 1199,
-    frames: Array.from({ length: 1200 }, (_, i) => ({ reason: '编辑 ' + i, timestamp: i, tickedTimeMs: 0,
-      state: i === 1199 ? next.store : { count: i, text: '🚀'.repeat(16) } })) });
+  const history = chunkedHistory(next);
   await h.session.restoreInPlace(2, next, 8, h.read('new'), { history });
   const parts = h.commands.filter(c => c.command === 'checkpoint-history-chunk');
   assert(parts.length > 1);
