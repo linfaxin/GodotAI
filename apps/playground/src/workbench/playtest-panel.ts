@@ -2568,25 +2568,30 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const { revision } = await storage.branches(source.id, signal);
       const recovery = await storage.recoveryFor(source.id, { timeline: path, ...anchor }, signal, revision ?? undefined, includeTarget);
       if (!recovery) throw new PlaytestArchiveError('not_ready', '保留范围内没有可执行的恢复起点');
-      return { checkpoint: recovery.frame, fallback: null, recovery: { ...recovery, revision } };
+      return { checkpoint: recovery.frame, expectedFrameId: recovery.frameId, fallback: null, recovery: { ...recovery, revision } };
     }
     const replayStart = clip ? clip.replayPrefix ? 0 : clip.first : retained;
     const { from, fallback } = choosePlaytestCheckpoint(replayStart, requestedCheckpoint?.step);
-    const checkpoint = requestedCheckpoint ?? (from ? await storage.clipCheckpoint(source.id, signal, path) : undefined);
-    if (checkpoint && !executable) throw new PlaytestArchiveError('not_ready', '该项目仅支持从开局重演');
-    return { checkpoint, fallback, recovery: undefined };
+    if (!from || requestedCheckpoint)
+      return { checkpoint: requestedCheckpoint, expectedFrameId: anchor.frameId, fallback, recovery: undefined };
+    if (!executable) throw new PlaytestArchiveError('not_ready', '该项目仅支持从开局重演');
+    // A clip can start before the selected frame. Read its checkpoint and ID together.
+    const { frame, frameId } = await readTarget(source, { timeline: path, step: from }, signal);
+    if (contract.checkpointVersion !== 1 || !('clock' in frame) || !validPlaytestCheckpoint(frame, contract))
+      throw new PlaytestArchiveError('checkpoint_unavailable', '片段起点不可恢复');
+    return { checkpoint: frame, expectedFrameId: frameId, fallback, recovery: undefined };
   }
 
   async function replayArchiveFrame(storage: BrowserPlaytestStore, source: PlaytestArchiveSummary,
     item: { id: string; through: number }, anchor: FrameAnchor, owner: PlaytestSession, signal: AbortSignal,
-    checkpoint?: PlaytestFrame, { beforePark, onRestore, progress, control, inPlace, compareCommits, sourceEnd, recovery }: {
-      recovery?: Awaited<ReturnType<BrowserPlaytestStore['recoveryFor']>> & { revision: string | null };
+    { checkpoint, expectedFrameId, recovery }: Awaited<ReturnType<typeof archiveReplayCheckpoint>>,
+    { beforePark, onRestore, progress, control, inPlace, compareCommits, sourceEnd }: {
       compareCommits?: boolean; sourceEnd?: FrameAnchor;
       beforePark?: () => void; onRestore?: (step: number, coverage: HistoryCoverage) => void;
       inPlace?: { from: number; beforeCommit(): Promise<void> };
       progress?: (step: number, end: number) => void; control?: ReplayControl;
     } = {}): Promise<PlaytestSessionEvent> {
-    const { step: target, frameId } = anchor;
+    const target = anchor.step;
     // The page reader outlives this seek. Pin the end frame as well as the target so
     // observations can advance the document revision without silently following a new suffix.
     const read = (first: number, last: number) => storage.replayFrames(item.id, first, last, {
@@ -2607,13 +2612,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     // A restored run resumes to its declared end. For a suffix seek that end is the requested step.
     const atCheckpoint = target === checkpoint.step;
     const { history, coverage } = recovery ?? await storage.checkpointStoreHistoryReceipt(source.id, {
-      timeline: item.id, step: checkpoint.step, ...(atCheckpoint && { frameId }),
+      timeline: item.id, step: checkpoint.step, frameId: expectedFrameId,
     }, signal);
     if (atCheckpoint) beforePark?.();
     const receipt = inPlace
       ? await owner.restoreInPlace(inPlace.from, checkpoint, item.through, read,
-        { ...options, history, beforeCommit: inPlace.beforeCommit })
-      : await owner.restore(checkpoint, atCheckpoint ? item.through : target, read, { ...options, history });
+        { ...options, history, expectedFrameId, beforeCommit: inPlace.beforeCommit })
+      : await owner.restore(checkpoint, atCheckpoint ? item.through : target, read, { ...options, history, expectedFrameId });
     onRestore?.(checkpoint.step, coverage);
     if (atCheckpoint) return { ...receipt, kind: 'parked', frame: checkpoint, sourceEnd: target === item.through };
     const result = await playbackTerminal(owner, signal, () => {
@@ -2635,7 +2640,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const { step: target, frameId } = anchor;
     control?.report({ status: 'preparing', runId: null, verifiedThrough: null });
     const storage = archive();
-    const { checkpoint, fallback, recovery } = await archiveReplayCheckpoint(storage, source, item.id, anchor, signal, restore?.checkpoint, !restore?.failure);
+    const selection = await archiveReplayCheckpoint(storage, source, item.id, anchor, signal, restore?.checkpoint, !restore?.failure);
+    const { checkpoint, fallback } = selection;
     const last = restore?.end ?? (item.through === target ? anchor
       : await readTarget(source, { timeline: item.id, step: item.through }, signal));
     const sourceEnd: FrameAnchor = { step: last.step, frameId: last.frameId };
@@ -2685,7 +2691,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       if (!await canCommit()) return superseded();
       let replaced: PlaytestSessionEvent | undefined;
       try {
-        replaced = await replayArchiveFrame(storage, source, item, anchor, previousOwner, signal, checkpoint, {
+        replaced = await replayArchiveFrame(storage, source, item, anchor, previousOwner, signal, selection, {
           onRestore, compareCommits: previousOwner.comparingCommits, sourceEnd, inPlace: { from: previous.step, beforeCommit: async () => {
             if (!await canCommit()) throw Error('定位目标已改变');
           } },
@@ -2730,8 +2736,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       const compareCommits = await checkArchiveRun(source, next, signal, writing ? 'write' : source.header.clip ? undefined : 'park', publication?.memoryOnly);
       control?.report({ runId: run.runId });
       attemptedRequestedCheckpoint = !!checkpoint && fallback !== null;
-      result = await replayArchiveFrame(storage, source, item, anchor, next, signal, checkpoint, {
-        control, compareCommits, sourceEnd, recovery, beforePark: captureLifetime ? armFirstDraw : undefined,
+      result = await replayArchiveFrame(storage, source, item, anchor, next, signal, selection, {
+        control, compareCommits, sourceEnd, beforePark: captureLifetime ? armFirstDraw : undefined,
         progress: (step, end) => label('已核验 ' + step + ' / ' + end + ' 步'),
         onRestore,
       });
@@ -3327,9 +3333,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const owner = new PlaytestSession(run.transport, run.runId);
     try {
       const compareCommits = await checkArchiveRun(source, owner, operationSignal);
-      const { checkpoint, recovery } = await archiveReplayCheckpoint(storage, source, item.id, anchor, operationSignal);
-      const result = await replayArchiveFrame(storage, source, item, anchor, owner, operationSignal, checkpoint, {
-        recovery, compareCommits,
+      const selection = await archiveReplayCheckpoint(storage, source, item.id, anchor, operationSignal);
+      const result = await replayArchiveFrame(storage, source, item, anchor, owner, operationSignal, selection, {
+        compareCommits,
         beforePark: beforePark && (() => beforePark(run, operationSignal)),
       });
       assertSource();

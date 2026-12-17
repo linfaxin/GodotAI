@@ -1,4 +1,5 @@
-import type { PlaytestArchive } from './archive.js';
+import { PlaytestArchiveError, type PlaytestArchive } from './archive.js';
+import { validPlaytestCheckpoint } from './game.js';
 import type { PlaytestSessionEvent } from './session.js';
 
 export type PlaytestRecoveryAttempt = Readonly<
@@ -15,15 +16,18 @@ export function choosePlaytestCheckpoint(replayStart: number, preferred?: number
 // checkpoint and its history together, especially when the checkpoint is hidden.
 export function retainedPlaytestSource(archive: PlaytestArchive, timeline: string, target: number,
   includeTarget: boolean) {
-  if (!archive.replayStartFor(timeline)) return;
+  const start = archive.replayStartFor(timeline);
+  if (!start) return;
   if (archive.strictRolling) {
     const source = archive.recoveryFor(timeline, target, undefined, undefined, includeTarget);
     if (!source) throw Error('No independently recoverable checkpoint in the retained range');
     return source;
   }
-  const frame = archive.clipCheckpoint(timeline);
-  if (!frame) throw Error('Missing retained checkpoint');
-  return { frame, history: archive.checkpointStoreHistory(timeline, frame.step) };
+  const { frame, frameId } = archive.frameTarget(timeline, start);
+  const { contract } = archive.header;
+  if (contract.checkpointVersion !== 1 || !('clock' in frame) || !validPlaytestCheckpoint(frame, contract))
+    throw new PlaytestArchiveError('checkpoint_unavailable', 'No usable playtest checkpoint at step ' + start);
+  return { frame, frameId, history: archive.checkpointStoreHistory(timeline, frame.step, frameId) };
 }
 
 export type PlaytestRecoveryVisual = Readonly<

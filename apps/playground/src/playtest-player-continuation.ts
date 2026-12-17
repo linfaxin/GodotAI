@@ -31,7 +31,7 @@ async function positionPlayer(session: PlaytestSession, db: BrowserPlaytestStore
     anchor: { step, frameId }, compareCommits, expectedRevision: summary.revision ?? undefined });
   if (checkpoint && 'clock' in frame) {
     const { history } = await db.checkpointStoreHistoryReceipt(id, at, signal);
-    await session.restore(frame, step, read, { history, signal, compareCommits });
+    await session.restore(frame, step, read, { history, expectedFrameId: frameId, signal, compareCommits });
   } else if (step) {
     // Subscribe before seeking. Short input-only runs can park in the same turn as the seek receipt.
     const timeout = AbortSignal.timeout(90_000);

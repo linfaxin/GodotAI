@@ -545,7 +545,7 @@ CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。�
 
 ### Store 历史如何影响恢复
 
-归档帧、模拟步和 Store 提交分别计数。同一步可有多笔提交，纯输入帧不推进模拟时间。历史窗口以模拟时间计算，窗口起点的基线不计入可撤销笔数。新增帧若声明 `storeCommits: []`，帧末 Store 必须等于前态。旧档缺明细或空步改变状态时只保留可信末态，从缺口后重新计算连续历史。已知操作和记录状态矛盾时拒绝安装。
+归档帧、模拟步和 Store 提交分别计数。同一步可有多笔提交，纯输入帧不推进模拟时间。默认历史窗口以模拟时间计算，窗口起点的基线不计入可撤销笔数。完整录制的 v2 项目可用 `{ commits: 3, retain: true }` 在空闲后保留回退三笔所需的历史。新增帧若声明 `storeCommits: []`，帧末 Store 必须等于前态。旧档缺明细或空步改变状态时只保留可信末态，从缺口后重新计算连续历史。已知操作和记录状态矛盾时拒绝安装。
 
 普通预览中，`storeHistory.onSeek()` 和 `restoreFromDump()` 只调整 Store 历史，不会移动物理模拟步。下一帧从调整后的历史时间继续，窗口裁剪也按这个时间计算。
 
@@ -563,6 +563,7 @@ node apps/playground/scripts/browser-playtest-panel-control-test.mjs --refresh -
 node apps/playground/scripts/browser-playtest-panel-control-test.mjs --refresh --strict --site /path/to/full-debug-site --out /path/to/panel-strict
 node apps/playground/scripts/browser-playtest-current-fork-test.mjs --site /path/to/full-debug-site --out /path/to/current-fork
 node apps/playground/scripts/browser-playtest-store-handoff-test.mjs --site /path/to/full-debug-site --godot /path/to/godotjs --backend both --out /path/to/handoff
+node apps/playground/scripts/browser-playtest-coin-test.mjs --site /path/to/full-debug-site --godot /path/to/godotjs --backend both --out /path/to/coin
 node apps/playground/scripts/browser-playtest-store-quota-test.mjs /path/to/handoff/handoff-XXXXXX/web-checkpoint.godotrecord
 node apps/playground/scripts/browser-playtest-continuation-test.mjs --site /path/to/full-debug-site --out /path/to/continuation
 node apps/playground/scripts/browser-playtest-cli-branch-test.mjs --site /path/to/full-debug-site --godot /path/to/godotjs --out /path/to/cli-branch
@@ -578,6 +579,8 @@ node apps/playground/scripts/browser-playtest-react-test.mjs --site /path/to/ful
 node apps/playground/scripts/browser-playtest-replay-test.mjs
 node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/evidence/standalone-replay.html
 ```
+
+`playtest-coin` 使用独立的 coin-v7 项目。脚本接管在第 1 或第 61 步继承按压，计时器到期后得 126。工作台接管时先取消旧按压，再按一次 Z，计数为 258，回退三笔得 255。
 
 `playtest-store-handoff` 保留 v1 的 64、129、256 笔输入，松开后的 Store 与 KV 得分依次为 61、126、253。v2 同局在按下时写 129 笔，再替换一个等值对象。第 2 帧松开得 127 分，原线第 3 帧再次按松后得 1 分。分别从第 1 帧直装和重演后交接触点，分支只松开一次，得 127 分。脚本核对两线 ID、原线摘要和导出重开位置。
 
@@ -979,13 +982,28 @@ node scripts/playtest-archive.mjs frame history-page converted.godotrecord --tim
 | 配置 | 从检查点继续的条件 |
 | --- | --- |
 | `'diagnostic'` | 历史只用于排查，允许只有最终快照 |
-| `{ commits: 3 }` | 保留三次可撤销的提交以及之前的基线，或从初始化完整覆盖 |
+| `{ commits: 3 }` | 检查是否有三次可撤销提交及之前的基线，或从初始化完整覆盖。沿用原时间窗口 |
+| `{ commits: 3, retain: true }` | 完整档的 v2 dense 项目同时保留时间窗口和最近三笔及其基线。接管仍需证明历史连续 |
 | `{ durationMs: 5000 }` | 连续历史覆盖最近五秒模拟时间，包含窗口基线，或从初始化完整覆盖 |
 | `'full'` | 自初始化起没有缺口 |
 
-驱动在修改 Store 和 KV 前，按运行时保留窗口计算加载后仍可用的历史。截止时刻及之前最后一次提交成为基线，基线本身不计入可撤销次数。只有初始化记录仍在且中间没有缺口，才算从初始化完整覆盖。导出独立片段时仍按项目最低要求检查首帧。能回看的片段在派生后仍需独立核验接管条件。历史不足时驱动返回 `checkpoint-history-insufficient`。有完整输入的工作台路径可重建后重放，缺失可执行前缀时仍可查阅帧。玩法必须长期保存的撤销栈应进入受控 Store。旧项目可沿用原有声明。初次恢复提交后取消、绘制失败或回执不匹配时，SDK 会关闭候选会话，宿主负责销毁对应实例。
+**按笔保留。** `retain: true` 只与 `commits` 一起使用，笔数为 1 至 8,191。假设开局写入 1、2、3、4，随后空闲到原时间窗口结束。保留三笔时仍可用 `history.getFrameInfoAt(history.getCurrentFrameIndex() - 3)` 读到 1。真实开局只有两笔时允许继续，回退三笔返回 `undefined`。这一选项不支持滚动录制，旧端无法打开采用它的归档。新录制的 `storeHistoryDurationMs` 必须为有限非负数，允许 0。
+
+驱动在修改 Store 和 KV 前，按运行时保留窗口计算加载后仍可用的历史。时间窗口以截止时刻及之前最后一次提交为基线。启用按笔保留后再取两者中较早的起点，仍受 8,192 条限制。基线本身不计入可撤销次数。只有初始化记录仍在且中间没有缺口，才算从初始化完整覆盖。导出独立片段时仍按项目最低要求检查首帧。能回看的片段在派生后仍需独立核验接管条件。历史不足时驱动返回 `checkpoint-history-insufficient`。有完整输入的工作台路径可重建后重放，缺失可执行前缀时仍可查阅帧。玩法必须长期保存的撤销栈应进入受控 Store。旧项目可沿用原有声明。初次恢复提交后取消、绘制失败或回执不匹配时，SDK 会关闭候选会话，宿主负责销毁对应实例。
 
 默认和 `diagnostic` 模式沿用帧末核验。声明 `commits`、`durationMs` 或 `full` 时，新录制及后续写入要求驱动支持逐笔核验，且归档已声明的保留时长必须匹配。严格重演会比较每笔的顺序、原因、模拟时间及状态，遇到差异会报告步号及从 0 开始的笔序。即使帧末值相同也会停止。v1 缺明细时仍核对帧末，缺口或合成基线尚在当前窗口内时禁止严格接管。v2 同构建严格重演一旦缺笔就在该步停止，缺口过期也不会恢复该次重演的接管资格。字节上限截短的历史不能代替自然裁剪。
+
+使用按笔保留时，SDK 调用方须从同一个归档快照读取恢复点的帧和历史。`restore`、`restoreState` 和 `restoreInPlace` 的选项中传入 `expectedFrameId`，取自 `frameTarget` 返回的恢复点。只要提供了历史，缺少此身份或历史属于另一帧就报 `invalid-checkpoint-history`，此时应停止并重新核对位置。带输入前缀的片段可能需要从开局重演。
+
+```ts
+const target = archive.frameTarget(timeline, step);
+const history = archive.checkpointStoreHistory(timeline, step, target.frameId);
+if ('clock' in target.frame) {
+  await session.restore(target.frame, through, async (first, last) =>
+    archive.checkedReplayFrames(timeline, first, last, target),
+    { history, expectedFrameId: target.frameId, compareCommits: true });
+}
+```
 
 SDK 调用方在注入初始 KV 前用 `checkPlaytestWrite` 核对 `describe` 回执。返回 `true` 时，`record`、`prepare`、`restore`、`restoreState`、`restoreInPlace` 和接管请求均带 `compareCommits: true`，逐页使用 `checkedReplayFrames`。保留默认帧末核验时无须传入。`storeVerification.scope` 的 `frame-end` 只描述已重演的帧末范围，检查点安装跳过的输入不计入其中。
 

@@ -242,9 +242,18 @@ function validStoreCommits(frame: PlaytestFrame, contract: PlaytestContract) {
     return true;
   } catch { return false; }
 }
-export type PlaytestHistoryRequirement = 'diagnostic' | 'full' | { commits: number } | { durationMs: number };
+export type PlaytestHistoryRequirement = 'diagnostic' | 'full' | { commits: number; retain?: true } | { durationMs: number };
 
-function validHistoryRequirement(value: unknown) {
+/** Only an explicit two-key declaration survives serialization as a retention policy. */
+export function retainedCommits(value: unknown) {
+  if (!isObject(value) || value.retain !== true || typeof value.commits !== 'number'
+    || !Number.isSafeInteger(value.commits) || value.commits < 1 || value.commits >= MAX_STORE_HISTORY_FRAMES) return 0;
+  const keys = Object.keys(value);
+  return keys.length === 2 && keys.includes('retain') && keys.includes('commits') ? value.commits : 0;
+}
+
+function validHistoryRequirement(value: unknown, version: number) {
+  if (version === 2 && retainedCommits(value)) return true;
   return value === undefined || value === 'diagnostic' || value === 'full' || isObject(value)
     && Object.keys(value).length === 1 && (typeof value.commits === 'number' && Number.isSafeInteger(value.commits)
       && value.commits > 0 && value.commits < MAX_STORE_HISTORY_FRAMES || typeof value.durationMs === 'number'
@@ -269,37 +278,51 @@ function historySatisfies(requirement: PlaytestHistoryRequirement | undefined, c
  * Legacy callers only check the project's declared minimum. */
 export function checkpointHistorySatisfies(requirement: PlaytestHistoryRequirement | undefined,
   history: unknown, step: number, retentionMs?: number, fixedStep?: number, strictInitial?: PlaytestObject) {
-  if (!strictInitial && (!requirement || requirement === 'diagnostic')) return true;
-  if (typeof history !== 'string' || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES) return false;
+  return !checkpointHistoryError(requirement, history, step, retentionMs, fixedStep, strictInitial);
+}
+
+/** Pass the independently selected checkpoint identity for all installation requests. */
+export function checkpointHistoryError(requirement: PlaytestHistoryRequirement | undefined,
+  history: unknown, step: number, retentionMs?: number, fixedStep?: number, strictInitial?: PlaytestObject,
+  target?: { expectedFrameId?: unknown }) {
+  const insufficient = 'checkpoint-history-insufficient';
+  if (!strictInitial && (!requirement || requirement === 'diagnostic')) return;
+  if (typeof history !== 'string' || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES) return insufficient;
+  const retained = retainedCommits(requirement);
   try {
     const { frames, coverage, tickedTimeMs, initialState, currentFrameIndex } = JSON.parse(history);
+    // An unrelated history with the same step and final state can change the next input.
+    // Do not treat an identity error as a reason to try a different recovery route.
+    if (retained && target && (typeof target.expectedFrameId !== 'string' || !target.expectedFrameId
+      || coverage?.toFrameId !== target.expectedFrameId))
+      return 'invalid-checkpoint-history';
     if (!coverage || coverage.toStep !== step || !Array.isArray(frames) || !frames.length
       || coverage.entries !== frames.length || currentFrameIndex !== frames.length - 1
       || !Number.isSafeInteger(coverage.fromStep) || coverage.fromStep < 0 || coverage.fromStep > step
       || !Number.isSafeInteger(coverage.fromIndex) || coverage.fromIndex < 0
       || !Array.isArray(coverage.gaps) || coverage.gaps.some((gap: number) =>
-        !Number.isSafeInteger(gap) || gap > coverage.fromStep || gap >= step)) return false;
+        !Number.isSafeInteger(gap) || gap > coverage.fromStep || gap >= step)) return insufficient;
     // Installing a checkpoint immediately settles the Store at the target time.
     const cutoff = historyCutoffMs(tickedTimeMs, retentionMs ?? Infinity, fixedStep);
-    const first = firstRetainedHistoryIndex(frames, currentFrameIndex, cutoff);
+    const first = firstRetainedHistoryIndex(frames, currentFrameIndex, cutoff, retained);
     if (strictInitial) {
       const baseline = frames[first].tickedTimeMs;
       if (frames.length > MAX_STORE_HISTORY_FRAMES || !Number.isFinite(tickedTimeMs)
         || !Number.isFinite(baseline) || baseline < 0 || baseline > tickedTimeMs
-        || playtestJSON(initialState) !== playtestJSON(strictInitial)) return false;
+        || playtestJSON(initialState) !== playtestJSON(strictInitial)) return insufficient;
       // A gap or an idle clip root supplies only a settled snapshot. It ceases to
       // matter when a later real commit becomes the natural retention baseline.
-      if (!first && (coverage.synthetic || coverage.gaps.includes(coverage.fromStep))) return false;
-      if (coverage.fromStep !== 0 && baseline > cutoff && frames.length - first < MAX_STORE_HISTORY_FRAMES) return false;
+      if (!first && (coverage.synthetic || coverage.gaps.includes(coverage.fromStep))) return insufficient;
+      if (coverage.fromStep !== 0 && baseline > cutoff && frames.length - first < MAX_STORE_HISTORY_FRAMES) return insufficient;
     }
     if (coverage.fromStep === 0) {
       const base = frames[0];
       if (coverage.fromIndex !== 0 || coverage.gaps.length || base.reason !== 'init' || base.tickedTimeMs !== 0
-        || playtestJSON(base.state) !== playtestJSON(initialState)) return false;
+        || playtestJSON(base.state) !== playtestJSON(initialState)) return insufficient;
     }
     return historySatisfies(requirement, currentFrameIndex, coverage.fromStep === 0 && first === 0 ? -1 : first,
-      frames[first].tickedTimeMs, tickedTimeMs, fixedStep);
-  } catch { return false; }
+      frames[first].tickedTimeMs, tickedTimeMs, fixedStep) ? undefined : insufficient;
+  } catch { return insufficient; }
 }
 
 export interface PlaytestContract {
@@ -410,7 +433,7 @@ export function validPlaytestContract(value: unknown): value is PlaytestContract
     && (value.inputFrames === undefined || value.inputFrames === true)
     && (value.variableDelta === undefined || value.variableDelta === true && value.inputFrames === true)
     && (value.archiveProtocol === undefined || value.archiveProtocol === 9)
-    && validHistoryRequirement(value.historyRequirement)
+    && validHistoryRequirement(value.historyRequirement, value.version)
     && (value.storeHistoryMode === undefined || value.storeHistoryMode === 'detailed'
       || value.archiveProtocol === 9 && value.storeHistoryMode === 'dense')
     && (value.checkpointVersion === undefined || typeof value.checkpointVersion === 'number'
@@ -436,7 +459,7 @@ export function supportsStrictPlaytestRetention(contract: PlaytestContract) {
   const requirement = contract.historyRequirement;
   return contract.version === 2 && contract.storeHistoryMode === 'dense' && !contract.variableDelta
     && declaresCheckpointRetention(contract) && typeof requirement === 'object'
-    && 'commits' in requirement && requirement.commits === 3;
+    && 'commits' in requirement && requirement.commits === 3 && !retainedCommits(requirement);
 }
 
 export function supportsPlaytestRetention(contract: PlaytestContract) {
@@ -600,6 +623,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
   #historyMode?: PlaytestContract['storeHistoryMode'];
   #version: PlaytestContract['version'] = 1;
   #variableDelta = false;
+  #retained = 0;
   #lastCommits: StoreCommit<State>[] | undefined = [];
   #lastHistoryGap = false;
   #canSeekLocally?: () => boolean;
@@ -634,7 +658,8 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
 
   /** @internal The controller owns full-state positioning once gameplay is bound. */
   bindController(canSeekLocally: () => boolean, historyMode?: PlaytestContract['storeHistoryMode'], variableDelta = false,
-    version: PlaytestContract['version'] = 1) {
+    version: PlaytestContract['version'] = 1, requirement?: PlaytestHistoryRequirement) {
+    this.#retained = retainedCommits(requirement);
     this.#canSeekLocally = canSeekLocally;
     this.#historyMode = historyMode;
     this.#variableDelta = variableDelta;
@@ -1007,11 +1032,11 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
         const cutoff = historyCutoffMs(time, this.#history.retentionMs, this.fixedHistoryStep(time));
         // settle mutates the owned array. Retain only the expected boundary and
         // length, not a second copy of the potentially large window.
-        const first = firstRetainedHistoryIndex(preparedHistory.frames, preparedHistory.cursor, cutoff);
+        const first = firstRetainedHistoryIndex(preparedHistory.frames, preparedHistory.cursor, cutoff, this.#retained);
         const baseline = preparedHistory.frames[first].state;
         const length = preparedHistory.frames.length - first;
         this.#history.install(preparedHistory, includesInitial);
-        this.#history.settle([], time, cutoff);
+        this.#history.settle([], time, cutoff, false, this.#retained);
         if (this.#history.getHistoryLength() !== length || this.#history.getCurrentFrameIndex() !== length - 1
           || this.#history.peekFrame(0)?.state !== baseline || this.#history.getTickedTimeMs() !== time)
           throw Error('Installed Store history does not match checkpoint');
@@ -1291,7 +1316,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     const commits = draft.commits ?? [];
     if (gap && (!commits.length || JSON.stringify(commits.at(-1)!.state) !== JSON.stringify(value)))
       commits.push({ state: value, reason: 'checkpoint', timestamp: Date.now() });
-    this.#history.settle(commits, time, historyCutoffMs(time, this.#history.retentionMs, fixedStep), gap);
+    this.#history.settle(commits, time, historyCutoffMs(time, this.#history.retentionMs, fixedStep), gap, this.#retained);
     if (observation) this.#native = observation;
     try { settle?.(); }
     finally {
@@ -1487,7 +1512,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       throw Error('Checkpoint takeover requires a simulation rebuild');
     if (game.contract.pointers) game.store.enablePointers();
     game.store.bindController(() => (this.mode === 'idle' || this.mode === 'live') && !this.settling,
-      game.contract.storeHistoryMode, game.contract.variableDelta, game.contract.version);
+      game.contract.storeHistoryMode, game.contract.variableDelta, game.contract.version, game.contract.historyRequirement);
     game.store.observePendingEffects(() => this.notifyCaptureState());
   }
 
@@ -2171,11 +2196,11 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         if (compareCommits && playtestJSON(this.initial.store) !== playtestJSON(this.game.store.storeHistory.getInitialState())) {
           reject('baseline-differs'); break;
         }
-        if (isObject(frame) && typeof frame.step === 'number'
-          && !checkpointHistorySatisfies(this.game.contract.historyRequirement, history, frame.step, this.game.store.storeHistory.retentionMs,
-            this.game.contract.variableDelta ? undefined : typeof frame.simulationStep === 'number' ? frame.simulationStep : frame.step,
-            compareCommits ? this.initial.store : undefined)) {
-          reject('checkpoint-history-insufficient'); break;
+        if (isObject(frame) && typeof frame.step === 'number') {
+          const error = checkpointHistoryError(contract.historyRequirement, history, frame.step, this.game.store.storeHistory.retentionMs,
+            contract.variableDelta ? undefined : typeof frame.simulationStep === 'number' ? frame.simulationStep : frame.step,
+            compareCommits ? this.initial.store : undefined, { expectedFrameId: message.expectedFrameId });
+          if (error) { reject(error); break; }
         }
         if (message.positionId !== undefined) {
           const id = message.positionId, origin = this.parkedFrame;

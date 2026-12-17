@@ -237,6 +237,7 @@ const playtestCLI = {
     timeout: number;
     single?: boolean;
     checkpoint?: PlaytestFrame;
+    expectedFrameId?: string;
     firstScene?: FirstScene;
     history?: string;
     save?: boolean;
@@ -282,7 +283,7 @@ const playtestCLI = {
       if (options.checkpoint) {
         const draw = options.firstScene && options.checkpoint.step === target
           ? firstScene(options.firstScene, target, signal).catch(() => undefined) : undefined;
-        const receipt = await session.restore(options.checkpoint, target, readFrames, { signal, history: options.history, compareCommits });
+        const receipt = await session.restore(options.checkpoint, target, readFrames, { signal, history: options.history, expectedFrameId: options.expectedFrameId, compareCommits });
         restoredFrom = options.checkpoint.step;
         if (draw) {
           const render = await draw;

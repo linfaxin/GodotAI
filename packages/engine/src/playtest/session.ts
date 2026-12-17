@@ -1,7 +1,7 @@
 import { isProjectData } from '../browser/protocol.js';
 import { CAPTURE_FRAME_BYTES, frameChecksum, splitCaptureFrame } from './capture-frame-parts.js';
 import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_BYTES, MAX_CHECKPOINT_HISTORY_INLINE_BYTES } from './store-history.js';
-import { checkpointHistorySatisfies, playtestSimulationStep, MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON,
+import { retainedCommits, checkpointHistoryError, playtestSimulationStep, MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON,
   requiresCommitComparison, validPlaytestCheckpoint, validPlaytestContract,
   type PlaytestCaptureStatus, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
 export { requiresCommitComparison };
@@ -71,7 +71,7 @@ export interface PlaytestTransport {
 }
 
 type ReadFrames = (first: number, last: number) => Promise<PlaytestFrame[]>;
-type SourceOptions = { signal?: AbortSignal; progress?: (step: number, target: number) => void; history?: string; compareCommits?: boolean };
+type SourceOptions = { expectedFrameId?: string; signal?: AbortSignal; progress?: (step: number, target: number) => void; history?: string; compareCommits?: boolean };
 
 export type PlaytestCandidateMode = 'regression' | 'repair';
 
@@ -191,7 +191,8 @@ export function checkPlaytestWrite(driver: PlaytestSessionEvent,
   const strict = requiresCommitComparison(driver.contract);
   if (strict && (driver.compareCommits !== true || !Number.isFinite(driver.storeHistoryDurationMs) || driver.storeHistoryDurationMs! < 0))
     throw new PlaytestCommandRejected('store-commit-comparison-unavailable');
-  if (strict && header?.storeHistoryDurationMs !== undefined && driver.storeHistoryDurationMs !== header.storeHistoryDurationMs)
+  const needsDuration = retainedCommits(driver.contract.historyRequirement) > 0;
+  if (strict && header && (needsDuration || header.storeHistoryDurationMs !== undefined) && driver.storeHistoryDurationMs !== header.storeHistoryDurationMs)
     throw new PlaytestCommandRejected('store-history-duration-mismatch');
   return strict;
 }
@@ -475,20 +476,22 @@ export class PlaytestSession {
   }
 
   private async checkpointHistoryPayload(frame: PlaytestFrame, options: SourceOptions, driver?: PlaytestSessionEvent, positionId?: number) {
-    const { history, signal } = options;
+    const { history, signal, expectedFrameId } = options;
     if (options.compareCommits) {
       driver ??= await this.send('describe');
       checkPlaytestWrite(driver);
       const contract = driver.contract!;
-      if (!driver.checkpointHistory || !driver.initial || !checkpointHistorySatisfies(contract.historyRequirement,
-        history, frame.step, driver.storeHistoryDurationMs, contract.variableDelta ? undefined : playtestSimulationStep(frame),
-        driver.initial.store)) throw new PlaytestCommandRejected('checkpoint-history-insufficient');
+      if (!driver.checkpointHistory || !driver.initial) throw new PlaytestCommandRejected('checkpoint-history-insufficient');
+      const error = checkpointHistoryError(contract.historyRequirement, history, frame.step, driver.storeHistoryDurationMs,
+        contract.variableDelta ? undefined : playtestSimulationStep(frame), driver.initial.store, options);
+      if (error) throw new PlaytestCommandRejected(error);
     }
     if (history === undefined) return {};
+    const identity = expectedFrameId === undefined ? {} : { expectedFrameId };
     if (history.length > MAX_CHECKPOINT_HISTORY_BYTES || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES)
       throw Error('Invalid checkpoint Store history');
     if (history.length <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES &&
-      playtestBytes(JSON.stringify(history)) <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES) return { history };
+      playtestBytes(JSON.stringify(history)) <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES) return { history, ...identity };
     const capabilities = driver ?? await this.send('describe');
     if (capabilities.checkpointHistory !== true) return {};
     let index = 0;
@@ -504,7 +507,7 @@ export class PlaytestSession {
       start = end;
       index++;
     }
-    return { stagedHistory: true, ...(this.contract?.version === 2 && { historyChecksum: frameChecksum([history]) }) };
+    return { stagedHistory: true, ...identity, ...(this.contract?.version === 2 && { historyChecksum: frameChecksum([history]) }) };
   }
 
   restore(frame: PlaytestFrame, steps: number, read: ReadFrames, options: SourceOptions = {}) {

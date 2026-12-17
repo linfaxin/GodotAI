@@ -1,92 +1,17 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { adaptPlaytestDatabase } from '../../../scripts/playtest-sqlite.mjs';
-import { createWorkerPlaytest } from '../dist/browser/dedicated/worker-playtest.js';
 import { PlaytestArchive } from '../dist/playtest/archive.js';
-import { checkpointHistorySatisfies, ControlledPlaytestStore, PlaytestController } from '../dist/playtest/game.js';
-import { PlaytestCheckpointRolledBack, PlaytestSession } from '../dist/playtest/session.js';
-import { contract, frame, header } from './fixtures/portable-record.mjs';
+import { checkpointHistorySatisfies } from '../dist/playtest/game.js';
+import { PlaytestCheckpointRolledBack } from '../dist/playtest/session.js';
+import { frame } from './fixtures/portable-record.mjs';
+import { archiveOf, checkpoint, denseProject, driver, project, record, strict, write } from './fixtures/strict-history.mjs';
 
-const project = { ...contract, checkpointTakeover: true, checkpointInPlace: true, historyRequirement: { commits: 2 } };
-const strict = { compareCommits: true };
-const clock = n => ({ physicsFrame: n, iteration: n, rendersBeforeStep: 0 });
-const write = (store, count, reason = 'write') => store.commitChange(reason, draft => { draft.count = count; });
 const insufficient = /checkpoint-history-insufficient/;
-
-// Use the real draw gate, including the two-phase replacement of a parked frame.
-function driver(t, { game = project, retention = 10_000, advance = write, staged = true, initial = { count: 0 },
-  storageBinding, applyInput, apply, writeback, rebuild = () => true } = {}) {
-  const store = new ControlledPlaytestStore(game.stateVersion, initial, undefined, {
-    maxHistoryDuration: retention, storageBinding, ...(game.storage && !storageBinding && { storage: {} }),
-  });
-  const events = [], commands = [], owner = {};
-  let listener, serial = 0;
-  const worker = createWorkerPlaytest('capture', {
-    status: () => ({ identity: owner, ready: true }), startupComplete: () => true,
-    post(data) {
-      events.push(data);
-      listener({ type: 'project', runId: 'strict', data });
-      return true;
-    },
-  });
-  const controller = new PlaytestController({
-    contract: game, store, ...(staged && { staged: { apply, writeback } }), applyInput, pause() {}, setPhysicsTimeScale() {},
-    advance(n) { advance(store, n); },
-    observe: () => ({ native: {}, assertions: { reached: true } }),
-    restore: { validate: () => true, rebuild, present() {} },
-    publish(data) {
-      const sent = worker.event(data, '', owner);
-      if (data.afterDraw) queueMicrotask(() => worker.rendered(++serial, serial, 1));
-      return sent;
-    },
-  });
-  const session = new PlaytestSession({
-    subscribe(fn) { listener = fn; return () => {}; },
-    command(packet) {
-      commands.push(packet);
-      return worker.command(packet, (_, message) => controller.command(message));
-    },
-  }, 'strict');
-  t.after(() => session.close());
-  controller.ready();
-  controller.postStep(clock(0));
-  const deltaMs = game.variableDelta ? 10 : 1000 / 60;
-  function tick(n) {
-    controller.advance(deltaMs / 1000);
-    controller.postStep(clock(n), 60, 1, deltaMs / (1000 / 60));
-  }
-  async function capture(n) {
-    const done = session.captureStep({ steps: 1, ...(game.variableDelta && { deltaMs }) });
-    tick(n);
-    assert.equal((await done).step, n);
-    return events.findLast(e => e.kind === 'frame').frame;
-  }
-  return { session, store, events, commands, tick, capture };
-}
-
-function archiveOf(t, declaration, rows) {
-  const db = new DatabaseSync(':memory:');
-  t.after(() => db.close());
-  const archive = PlaytestArchive.create(adaptPlaytestDatabase(db), { ...header, ...declaration });
-  for (let i = 0; i < rows.length; i += 32) archive.append('original', rows.slice(i, i + 32));
-  archive.finish('original', 'complete');
-  const read = async (first, last) => archive.checkedReplayFrames('original', first, last);
-  const options = step => ({ ...strict, history: archive.checkpointStoreHistory('original', step) });
-  return { archive, rows, read, options };
-}
-
-async function record(t, n, config = {}) {
-  const { session, events, capture } = driver(t, config);
-  assert.equal((await session.send('record', { manual: true, ...strict })).compareCommits, true);
-  const rows = [];
-  for (let step = 1; step <= n; step++) rows.push(await capture(step));
-  const { contract, initial } = events[0];
-  return archiveOf(t, { contract, initial, storeHistoryDurationMs: config.retention ?? 10_000 }, rows);
-}
-
-const denseProject = { ...project, version: 2, archiveProtocol: 9, storeHistoryMode: 'dense',
-  inputFrames: true, historyRequirement: { commits: 1 } };
 
 for (const variableDelta of [false, true]) test('v2 exposes pending commits only during gameplay, variable=' + variableDelta, async t => {
   const game = { ...denseProject, ...(variableDelta && { variableDelta }) };
@@ -384,4 +309,133 @@ test('an 8 MiB receipt may satisfy the project minimum but omit visible history 
   await short.session.restore(rows.at(-1), 400, read, settings);
   assert.deepEqual(short.store.storeHistory.dump().frames.map(f => f.state.count), [394, 395, 396, 397, 398, 399, 400]);
   await short.session.send('verify-parked-fork', { step: 400, ...strict });
+});
+
+const retained = { ...denseProject, historyRequirement: { commits: 3, retain: true } };
+
+const counts = store => store.storeHistory.dump().frames.map(f => f.state.count);
+
+// One extra tick gives in-place recovery a distinct position to rewind from.
+for (const [writes, ticks, ms] of [
+  [0, 60], [1, 60], [2, 60], [3, 60], [4, 59], [4, 60], [129, 61],
+  [4, 2, 999], [4, 2, 1000], [129, 2, 1001],
+]) test('retained commits: ' + writes + ' writes, idle ' + (ms ? ms + ' ms' : ticks + ' ticks'), async t => {
+  const at = 1 + ticks, end = at + 1;
+  const config = {
+    game: { ...retained, storage: true, ...(ms && { variableDelta: true }) },
+    retention: 1000,
+    deltaAt: n => n === 2 ? 500 : n === 3 ? ms - 500 : 10,
+    advance(s, n) {
+      if (n === 1) for (let i = 1; i <= writes; i++) write(s, i);
+      if (n === end) write(s, 999);
+    },
+    applyInput(s) {
+      const h = s.storeHistory;
+      const score = h.getFrameInfoAt(h.getCurrentFrameIndex() - 3)?.state.count ?? -1;
+      write(s, 1000 + score);
+      s.writeStorage('score', score);
+    },
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'playtest-retain-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'archive.db');
+  const db = new DatabaseSync(file);
+  const { archive, read } = await record(t, end, config, db);
+  const expected = Array.from({ length: writes + 1 }, (_, i) => i);
+  if (ms ? ms >= 1000 : ticks >= 60) expected.splice(0, Math.max(0, writes - 3));
+  const score = writes < 3 ? -1 : writes - 3;
+  const routes = ['direct', 'in-place', 'replay'];
+  for (const route of routes) {
+    const { session, store, events, tick } = driver(t, config);
+    if (route === 'replay') {
+      await session.prepare(archive.header, end, at, read, strict);
+      for (let n = 1; n <= at; n++) {
+        tick(n);
+        if (n % 32 === 0) await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal(events.at(-1).kind, 'parked');
+    } else if (route === 'in-place') {
+      await session.restore(...checkpoint(archive, 'original', end));
+      await session.restoreInPlace(end, ...checkpoint(archive, 'original', at, end));
+    } else await session.restore(...checkpoint(archive, 'original', at, end));
+    assert.deepEqual(counts(store), expected, route);
+    await session.send('takeover', { manual: true, step: at, positionId: route === 'in-place' ? 1 : 0, ...strict });
+    await session.captureStep({ steps: 1, inputOnly: true, inputTimeMs: 1 });
+    const first = events.findLast(e => e.kind === 'frame').frame;
+    assert.deepEqual([first.store.count, first.storage.score], [1000 + score, score]);
+    archive.forkAndAppendFirst(route, 'original', at, first);
+    archive.finish(route, 'complete');
+  }
+  db.close();
+  const reopened = new DatabaseSync(file);
+  try {
+    const saved = PlaytestArchive.open(adaptPlaytestDatabase(reopened));
+    assert.equal(saved.frameTarget('original', end).frame.store.count, 999);
+    for (const route of routes) {
+      const { session, store } = driver(t, config);
+      await session.restore(...checkpoint(saved, route, end));
+      assert.deepEqual([store.value.count, store.readStorage('score')], [1000 + score, score]);
+    }
+  } finally { reopened.close(); }
+});
+
+test('retained history counts same-time commits, not KV-only writes, after idle', async t => {
+  const config = {
+    game: { ...retained, variableDelta: true, storage: true }, retention: 10,
+    advance(s, n) { if (n === 1) for (let i = 1; i <= 7; i++) write(s, i); },
+    applyInput(s, step, input, held, time) {
+      if (time === 1) s.writeStorage('slot', 7);
+      else for (let i = 8; i <= 12; i++) write(s, i);
+    },
+  };
+  const live = driver(t, config);
+  await live.session.send('record', { manual: true, ...strict });
+  await live.capture(1);
+  await live.capture(2);
+  for (const inputTimeMs of [1, 2]) {
+    await live.session.captureStep({ steps: 1, inputOnly: true, inputTimeMs });
+    assert.deepEqual(counts(live.store), inputTimeMs === 1 ? [4, 5, 6, 7] : [7, 8, 9, 10, 11, 12]);
+  }
+  const rows = live.events.filter(e => e.kind === 'frame').map(e => e.frame);
+  assert.deepEqual(rows.map(row => row.storeCommits.length), [7, 0, 0, 5]);
+  const { archive } = archiveOf(t, { contract: config.game, initial: live.events[0].initial, storeHistoryDurationMs: 10 }, rows);
+  const cold = driver(t, config);
+  await cold.session.restore(...checkpoint(archive, 'original', 4));
+  assert.deepEqual(counts(cold.store), counts(live.store));
+  assert.equal(cold.store.readStorage('slot'), 7);
+});
+
+test('zero duration stops at the required baseline even with 400 writes at time zero', async t => {
+  const config = { game: retained, retention: 0, initial: { count: 0, padding: 'x'.repeat(24_000) },
+    applyInput(s, step, input, held, time) { write(s, time); } };
+  const live = driver(t, config);
+  await live.session.send('record', { manual: true, ...strict });
+  for (let i = 1; i <= 400; i++) await live.session.captureStep({ steps: 1, inputOnly: true, inputTimeMs: i });
+  const rows = live.events.filter(e => e.kind === 'frame').map(e => e.frame);
+  const { archive } = archiveOf(t, { contract: retained, initial: live.events[0].initial, storeHistoryDurationMs: 0 }, rows);
+  const { coverage } = archive.checkpointStoreHistoryReceipt('original', 400);
+  assert.deepEqual([coverage.status, coverage.entries, coverage.fromStep], ['complete', 4, 397]);
+  const cold = driver(t, config);
+  await cold.session.restore(...checkpoint(archive, 'original', 400));
+  assert.deepEqual(counts(cold.store), [397, 398, 399, 400]);
+});
+
+test('8191 retained commits leave exactly one baseline slot across frames', async t => {
+  const config = {
+    game: { ...denseProject, historyRequirement: { commits: 8191, retain: true } }, retention: 0,
+    advance(s, n) {
+      // 130 small frames of 63 commits, then three individual commits.
+      const through = n <= 130 ? n * 63 : 8190 + n - 130;
+      for (let i = s.read().count + 1; i <= through; i++) write(s, i);
+    },
+  };
+  const { archive } = await record(t, 133, config);
+  for (const [step, value] of [[130, undefined], [131, 0], [132, 1], [133, 2]]) {
+    const { session, store } = driver(t, config);
+    await session.restore(...checkpoint(archive, 'original', step, 133));
+    const h = store.storeHistory;
+    assert.equal(h.getHistoryLength(), step === 130 ? 8191 : 8192);
+    assert.equal(h.getInitialState().count, 0);
+    assert.equal(h.getFrameInfoAt(h.getCurrentFrameIndex() - 8191)?.state.count, value);
+  }
 });

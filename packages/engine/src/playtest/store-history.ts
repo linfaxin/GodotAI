@@ -48,10 +48,10 @@ export function fixedHistoryCutoffStep(simulationStep: number, durationMs: numbe
   return simulationStep - (Math.abs(ticks - nearest) <= Number.EPSILON * ticks ? nearest : Math.ceil(ticks));
 }
 
-// Keep the last commit at or before the cutoff as the window's baseline.
-export function firstRetainedHistoryIndex(frames: readonly { tickedTimeMs: number }[], cursor: number, cutoff: number) {
+// Keep the time baseline and enough preceding commits for a relative undo, subject to the hard cap.
+export function firstRetainedHistoryIndex(frames: readonly { tickedTimeMs: number }[], cursor: number, cutoff: number, retained = 0) {
   let first = Math.max(0, frames.length - MAX_STORE_HISTORY_FRAMES);
-  while (first < cursor && frames[first + 1].tickedTimeMs <= cutoff) first++;
+  while (first < cursor - retained && frames[first + 1].tickedTimeMs <= cutoff) first++;
   return first;
 }
 
@@ -231,7 +231,7 @@ export class StoreHistory<State extends StoreObject> {
   }
 
   /** @internal Called at step settlement before notifying readers. */
-  settle(commits: readonly StoreCommit<State>[], timeMs: number, cutoffMs: number, gap = false) {
+  settle(commits: readonly StoreCommit<State>[], timeMs: number, cutoffMs: number, gap = false, retained = 0) {
     this.time = timeMs;
     if (commits.length) {
       if (this.cursor < this.frames.length - 1) {
@@ -244,7 +244,7 @@ export class StoreHistory<State extends StoreObject> {
       this.cursor = this.frames.length - 1;
     }
     if (gap) this.continuousStart = this.cursor;
-    const remove = firstRetainedHistoryIndex(this.frames, this.cursor, cutoffMs);
+    const remove = firstRetainedHistoryIndex(this.frames, this.cursor, cutoffMs, retained);
     if (remove) {
       this.frames.splice(0, remove);
       const { operations: _past, ...first } = this.frames[0];

@@ -121,7 +121,7 @@ export default class NativePlaytestDriver extends G.Node {
       if (!config.advances) throw Error('Native verification needs a recorded frame');
     } else if (checkpoint) {
       try {
-        event = await session.restoreState(checkpoint, config.target, readFrames, { history: config.history, compareCommits });
+        event = await session.restoreState(checkpoint, config.target, readFrames, { history: config.history, expectedFrameId: config.expectedFrameId, compareCommits });
         if (event.command !== 'restore-checkpoint') throw Error('Native checkpoint receipt is missing');
         checkpointReadback = event.step;
       } catch (error) {
