@@ -498,6 +498,12 @@ export class PlaytestSession {
     const identity = expectedFrameId === undefined ? {} : { expectedFrameId };
     if (history.length > MAX_CHECKPOINT_HISTORY_BYTES || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES)
       throw Error('Invalid checkpoint Store history');
+    // Legacy v1 drivers may install a sibling history without checking the selected frame.
+    if (!options.compareCommits && this.contract?.version === 1) {
+      const error = checkpointHistoryError(this.contract.historyRequirement, history, frame.step,
+        undefined, undefined, undefined, { expectedFrameId });
+      if (error === 'invalid-checkpoint-history') throw new PlaytestCommandRejected(error);
+    }
     if (history.length <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES &&
       playtestBytes(JSON.stringify(history)) <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES) return { history, ...identity };
     const capabilities = driver ?? await this.send('describe');

@@ -65,8 +65,67 @@ test('an ID-less v1 archive can still restore by position and cannot satisfy an 
   assert.equal(JSON.parse(options.history).coverage.toFrameId, undefined);
   const { session, store } = driver(t);
   await assert.rejects(session.restore(frame, end, read, { ...options, expectedFrameId: frameId }), /invalid-checkpoint-history/);
-  await session.restore(frame, end, read, options);
+  await assert.rejects(session.restore(frame, end, read, { history: options.history, expectedFrameId: frameId }), /invalid-checkpoint-history/);
+  await session.restore(frame, end, read, { history: options.history });
   assert.equal(store.read().count, 3);
+});
+
+test('strict v1 checks the selected frame before staging even without commit comparison', async t => {
+  const config = first => ({
+    initial: { count: 0, padding: 'x'.repeat(20_500) },
+    advance(store, step) { if (step === 2) for (const n of [first, 2, 3, 4]) write(store, n); },
+  });
+  const { archive } = await record(t, 2, config(1));
+  const { rows } = await record(t, 2, config(99));
+  archive.forkAndAppendFirst('other', 'original', 1, rows[1]);
+  archive.finish('other', 'complete');
+  const [frame, end, read, { expectedFrameId, history }] = checkpoint(archive, 'original', 2);
+  const other = checkpoint(archive, 'other', 2);
+  assert.deepEqual(frame.store, other[0].store);
+  for (const route of ['restore', 'restoreState', 'restoreInPlace']) {
+    for (const comparison of [{}, { compareCommits: false }]) {
+      await t.test(route + ' ' + JSON.stringify(comparison), async t => {
+        const { session, commands, store } = driver(t, config(1));
+        const replace = route === 'restoreInPlace';
+        if (replace) await session.restore(...other);
+        const before = store.storeHistory.dump();
+        const parked = replace && await session.send('describe');
+        const start = commands.length;
+        const install = payload => {
+          const options = { ...comparison, expectedFrameId, history: payload };
+          return replace ? session.restoreInPlace(end, frame, end, read, options)
+            : session[route](frame, end, read, options);
+        };
+        await assert.rejects(install(other[3].history), /invalid-checkpoint-history/);
+        assert(!commands.slice(start).some(c => ['checkpoint-history-chunk', 'restore-checkpoint', 'commit-checkpoint'].includes(c.command)));
+        assert.deepEqual(store.storeHistory.dump(), before);
+        if (parked) {
+          const { mode, step, positionId } = await session.send('describe');
+          assert.deepEqual([mode, step, positionId], ['parked', parked.step, parked.positionId]);
+        }
+        await install(history);
+        assert(commands.slice(start).some(c => c.command === 'checkpoint-history-chunk'));
+        const h = store.storeHistory;
+        assert.equal(h.getFrameInfoAt(h.getCurrentFrameIndex() - 3).state.count, 1);
+      });
+    }
+  }
+});
+
+test('v1 identity checks distinguish missing IDs from unavailable history', async t => {
+  const { archive } = await record(t, 3);
+  const [frame, end, read, { expectedFrameId, history }] = checkpoint(archive, 'original', 3);
+  const { coverage, ...body } = JSON.parse(history);
+  const { session, commands } = driver(t);
+  for (const options of [{ history }, { expectedFrameId, history: JSON.stringify(body) }]) {
+    await assert.rejects(session.restore(frame, end, read, options), /invalid-checkpoint-history/);
+  }
+  assert(!commands.some(c => c.command === 'restore-checkpoint'));
+  for (const missing of [undefined, 'null', '{']) {
+    const fresh = driver(t);
+    await assert.rejects(fresh.session.restore(frame, end, read, { expectedFrameId, history: missing }),
+      /checkpoint-history-insufficient/);
+  }
 });
 
 for (const historyRequirement of [game.historyRequirement, { commits: 3 }, { durationMs: 1000 }, 'full']) {
