@@ -124,8 +124,8 @@ test('a wrong-version progress receipt ends a running writer and finalizes its d
 });
 
 // Install the listener after ready, as a native entry does. Route the actual bounded game packets.
-async function driver(t, count, alter = () => {}, declaration = project) {
-  const store = new ControlledPlaytestStore(declaration.stateVersion, { v: 0 });
+async function driver(t, count, alter = () => {}, declaration = project, initial = { v: 0 }) {
+  const store = new ControlledPlaytestStore(declaration.stateVersion, initial);
   const receiver = new CaptureEventReceiver(), owner = {};
   let post, installed = 0;
   const game = new PlaytestController({
@@ -148,8 +148,8 @@ async function driver(t, count, alter = () => {}, declaration = project) {
     tick() { game.advance(1 / 60); game.postStep(clock(1)); } };
 }
 
-async function capture(t, count) {
-  const h = await driver(t, count);
+async function capture(t, count, initial) {
+  const h = await driver(t, count, undefined, project, initial);
   await h.session.send('record', strict);
   const done = h.session.captureStep({ steps: 1 });
   h.tick();
@@ -164,7 +164,8 @@ async function capture(t, count) {
   const reopened = PlaytestArchive.open(db);
   const saved = reopened.frameTarget('original', 1).frame;
   assert.equal(saved.storeCommits.length, count);
-  return { row: saved, history: reopened.checkpointStoreHistory('original', 1), header: reopened.header };
+  return { row: saved, header: reopened.header, ...reopened.checkpointStoreHistoryReceipt('original', 1),
+    read: async (first, last) => reopened.checkedReplayFrames('original', first, last) };
 }
 
 test('v2 admits 8192 small commits in one step and refuses 8193 before publishing the frame', async t => {
@@ -184,6 +185,26 @@ test('v2 admits 8192 small commits in one step and refuses 8193 before publishin
   await assert.rejects(done);
   assert.equal(overflow.observed.some(e => e.kind === 'frame'), false);
   assert.equal(overflow.observed.at(-1).reason, 'frame-capacity');
+});
+
+test('v2 rejects a byte-trimmed checkpoint before installation but can replay the complete frame and take over', async t => {
+  // Only v changes. The dense frame fits, but the checkpoint also needs its baseline.
+  const initial = { v: 0, name: '静'.repeat(21_650) };
+  const { row, header, history, coverage, read } = await capture(t, 128, initial);
+  assert.equal(coverage.status, 'partial');
+  assert.deepEqual(coverage.reasons, ['byte_limit']);
+  const direct = await driver(t, 0, undefined, project, initial);
+  await assert.rejects(direct.session.restoreState(row, 1, read, { history }), /checkpoint-history-insufficient/);
+  assert.equal(direct.installed(), 0);
+  assert(!direct.sent.some(p => p.command === 'restore-checkpoint' || p.command === 'checkpoint-history-chunk'));
+
+  const replay = await driver(t, 128, undefined, project, initial);
+  await replay.session.prepare(header, 1, 1, read);
+  replay.tick();
+  assert.equal(replay.observed.at(-1).kind, 'parked');
+  await replay.session.send('takeover', { ...strict, step: 1 });
+  const restored = replay.store.storeHistory;
+  assert.equal(restored.getFrameInfoAt(restored.getCurrentFrameIndex() - 3).state.v, 125);
 });
 
 test('history fragments detect changes after sending, strict replay detects changes before sending', async t => {

@@ -10,7 +10,7 @@ import { diffStoreValues, isPlaytestFrameId, type PlaytestFramePosition, type Pl
 import { applyStoreOperations, selectStoreValue, type StoreOperation } from './store.js';
 import { fixedHistoryCutoffStep, MAX_CHECKPOINT_HISTORY_BYTES, MAX_STORE_HISTORY_FRAMES } from './store-history.js';
 import {
-  checkpointHistorySatisfies, assertPlaytestPointerFrame, playtestPointerRoot, supportsStrictPlaytestRetention,
+  retainedCommits, checkpointHistorySatisfies, assertPlaytestPointerFrame, playtestPointerRoot, supportsStrictPlaytestRetention,
   declaresCheckpointRetention, supportsPlaytestRetention, playtestFrameBudget, MAX_PLAYTEST_STEPS, followsPlaytestFrame, playtestBytes, playtestJSON, playtestSimulationStep, playtestSimulationTimeMs, readPlaytestStoreCommits, validPlaytestCheckpoint, validPlaytestCheckpointFields, validPlaytestContract, validPlaytestFrame, validPlaytestState,
   type PlaytestContract, type PlaytestFrame, type PlaytestObject, type PlaytestState, type PlaytestValue,
 } from './game.js';
@@ -547,6 +547,7 @@ export function verifyPlaytestHeader(data: unknown): asserts data is PlaytestHea
     || value.packs.some(hash => typeof hash !== 'string' || !digestPattern.test(hash))
     || new Set(value.packs).size !== value.packs.length || !validPlaytestContract(value.contract)
     || !validRunIdentity(value.recordingRun)
+    || retainedCommits(value.contract.historyRequirement) > 0 && value.storeHistoryDurationMs === undefined
     || value.storeHistoryDurationMs !== undefined && (!Number.isFinite(value.storeHistoryDurationMs) || value.storeHistoryDurationMs < 0)
     || value.frameStateEncoding !== undefined && (value.frameStateEncoding !== 'store-and-storage-v1' || value.contract.storage !== true)
     || !validPlaytestState(value.initial, value.contract) || playtestBytes(playtestJSON(value.initial)) > playtestFrameBudget(value.contract))
@@ -1881,7 +1882,10 @@ export class PlaytestArchive {
     const duration = this.header.storeHistoryDurationMs;
     const oldest = Math.max(1, this.strictRolling ? chain[0].retainedFrom ?? 0 : this.startOf(chain));
     const { variableDelta, tickRate, historyRequirement: requirement } = this.header.contract;
-    const cutoff = duration === undefined || duration >= tickedTimeMs ? -Infinity : variableDelta
+    const retained = retainedCommits(requirement);
+    // A zero cutoff can still discard older commits from input-only frames at time zero.
+    const cutoff = duration === undefined || duration > tickedTimeMs || !retained && duration === tickedTimeMs
+      ? -Infinity : variableDelta
       ? tickedTimeMs - duration : fixedHistoryCutoffStep(playtestSimulationStep(target), duration, tickRate);
     const initialState = this.header.initial.store;
     const limits = new Set<HistoryLimit>();
@@ -1927,7 +1931,7 @@ export class PlaytestArchive {
           for (let index = commits.length - 1; index >= 0; index--) {
             const { reason, timestamp, tickedTimeMs, store: state, operations } = commits[index];
             if (!push({ reason, timestamp, tickedTimeMs, state, ...(operations && { operations }) }, frame.step, index)
-              || this.simulationPosition(frame) <= cutoff) break scan;
+              || this.simulationPosition(frame) <= cutoff && entries.length > retained) break scan;
           }
         }
         high = low - 1;

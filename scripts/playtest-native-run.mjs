@@ -38,7 +38,7 @@ export async function nativePlaytestBinaryDigest(binary) {
 }
 
 async function nativeDriver({ godot, pack, resources = [], loadResource, through, checkpoint, history, contract, initial, initialStorage,
-  expected, readFrames, screenshot, hit, advances, rolling, storeHistoryDurationMs, inputHandoff, signal, timeout = 90_000 }, use) {
+  expected, readFrames, screenshot, hit, advances, rolling, expectedFrameId, storeHistoryDurationMs, inputHandoff, signal, timeout = 90_000 }, use) {
   const first = checkpoint ? checkpoint.step + 1 : 1;
   const check = () => signal?.throwIfAborted();
   const binary = path.resolve(godot);
@@ -81,7 +81,7 @@ async function nativeDriver({ godot, pack, resources = [], loadResource, through
     const config = path.join(scratch, 'playtest.json');
     await writeFile(config, JSON.stringify({
       contract, initial, initialStorage, framesDirectory, result, first, target: through, expected, checkpoint,
-      history, storeHistoryDurationMs, screenshot: imageFile, hit, advances, capturedFrames, rolling, inputHandoff,
+      history, expectedFrameId, storeHistoryDurationMs, screenshot: imageFile, hit, advances, capturedFrames, rolling, inputHandoff,
     }));
     const child = spawn(binary, [...(screenshot ? [] : ['--headless']), '--audio-driver', 'Dummy', '--main-pack', boot, '--script', script,
       '--fixed-fps', String(contract?.tickRate ?? PLAYTEST_TICK_RATE)], {
@@ -178,14 +178,16 @@ async function replayNativePlaytest(archive, { godot, timeline: requestedTimelin
   if (checkpointStep !== undefined && (replayStart || header.clip || header.contract.checkpointVersion !== 1
     || !Number.isSafeInteger(checkpointStep) || checkpointStep < 1 || checkpointStep >= through))
     throw Error('Native checkpoint qualification requires a full archive and a preceding frame');
-  const checkpoint = takeoverCheckpoint ? expected
-    : checkpointStep === undefined ? retained?.frame : archive.frameTarget(timeline, checkpointStep).frame;
+  const selected = takeoverCheckpoint ? { frame: expected, frameId: resolvedId }
+    : checkpointStep === undefined ? retained : archive.frameTarget(timeline, checkpointStep);
+  const checkpoint = selected?.frame;
   if (checkpoint && header.contract.version === 2 && !header.contract.checkpointTakeover)
     throw Error('This project requires replay from its initial state');
   const loadResource = async sha => (await archive.asset('packs/' + sha + '.pck')).bytes;
   const pack = await loadResource(header.artifactSet?.bootstrap.sha256 ?? header.packs[0]);
   return nativeDriver({ godot, pack, resources: header.artifactSet?.resources, loadResource, through, checkpoint,
-    history: retained ? retained.history : checkpoint && archive.checkpointStoreHistory(timeline, checkpoint.step),
+    expectedFrameId: selected?.frameId,
+    history: retained ? retained.history : checkpoint && archive.checkpointStoreHistory(timeline, checkpoint.step, selected.frameId),
     contract: header.contract, initial: header.initial, storeHistoryDurationMs: header.storeHistoryDurationMs,
     expected, screenshot, hit, advances, inputHandoff, rolling, signal, timeout,
     readFrames: (first, last) => compareCommits ? archive.checkedReplayFrames(timeline, first, last) : archive.replayFrames(timeline, first, last),

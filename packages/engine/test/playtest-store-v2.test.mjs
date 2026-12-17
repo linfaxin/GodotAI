@@ -308,6 +308,20 @@ test('v2 migration distinguishes an edited self-assignment from a replacement', 
   }
 });
 
+test('v2 catching a reentrant commitChange cannot make the outer step publishable', () => {
+  const store = create({ count: 0 });
+  const before = store.storeHistory.dump();
+  store.begin(1);
+  store.commitChange('outer', draft => {
+    draft.count++;
+    assert.throws(() => store.commitChange('inner', next => { next.count++; }), /cannot reenter/);
+  });
+  assert.throws(() => store.finish(), /cannot reenter/);
+  store.abort();
+  assert.deepEqual(store.value, { count: 0 });
+  assert.deepEqual(store.storeHistory.dump(), before);
+});
+
 test('v2 compatibility call limit counts the outer recipe and every deferred editor', () => {
   for (const nested of [1023, 1024]) {
     const store = create({ count: 0 });
