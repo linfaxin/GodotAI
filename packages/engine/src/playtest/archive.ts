@@ -1423,8 +1423,8 @@ export class PlaytestArchive {
   }
 
   private requireForkParent(parent: string) {
-    if (this.strictRolling && (parent !== 'original' || this.chain(parent)[0].state !== 'complete'))
-      throw new PlaytestArchiveError('not_ready', 'Strict rolling requires a completed original timeline as the parent');
+    if (this.strictRolling && this.chain(parent).at(-1)!.state !== 'complete')
+      throw new PlaytestArchiveError('not_ready', 'Strict rolling requires a completed parent timeline');
   }
 
   private inheritRetention(id: string, parent: string) {

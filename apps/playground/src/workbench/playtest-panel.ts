@@ -487,11 +487,12 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const canStart = canContinue && !clip && (position.step > 0 || !!position.frameId && includesBaseline(summary!, position.path));
     const strict = !!summary && isStrictRolling(summary.header);
     const strictOriginal = strict && head?.id === 'original';
-    const canBranch = !strict || strictOriginal && head.state === 'complete';
+    const canBranch = !strict || head?.state === 'complete';
     const canFork = canStart && canBranch;
     // Strict children can write their own suffix, including the first frame after the cut.
     const canContinueHere = canStart && position.step > 0 && !!position.frameId
-      && (!strict || !strictOriginal && head.state !== 'recording' && position.step >= head.cut);
+      && (!strict || !strictOriginal && head.state !== 'recording' && position.step >= head.cut
+        && (head.state === 'complete' || !summary!.paths.some(child => child.parent === head.id && child.cut > position.step)));
     const seeking = resumeTargetInFlight();
     const caption = resumeAfter ? '取消待播' : '继续原输入';
     if (resumeButton.textContent !== caption) resumeButton.textContent = caption;
@@ -515,7 +516,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const unconfirmedView = !!viewing && !position;
     // At step zero only the first input can create a playable strict branch.
     const initial = frameId ? frameId.startsWith('initial:') : stepControl.valueAsNumber === 0;
-    const branchDisabled = busy || !summary || !!clip || !canBranch || strictOriginal && initial;
+    const branchDisabled = busy || !summary || !!clip || !canBranch || strict && initial;
     get('playtest-branch-name').toggleAttribute('disabled', branchDisabled);
     get('playtest-branch-switch').toggleAttribute('disabled', branchDisabled);
     get('playtest-create-branch').toggleAttribute('disabled', branchDisabled || unconfirmedView);

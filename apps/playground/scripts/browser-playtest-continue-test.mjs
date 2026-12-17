@@ -59,8 +59,9 @@ try {
     const post = Worker.prototype.postMessage;
     const listen = Worker.prototype.addEventListener;
     Worker.prototype.postMessage = function (message, ...rest) {
-      if (message?.op === 'continue-and-append-first') {
-        globalThis.continuations.requests.push({ archive: message.expectedArchiveId, fallback: message.fallback, frameId: message.head.source.frameId });
+      if (message?.op === 'continue-and-append-first' || message?.op === 'fork-and-append-first') {
+        globalThis.continuations.requests.push({ archive: message.expectedArchiveId,
+          fallback: message.fallback ?? message.path, frameId: message.head?.source.frameId ?? message.frameId });
         globalThis.continuations.receiptOnly.push(message.receiptOnly);
         if (globalThis.continuations.dropNext) {
           drops.set(this, message.id);
@@ -522,7 +523,7 @@ try {
   await status('分支已就绪');
   await finishHostCapture();
 
-  // Strict rolling keeps the original immutable and allows only one level of branches.
+  // Completed strict branches can fork both before and after their cut.
   const counter = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
   counter.files['/src/Counter.ts'] = counter.files['/src/Counter.ts']
     .replace('version: 1, stateVersion:', "version: 2, archiveProtocol: 9, storeHistoryMode: 'dense', stateVersion:")
@@ -550,14 +551,17 @@ try {
   assert(checkout.ok, JSON.stringify(checkout));
   assert.equal(checkout.result.parked.step, 2);
   assert.equal(JSON.parse(await control('evidence').textContent()).restoredFrom, 2);
-  for (const [timeline, step] of [['original', 3], ['child', 1], ['child', 2], ['original', 3]]) {
+  const restoreStrict = async (timeline, step) => {
     await control('path').selectOption(timeline);
     await control('step').fill(String(step));
     await click('restore');
     await status('已恢复第 ' + step + ' 步');
     await page.waitForFunction(() => !document.getElementById('playtest-restore').disabled);
+  };
+  for (const [timeline, step] of [['original', 3], ['child', 1], ['child', 2], ['original', 3]]) {
+    await restoreStrict(timeline, step);
     for (const name of ['takeover', 'fork-current', 'create-branch'])
-      assert.equal(await control(name).isEnabled(), timeline === 'original', name);
+      assert(await control(name).isEnabled(), name);
     assert.equal(await control('continue-here').isVisible(), timeline === 'child');
     assert.equal(await control('continue-here').isEnabled(), timeline === 'child' && step >= 2);
   }
@@ -565,6 +569,64 @@ try {
   await click('takeover');
   await status('分支已就绪');
   await finishHostCapture();
+
+  // CLI branches from the child's own suffix. The workbench must also preserve it after a lost first ACK.
+  const childFile = path.join(out, 'strict-child.godotrecord');
+  const grandFile = path.join(out, 'strict-grand.godotrecord');
+  const child = command('branch', strictFile, '--step', '2', '--name', 'child', '--input', rollingInput, '--out', childFile);
+  assert.equal(child.committedThrough, 106);
+  const sourceHash = await read(childFile, archive => archive.timelineDigest('child', 106));
+  const nested = command('branch', childFile, '--timeline', 'child', '--step', '4', '--name', 'nested',
+    '--input', rollingInput, '--out', grandFile);
+  assert.equal(nested.committedThrough, 108);
+  const checkNested = (file, name) => read(file, async archive => {
+    assert.equal(archive.paths().length, 3);
+    const head = archive.paths().find(p => p.id === name);
+    assert.equal(head.parent, 'child');
+    assert.equal(head.cut, 4);
+    assert.equal(archive.frameTarget(name, 4).frameId, archive.frameTarget('child', 4).frameId);
+    assert.notEqual(archive.frameTarget(name, 5).frameId, archive.frameTarget('child', 5).frameId);
+    assert.equal(await archive.timelineDigest('child', 106), sourceHash);
+  });
+  await checkNested(grandFile, 'nested');
+  assert.equal(await read(childFile, archive => archive.paths().length), 2);
+  const interrupted = new DatabaseSync(grandFile);
+  try { interrupted.exec("UPDATE paths SET state='interrupted' WHERE id='child'"); }
+  finally { interrupted.close(); }
+  await open(grandFile);
+  for (const step of [3, 4, 106]) {
+    await restoreStrict('child', step);
+    assert(await control('takeover').isDisabled());
+    assert.equal(await control('continue-here').isEnabled(), step >= 4);
+  }
+  await open(childFile);
+  const start = await page.evaluate(() => globalThis.continuations.requests.length);
+  const selection = { timeline: 'child', step: 4, mode: 'fork' };
+  await hostContinue(selection);
+  await hostReady('分支已就绪');
+  await page.evaluate(() => globalThis.hostTakeover.controller.abort());
+  assert.equal((await hostReply()).error.code, 'cancelled');
+  await status('接管已取消，预览已停止');
+  await hostContinue(selection);
+  await hostReady('分支已就绪');
+  const lost = await page.evaluate(() => {
+    globalThis.continuations.dropNext = true;
+    return globalThis.continuations.lost;
+  });
+  await hostInput();
+  await page.waitForFunction(count => globalThis.continuations.lost > count, lost);
+  await page.evaluate(() => globalThis.continuationWorker.dispatchEvent(new Event('messageerror')));
+  const recovered = await hostReply();
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.result.source.timeline, 'child');
+  assert.equal(recovered.result.retentionSeconds, 0);
+  const writes = await page.evaluate(() => globalThis.continuations);
+  assert.deepEqual(writes.receiptOnly.slice(start), [false, true]);
+  assert.deepEqual(writes.requests.slice(start), [writes.requests[start], writes.requests[start]]);
+  assert.equal(writes.requests[start].fallback, recovered.result.timeline);
+  await finishHostCapture(['complete', 'queue-capacity']);
+  await checkNested(await download('strict-recovered'), recovered.result.timeline);
+  result.strictNested = { cli: true, cancelledBeforeInput: true, recoveredFirstWrite: true };
 
   Object.assign(result, { cancelledBeforeInput: true, replacedThrough: replaced.committedThrough,
     automaticBranch: branched.timeline, branchThrough: branched.committedThrough, receiptsRecovered: traces.lost,
