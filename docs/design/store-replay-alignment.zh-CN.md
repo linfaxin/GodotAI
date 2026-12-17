@@ -1,6 +1,6 @@
 # GodotAI Store 回放对齐实施方案
 
-> 检查点错线修复、严格滚动扩展、多级分支与普通项目接管的验收计划见[第 27 版实施方案](store-replay-alignment-v27.zh-CN.md)。
+> 检查点错线修复、接管输入回归、严格滚动多级分支及发布顺序见[第 31 版实施方案与验收结果](store-replay-alignment-v31.zh-CN.md)。
 
 > 完整档按笔保留、普通项目接管和回归记录见[第 26 版实施方案](store-replay-alignment-v26.zh-CN.md)，包含副本验证、复跑命令和放行条件。现行接口见[试玩手册](../playtest.zh-CN.md)。
 

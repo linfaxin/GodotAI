@@ -579,16 +579,17 @@ try {
   const nested = command('branch', childFile, '--timeline', 'child', '--step', '4', '--name', 'nested',
     '--input', rollingInput, '--out', grandFile);
   assert.equal(nested.committedThrough, 108);
-  const checkNested = (file, name) => read(file, async archive => {
+  const checkNested = (file, name, expectedCount) => read(file, async archive => {
     assert.equal(archive.paths().length, 3);
     const head = archive.paths().find(p => p.id === name);
     assert.equal(head.parent, 'child');
     assert.equal(head.cut, 4);
+    assert.equal(archive.frameTarget(name, head.through).frame.store.count, expectedCount);
     assert.equal(archive.frameTarget(name, 4).frameId, archive.frameTarget('child', 4).frameId);
     assert.notEqual(archive.frameTarget(name, 5).frameId, archive.frameTarget('child', 5).frameId);
     assert.equal(await archive.timelineDigest('child', 106), sourceHash);
   });
-  await checkNested(grandFile, 'nested');
+  await checkNested(grandFile, 'nested', 0);
   assert.equal(await read(childFile, archive => archive.paths().length), 2);
   const interrupted = new DatabaseSync(grandFile);
   try { interrupted.exec("UPDATE paths SET state='interrupted' WHERE id='child'"); }
@@ -625,7 +626,7 @@ try {
   assert.deepEqual(writes.requests.slice(start), [writes.requests[start], writes.requests[start]]);
   assert.equal(writes.requests[start].fallback, recovered.result.timeline);
   await finishHostCapture(['complete', 'queue-capacity']);
-  await checkNested(await download('strict-recovered'), recovered.result.timeline);
+  await checkNested(await download('strict-recovered'), recovered.result.timeline, 1);
   result.strictNested = { cli: true, cancelledBeforeInput: true, recoveredFirstWrite: true };
 
   Object.assign(result, { cancelledBeforeInput: true, replacedThrough: replaced.committedThrough,
