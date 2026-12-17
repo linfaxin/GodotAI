@@ -105,9 +105,11 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 **严格滚动录制**适用于固定步长的 v2 dense 项目，要求 `historyRequirement: { commits: 3 }`，并在归档头记录正数的录制窗口和 Store 保留时长。玩家可见范围由已确认的尾帧按模拟时间倒推，边界同刻的输入和存档写入全部可见。窗口之外的帧 ID 和反馈链接随即失效。归档会保留恢复所需的隐藏帧，每跨过 64 帧和结束时验证一次，能从保留的检查点恢复完整历史才会删除更早数据。整档导出包含这些隐藏帧。长按、稀疏写入或大状态可能使文件持续增大，达到 320 MiB 预算时停止写入并保留已确认的前缀。
 
-严格滚动原线完成后固定。在任意可见位置选择「从这里继续玩（新分支）」，首次输入新操作时会建立一级分支，原线保持不变。第 0 步可见时也用这个入口，面板会禁用手动创建空分支。切换活动时间线时优先从末帧检查点恢复，支持超过 36,000 步的长档。
+严格滚动原线完成后固定。选中已完成的原线或分支，可以从任意可见位置选择「从这里继续玩（新分支）」。首次输入写入成功后才会建立新分支，提前取消会保留原记录。第 0 步可见时也用这个入口，面板会禁用手动创建空分支。「从停帧立即分支并接管」则在核验停帧后立即建支。切换活动时间线时优先从末帧检查点恢复，支持超过 36,000 步的长档。
 
-分支继承原线的可见起点并保留全部后续。面板会禁用再次建分支的操作。分叉点之前不能续写，从分叉点起可选择「从这里继续」替换独占后续或在末尾追加。CLI 可省略 `--retain-seconds` 或传 `0`，API 可省略 `retentionSeconds` 或传 `0`。下文的续录窗口选项只适用于非严格滚动归档。
+新分支以所选线为父线。即使切点位于继承段，所选线上的反馈也可能与原线不同。所有分支共享原线的可见起点并保留各自的全部后续。例如，子线从第 160 步写到 220 时，可以在第 200 步建立孙线，同时保留子线的第 201–220 步。含多级严格分支的归档需要新版读端，请先升级读取这些归档的工作台和 CLI。
+
+分叉点之前不能原地续写。从分叉点起，「从这里继续」可以替换独占后续或在线头追加。如有其他分支仍引用选中帧之后的内容，工作台会保留后续并从已完成的当前线派生新分支。当前线未完成时不能新建分支。CLI 显式截断共享后续会被拒绝。严格滚动分支的 CLI 可省略 `--retain-seconds` 或传 `0`，API 可省略 `retentionSeconds` 或传 `0`。下文的续录窗口选项只适用于非严格滚动归档。
 
 在暂停的时间线设置「续录保留」，可以沿用归档默认、保留全部后续，或选择最近 10、30、60 秒。立即分支、接管新分支和替换独占后续都会使用本次选择。通过 API 调用 `fork_playtest_from_current_frame` 时沿用归档默认值。扩大窗口或改为保留全部后续时，从当前最早保留步继续积累新帧。
 
@@ -696,7 +698,7 @@ node scripts/playtest-archive.mjs branches branched.godotrecord truncate --timel
 
 `create` 从指定位置建立已完成的命名分支，继承原帧 ID，无需运行游戏。省略位置时取所选时间线末帧，省略时间线时取活动时间线。可通过 `--dry-run` 在暂存档试建或用 `--out` 生成新归档。工作台可从所选帧建分支，Agent 可调用 `create_playtest_branch`。
 
-CLI 的 `branches FILE create --compat --name 第一条路线 --out next.godotrecord` 或 Agent 的 `create_playtest_branch` 加 `checkout: true` 会在同一事务内创建和检出分支。名称允许中文、归一化空白后限 32 个 UTF-16 代码单元，后续寻址使用返回的 `head.timeline`。省略位置或指定 `--step last` 选中父时间线末帧，指定历史位置需传稳定的 `--frame-id`。分支的 `createdFrom` 保存创建时的来源时间线、步号、帧 ID 和操作类型。离线创建不会启动游戏。
+CLI 的 `branches FILE create --compat --name 第一条路线 --out next.godotrecord` 或 Agent 的 `create_playtest_branch` 加 `checkout: true` 会在同一事务内创建和检出分支。名称允许中文、归一化空白后限 32 个 UTF-16 代码单元，后续寻址使用返回的 `head.timeline`。省略位置或指定 `--step last` 选中父时间线末帧，指定历史位置需传稳定的 `--frame-id`。分支的 `createdFrom` 保存创建时的来源时间线、步号、帧 ID 和操作类型。删除中间分支后，该来源可能已经不存在，恢复时请使用当前时间线和帧 ID。离线创建不会启动游戏。
 
 在已核验的停帧使用工作台“从停帧立即分支并接管”或 `fork_playtest_from_current_frame({ archiveId, timeline, step, frameId, runId, positionId, name })`。请原样传回 `parked` 中的身份字段。初次定位可省略 `positionId`，等同于 0。原地重定位成功后，即使步号和帧 ID 没变，旧请求也会被拒绝。确认回滚后继续使用原位置。旧驱动省略接管回执中的位置序号时，工作台以接管前的 `describe` 核对位置。调用方仍须传回最近的停帧序号。省略 `name` 会生成唯一名称。需要支持该命令的驱动、稳定帧 ID、没有待消费事件并且当前状态及域存档与目标一致。成功创建后立即切换，不等待新输入。检查 `ready` 判断预览是否已允许接管，若为 `false`，分支已经持久化，请按 `reason` 恢复接管，避免再次创建。原有“从这里继续玩（新分支）”仍在写入首个新帧时创建。
 
@@ -993,7 +995,9 @@ node scripts/playtest-archive.mjs frame history-page converted.godotrecord --tim
 
 默认和 `diagnostic` 模式沿用帧末核验。声明 `commits`、`durationMs` 或 `full` 时，新录制及后续写入要求驱动支持逐笔核验，且归档已声明的保留时长必须匹配。严格重演会比较每笔的顺序、原因、模拟时间及状态，遇到差异会报告步号及从 0 开始的笔序。即使帧末值相同也会停止。v1 缺明细时仍核对帧末，缺口或合成基线尚在当前窗口内时禁止严格接管。v2 同构建严格重演一旦缺笔就在该步停止，缺口过期也不会恢复该次重演的接管资格。字节上限截短的历史不能代替自然裁剪。
 
-使用按笔保留时，SDK 调用方须从同一个归档快照读取恢复点的帧和历史。`restore`、`restoreState` 和 `restoreInPlace` 的选项中传入 `expectedFrameId`，取自 `frameTarget` 返回的恢复点。只要提供了历史，缺少此身份或历史属于另一帧就报 `invalid-checkpoint-history`，此时应停止并重新核对位置。带输入前缀的片段可能需要从开局重演。
+**严格历史的恢复身份。** 声明 `commits`（含 `retain`）、`durationMs` 或 `full` 时，SDK 调用方须从同一归档快照读取恢复点的帧和历史。调用 `restore`、`restoreState` 或 `restoreInPlace` 时，将 `frameTarget` 返回的恢复点 ID 传给 `expectedFrameId`。如果从较早的检查点重演到选中帧，使用 `recoveryFor` 返回的恢复点 ID、帧和历史。不要从待安装的历史反推这个 ID。
+
+v2 严格历史要求 `expectedFrameId` 和历史中的 `coverage.toFrameId` 同时存在且一致。v1 严格历史仅在旧档两侧均无 ID 时允许按步号恢复。已有 SDK 调用若只传了带 ID 的历史，需要补传 `expectedFrameId`。即使 v1 调用省略或关闭 `compareCommits`，SDK 也会在发送历史前检查身份。身份不符会报 `invalid-checkpoint-history`，应停止并重新核对目标。仅在明确未安装且历史不足时，才可利用可信输入前缀重演。
 
 ```ts
 const target = archive.frameTarget(timeline, step);

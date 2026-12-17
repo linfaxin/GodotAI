@@ -100,6 +100,14 @@ for (const id of [-7, 0, 65535, 65536, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_
     const [child] = frames();
     assert.deepEqual(child.store, { down: 2, up: 1, cancel: 0, clicks: 1, inside: {} });
     assert.deepEqual(child.effects, [pointerEffect(point(id, 'up'))]);
+
+    const canceled = await restore(t, archive, 2);
+    const { request } = await canceled.session.send('takeover', handoff);
+    await canceled.session.captureStep(input(point(id, 'cancel')), { fromStep: 2, takeoverRequest: request });
+    const [cancel] = canceled.frames();
+    assert.deepEqual(cancel.pointers, []);
+    assert.deepEqual(cancel.store, { down: 2, up: 0, cancel: 1, clicks: 0, inside: {} });
+
     archive.forkAndAppendFirst('child', 'original', 2, child, undefined, target.frameId);
     archive.finish('child', 'complete');
     await archive.validatePortable();

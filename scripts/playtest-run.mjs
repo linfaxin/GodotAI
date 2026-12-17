@@ -570,8 +570,8 @@ export async function branchPlaytest(source, { timeline: requestedTimeline, step
       const cut = frameId === undefined ? step ?? parent?.through : archive.frameTarget(timeline, step, frameId).step;
       if (!parent || !Number.isSafeInteger(cut) || cut < Math.max(1, archive.visibleStartFor(timeline)) || cut > parent.through)
         throw Error('Branch step is outside the committed timeline');
-      if (archive.strictRolling && (timeline !== 'original' || parent.state !== 'complete'))
-        throw Error('Strict rolling requires a completed original timeline as the branch parent');
+      if (archive.strictRolling && parent.state !== 'complete')
+        throw Error('Strict rolling requires a completed parent timeline');
       if (paths.some(path => path.id === name || path.label === name)) throw Error('Playtest branch already exists: ' + name);
       if (paths.length >= 128) throw Error('Branch exceeds capacity');
       const capture = await captureContinuation(archive, parent, cut, name, script, { timeout, signal, replayPrefix,

@@ -83,9 +83,11 @@ for (const count of [64, 129, 256]) test(`${count} Store writes on down survive 
   const reopened = PlaytestArchive.open(sql);
   await reopened.validatePortable();
   const read = async (first, last) => reopened.checkedReplayFrames('original', first, last);
-  const checkpoint = step => [reopened.frameTarget('original', step).frame, 3, read, {
-    history: reopened.checkpointStoreHistoryReceipt('original', step).history, compareCommits: true,
-  }];
+  const checkpoint = step => {
+    const { frame, frameId } = reopened.frameTarget('original', step);
+    return [frame, 3, read, { expectedFrameId: frameId,
+      history: reopened.checkpointStoreHistory('original', step, frameId), compareCommits: true }];
+  };
   const expected = { v: count, score: count - 3, length: count + 1, initial: 0, ups: 1 };
   assert.deepEqual(baseline.frames()[2].store, expected);
   for (const mode of ['direct', 'in-place', 'prepare', 'resume', 'in-place-resume', 'rollback-resume']) {

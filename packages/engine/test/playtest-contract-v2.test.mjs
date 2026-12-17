@@ -162,21 +162,21 @@ async function capture(t, count, initial) {
   archive.append('original', [row]);
   archive.finish('original', 'complete');
   const reopened = PlaytestArchive.open(db);
-  const saved = reopened.frameTarget('original', 1).frame;
+  const { frame: saved, frameId: expectedFrameId } = reopened.frameTarget('original', 1);
   assert.equal(saved.storeCommits.length, count);
-  return { row: saved, header: reopened.header, ...reopened.checkpointStoreHistoryReceipt('original', 1),
+  return { row: saved, expectedFrameId, header: reopened.header, ...reopened.checkpointStoreHistoryReceipt('original', 1, expectedFrameId),
     read: async (first, last) => reopened.checkedReplayFrames('original', first, last) };
 }
 
 test('v2 admits 8192 small commits in one step and refuses 8193 before publishing the frame', async t => {
-  const { row, history } = await capture(t, 8192);
+  const { row, history, expectedFrameId } = await capture(t, 8192);
   assert.equal(validPlaytestFrame(row, { ...project, version: 1 }, 1), false);
   const h = await driver(t, 0);
-  await h.session.restoreState(row, 1, async () => [], { history });
+  await h.session.restoreState(row, 1, async () => [], { history, expectedFrameId });
   const restored = h.store.storeHistory;
   assert.equal(restored.getFrameInfoAt(restored.getCurrentFrameIndex() - 3).state.v, 8189);
   const full = await driver(t, 0, undefined, { ...project, historyRequirement: 'full' });
-  await assert.rejects(full.session.restoreState(row, 1, async () => [], { history }), /checkpoint-history-insufficient/);
+  await assert.rejects(full.session.restoreState(row, 1, async () => [], { history, expectedFrameId }), /checkpoint-history-insufficient/);
   assert.equal(full.installed(), 0);
   const overflow = await driver(t, 8193);
   await overflow.session.send('record', strict);
@@ -190,11 +190,11 @@ test('v2 admits 8192 small commits in one step and refuses 8193 before publishin
 test('v2 rejects a byte-trimmed checkpoint before installation but can replay the complete frame and take over', async t => {
   // Only v changes. The dense frame fits, but the checkpoint also needs its baseline.
   const initial = { v: 0, name: '静'.repeat(21_650) };
-  const { row, header, history, coverage, read } = await capture(t, 128, initial);
+  const { row, header, history, expectedFrameId, coverage, read } = await capture(t, 128, initial);
   assert.equal(coverage.status, 'partial');
   assert.deepEqual(coverage.reasons, ['byte_limit']);
   const direct = await driver(t, 0, undefined, project, initial);
-  await assert.rejects(direct.session.restoreState(row, 1, read, { history }), /checkpoint-history-insufficient/);
+  await assert.rejects(direct.session.restoreState(row, 1, read, { history, expectedFrameId }), /checkpoint-history-insufficient/);
   assert.equal(direct.installed(), 0);
   assert(!direct.sent.some(p => p.command === 'restore-checkpoint' || p.command === 'checkpoint-history-chunk'));
 
@@ -208,7 +208,7 @@ test('v2 rejects a byte-trimmed checkpoint before installation but can replay th
 });
 
 test('history fragments detect changes after sending, strict replay detects changes before sending', async t => {
-  const { row, history, header } = await capture(t, 1024);
+  const { row, history, expectedFrameId, header } = await capture(t, 1024);
   const change = text => text.replace('"v":1021', '"v":1022');
   assert.notEqual(change(history), history);
   for (const fault of ['modified', 'reordered', 'checksum', 'version']) {
@@ -220,12 +220,12 @@ test('history fragments detect changes after sending, strict replay detects chan
       }
       if (packet.command === 'restore-checkpoint' && fault === 'checksum') delete packet.historyChecksum;
     });
-    await assert.rejects(h.session.restoreState(row, 1, async () => [], { history }),
+    await assert.rejects(h.session.restoreState(row, 1, async () => [], { history, expectedFrameId }),
       fault === 'version' ? /incompatible-contract/ : /invalid-checkpoint-history/);
     assert.deepEqual([h.installed(), h.store.value.v], [0, 0]);
   }
   const prior = await driver(t, 0);
-  await prior.session.restoreState(row, 1, async () => [], { history: change(history) });
+  await prior.session.restoreState(row, 1, async () => [], { history: change(history), expectedFrameId });
   assert.ok(prior.sent.slice(1).every(p => p.contractVersion === 2));
   assert.equal(prior.sent.at(-1).historyChecksum, frameChecksum([change(history)]));
   const restored = prior.store.storeHistory;
@@ -258,18 +258,19 @@ test('only checkpointTakeover permits a v2 installation, and a correlated refusa
 
 test('history and frame transport admit exactly 8 MiB and 1 MiB and reject one extra byte before staging', async t => {
   const saved = await capture(t, 3);
+  const { expectedFrameId } = saved;
   const row = { ...saved.row, padding: '' };
   row.padding = 'a'.repeat(CAPTURE_FRAME_BYTES - bytes(row));
   const history = saved.history.padEnd(8 * CAPTURE_FRAME_BYTES);
   assert.equal(Buffer.byteLength(history), 8 * CAPTURE_FRAME_BYTES);
   const h = await driver(t, 0);
-  await h.session.restoreState(row, 1, async () => [], { history });
+  await h.session.restoreState(row, 1, async () => [], { history, expectedFrameId });
   assert.equal(h.installed(), 1);
   assert.equal(h.sent.filter(p => p.command === 'checkpoint-history-chunk').length, 512);
   assert.ok(h.sent.some(p => p.command === 'command-payload-part'));
   const over = await driver(t, 0);
-  await assert.rejects(over.session.restoreState({ ...row, padding: row.padding + 'a' }, 1, async () => [], { history }));
-  await assert.rejects(over.session.restoreState(row, 1, async () => [], { history: history + ' ' }));
+  await assert.rejects(over.session.restoreState({ ...row, padding: row.padding + 'a' }, 1, async () => [], { history, expectedFrameId }));
+  await assert.rejects(over.session.restoreState(row, 1, async () => [], { history: history + ' ', expectedFrameId }));
   assert.ok(over.sent.every(p => p.command === 'describe'));
   assert.equal(over.installed(), 0);
 });

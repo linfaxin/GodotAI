@@ -71,7 +71,14 @@ export interface PlaytestTransport {
 }
 
 type ReadFrames = (first: number, last: number) => Promise<PlaytestFrame[]>;
-type SourceOptions = { expectedFrameId?: string; signal?: AbortSignal; progress?: (step: number, target: number) => void; history?: string; compareCommits?: boolean };
+type SourceOptions = {
+  /** ID from the independently selected checkpoint. Required for strict history except ID-less v1 archives. */
+  expectedFrameId?: string;
+  signal?: AbortSignal;
+  progress?: (step: number, target: number) => void;
+  history?: string;
+  compareCommits?: boolean;
+};
 
 export type PlaytestCandidateMode = 'regression' | 'repair';
 
@@ -483,13 +490,20 @@ export class PlaytestSession {
       const contract = driver.contract!;
       if (!driver.checkpointHistory || !driver.initial) throw new PlaytestCommandRejected('checkpoint-history-insufficient');
       const error = checkpointHistoryError(contract.historyRequirement, history, frame.step, driver.storeHistoryDurationMs,
-        contract.variableDelta ? undefined : playtestSimulationStep(frame), driver.initial.store, options);
+        contract.variableDelta ? undefined : playtestSimulationStep(frame), driver.initial.store,
+        { contractVersion: contract.version, expectedFrameId });
       if (error) throw new PlaytestCommandRejected(error);
     }
     if (history === undefined) return {};
     const identity = expectedFrameId === undefined ? {} : { expectedFrameId };
     if (history.length > MAX_CHECKPOINT_HISTORY_BYTES || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES)
       throw Error('Invalid checkpoint Store history');
+    // Legacy v1 drivers may install a sibling history without checking the selected frame.
+    if (!options.compareCommits && this.contract?.version === 1) {
+      const error = checkpointHistoryError(this.contract.historyRequirement, history, frame.step,
+        undefined, undefined, undefined, { expectedFrameId });
+      if (error === 'invalid-checkpoint-history') throw new PlaytestCommandRejected(error);
+    }
     if (history.length <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES &&
       playtestBytes(JSON.stringify(history)) <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES) return { history, ...identity };
     const capabilities = driver ?? await this.send('describe');

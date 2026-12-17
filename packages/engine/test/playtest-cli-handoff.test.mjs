@@ -91,9 +91,22 @@ async function fixture() {
     const archive = await createPortableFixture(adaptPlaytestDatabase(database), undefined, { contract, initial: options.initial });
     archive.append('original', source);
     archive.finish('original', 'complete');
-    return { options, source, checkpoint: { checkpoint: source[0], history: archive.checkpointStoreHistoryReceipt('original', 1).history } };
+    const { frameId, frame } = archive.frameTarget('original', 1);
+    return { options, source, checkpoint: { checkpoint: frame, expectedFrameId: frameId,
+      history: archive.checkpointStoreHistory('original', 1, frameId) } };
   } finally { database.close(); }
 }
+
+test('native handoff never retries a checkpoint identity error as a prefix replay', async () => {
+  const { options, source, checkpoint } = await fixture();
+  const wrong = { ...checkpoint, expectedFrameId: crypto.randomUUID() };
+  const { result, commands, captured } = await native({ ...options, ...wrong }, source);
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /invalid-checkpoint-history/);
+  assert.equal(result.checkpointFailed, false);
+  assert(!commands.some(c => ['restore-checkpoint', 'prepare', 'takeover'].includes(c.command)));
+  assert.deepEqual(captured, []);
+});
 
 test('native script handoff uses the actual until receipt after both strict replay and direct checkpoint recovery', async () => {
   const { options, source, checkpoint } = await fixture();

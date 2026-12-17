@@ -897,7 +897,7 @@ export class PlaytestArchive {
     for (const entry of paths) archive.chain(entry.id, paths);
     if (archive.strictRolling) {
       const root = paths.find(path => path.id === 'original')!;
-      if (root.cut !== 0 || paths.some(path => path !== root && (path.parent !== root.id || root.state !== 'complete'
+      if (root.cut !== 0 || paths.some(path => path !== root && (root.state !== 'complete'
         || path.retainedFrom !== root.retainedFrom || path.cut < root.visibleStart!)))
         throw new PlaytestArchiveError('invalid_archive', 'Invalid strict rolling timeline');
     }
@@ -1423,8 +1423,8 @@ export class PlaytestArchive {
   }
 
   private requireForkParent(parent: string) {
-    if (this.strictRolling && (parent !== 'original' || this.chain(parent)[0].state !== 'complete'))
-      throw new PlaytestArchiveError('not_ready', 'Strict rolling requires a completed original timeline as the parent');
+    if (this.strictRolling && this.chain(parent).at(-1)!.state !== 'complete')
+      throw new PlaytestArchiveError('not_ready', 'Strict rolling requires a completed parent timeline');
   }
 
   private inheritRetention(id: string, parent: string) {

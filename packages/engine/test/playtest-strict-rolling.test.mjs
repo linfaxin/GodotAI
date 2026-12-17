@@ -13,6 +13,7 @@ import { CaptureEventReceiver } from '../dist/playtest/capture-frame-parts.js';
 import { retainedPlaytestSource } from '../dist/playtest/recovery.js';
 import { PlaytestSession } from '../dist/playtest/session.js';
 import { ControlledPlaytestStore, PlaytestController, supportsPlaytestRetention } from '../dist/playtest/game.js';
+import { checkpoint, driver } from './fixtures/strict-history.mjs';
 import { contract, createPortableFixture, frame, header } from './fixtures/portable-record.mjs';
 
 const original = 'original';
@@ -152,11 +153,43 @@ test('all input-only frames at a simulation boundary remain visible', async t =>
   assert.equal(a.replayStart, 0);
 });
 
+test('strict descendants share the original window even if the intermediate parent resumes', async t => {
+  const db = database(t);
+  const a = await createPortableFixture(db, 9, options);
+  append(a, 1, 192);
+  a.finish(original, 'complete');
+  a.forkAndAppendFirst('child', original, 160, tick(161));
+  append(a, 162, 220, tick, 'child');
+  a.finish('child', 'complete');
+  a.createBranch('nested', { timeline: 'child', step: 200 });
+  const nested = PlaytestArchive.open(db);
+  const anchor = nested.frameTarget('child', 200);
+  await nested.prepareContinuationCapture('child', { from: 220, window: 0 });
+  for (const state of ['recording', 'interrupted']) {
+    if (state === 'interrupted') nested.finish('child', state);
+    const reopened = PlaytestArchive.open(db);
+    await reopened.validatePortable();
+    assert.equal(reopened.replayStartFor('nested'), 68);
+    assert.equal(reopened.visibleStartFor('nested'), 128);
+    assert.equal(reopened.recoveryFor('nested', 200, anchor.frameId).frame.step, 128);
+    assert.equal(reopened.frameTarget('nested', 200).frameId, anchor.frameId);
+    assert.throws(() => reopened.prepareFork('child', 200), { code: 'not_ready' });
+    assert.throws(() => reopened.forkAndAppendFirst('blocked', 'child', 200, tick(201)), { code: 'not_ready' });
+    assert.equal(reopened.paths().length, 3);
+    reopened.prepareFork('nested', 200);
+  }
+  db.exec("UPDATE path_retention SET first=69 WHERE path='nested'");
+  assert.throws(() => PlaytestArchive.open(db), /Invalid strict rolling timeline/);
+  db.exec("UPDATE path_retention SET first=68 WHERE path='nested'");
+  db.exec("UPDATE paths SET cut=127 WHERE id='nested'");
+  assert.throws(() => PlaytestArchive.open(db), /Invalid strict rolling timeline/);
+});
+
 test('a completed strict source stays immutable after child edits and deletion', async t => {
   const db = database(t);
   const a = await createPortableFixture(db, 9, options);
   append(a, 1, 192);
-  assert.throws(() => a.fork('early', original, 188), /completed original/);
+  assert.throws(() => a.fork('early', original, 188), { code: 'not_ready' });
   a.finish(original, 'complete');
   const saved = a.frameTarget(original, 192);
   assert.throws(() => a.prepareFork(original, 127), { code: 'frame_unavailable' });
@@ -174,8 +207,13 @@ test('a completed strict source stays immutable after child edits and deletion',
   assert.equal(b.visibleStartFor('child'), 128);
   assert.equal(b.replayStartFor('child'), 68);
   assert.equal(b.recoveryFor('child', 800).frame.step, 128);
-  assert.throws(() => b.createBranch('grandchild', { timeline: 'child', step: 129 }), /completed original/);
-  assert.throws(() => b.forkAndAppendFirst('grandchild', 'child', 130, tick(131)), /completed original/);
+  b.addFeedback('child', 128, 'child note', b.frameTarget('child', 128).frameId, 'child-note');
+  b.createBranch('grandchild', { timeline: 'child', step: 128 });
+  b.addFeedback('child', 128, 'late note', b.frameTarget('child', 128).frameId, 'late-note');
+  assert.equal(b.feedbackById('grandchild', 'child-note').text, 'child note');
+  assert.equal(b.feedbackById('grandchild', 'late-note').text, 'late note');
+  assert.throws(() => b.feedbackById(original, 'child-note'), { code: 'feedback_unavailable' });
+  b.deleteBranch(b.planBranchDeletion('grandchild'));
   assert.throws(() => b.frameTarget('child', undefined, saved.frameId), { code: 'frame_unavailable' });
   await assert.rejects(b.prepareContinuationCapture('child', { from: 130, window: 64 }), /entire suffix/);
   assert.equal(b.frameTarget('child', 800).frame.step, 800);
@@ -186,6 +224,70 @@ test('a completed strict source stays immutable after child edits and deletion',
   assert.equal(b.continuationExpectation(original, 192).intent, 'fork');
   assert.equal(b.frameTarget(original, 192).frameId, saved.frameId);
   assert.equal(b.paths().length, 1);
+});
+
+test('reparenting a strict descendant preserves its checkpoint, KV, identity and private history', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'playtest-nested-'));
+  const file = join(directory, 'nested.godotrecord');
+  let sqlite = new DatabaseSync(file);
+  t.after(async () => {
+    if (sqlite.isOpen) sqlite.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  let a = await createPortableFixture(adaptPlaytestDatabase(sqlite), 9, options);
+  append(a, 1, 192);
+  a.finish(original, 'complete');
+  const digest = await a.logicalTimelineDigest(original, 192);
+  a.forkAndAppendFirst('child', original, 160, tick(161));
+  append(a, 162, 220, n => tick(n, n === 201 ? 9001 : n), 'child');
+  a.finish('child', 'complete');
+  const cut = a.frameTarget('child', 200);
+  a.forkAndAppendFirst('grand', 'child', 200, tick(201), undefined, cut.frameId);
+  append(a, 202, 225, tick, 'grand');
+  a.finish('grand', 'complete');
+  assert.equal(a.continuationExpectation('child', 199).intent, 'fork');
+  assert.throws(() => a.planBranchTruncation('child', 199), { code: 'E_PLAYTEST_SUFFIX_OCCUPIED' });
+  assert.equal(a.continuationExpectation('child', 200).intent, 'replace');
+  const shared = a.frameTarget('child', 165);
+  a.addFeedback('child', 165, 'inherited', shared.frameId, 'inherited');
+  a.addFeedback('grand', 165, 'private', shared.frameId, 'private');
+  a.createBranch('sibling', { timeline: 'child', step: 180 });
+  const paths = a.paths();
+  assert.throws(() => a.deleteBranch(a.planBranchDeletion('child')), { code: 'not_ready' });
+  assert.deepEqual(a.paths(), paths);
+  assert.throws(() => a.feedbackById('sibling', 'private'), { code: 'feedback_unavailable' });
+  a.deleteBranch(a.planBranchDeletion('sibling'));
+  const wrong = checkpoint(a, 'child', 202);
+  const before = [200, 202, 225].map(step => checkpoint(a, 'grand', step));
+  assert.deepEqual(before[1][0], wrong[0]);
+  assert.notEqual(before[1][3].expectedFrameId, wrong[3].expectedFrameId);
+  const recovery = a.recoveryFor('grand', 202);
+  a.checkoutBranch('grand');
+  a.setExportedPlayhead({ timeline: 'grand', step: 200, frameId: cut.frameId });
+  const previous = a.planBranchTruncation('grand', 202, true);
+  a.deleteBranch(a.planBranchDeletion('child'));
+  assert.throws(() => a.truncateBranch(previous), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+  sqlite.close();
+  sqlite = new DatabaseSync(file);
+  a = PlaytestArchive.open(adaptPlaytestDatabase(sqlite));
+  await a.validatePortable();
+  assert.equal(a.resolveTimeline(), 'grand');
+  assert.equal(a.exportedPlayhead().frameId, cut.frameId);
+  assert.deepEqual(a.frameTarget('grand', 165, shared.frameId).frame, shared.frame);
+  for (const id of ['inherited', 'private']) assert.equal(a.feedbackById('grand', id).text, id);
+  assert.deepEqual(await a.logicalTimelineDigest(original, 192), digest);
+  assert.deepEqual(a.recoveryFor('grand', 202), recovery);
+  for (const [frame, step, , options] of before) {
+    assert.deepEqual(a.frameTarget('grand', step, options.expectedFrameId).frame, frame);
+    assert.equal(a.checkpointStoreHistory('grand', step, options.expectedFrameId), options.history);
+  }
+  assert.throws(() => a.frameTarget('grand', 202, wrong[3].expectedFrameId), { code: 'frame_unavailable' });
+  const [frame, end, read, correct] = checkpoint(a, 'grand', 202);
+  const { session, store } = driver(t, { game: strict, retention: 1000 });
+  await assert.rejects(session.restore(frame, end, read, { ...correct, history: wrong[3].history }), /invalid-checkpoint-history/);
+  await session.restore(frame, end, read, correct);
+  const h = store.storeHistory;
+  assert.equal(h.getFrameInfoAt(h.getCurrentFrameIndex() - 1).state.count, 201);
 });
 
 test('a failed physical cut rolls back the batch, and a retry never cuts twice', async t => {
@@ -289,7 +391,7 @@ test('large Store histories can replay from a hidden checkpoint past 36,000 acro
   append(source, 1, boundary);
   const anchor = source.frameTarget(original, boundary);
   await start.session.restore(anchor.frame, boundary, async () => [], {
-    history: source.checkpointStoreHistory(original, boundary), compareCommits: true,
+    history: source.checkpointStoreHistory(original, boundary, anchor.frameId), expectedFrameId: anchor.frameId, compareCommits: true,
   });
   await write(start, boundary + 1, end, row => source.append(original, [row]));
   source.finish(original, 'complete');
@@ -311,7 +413,7 @@ test('large Store histories can replay from a hidden checkpoint past 36,000 acro
     const run = largeState(t, boundary, drift);
     await run.session.restore(r.frame, target,
       async (first, last) => archive.checkedReplayFrames(path, first, last, at, revision),
-      { history: r.history, compareCommits: true });
+      { history: r.history, expectedFrameId: r.frameId, compareCommits: true });
     await run.session.send('resume');
     for (let n = boundary + 1; n <= target; n++) {
       await flush();
@@ -519,7 +621,7 @@ test('an 11-second Store restores 132 history entries across the hidden input of
     const { history, coverage } = b.checkpointStoreHistoryReceipt(original, step);
     assert.equal(coverage.entries, 132);
     const run = launch(), tail = [];
-    await run.session.restore(at.frame, step, async () => [], { history, compareCommits: true });
+    await run.session.restore(at.frame, step, async () => [], { history, expectedFrameId: at.frameId, compareCommits: true });
     await write(run, step + 1, step + 608, row => tail.push(row), n => n === step + 1 ? pointer('up') : {});
     assert.equal(tail[0].storage.score, 127);
     b.forkAndAppendFirst(path, original, step, tail[0], undefined, at.frameId);

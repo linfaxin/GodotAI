@@ -284,18 +284,20 @@ export function checkpointHistorySatisfies(requirement: PlaytestHistoryRequireme
 /** Pass the independently selected checkpoint identity for all installation requests. */
 export function checkpointHistoryError(requirement: PlaytestHistoryRequirement | undefined,
   history: unknown, step: number, retentionMs?: number, fixedStep?: number, strictInitial?: PlaytestObject,
-  target?: { expectedFrameId?: unknown }) {
+  target?: { expectedFrameId?: unknown; contractVersion?: PlaytestContract['version'] }) {
   const insufficient = 'checkpoint-history-insufficient';
   if (!strictInitial && (!requirement || requirement === 'diagnostic')) return;
   if (typeof history !== 'string' || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES) return insufficient;
   const retained = retainedCommits(requirement);
   try {
     const { frames, coverage, tickedTimeMs, initialState, currentFrameIndex } = JSON.parse(history);
-    // An unrelated history with the same step and final state can change the next input.
-    // Do not treat an identity error as a reason to try a different recovery route.
-    if (retained && target && (typeof target.expectedFrameId !== 'string' || !target.expectedFrameId
-      || coverage?.toFrameId !== target.expectedFrameId))
-      return 'invalid-checkpoint-history';
+    // Only v1 archives with no ID on either side may use positional restore.
+    // A coverage-only query (no target) never authorizes an installation.
+    if (target) {
+      const id = target.expectedFrameId;
+      const needsId = target.contractVersion === 2 || retained > 0 || id !== undefined || coverage?.toFrameId !== undefined;
+      if (needsId && (typeof id !== 'string' || !id || coverage?.toFrameId !== id)) return 'invalid-checkpoint-history';
+    }
     if (!coverage || coverage.toStep !== step || !Array.isArray(frames) || !frames.length
       || coverage.entries !== frames.length || currentFrameIndex !== frames.length - 1
       || !Number.isSafeInteger(coverage.fromStep) || coverage.fromStep < 0 || coverage.fromStep > step
@@ -2199,7 +2201,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         if (isObject(frame) && typeof frame.step === 'number') {
           const error = checkpointHistoryError(contract.historyRequirement, history, frame.step, this.game.store.storeHistory.retentionMs,
             contract.variableDelta ? undefined : typeof frame.simulationStep === 'number' ? frame.simulationStep : frame.step,
-            compareCommits ? this.initial.store : undefined, { expectedFrameId: message.expectedFrameId });
+            compareCommits ? this.initial.store : undefined, { contractVersion: contract.version, expectedFrameId: message.expectedFrameId });
           if (error) { reject(error); break; }
         }
         if (message.positionId !== undefined) {
