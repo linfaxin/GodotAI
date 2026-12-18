@@ -320,7 +320,7 @@ pnpm build:engine-js
 pnpm build:packages
 ```
 
-The full build needs a GodotJS 4.6.1 editor built from this checkout and a matching full-module, single-thread Web template. Resource preparation also needs a Godot 4.6 importer with glTF support. Set `GODOT`, `GODOT_IMPORTER` and `GODOT_WEB_TEMPLATE` as appropriate.
+Use the same Godot release (4.6.1 or 4.8 stable) for the GodotJS editor built from this checkout, the full-module single-thread Web template and the importer with glTF support. Official and custom builds of the same release can be used together. Set `GODOT`, `GODOT_IMPORTER` and `GODOT_WEB_TEMPLATE` as appropriate.
 
 ```sh
 export GODOT_SOURCE=/path/to/godot-4.6.1
@@ -335,7 +335,7 @@ For an already prepared resource tree, `node apps/playground/scripts/build.mjs -
 
 Build, dev and test commands use Worker in `dist`, `dist-2d-debug`, `dist-2d-release` and `dist-full-release`. Explicit `--out`, `PLAYGROUND_DIRECTORY` and `PLAYGROUND_TEST_DIRECTORY` override locations. Frontend refresh for Worker sites requires artifact receipt v2. Rebuild older releases with the ordinary build command. Shell-only test fixtures use `dist-shell`, and SDK conformance uses `dist-conformance`.
 
-The default product build reads the matching engine report produced by the Web wrapper. The configuration hash includes the Godot version, profile, target, module mode and LTO. Keep `GODOT_SOURCE` set for both commands when building with 4.8, or pass the matching `--engine-report`. Without either, lookup defaults to 4.6.1. Each successful engine build is retained in an immutable report-hash directory; the current report points to that archive. Use `--engine-report` for another certified build, or keep `engine-report.json` beside an explicit `GODOT_WEB_TEMPLATE`. Missing or invalid source evidence fails before resource export. An uncertified local template requires `--development` and cannot receive a site acceptance seal.
+The default product build reads the matching engine report produced by the Web wrapper. The configuration hash includes the Godot version, profile, target, module mode and LTO. Keep `GODOT_SOURCE` set for both commands when building with 4.8, or pass the matching `--engine-report`. Without either, lookup defaults to 4.6.1. When both are set, the report must match the source version. Each successful engine build is retained in an immutable report-hash directory; the current report points to that archive. Use `--engine-report` for another certified build, or keep `engine-report.json` beside an explicit `GODOT_WEB_TEMPLATE`. Missing or invalid source evidence fails before resource export. An uncertified local template requires `--development` and cannot receive a site acceptance seal.
 
 Explicit and adjacent reports both supply unspecified profile, target, LTO and module-mode defaults. Explicit CLI/environment choices remain constraints and must match the report. Published current reports can be repackaged after the original build tree is removed: compiler logs are located beside the report or its referenced immutable ZIP and verified against the recorded hash. Publication rejects output paths overlapping source reports, ZIPs, logs or immutable artifact files before creating any output.
 

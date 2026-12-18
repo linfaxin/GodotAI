@@ -13,7 +13,7 @@ for(const profile of ['full-engine-v1','engine-2d-v1'])test(profile+' candidate 
  t.after(()=>rm(root,{recursive:true,force:true}));await mkdir(site);await mkdir(reports);
  const repo=fileURLToPath(new URL('../../../',import.meta.url));
  for(const [name,source]of [['main.js.map','apps/playground/src/main.ts'],['compiler.worker.js.map','apps/playground/src/compiler.worker.ts'],['preview.js.map','apps/playground/preview.ts']])await writeFile(path.join(site,name),JSON.stringify({version:3,sources:['res://'+source],sourcesContent:[await readFile(path.join(repo,source),'utf8')],mappings:''}));
- const release={schemaVersion:2,runtimeProfile:profile,build:{sourceCertified:true},verifiedRelease:{},engine:{javascript:{sha256:'b'.repeat(64)},wasm:{sha256:'c'.repeat(64)},worklets:[{sha256:'d'.repeat(64)},{sha256:'e'.repeat(64)}]},payloads:{}};
+ const release={schemaVersion:2,runtimeProfile:profile,build:{sourceCertified:true},verifiedRelease:{},engine:{version:'4.8.stable',javascript:{sha256:'b'.repeat(64)},wasm:{sha256:'c'.repeat(64)},worklets:[{sha256:'d'.repeat(64)},{sha256:'e'.repeat(64)}]},payloads:{}};
  release.id=sha256(canonical(release));release.verifiedRelease.releaseId=release.id;
  await writeFile(path.join(site,'engine-release.json'),JSON.stringify(release));const resourceBytes=Buffer.from('resource fixture');await writeFile(path.join(site,'resource.bin'),resourceBytes);
  for(const invalidProfile of [undefined,null,'','unknown-engine-v1']){
@@ -27,7 +27,11 @@ for(const profile of ['full-engine-v1','engine-2d-v1'])test(profile+' candidate 
  }
  await writeFile(path.join(site,'engine-release.json'),JSON.stringify(release));
  const resourceAsset={path:'resource.bin',bytes:resourceBytes.length,sha256:sha256(resourceBytes)};
- await writeFile(path.join(site,'resource-build.json'),JSON.stringify({runtimeProfile:profile,engineReleaseId:release.id,exporter:{path:'/fixture/godot',version:'4.6.1.stable.fixture',sha256:'a'.repeat(64)},generatedManifest:resourceAsset,output:resourceAsset,demoPack:resourceAsset}));await writeFile(path.join(site,'index.html'),'original');
+ const writeResources=version=>writeFile(path.join(site,'resource-build.json'),JSON.stringify({runtimeProfile:profile,engineReleaseId:release.id,exporter:{path:'/fixture/godot',version,sha256:'a'.repeat(64)},generatedManifest:resourceAsset,output:resourceAsset,demoPack:resourceAsset}));
+ await writeFile(path.join(site,'index.html'),'original');
+ await writeResources('4.6.1.stable.fixture');
+ await assert.rejects(sealSiteAcceptance(site,reports,{begin:true}),/E_SITE_RESOURCE_TOOL: exporter/);
+ await writeResources('4.8.stable.fixture');
  await sealSiteAcceptance(site,reports,{begin:true});
  const context=JSON.parse(await readFile(path.join(reports,'site-start.json'),'utf8'));
  const report={status:'passed',...Object.fromEntries(['profile','releaseId','descriptorHash','candidateId','siteHash','runId'].map(key=>[key,context[key]])),testMode:'real-engine',browser:{name:'chromium',version:'test'}};

@@ -5,7 +5,7 @@ import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
 import {build} from "esbuild";
 import {catalog} from "../src/catalog.ts";
-import {prepareAssets} from "./prepare-assets.mjs";
+import {describeResourceTool,importProject,prepareAssets} from "./prepare-assets.mjs";
 import {buildFrontend} from "./build-frontend.mjs";
 import {buildPreviewHost} from './build-preview-host.mjs';
 import {buildDemoRuntime} from './build-demo-runtime.mjs';
@@ -13,7 +13,6 @@ import {writeTypeSnapshot,createTypeSnapshot} from "./build-shell.mjs";
 import {loadProductionApiProfiles,buildEngineVendor,assembleFullEngineRelease,describeAsset,writeFullEngineOutputs} from './full-engine-release.mjs';
 import {resolvePlaygroundEngine} from '../../../scripts/release/browser-engine-artifacts.mjs';
 import {profileCatalog,collectManifestPayloads} from './profile-resources.mjs';
-import {describeResourceTool} from './prepare-assets.mjs';
 import {invalidateSiteDelivery} from './site-delivery-state.mjs';
 import {executionFromReport,legacyExecution} from '../../../scripts/release/execution-contract.mjs';
 import {productOutputPath,productExportPreset,exportedExecution} from './product-execution.mjs';
@@ -37,7 +36,7 @@ const run=(bin,args,cwd=app)=>{const r=spawnSync(bin,args,{cwd,encoding:"utf8",m
 const sha=bytes=>createHash("sha256").update(bytes).digest("hex");
 const workspace=path.resolve(argument('--work-dir')??path.join(repo,'work/playground',runtimeProfile,...(executionModel==='window'?[]:[executionModel]),target,`site-${templateHash.slice(0,12)}-${process.pid}`)),project=path.join(workspace,'export-project');
 if([repo,app,seedProject,dist].some(directory=>directory===workspace||directory.startsWith(workspace+path.sep))||workspace.startsWith(seedProject+path.sep)||workspace.startsWith(dist+path.sep))throw Error('Build work directory must be a dedicated workspace independent of source project and output');
-const exporter=await describeResourceTool(host);
+const exporter=await describeResourceTool(host,engineReport?.godotVersion);
 await fs.mkdir(workspace,{recursive:true});
 if(!process.argv.includes('--skip-assets')){await fs.rm(project,{recursive:true,force:true});await fs.mkdir(project,{recursive:true});for(const name of ['project.godot','main.tscn','shaders'])await fs.cp(path.join(seedProject,name),path.join(project,name),{recursive:true});}
 else{const prepared=argument('--resource-project');if(prepared){await fs.rm(project,{recursive:true,force:true});await fs.cp(path.resolve(prepared),project,{recursive:true});}await fs.access(path.join(project,'generated/assets.js'));}
@@ -48,11 +47,11 @@ await invalidateSiteDelivery(dist);
 await fs.rm(path.join(dist,'engine-release.json'),{force:true});
 if(!process.argv.includes("--skip-sdk-build")){console.log("Building engine and React SDK");console.log(run('pnpm',['--filter','@godot-js/react-browser...','build'],repo));}
 const sdkBuild=await proveWorkerSdkBuild(repo);
-if(!process.argv.includes("--skip-assets"))await prepareAssets({runtimeProfile,project,workDirectory:path.join(workspace,'asset-project'),importer:process.env.GODOT_IMPORTER??host});
+if(!process.argv.includes("--skip-assets"))await prepareAssets({runtimeProfile,project,godotVersion:exporter.version,workDirectory:path.join(workspace,'asset-project'),importer:process.env.GODOT_IMPORTER??host});
 const publicCatalog=await Promise.all(profileCatalog(catalog,runtimeProfile).map(async demo=>({...demo,runtime:'react',source:await fs.readFile(path.join(app,'src/demos',demo.file),'utf8')})));
 await write('catalog.json',JSON.stringify(publicCatalog));
 for(const name of ['host.ts','generated/vendor.js','generated/defaults.js','.godot/GodotJS/host.js'])await fs.rm(path.join(project,name),{force:true});
-console.log("Importing playground resources");console.log(run(host,["--headless","--editor","--path",project,"--import"]));
+console.log("Importing playground resources");console.log(importProject(exporter,project));
 await fs.mkdir(path.join(dist,"engine"),{recursive:true});
 await fs.writeFile(path.join(project,"export_presets.cfg"),productExportPreset({template,execution}));
 await verifyTemplate();

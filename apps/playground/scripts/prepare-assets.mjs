@@ -5,17 +5,25 @@ import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
 const app=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..");
 const repo=path.resolve(app,"../..");
+import {godotRelease,isResourceToolVersion} from "../../../scripts/release/godot-version.mjs";
 import {getEngineProfile} from "../../../scripts/release/engine-profiles.mjs";
 import {DEMO_API_VERSION,assertResourceManifest} from "./profile-resources.mjs";
 const run=(bin,args)=>{const r=spawnSync(bin,args,{encoding:"utf8",maxBuffer:16*1024*1024});const errors=(r.stderr??'').split('\n').filter(line=>/^(?:ERROR|SCRIPT ERROR):/.test(line)&&line!=='ERROR: Godot was compiled without fontconfig, system font support is disabled.');if(r.status!==0||errors.length)throw Error(`${bin} failed (${r.status})\n${r.stdout}\n${r.stderr}`);return r.stdout;};
-export async function describeResourceTool(executable){
-  if(!executable)throw Error("Set GODOT_IMPORTER to the pinned Godot 4.6.1 importer");
+export async function describeResourceTool(executable, expectedVersion){
+  if(!executable)throw Error("Set GODOT_IMPORTER to the matching Godot importer");
   let file=executable;
   if(!file.includes(path.sep)){file=undefined;for(const directory of (process.env.PATH??"").split(path.delimiter)){const candidate=path.join(directory,executable);try{await fs.access(candidate,fs.constants.X_OK);file=candidate;break;}catch{}}if(!file)throw Error("Resource tool not found: "+executable);}
   const binary=await fs.realpath(file),version=run(binary,["--version"]).trim();
-  if(!/^4\.6\.1(?:\.|$)/.test(version))throw Error("Resource tools must use Godot 4.6.1: "+version);
+  if(!isResourceToolVersion(version,expectedVersion))throw Error(`Resource tool uses Godot ${version}, expected ${expectedVersion??'4.6.1 or 4.8 stable'}`);
   return {path:binary,version,sha256:createHash("sha256").update(await fs.readFile(binary)).digest("hex")};
 }
+export function importProject(tool, project) {
+  // 4.8 can tear down EditorNode with queued imports still pending on frame one.
+  // Keep --import's scan barrier and let the editor drain deferred callbacks.
+  const settle=godotRelease(tool.version)==='4.8'?['--quit-after','30']:[];
+  return run(tool.path,['--headless','--editor','--path',project,'--import',...settle]);
+}
+
 export async function prepareAssets(options={}){
   const preparerSha256=createHash('sha256').update(await fs.readFile(fileURLToPath(import.meta.url))).digest('hex');
   const runtimeProfile=options.runtimeProfile??"full-engine-v1",profile=getEngineProfile(runtimeProfile),twoD=runtimeProfile==="engine-2d-v1";
@@ -24,7 +32,7 @@ export async function prepareAssets(options={}){
   if(project===temp||project.startsWith(temp+path.sep)||temp.startsWith(project+path.sep))throw Error("Resource and conversion projects must be independent directories");
   if(temp===app||temp.startsWith(app+path.sep)||app.startsWith(temp+path.sep))throw Error('Resource conversion work directory must be outside the application source');
   const importer=options.importer??process.env.GODOT_IMPORTER;
-  const importerTool=importer?await describeResourceTool(importer):twoD?undefined:await describeResourceTool(importer);
+  const importerTool=twoD&&!importer?undefined:await describeResourceTool(importer,options.godotVersion);
   const inputs={};
   const copyInput=async(source,destination)=>{const bytes=await fs.readFile(source);inputs[path.relative(app,source).split(path.sep).join("/")]=createHash("sha256").update(bytes).digest("hex");await fs.copyFile(source,destination);};
   const sources=JSON.parse(await fs.readFile(path.join(app,"third-party/sources.json"),"utf8"));
@@ -49,7 +57,7 @@ export async function prepareAssets(options={}){
   // Reimport the full source graph, including newly added external GLB textures.
   await fs.rm(path.join(temp,".godot"),{recursive:true,force:true});
   const godot=importerTool.path;
-  run(godot,["--headless","--editor","--path",temp,"--import"]);
+  importProject(importerTool,temp);
   console.log(run(godot,["--headless","--path",temp,"--script","res://extract.gd","--",derived]));
   for(const {id,parts} of models)if(!parts)assets[id]={uri:`res://assets/derived/${id}.res`,type:"Mesh"};
   parts=JSON.parse(await fs.readFile(path.join(derived,"models.json"),"utf8"));
