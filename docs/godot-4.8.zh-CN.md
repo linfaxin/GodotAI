@@ -173,4 +173,6 @@ node scripts/test/web-worker-transfer-probe.mjs --report "$WORK/proxy.json" \
 在编译负载较高时，Web QuickJS 曾超过 20 秒的异步用例等待时间，浏览器单测也出现过一次退出计时失败。
 保留原超时和断言，在编译结束后运行测试可减少争用。
 空项目用 `--headless --editor --quit` 立即退出时，官方 4.8 和自编译版均曾崩溃。
-使用独立缓存复测或等到 `--quit-after 30` 时均正常退出。此现象仍有待定位。
+不同构建共用 Linux 编辑器缓存时，`--import --quit-after 30` 也曾复现，不能依赖固定等待帧数。
+Playground 的模型导入器使用临时项目内的独立缓存，连续两次生成了全部 72 项资源。
+Web 导出直接使用 Godot 自带的资源扫描，省去一次编辑器启动。空项目的退出崩溃仍未定位。

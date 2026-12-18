@@ -5,7 +5,7 @@ import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
 import {build} from "esbuild";
 import {catalog} from "../src/catalog.ts";
-import {describeResourceTool,importProject,prepareAssets} from "./prepare-assets.mjs";
+import {describeResourceTool,prepareAssets} from "./prepare-assets.mjs";
 import {buildFrontend} from "./build-frontend.mjs";
 import {buildPreviewHost} from './build-preview-host.mjs';
 import {buildDemoRuntime} from './build-demo-runtime.mjs';
@@ -51,7 +51,7 @@ if(!process.argv.includes("--skip-assets"))await prepareAssets({runtimeProfile,p
 const publicCatalog=await Promise.all(profileCatalog(catalog,runtimeProfile).map(async demo=>({...demo,runtime:'react',source:await fs.readFile(path.join(app,'src/demos',demo.file),'utf8')})));
 await write('catalog.json',JSON.stringify(publicCatalog));
 for(const name of ['host.ts','generated/vendor.js','generated/defaults.js','.godot/GodotJS/host.js'])await fs.rm(path.join(project,name),{force:true});
-console.log("Importing playground resources");console.log(importProject(exporter,project));
+// Both --export-debug and --export-release wait for the initial resource scan.
 await fs.mkdir(path.join(dist,"engine"),{recursive:true});
 await fs.writeFile(path.join(project,"export_presets.cfg"),productExportPreset({template,execution}));
 await verifyTemplate();
