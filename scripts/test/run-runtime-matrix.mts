@@ -13,6 +13,7 @@ const projectPath: string = join(moduleRoot, "tests/project");
 const testsBinDir: string = join(moduleRoot, "tests/bin");
 const godotBinDir: string = join(godotRoot, "bin");
 const testSentinel: string = "GODOTJS_TEST_PROJECT_COMPLETED";
+const releaseSentinel = "GODOTJS_TEST_TEMPLATE_RELEASE";
 const testFailureSentinelPrefix: string = "GODOTJS_TEST_PROJECT_FAILED:";
 const hostFailurePatterns: RegExp[] = [
     /\[jsb]\[Error]\s+exception thrown in function:/i,
@@ -55,6 +56,9 @@ const runtimeAliasMap = new Map<string, string[]>([
     ["web", ["web-browser", "web-qjs"]],
 ]);
 const selectableRuntimeNames = new Set<string>(runtimeAliasMap.get("all"));
+// Release targets run only when explicitly selected with matching export templates.
+selectableRuntimeNames.add("linux-release");
+selectableRuntimeNames.add("web-release");
 
 interface RunCommandOptions {
     cwd?: string;
@@ -267,11 +271,20 @@ function detectBrowserExecutable() {
     return null;
 }
 
+function checkEditorCleanup(output: string) {
+    if (!process.argv.includes("--check-editor-cleanup")) return;
+    const leak = output.split(/\r?\n/).find(line =>
+        /RIDs? of type "CanvasItem" (?:was|were) leaked|resources? still in use at exit|ObjectDB instances (?:were )?leaked at exit/i.test(line)
+    );
+    if (leak) throw new Error(`editor cleanup after type generation failed: ${leak}`);
+}
+
 function runHostProject(label: string, binaryPath: string) {
-    runCommand(`${label} generate-types`, binaryPath, ["--headless", "--editor", "--generate-types", "--path", projectPath], {
+    const generation = runCommand(`${label} generate-types`, binaryPath, ["--headless", "--editor", "--generate-types", "--path", projectPath], {
         cwd: projectPath,
     });
 
+    checkEditorCleanup(generation);
     const output = runCommand(
         `${label} run`,
         binaryPath,
@@ -279,6 +292,10 @@ function runHostProject(label: string, binaryPath: string) {
         { cwd: projectPath }
     );
 
+    checkProjectOutput(label, output);
+}
+
+function checkProjectOutput(label: string, output: string) {
     if (!output.includes(testSentinel)) {
         throw new Error(`${label} did not reach sentinel log: ${testSentinel}`);
     }
@@ -297,20 +314,40 @@ function runHostProject(label: string, binaryPath: string) {
     }
 }
 
-function generateWebExportPreset(templatePath: string, exportPath: string) {
+function runLinuxRelease(exporter: string, template: string) {
+    const directory = join(testsBinDir, "linux-release-export");
+    rmSync(directory, { recursive: true, force: true });
+    ensureDir(directory);
+    const binary = join(directory, "test.x86_64");
+    const restore = generateExportPreset(template, binary, "Linux");
+    try {
+        runCommand("linux-release export", exporter, ["--headless", "--path", projectPath, "--export-release", "Linux", binary], {
+            cwd: projectPath,
+        });
+    } finally {
+        restore();
+    }
+    const output = runCommand("linux-release run", binary, ["--headless", "--audio-driver", "Dummy"], { cwd: directory });
+    if (!output.includes(releaseSentinel)) throw new Error("Linux did not start a release template");
+    checkProjectOutput("linux-release", output);
+}
+
+function generateExportPreset(templatePath: string, exportPath: string, platform: "Linux" | "Web") {
     const presetPath = join(projectPath, "export_presets.cfg");
     const previous = existsSync(presetPath) ? readFileSync(presetPath, "utf-8") : null;
     const normalizedTemplate = templatePath.replaceAll("\\", "/");
     const normalizedExportPath = exportPath.replaceAll("\\", "/");
+    // Allow three JSWorker sessions to overlap with in-flight pthread teardown.
+    const emscriptenPoolSize = 12;
     const content = `[preset.0]
 
-name="Web"
-platform="Web"
+name="${platform}"
+platform="${platform}"
 runnable=true
 dedicated_server=false
 custom_features=""
 export_filter="all_resources"
-include_filter=""
+include_filter="config/test.notcsv"
 exclude_filter=""
 export_path="${normalizedExportPath}"
 patches=PackedStringArray()
@@ -329,7 +366,8 @@ script_export_mode=2
 [preset.0.options]
 custom_template/debug="${normalizedTemplate}"
 custom_template/release="${normalizedTemplate}"
-variant/extensions_support=${process.env.GODOTJS_TEST_WEB_EXTENSIONS !== "0"}
+${platform === "Linux" ? `binary_format/architecture="x86_64"
+binary_format/embed_pck=false` : `variant/extensions_support=${process.env.GODOTJS_TEST_WEB_EXTENSIONS !== "0"}
 variant/thread_support=true
 vram_texture_compression/for_desktop=true
 vram_texture_compression/for_mobile=false
@@ -340,7 +378,7 @@ html/canvas_resize_policy=2
 html/focus_canvas_on_start=true
 html/experimental_virtual_keyboard=false
 progressive_web_app/enabled=false
-threads/emscripten_pool_size=8
+threads/emscripten_pool_size=${emscriptenPoolSize}`}
 `;
     writeFileSync(presetPath, content, "utf-8");
 
@@ -584,10 +622,11 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
     ensureDir(exportDir);
 
     const exportPath = join(exportDir, "index.html");
-    const restorePreset = generateWebExportPreset(templatePath, exportPath);
+    const restorePreset = generateExportPreset(templatePath, exportPath, "Web");
+    const exportMode = runtimeName === "web-release" ? "--export-release" : "--export-debug";
 
     try {
-        runCommand(`${label} export`, exporterPath, ["--headless", "--path", projectPath, "--export-debug", "Web", exportPath], {
+        runCommand(`${label} export`, exporterPath, ["--headless", "--path", projectPath, exportMode, "Web", exportPath], {
             cwd: projectPath,
         });
     } finally {
@@ -661,6 +700,7 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
             const workerSessions = new Set<string>();
             let settled = false;
             let failureSentinelLine: string | null = null;
+            let observedRelease = false;
             const detachEventListener = cdp.onEvent((message: CdpPipeMessage) => {
                 const method = message.method;
                 if (typeof method !== "string") {
@@ -729,6 +769,17 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
                     const line = `${sourcePrefix}${parts.join(" ")}`;
                     pushConsoleLine(line);
 
+                    // console.assert reports a CDP event in the browser backend.
+                    // QuickJS forwards exceptions through Godot's error logger.
+                    if (message.params?.type === "assert" || hostFailurePatterns.some(pattern => pattern.test(line))) {
+                        rejectWithTail(`${label}: project assertion or exception: ${line}`);
+                        return;
+                    }
+                    if (line.includes(releaseSentinel)) {
+                        observedRelease = true;
+                        console.log(`[${label}] ${line}`);
+                    }
+
                     if (line.includes(testFailureSentinelPrefix)) {
                         if (failureSentinelLine === null) {
                             failureSentinelLine = line;
@@ -746,10 +797,14 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
                         }
                     }
 
-                    if (/Godot Engine v|Build configuration:|\[worker-test\] session:\d+:done/.test(line)) {
+                    if (/Godot Engine v|Build configuration:|thread pool is exhausted|\[worker-test\] session:\d+:done/.test(line)) {
                         console.log(`[${label}] ${line}`);
                     }
                     if (line.includes(testSentinel)) {
+                        if (runtimeName === "web-release" && !observedRelease) {
+                            rejectWithTail("Web did not start a release template");
+                            return;
+                        }
                         // A completion message must not win the failure diagnostic grace period.
                         if (failureSentinelLine !== null) {
                             rejectWithTail(`${label}: reported failure sentinel: ${failureSentinelLine}`);
@@ -863,9 +918,8 @@ function isRuntimeSelected(runtimeName: string) {
 
 function buildHostRuntime(runtimeName: string) {
     if (skipBuilds) {
-        if (runtimeName === "qjs" && process.env.GODOTJS_TEST_HOST_QJS) {
-            return resolve(process.env.GODOTJS_TEST_HOST_QJS);
-        }
+        const override = process.env[`GODOTJS_TEST_HOST_${runtimeName.toUpperCase()}`];
+        if (override) return resolve(override);
         const prefix = `godot-host-${runtimeName}`;
         const files = existsSync(testsBinDir) ? readdirSync(testsBinDir) : [];
         const match = files.find((name) => name === prefix || name.startsWith(`${prefix}.`));
@@ -925,9 +979,9 @@ function buildWebRuntime(runtimeName: string) {
     const expectedTemplatePath = join(godotBinDir, expectedWebTemplateNameForRuntime(runtimeName));
 
     if (skipBuilds) {
-        const targetPath = runtimeName === "browser" && process.env.GODOTJS_TEST_WEB_BROWSER_TEMPLATE
-            ? resolve(process.env.GODOTJS_TEST_WEB_BROWSER_TEMPLATE)
-            : join(testsBinDir, targetName);
+        const override = runtimeName === "browser"
+            ? process.env.GODOTJS_TEST_WEB_BROWSER_TEMPLATE : process.env.GODOTJS_TEST_WEB_QJS_TEMPLATE;
+        const targetPath = override ? resolve(override) : join(testsBinDir, targetName);
 
         if (!existsSync(targetPath)) {
             throw new Error(`failed to locate copied ${runtimeName} web template`);
@@ -964,6 +1018,19 @@ async function main(): Promise<void> {
     ensureDir(testsBinDir);
     const results: TestResult[] = [];
 
+    const projectEditor = process.env.GODOT;
+    if (!projectEditor) throw new Error("GODOT is required for tests/project type generation");
+    const releaseTemplate = (runtime: string, key: string) => {
+        if (!selectedRuntimeFilter?.has(runtime)) return null;
+        const path = process.env[key];
+        if (!path || !existsSync(path) || !statSync(path).isFile()) {
+            throw new Error(`${runtime} requires a release template in ${key}`);
+        }
+        return resolve(path);
+    };
+    const linuxRelease = releaseTemplate("linux-release", "GODOTJS_TEST_LINUX_RELEASE_TEMPLATE");
+    const webRelease = releaseTemplate("web-release", "GODOTJS_TEST_WEB_RELEASE_TEMPLATE");
+    if (linuxRelease && !isLinux) throw new Error("linux-release requires Linux");
     const needsWebBrowser = isRuntimeSelected("web-browser");
     const needsWebQjs = isRuntimeSelected("web-qjs");
     const needsAnyWeb = needsWebBrowser || needsWebQjs;
@@ -978,7 +1045,8 @@ async function main(): Promise<void> {
         throw new Error("host-jsc runtime is only available on macOS");
     }
 
-    runCommand("build tests/project TS", "pnpm", ["-C", projectPath, "build"], { cwd: moduleRoot });
+    const projectBuild = runCommand("build tests/project TS", "pnpm", ["-C", projectPath, "build"], { cwd: moduleRoot });
+    checkEditorCleanup(projectBuild);
 
     const hostV8Binary = needsHostV8 ? buildHostRuntime("v8") : null;
     const hostQjsBinary = needsHostQjs ? buildHostRuntime("qjs") : null;
@@ -1004,17 +1072,26 @@ async function main(): Promise<void> {
         }
     }
 
+    if (linuxRelease) {
+        try {
+            runLinuxRelease(projectEditor, linuxRelease);
+            results.push({ runtime: "linux-release", status: "PASS" });
+        } catch (error) {
+            results.push({ runtime: "linux-release", status: "FAIL", error: String(error) });
+        }
+    }
+
     const webRuns = [
+        ...(webRelease ? [{ runtime: "web-release", template: webRelease }] : []),
         ...(isRuntimeSelected("web-browser") && webBrowserTemplate ? [{ runtime: "web-browser", template: webBrowserTemplate }] : []),
         ...(isRuntimeSelected("web-qjs") && webQjsTemplate ? [{ runtime: "web-qjs", template: webQjsTemplate }] : []),
     ];
 
     for (const run of webRuns) {
         try {
-            const webExporter = exporter ?? hostV8Binary;
+            const webExporter = run.runtime === "web-release" ? projectEditor : exporter ?? hostV8Binary;
             if (!webExporter) {
-                results.push({ runtime: run.runtime, status: "FAIL", error: "web runtime execution requires a matching GodotJS editor" });
-                return;
+                throw new Error("web runtime execution requires a matching GodotJS editor");
             }
 
             await runWebProject(run.runtime, webExporter, run.template, run.runtime);

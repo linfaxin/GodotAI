@@ -1,4 +1,4 @@
-import { is_instance_valid, Node, PackedScene, ResourceLoader } from "godot";
+import { is_instance_valid, Node, OS, PackedScene, print, ResourceLoader } from "godot";
 import {
 	getActiveAsyncTestCount,
 	hasActiveAsyncTests,
@@ -15,6 +15,9 @@ export default class Start extends Node {
     async _ready() {
         const createdScenes: Node[] = [];
         try {
+            if (OS.has_feature("template_release")) {
+                print("GODOTJS_TEST_TEMPLATE_RELEASE");
+            }
             const scenes = [
                 "res://tests/resource/Resource.tscn",
                 "res://tests/singleton/Singleton.tscn",
