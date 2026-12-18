@@ -13,6 +13,7 @@ const projectPath: string = join(moduleRoot, "tests/project");
 const testsBinDir: string = join(moduleRoot, "tests/bin");
 const godotBinDir: string = join(godotRoot, "bin");
 const testSentinel: string = "GODOTJS_TEST_PROJECT_COMPLETED";
+const workerMarkers = [1, 2, 3].map(session => `[worker-test] session:${session}:done`);
 const releaseSentinel = "GODOTJS_TEST_TEMPLATE_RELEASE";
 const testFailureSentinelPrefix: string = "GODOTJS_TEST_PROJECT_FAILED:";
 const hostFailurePatterns: RegExp[] = [
@@ -304,6 +305,9 @@ function checkProjectOutput(label: string, output: string) {
     if (failureLines.length > 0) {
         throw new Error(`${label} reported failure sentinel(s): ${failureLines.join(" | ")}`);
     }
+
+    const missing = workerMarkers.filter(marker => !output.includes(marker));
+    if (missing.length) throw new Error(`${label} missing ${missing.join(", ")}`);
 
     const matchedFailurePatterns = hostFailurePatterns
         .filter((pattern) => pattern.test(output))
@@ -701,6 +705,7 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
             let settled = false;
             let failureSentinelLine: string | null = null;
             let observedRelease = false;
+            let missingWorkers = workerMarkers;
             const detachEventListener = cdp.onEvent((message: CdpPipeMessage) => {
                 const method = message.method;
                 if (typeof method !== "string") {
@@ -797,6 +802,9 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
                         }
                     }
 
+                    if (line.includes("[worker-test]")) {
+                        missingWorkers = missingWorkers.filter(marker => !line.includes(marker));
+                    }
                     if (/Godot Engine v|Build configuration:|thread pool is exhausted|\[worker-test\] session:\d+:done/.test(line)) {
                         console.log(`[${label}] ${line}`);
                     }
@@ -808,6 +816,10 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
                         // A completion message must not win the failure diagnostic grace period.
                         if (failureSentinelLine !== null) {
                             rejectWithTail(`${label}: reported failure sentinel: ${failureSentinelLine}`);
+                            return;
+                        }
+                        if (missingWorkers.length) {
+                            rejectWithTail(`${label} missing ${missingWorkers.join(", ")}`);
                             return;
                         }
                         console.log(`[${label}] ${line}`);
