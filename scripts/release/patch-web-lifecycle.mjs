@@ -98,7 +98,11 @@ export function patchWebLifecycleFile(path,source){
   const code=patchRuntimePropertiesQuitFile(path,result.code).code;
   return {...result,code,changed:code!==source};
  }
- const layout=layouts[path];
+ let layout=layouts[path];
+ if(layout&&source.includes('queue_delete(RequiredParam<Object> p_object)')){
+  const sha256=path.endsWith('.h')?'d59a176f9a0e7a1ef45ccae890c8544f27b6db6686507269eb4575ba01fd61a9':'44ba9e84b53c91450b262de2075735c40a1b75aa0f34a25348e570fa3be94eba';
+  layout={sha256,edits:layout.edits.map(pair=>pair.map(text=>text.replace('rp_object','p_object')))};
+ }
  if(!layout||typeof source!=='string')throw Error('E_WEB_LIFECYCLE_PATCH_UNSUPPORTED: '+path);
  if(hash(source)!==layout.sha256){
   let original=source;

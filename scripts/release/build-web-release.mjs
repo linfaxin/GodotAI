@@ -35,7 +35,7 @@ export async function buildRelease(configuration) {
   const nativeEngine=isEngineProfile(runtimeProfile);
   if(nativeEngine&&report.status==='built'){
     if(runtimeProfile==='engine-2d-v1'&&!report.resolvedFeatures&&!report.resolvedBuildOptions)fail('E_RELEASE_PROFILE','Native 2D requires actual resolved feature evidence');
-    validateEngineProfile(runtimeProfile,{modules:report.modules,features:report.resolvedFeatures||report.resolvedBuildOptions?{...report.resolvedBuildOptions,...report.resolvedFeatures}:undefined});
+    validateEngineProfile(runtimeProfile,{godotVersion:report.godotVersion,modules:report.modules,features:report.resolvedFeatures||report.resolvedBuildOptions?{...report.resolvedBuildOptions,...report.resolvedFeatures}:undefined});
   }
   const root = dirname(configPath), output = resolve(configuration.out ?? 'scripts/jsb.web-engine/dist');
   const sourceCertified = !configuration.development && !!isSourceCertified(report);

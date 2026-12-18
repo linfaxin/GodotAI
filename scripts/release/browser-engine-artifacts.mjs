@@ -87,7 +87,7 @@ export async function resolvePlaygroundEngine(configuration){
  if(report&&(actual.executionModel??'window')!==selected.executionModel)throw Error('E_PLAYGROUND_ENGINE_REPORT: execution model differs from the requested configuration');
  for(const key of ['lto','moduleMode'])if(actual[key]!==undefined&&actual[key]!==selected[key])throw Error('E_PLAYGROUND_ENGINE_REPORT: '+key+' differs from the requested configuration');
  if(selected.lto==='thin'&&actual.jobs!==undefined&&actual.jobs!==Number(selected.jobs))throw Error('E_PLAYGROUND_ENGINE_REPORT: ThinLTO link jobs differ from the requested configuration');
- if(report?.modules)validateEngineProfile(selected.profile,{modules:report.modules,features:report.resolvedFeatures?{...report.resolvedBuildOptions,...report.resolvedFeatures}:undefined});
+ if(report?.modules)validateEngineProfile(selected.profile,{godotVersion:report.godotVersion,modules:report.modules,features:report.resolvedFeatures?{...report.resolvedBuildOptions,...report.resolvedFeatures}:undefined});
  const template=configuration.templatePath?path.resolve(configuration.templatePath):report?.template?.path?path.resolve(path.dirname(reportPath),report.template.path):defaults.templatePath;
  const templateBytes=await readFile(template),templateHash=digest(templateBytes);
  if(report&&(!report.template||report.template.sha256!==templateHash||(report.template.bytes!==undefined&&report.template.bytes!==templateBytes.length)))throw Error('E_PLAYGROUND_ENGINE_REPORT: template bytes differ from the report');

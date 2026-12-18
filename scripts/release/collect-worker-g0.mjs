@@ -63,7 +63,7 @@ export async function collectWorkerG0({engineReport,runtimeReport,out,identityRe
   const engineBytes=await readFile(engineReport),build=JSON.parse(engineBytes),rawBytes=await readFile(runtimeReport),raw=JSON.parse(rawBytes);
   if(!isSourceCertified(build))fail('Actual source-bound build evidence is required');
   const execution=executionFromReport(build,{requireWorkerAssets:true});assertExecutionAssets(execution,build.template.assets);
-  validateEngineProfile(build.runtimeProfile,{modules:build.modules,features:{...build.resolvedBuildOptions,...build.resolvedFeatures},forBuild:true});
+  validateEngineProfile(build.runtimeProfile,{godotVersion:build.godotVersion,modules:build.modules,features:{...build.resolvedBuildOptions,...build.resolvedFeatures},forBuild:true});
   if(sha(await readFile(resolve(dirname(engineReport),build.template.path)))!==build.template.sha256)fail('Actual template bytes changed');
   const directory=resolve(out??dirname(runtimeReport)+'/g0');await mkdir(directory,{recursive:true});
   const parentPath='parents/runtime.json',parentHash=await copyEvidence(runtimeReport,resolve(directory,parentPath));

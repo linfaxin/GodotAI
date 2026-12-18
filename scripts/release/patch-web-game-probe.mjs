@@ -50,8 +50,15 @@ const edits = {
 };
 export const GAME_PROBE_PATHS = Object.freeze(Object.keys(edits));
 
+function changesFor(path,source) {
+  const changes=edits[path];
+  if(path==="servers/rendering/renderer_viewport.cpp" && source.includes("DisplayServerEnums::WindowID"))
+    return changes.map(pair=>pair.map(value=>typeof value==="string"?value.replaceAll("DisplayServer::MAIN_WINDOW_ID","DisplayServerEnums::MAIN_WINDOW_ID"):value));
+  if(path!=='drivers/gles3/rasterizer_gles3.cpp'||!source.includes('glBindTexture(target, 0);'))return changes;
+  return changes.map(pair=>pair.map(text=>text.replace('glBindTexture(GL_TEXTURE_2D, 0);','glBindTexture(target, 0);')));
+}
 export function patchGameProbe(path, source) {
-  const changes = edits[path];
+  const changes = changesFor(path,source);
   if (!changes) throw Error('E_GAME_PROBE_PATCH_PATH: ' + path);
   for (const [before, after, count = 1] of changes) {
     if (source.split(after).length - 1 === count) continue;
@@ -63,6 +70,6 @@ export function patchGameProbe(path, source) {
 }
 
 export function unpatchGameProbe(path, source) {
-  for (const [before, after] of [...(edits[path] ?? [])].reverse()) source = source.replaceAll(after, before);
+  for (const [before, after] of [...(changesFor(path,source) ?? [])].reverse()) source = source.replaceAll(after, before);
   return source;
 }

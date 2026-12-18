@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 const hash=value=>createHash('sha256').update(value).digest('hex');
 export const HOST_RESOURCE_PATCH='godotjs-host-resource-owner-v1';
 const layouts={
- 'platform/web/js/libs/library_godot_os.js':{hashes:['e2b5d7ef96c55a6d3a3803af87a16429c382e97968ec1b5f57c917a63b3e2b23'],edits:[
+ 'platform/web/js/libs/library_godot_os.js':{hashes:['147dda477b8fe7abacb0191f154ed3d7ea325600184735b8b37efca7476394bf','e2b5d7ef96c55a6d3a3803af87a16429c382e97968ec1b5f57c917a63b3e2b23'],edits:[
   ['\t\t\t\t// Always deferred.\n\t\t\t\tsetTimeout(function () {\n\t\t\t\t\tcallback();\n\t\t\t\t}, 0);',`\t\t\t\t// Native FS/audio retirement remains available during cleanup-only.
 \t\t\t\tconst schedule = Module['godotjsScheduleCleanup'];
 \t\t\t\tif (typeof schedule === 'function') schedule(callback);
@@ -38,10 +38,10 @@ const layouts={
   ["   const node = new AudioWorkletNode(session.context, 'godot-processor', { outputChannelCount: [channels] });","   const node = new AudioWorkletNode(session.context, 'godot-processor', { outputChannelCount: [channels] });\n   if (!GodotRuntime.own_resource('port', node.port)) { node.disconnect(); return; }"],
   ['\t\t\tfunction gotMediaInput(stream) {',"\t\t\tfunction gotMediaInput(stream) {\n\t\t\t\tif (!GodotRuntime.own_resource('media', stream)) return;"],
  ]},
- 'platform/web/js/libs/library_godot_display.js':{hashes:['0671fb02f58a32efdaddf6b2817bd23b9d3692f6156a4cb7c3117a957025d6b7'],edits:[
+ 'platform/web/js/libs/library_godot_display.js':{hashes:['aa16efa5058eb20828a5a3c45f5952a11320c5050f83d1ed0548cd527e61163d','0671fb02f58a32efdaddf6b2817bd23b9d3692f6156a4cb7c3117a957025d6b7'],edits:[
   ['\t\t\tconst gl = GL.getContext(gl_context_handle);',"\t\t\tconst gl = GL.getContext(gl_context_handle);\n\t\t\tif (gl && !GodotRuntime.own_resource('gl', gl.GLctx)) return;"],
  ]},
- 'modules/websocket/library_godot_websocket.js':{hashes:['33d1523d2eed0b14d9e731dc20fe86b88a2a6febe409ff8e5b587a53168bedb8'],edits:[
+ 'modules/websocket/library_godot_websocket.js':{hashes:['8a013eb7b968a296573eee6b432aac9d069913c5536a6119d63614845d38a590','33d1523d2eed0b14d9e731dc20fe86b88a2a6febe409ff8e5b587a53168bedb8'],edits:[
   ["\t\tsocket.binaryType = 'arraybuffer';","\t\tif (!GodotRuntime.own_resource('network', socket)) return 0;\n\t\tsocket.binaryType = 'arraybuffer';"],
  ]},
  'modules/webrtc/library_godot_webrtc.js':{hashes:['c9321eb9398917f689f6a07b5265ca3b8b392e5080b81a6edd89d6084c948a6e','eb8af9e54fd43d1a956be826d018001baa84886bd70981f0c110ac3694100133'],edits:[
@@ -50,9 +50,19 @@ const layouts={
   ['\t\t\tconst channel = ref.createDataChannel(label, config);',"\t\t\tconst channel = ref.createDataChannel(label, config);\n\t\t\tif (!GodotRuntime.own_resource('network', channel)) return 0;"],
  ]},
 };
+function layoutFor(path,source){
+ const base=layouts[path];
+ if(path!=='platform/web/js/libs/library_godot_audio.js'||!source.includes('GodotAudio.sample_driver'))return base;
+ const position="worklet = new AudioWorkletNode(/** @type {!AudioContext} */ (ctx), 'godot-position-reporting-processor');";
+ return {hashes:['596d7d93b20872d51597e9665b1373a309b23f1fc7d9d824b53f600d0b000aaa'],edits:[
+  base.edits[0],
+  [position,position+"\n\t\t\t\tif (!GodotRuntime.own_resource('port', worklet.port)) { worklet.disconnect(); return; }"],
+  base.edits[2],base.edits[3],
+ ]};
+}
 export const HOST_RESOURCE_PATHS=Object.freeze(Object.keys(layouts));
 export function unpatchHostResourceFile(path,source){
- const layout=layouts[path];if(!layout)return source;
+ const layout=layoutFor(path,source);if(!layout)return source;
  let code=source;
  if(!layout.edits.every(([,to])=>code.includes(to)))return source;
  for(const [from,to]of [...layout.edits].reverse())code=code.replace(to,from);
@@ -60,7 +70,7 @@ export function unpatchHostResourceFile(path,source){
  return code;
 }
 export function patchHostResourceFile(path,source){
- const layout=layouts[path];if(!layout)throw Error('E_HOST_RESOURCE_PATCH: '+path);
+ const layout=layoutFor(path,source);if(!layout)throw Error('E_HOST_RESOURCE_PATCH: '+path);
  let before=source;
  if(!layout.hashes.includes(hash(before))){
   for(const [from,to] of [...layout.edits].reverse()){

@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 
 export const PRESENTATION_BOUNDARY_PATCH='godotjs-webkit-presentation-boundary-v1';
 export const PRESENTATION_CONFIG_SHA256='de51f251ddc7938b64b126144f16a90e587a3a430766cf2e71920296b5535398';
+const supportedHashes=[PRESENTATION_CONFIG_SHA256,'ed9a7dd5680eb72eb9c896f591446257b9ba88cee3af87e49da008968a103c1b'];
 const marker='GODOTJS_WEBKIT_PRESENTATION_BOUNDARY_V1';
 const digest=source=>createHash('sha256').update(source).digest('hex');
 const count=(source,value)=>source.split(value).length-1;
@@ -109,10 +110,10 @@ export function patchPresentationBoundary(source){
    if(count(original,after)!==1)throw Error('E_PRESENTATION_PATCH_UNSUPPORTED: changed or partial presentation patch');
    original=original.replace(after,before);
   }
-  if(digest(original)!==PRESENTATION_CONFIG_SHA256)throw Error('E_PRESENTATION_PATCH_UNSUPPORTED: changed patched config.js');
+  if(!supportedHashes.includes(digest(original)))throw Error('E_PRESENTATION_PATCH_UNSUPPORTED: changed patched config.js');
   return {code:source,changed:false,patchId:PRESENTATION_BOUNDARY_PATCH};
  }
- if(count(source,marker)!==0||digest(source)!==PRESENTATION_CONFIG_SHA256)throw Error('E_PRESENTATION_PATCH_UNSUPPORTED: unknown config.js source');
+ if(count(source,marker)!==0||!supportedHashes.includes(digest(source)))throw Error('E_PRESENTATION_PATCH_UNSUPPORTED: unknown config.js source');
  let code=source;
  for(const [before,after]of replacements){
   if(count(code,before)!==1)throw Error('E_PRESENTATION_PATCH_UNSUPPORTED: config.js anchor');

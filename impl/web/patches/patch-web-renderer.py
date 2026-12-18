@@ -7,6 +7,7 @@ level-zero backbuffer for CanvasGroup; the upstream 40px guard skips allocation.
 All anchors are checked before write.
 """
 from pathlib import Path
+from hashlib import sha256
 import sys
 import json
 
@@ -63,6 +64,9 @@ def patched_backbuffer(source: str) -> str:
     if marker in source:
         if after not in body or source.count(marker) != 1 or before in body:
             raise ValueError('Existing small canvas backbuffer patch differs')
+        return source
+    # 4.8 already allocates at least one level for every positive size.
+    if sha256(source.encode()).hexdigest() == '811b83647fed15435beadb99871142d8d4fc39d94ab7a85fd6beda4e35c4c7f4':
         return source
     if body.count(before) != 1 or 'MAX(1, Image::get_image_required_mipmaps' not in body:
         raise ValueError('Unsupported canvas backbuffer allocation guard')

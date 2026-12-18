@@ -80,7 +80,10 @@ const edits=[
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const count=(source,value)=>source.split(value).length-1;
 export function patchWorkerXR(source){
+ const modern=typeof source==='string'&&source.includes('p_disable_webxr_layers, p_on_session_started');
+ const expected=modern?'48ae2cb7751886917d2446a1e90f7c9f0485ee95c614a1e204f242b70c853d8f':originalHash;
+ const changes=modern?edits.map(pair=>pair.map(text=>text.replace('p_requested_reference_spaces, p_on_session_started','p_requested_reference_spaces, p_disable_webxr_layers, p_on_session_started'))):edits;
  if(typeof source!=='string')throw Error('E_WORKER_XR_PATCH_UNSUPPORTED');
- if(hash(source)!==originalHash){let original=source;for(const [before,after]of [...edits].reverse()){if(count(original,after)!==1)throw Error('E_WORKER_XR_PATCH_UNSUPPORTED: changed or partial');original=original.replace(after,before);}if(hash(original)!==originalHash)throw Error('E_WORKER_XR_PATCH_UNSUPPORTED: modified');return {code:source,changed:false};}
- let code=source;for(const [before,after]of edits){if(count(code,before)!==1)throw Error('E_WORKER_XR_PATCH_UNSUPPORTED: anchor');code=code.replace(before,after);}return {code,changed:true};
+ if(hash(source)!==expected){let original=source;for(const [before,after]of [...changes].reverse()){if(count(original,after)!==1)throw Error('E_WORKER_XR_PATCH_UNSUPPORTED: changed or partial');original=original.replace(after,before);}if(hash(original)!==expected)throw Error('E_WORKER_XR_PATCH_UNSUPPORTED: modified');return {code:source,changed:false};}
+ let code=source;for(const [before,after]of changes){if(count(code,before)!==1)throw Error('E_WORKER_XR_PATCH_UNSUPPORTED: anchor');code=code.replace(before,after);}return {code,changed:true};
 }

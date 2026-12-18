@@ -64,3 +64,20 @@ test('worker execution preserves the full capability profile and requires resolv
  assert.throws(()=>validateEngineExecution('proxy-pthread',{resolvedBuildOptions:{threads:false,proxy_to_pthread:false,dlink_enabled:false}}),/Resolved threads/);
  assert.throws(()=>engineBuildArgs({executionModel:'dedicated-worker'}),/E_BROWSER_EXECUTION/);
 });
+
+test('Godot 4.8 profiles require tilemap and visual_shader with RegEx in core',()=>{
+ for(const profile of Object.values(ENGINE_PROFILES)){
+  const godotVersion='4.8.stable.custom_build';
+  const modules=[...profile.modules.filter(name=>name!=='regex'),'tilemap','visual_shader'];
+  assert.equal(validateEngineProfile(profile.id,{godotVersion,modules,forBuild:true}),profile);
+  for(const name of ['tilemap','visual_shader']){
+   assert.throws(()=>validateEngineProfile(profile.id,{godotVersion,modules:modules.filter(m=>m!==name)}),/E_ENGINE_MODULES/);
+  }
+  assert.throws(()=>validateEngineProfile(profile.id,{godotVersion:'4.6.1.stable',modules}),/E_ENGINE_MODULES/);
+  assert.throws(()=>validateEngineProfile(profile.id,{godotVersion,modules:profile.modules}),/E_ENGINE_MODULES/);
+  const args=engineBuildArgs({godotVersion,profile:profile.id,moduleMode:'explicit'});
+  assert.ok(args.includes('module_tilemap_enabled=yes'));
+  assert.ok(args.includes('module_visual_shader_enabled=yes'));
+  assert.ok(!args.includes('module_regex_enabled=yes'));
+ }
+});

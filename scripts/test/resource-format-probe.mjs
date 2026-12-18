@@ -93,7 +93,7 @@ function pngCtex(png){
 async function nativeCtexProbe(png,engine,directory){
  const version=spawnSync(engine,['--version'],{encoding:'utf8',timeout:10000});
  if(version.error)throw Error('Cannot run GodotJS host '+engine+': '+version.error.message);
- const engineVersion=version.stdout.trim();assert.equal(version.status,0,version.stderr);assert.match(engineVersion,/^4\.6\.1\./,'The bounded CTEX prototype targets Godot 4.6.1');
+ const engineVersion=version.stdout.trim();assert.equal(version.status,0,version.stderr);assert.match(engineVersion,/^4\.(?:6\.1\.|8\.stable\.)/,'The bounded CTEX prototype targets Godot 4.6.1 and 4.8 stable');
  const engineHash=createHash('sha256');for await(const bytes of createReadStream(engine))engineHash.update(bytes);
  const {createSourceSnapshot,createBuildPlan,packBuildPlan}=await import('@godot-js/project-tools/build-plan');
  const ctex=pngCtex(png),files={
@@ -115,7 +115,7 @@ export function start(ctx:any){
   ...(result.error?{error:String(result.error)}:{}),engineVersion,engineSha256:engineHash.digest('hex'),exitCode:result.status,
   pngBytes:png.byteLength,ctexBytes:ctex.byteLength,packBytes:artifact.pack.byteLength,ctexSha256:hash(ctex),packSha256:hash(artifact.pack),
   sourcePngInPack:false,observableType:'CompressedTexture2D',imageTextureEquivalent:false,
-  scope:'GodotJS 4.6.1 native headless ResourceLoader original-path remap/type/dimensions/cache; no production converter, editor reimport/export or Web/GPU rendering'};
+  scope:'GodotJS native headless ResourceLoader original-path remap/type/dimensions/cache; no production converter, editor reimport/export or Web/GPU rendering'};
 }
 
 export async function runResourceFormatProbe({mode='all',out,godot,chromium}={}){

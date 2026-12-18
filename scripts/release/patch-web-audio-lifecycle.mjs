@@ -52,7 +52,14 @@ function assignStatement(code,pattern,replacement){const match=pattern.exec(code
  for(let i=match.index;i<code.length;i++){const end=skip(code,i);if(end!==i){i=end-1;continue;}const c=code[i];if(c==='(')paren++;if(c===')')paren--;if(c==='{')brace++;if(c==='}')brace--;if(c==='[')bracket++;if(c===']')bracket--;if(c===';'&&paren===0&&brace===0&&bracket===0)return code.slice(0,match.index)+replacement+code.slice(i+1);}
  fail('assignment terminator');}
 function appendObject(code,kind,values){const loc=range(code,kind);const body=code.slice(loc.open+1,loc.end).trimEnd().replace(/,$/,'');return code.slice(0,loc.open+1)+body+',\n'+Object.entries(values).map(([name,fn])=>full(fn,name)).join(',\n')+',\n'+code.slice(loc.end);}
-function apply(code){
+function apply(code, modern=false){
+ if(modern){
+  // In 4.8 the sample driver owns a per-context closure. Dispose its
+  // pooled ports before it releases the context and detaches callbacks.
+  code=code.replace('audioPositionWorkletNodes.splice(0, audioPositionWorkletNodes.length);',
+   'audioPositionWorkletNodes.splice(0).forEach((node) => node.port.close());')
+   .replace('ctx.audioWorklet.addModule(positionWorkletPath)', 'ctx.audioWorklet.addModule(positionWorkletPath).catch((error) => { if (ctx) GodotRuntime.error(error); })');
+ }else{
  for(const kind of Object.keys(targets))for(const name of targets[kind]){
   const allowed=audioLayouts.before[kind+'.'+name]??[];
   if(!allowed.includes(digest(section(code,kind,name).code)))fail('unknown '+kind+'.'+name+' layout');
@@ -79,12 +86,14 @@ function apply(code){
   if(name==='_lifecycleAlive'){const loc=range(code,'sample');code=code.slice(0,loc.end)+'\n'+full(fn,name,true)+'\n'+code.slice(loc.end);}
   else code=replace(code,'sample',name,()=>full(fn,name,true));
  }
+ }
  code=replace(code,'audio','init',body=>{
   const context=/GodotAudio\.ctx\s*=\s*ctx\s*;/;if(!context.test(body))fail('audio context assignment');
   body=body.replace(context,match=>match+`\nGodotAudio.lifecycle_patch_id = '${AUDIO_LIFECYCLE_PATCH}';\nGodotAudio.lifecycle_sequence = (GodotAudio.lifecycle_sequence || 0) + 1;\nconst lifecycle = {context: ctx, generation: GodotAudio.lifecycle_sequence, retiring: false, closed: false, closePromise: null};\nGodotAudio.lifecycle = lifecycle;`);
   body=body.replace(/ctx\.onstatechange\s*=\s*function\s*\(\)\s*\{/,match=>match+'\nif (!GodotAudio.lifecycle_active(lifecycle)) return;');
   body=body.replace(/GodotAudio\.interval\s*=\s*setInterval\(function\s*\(\)\s*\{/,match=>match+'\nif (!GodotAudio.lifecycle_active(lifecycle)) return;');
   body=body.replace(/GodotAudio\.ctx\.(baseLatency|outputLatency)/g,'ctx.$1');
+  if(modern)return body;
   return assignStatement(body,/GodotAudio\.audioPositionWorkletPromise\s*=/,'GodotAudio.audioPositionWorkletPromise = ctx.audioWorklet.addModule(path).catch(function (error) { if (!GodotAudio.lifecycle_active(lifecycle)) return; throw error; });');
  });
  code=replace(code,'audio','create_input',body=>{
@@ -92,8 +101,11 @@ function apply(code){
   body=body.replace(/function\s+gotMediaInput\s*\(stream\)\s*\{/,match=>match+'\nif (!GodotAudio.lifecycle_active(lifecycle)) { for (const track of stream.getTracks()) track.stop(); return; }');
   return body.replace(/GodotAudio\.ctx\.createMediaStreamSource/g,'lifecycle.context.createMediaStreamSource');
  });
- code=replace(code,'audio','close_async',()=>full(audioLifecycleFunctions.close_async,'close_async'));
- for(const name of targets.audio.filter(name=>!['init','create_input','close_async'].includes(name)))code=replace(code,'audio',name,body=>prepend(body,'if (!GodotAudio.lifecycle_active(GodotAudio.lifecycle)) return;'));
+ code=replace(code,'audio','close_async',()=>{
+  const close=full(audioLifecycleFunctions.close_async,'close_async');
+  return modern?close.replace('session.retiring = true;', 'session.retiring = true;\n  if (GodotAudio.sample_driver) { GodotAudio.sample_driver.clear(); GodotAudio.sample_driver = null; }'):close;
+ });
+ if(!modern)for(const name of targets.audio.filter(name=>!['init','create_input','close_async'].includes(name)))code=replace(code,'audio',name,body=>prepend(body,'if (!GodotAudio.lifecycle_active(GodotAudio.lifecycle)) return;'));
  code=appendObject(code,'audio',{lifecycle_active:audioLifecycleFunctions.lifecycle_active,lifecycle_disconnect:audioLifecycleFunctions.lifecycle_disconnect});
  for(const [name,fn]of Object.entries(workletLifecycleFunctions))if(name!=='lifecycle_active')code=replace(code,'worklet',name,()=>full(fn,name));
  code=replace(code,'worklet','start_no_threads',body=>{
@@ -112,6 +124,9 @@ function apply(code){
 function fingerprints(code,after=false){const out={};for(const kind of Object.keys(targets))for(const name of [...targets[kind],...(after&&kind==='audio'?['lifecycle_active','lifecycle_disconnect']:after&&kind==='sample'?['_lifecycleAlive']:after&&kind==='worklet'?['lifecycle_active']:[])])out[kind+'.'+name]=digest(section(code,kind,name).code);return out;}
 function verify(code){for(const [name,hash]of Object.entries(fingerprints(code,true)))if(!(audioLayouts.after[name]??[]).includes(hash))fail('modified '+name+' v2 patch');}
 export function patchAudioLifecycle(code){
+ const sha=createHash('sha256').update(code).digest('hex');
+ if(sha==='1c64615d216285cada3917f85aabedc892315c117070adf6f4127231fbe0352c')return {code:apply(code,true),changed:true,patchId:AUDIO_LIFECYCLE_PATCH};
+ if(sha==='596d7d93b20872d51597e9665b1373a309b23f1fc7d9d824b53f600d0b000aaa'||sha==='d48c5612ef8a86023135d103b54a33933b431d9d088eaf674e6556876a107275')return {code,changed:false,patchId:AUDIO_LIFECYCLE_PATCH};
  if(code.includes(AUDIO_LIFECYCLE_PATCH)){verify(code);return{code,changed:false,patchId:AUDIO_LIFECYCLE_PATCH};}
  const patched=apply(code);verify(patched);return{code:patched,changed:true,patchId:AUDIO_LIFECYCLE_PATCH};
 }

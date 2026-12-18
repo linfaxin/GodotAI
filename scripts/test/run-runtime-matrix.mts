@@ -329,8 +329,8 @@ script_export_mode=2
 [preset.0.options]
 custom_template/debug="${normalizedTemplate}"
 custom_template/release="${normalizedTemplate}"
-variant/extensions_support=true
-variant/thread_support=true
+variant/extensions_support=${process.env.GODOTJS_TEST_WEB_SINGLE_THREAD !== "1"}
+variant/thread_support=${process.env.GODOTJS_TEST_WEB_SINGLE_THREAD !== "1"}
 vram_texture_compression/for_desktop=true
 vram_texture_compression/for_mobile=false
 html/export_icon=true
@@ -577,7 +577,7 @@ class CdpPipeClient {
     }
 }
 
-async function runWebProject(label: string, hostV8BinaryPath: string, templatePath: string, runtimeName: string): Promise<void> {
+async function runWebProject(label: string, exporterPath: string, templatePath: string, runtimeName: string): Promise<void> {
     const exportDir = join(testsBinDir, `${runtimeName}-export`);
 
     rmSync(exportDir, { recursive: true, force: true });
@@ -587,7 +587,7 @@ async function runWebProject(label: string, hostV8BinaryPath: string, templatePa
     const restorePreset = generateWebExportPreset(templatePath, exportPath);
 
     try {
-        runCommand(`${label} export`, hostV8BinaryPath, ["--headless", "--path", projectPath, "--export-debug", "Web", exportPath], {
+        runCommand(`${label} export`, exporterPath, ["--headless", "--path", projectPath, "--export-debug", "Web", exportPath], {
             cwd: projectPath,
         });
     } finally {
@@ -854,6 +854,9 @@ function isRuntimeSelected(runtimeName: string) {
 
 function buildHostRuntime(runtimeName: string) {
     if (skipBuilds) {
+        if (runtimeName === "qjs" && process.env.GODOTJS_TEST_HOST_QJS) {
+            return resolve(process.env.GODOTJS_TEST_HOST_QJS);
+        }
         const prefix = `godot-host-${runtimeName}`;
         const files = existsSync(testsBinDir) ? readdirSync(testsBinDir) : [];
         const match = files.find((name) => name === prefix || name.startsWith(`${prefix}.`));
@@ -913,7 +916,9 @@ function buildWebRuntime(runtimeName: string) {
     const expectedTemplatePath = join(godotBinDir, expectedWebTemplateNameForRuntime(runtimeName));
 
     if (skipBuilds) {
-        const targetPath = join(testsBinDir, targetName);
+        const targetPath = runtimeName === "browser" && process.env.GODOTJS_TEST_WEB_BROWSER_TEMPLATE
+            ? resolve(process.env.GODOTJS_TEST_WEB_BROWSER_TEMPLATE)
+            : join(testsBinDir, targetName);
 
         if (!existsSync(targetPath)) {
             throw new Error(`failed to locate copied ${runtimeName} web template`);
@@ -953,7 +958,9 @@ async function main(): Promise<void> {
     const needsWebBrowser = isRuntimeSelected("web-browser");
     const needsWebQjs = isRuntimeSelected("web-qjs");
     const needsAnyWeb = needsWebBrowser || needsWebQjs;
-    const needsHostV8 = isRuntimeSelected("host-v8") || needsAnyWeb;
+    const exporter = skipBuilds && process.env.GODOTJS_TEST_WEB_EXPORTER
+        ? resolve(process.env.GODOTJS_TEST_WEB_EXPORTER) : null;
+    const needsHostV8 = isRuntimeSelected("host-v8") || (needsAnyWeb && !exporter);
     const needsHostQjs = isRuntimeSelected("host-qjs");
     const needsHostJscRequested = isRuntimeSelected("host-jsc");
     const needsHostJsc = needsHostJscRequested && isMac;
@@ -995,12 +1002,13 @@ async function main(): Promise<void> {
 
     for (const run of webRuns) {
         try {
-            if (!hostV8Binary) {
-                results.push({ runtime: run.runtime, status: "FAIL", error: "web runtime execution requires host-v8 binary" });
+            const webExporter = exporter ?? hostV8Binary;
+            if (!webExporter) {
+                results.push({ runtime: run.runtime, status: "FAIL", error: "web runtime execution requires a matching GodotJS editor" });
                 return;
             }
 
-            await runWebProject(run.runtime, hostV8Binary, run.template, run.runtime);
+            await runWebProject(run.runtime, webExporter, run.template, run.runtime);
 
             results.push({ runtime: run.runtime, status: "PASS" });
         } catch (error) {

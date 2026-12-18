@@ -268,7 +268,10 @@ export async function buildBrowserEngine(configuration) {
   const godotSource = await snapshotBrowserSources(destination);
   godotSource.commit = godotCommit; godotSource.dirty = godotCommit === 'unknown' ? 'unknown' : git(sourceRoot, ['status', '--porcelain'])?.trim() ?? 'unknown';
   const scons = configuration.scons ?? 'scons';
-  const args=engineBuildArgs({profile:runtimeProfile,target,jobs:configuration.jobs??4,lto:configuration.lto??'none',moduleMode:configuration['module-mode']??'baseline',executionModel:execution.executionModel});
+  const sourceVersion=await readFile(resolve(sourceRoot,'version.py'),'utf8');
+  const versionField=name=>sourceVersion.match(new RegExp(`^${name}\\s*=\\s*["']?([a-z0-9]+)`,'m'))?.[1];
+  const requestedVersion=[versionField('major'),versionField('minor'),versionField('status')].join('.');
+  const args=engineBuildArgs({godotVersion:requestedVersion,profile:runtimeProfile,target,jobs:configuration.jobs??4,lto:configuration.lto??'none',moduleMode:configuration['module-mode']??'baseline',executionModel:execution.executionModel});
   const environment=Object.fromEntries(['EMCC_CORES','BINARYEN_CORES'].filter(name=>process.env[name]!==undefined).map(name=>[name,process.env[name]]));
   const toolchains = { environment, node:process.version, ...(process.env.EMSDK_NODE?{emsdkNode:await toolVersion(process.env.EMSDK_NODE,['--version'])}:{}), emscripten: await toolVersion(configuration.emcc ?? 'emcc', ['--version']), scons: await toolVersion(scons, ['--version']), python: await toolVersion(configuration.python ?? 'python3', ['--version']) };
   const recipe = { command: scons, args, environment, cwd: 'independent-build-tree', builderSha256: builder.sha256, patches, generatedNativeInputs: nativeBundles.map(name => `scripts/out/${name}`), featureCapture:{path:featureEvidencePath,hookSha256:digest(hook)} };
@@ -289,7 +292,8 @@ export async function buildBrowserEngine(configuration) {
     if(resolvedBuildOptions.target!==target)fail('E_BROWSER_TARGET','Resolved SCons target differs from the build recipe');
     validateEngineExecution(execution.executionModel,{resolvedBuildOptions});
     const resolvedFeatures=Object.fromEntries(Object.keys(getEngineProfile(runtimeProfile).features).map(key=>[key,resolvedBuildOptions[key]]));
-    validateEngineProfile(runtimeProfile,{modules,features:resolvedFeatures,forBuild:true});
+    const builtVersion=await version(destination);
+    validateEngineProfile(runtimeProfile,{godotVersion:builtVersion.godotVersion,modules,features:resolvedFeatures,forBuild:true});
     const assets=inspectBrowserTemplate(template,{python:configuration.python??'python3'});
     // Unknown source archives remain usable locally, never certified by a flag.
     report.sourceCertified = sourceCertified;
@@ -297,7 +301,7 @@ export async function buildBrowserEngine(configuration) {
     // URL for workers. Bind that actual file, plus separate workers if emitted.
     const workerAssets=execution.wasmThreads?assets.filter(asset=>asset.path==='godot.js'||(/worker.*\.js$/.test(asset.path)&&!asset.path.includes('service.worker'))).map(asset=>({...asset,role:'pthread-runtime',...(asset.path==='godot.js'?{embedded:true}:{})})):[];
     const workerBootstrap=execution.wasmThreads?(workerAssets.some(asset=>!asset.embedded)?'separate':'embedded'):undefined;
-    Object.assign(report, await version(destination), { status: 'built', execution:{...execution,workerAssets,...(workerBootstrap?{workerBootstrap}:{})}, modules, resolvedFeatures, resolvedBuildOptions, featuresEvidence:{path:featureEvidencePath,sha256:digest(resolvedOptionsBytes)}, modulesEvidence: { path: 'modules/modules_enabled.gen.h', sha256: digest(modulesHeader) }, template: { path: template, sha256: digest(bytes), bytes: bytes.length,assets }, logSha256: digest(await readFile(`${reportFile}.log`)) });
+    Object.assign(report, builtVersion, { status: 'built', execution:{...execution,workerAssets,...(workerBootstrap?{workerBootstrap}:{})}, modules, resolvedFeatures, resolvedBuildOptions, featuresEvidence:{path:featureEvidencePath,sha256:digest(resolvedOptionsBytes)}, modulesEvidence: { path: 'modules/modules_enabled.gen.h', sha256: digest(modulesHeader) }, template: { path: template, sha256: digest(bytes), bytes: bytes.length,assets }, logSha256: digest(await readFile(`${reportFile}.log`)) });
     bindRuntimeObservation(report, template, assets, configuration.python ?? 'python3');
     if (patches.some(patch => patch.patchId === PLAYTEST_RELEASE_PATCH)) report.runtimeAbi.playtest = 1;
     if (report.runtimeAbi?.inputScript === 1)

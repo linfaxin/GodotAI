@@ -11,7 +11,9 @@ export function resourceTargetForEngine(engineVersion: unknown, engineId: unknow
 > {
   if (typeof engineId !== 'string' || !/^[a-f0-9]{64}$/.test(engineId))
     return Object.freeze({status: 'unknown', reason: 'Release has no verified native engine identity'});
-  if (typeof engineVersion !== 'string' || !/^4\.6\.1(?:$|[.\-+])/.test(engineVersion))
+  // Godot 4.8-stable reads the same CTEX v1 and RSRC v6 subset. Keep
+  // the producer ABI stable while binding each receipt to the actual engine.
+  if (typeof engineVersion !== 'string' || !/^(?:4\.6\.1(?:$|[.\-+])|4\.8(?:$|[.\-]stable(?:$|[.\-+])))/.test(engineVersion))
     return Object.freeze({status: 'unknown', reason: 'No resource producer target is registered for this engine version'});
   return Object.freeze({status: 'available', target: Object.freeze({resourceAbi: BINARY_RESOURCE_TARGET_ABI, features: Object.freeze({engineId})})});
 }

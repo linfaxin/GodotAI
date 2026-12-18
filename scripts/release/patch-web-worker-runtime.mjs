@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {WORKER_XR_PATH,patchWorkerXR} from './patch-web-worker-xr.mjs';
 import {WEB_LIFECYCLE_MAIN_EDITS} from './patch-web-lifecycle.mjs';
-const XR_IMPLEMENTATION_SHA256='e34160cf7e4fb6073f530c424b2c41b1e6402be155403b223af9381fdbb57069';
+const XR_IMPLEMENTATION_SHA256='db56f5ade431932c9953c06511486adb1d26b6267ad62ac1beffba56fe2e599d';
 export const WORKER_RUNTIME_PATCH='godotjs-web-worker-runtime-v1';
 export const WORKER_RUNTIME_ABI=Object.freeze({protocolVersion:2,host:1,audio:1,presentation:1,lifecycle:1});
 const layouts={
@@ -261,12 +261,86 @@ layouts['platform/web/web_main.cpp'].edits.push(...WEB_LIFECYCLE_MAIN_EDITS);
 export const WORKER_RUNTIME_PATHS=Object.freeze([...Object.keys(layouts),WORKER_XR_PATH]);
 const hash=source=>createHash('sha256').update(source).digest('hex');
 const count=(source,text)=>source.split(text).length-1;
+// 4.8-stable. Preserve the renderer guard and the new drag/drop size limit.
+// The audio hash is the output of the checked audio lifecycle pass.
+const baselines48={
+ "main/main.cpp": "8ae41f727f4825757293fc992658b2b29bd515df6714b8c7816ea97be9a06857",
+ "platform/web/web_main.cpp": "517bed7b4e469d124e24e6b643f22866fb4603acb39d27243ca56cf65ba7cdc2",
+ "platform/web/display_server_web.cpp": "da9f07d94066802d44d9ec7ef13e92cb5d979db7a9336178848e1e32bf2936bc",
+ "platform/web/js/engine/engine.js": "208dc2f81b946f9a12224f48a0eb9885f0af302a408270b892e99a27c6d5dab8",
+ "platform/web/js/libs/library_godot_audio.js": "d48c5612ef8a86023135d103b54a33933b431d9d088eaf674e6556876a107275",
+ "platform/web/audio_driver_web.cpp": "98cda2c3b118370115ce068093676f898ba847be2c3b4d1bb55b315e9835cb01",
+ "platform/web/js/libs/library_godot_input.js": "c44dedf40e2e693fd9fc82138ef2b0a684cb23646f8bdd5c9087ea567269aa3c",
+ "servers/audio/audio_server.cpp": "fe8cdc3653a62c7232e12e50bec58b17ce41aa9ca6565e06c2cfd11fd54bcdea",
+ "modules/webrtc/library_godot_webrtc.js": "c9321eb9398917f689f6a07b5265ca3b8b392e5080b81a6edd89d6084c948a6e"
+};
+function audioEdits48(edits){
+ const signatures=[
+  'p_id','p_id, p_frames, p_frames_count, p_loop_mode, p_loop_begin, p_loop_end','p_id',
+  'p_playback, p_stream, p_bus, p_offset, p_pitch_scale, p_volume, p_paused',
+  'p_id','p_id, p_pause','p_id','p_id','p_id, p_pitch_scale',
+  'p_id, p_buses, p_buses_size, p_volume, p_volume_size',
+  'p_count','p_index','p_index','p_from, p_to','p_index, p_send_index',
+  'p_bus, p_volume_db','p_bus, p_enable','p_bus, p_enable','p_callback'
+ ];
+ return edits.map(([before,after],index)=>{
+  const signature=signatures[index-7];
+  if(!signature)return [before,after];
+  const args=before.slice(before.indexOf('(')+1,before.indexOf(')')).split(',').map(name=>name.trim());
+  const names=signature.split(', ');
+  const header=before.slice(0,before.indexOf('(')+1)+signature+') {';
+  let body=after.slice(before.length);
+  // Keep quoted operation names (notably sampleBus('count', count)) intact.
+  const parameters=new Map(args.map((arg,i)=>[arg,names[i]]));
+  body=body.replace(/'[^']*'|[a-zA-Z_]\w*/g,word=>parameters.get(word)??word);
+  if(names.includes('p_paused'))body=body.replace(' return;', ' if (p_paused) globalThis.__godotWorkerAudio.samplePause(GodotRuntime.parseString(p_playback), true); return;');
+  return [header,header+body];
+ });
+}
+function edits48(path,edits){
+ if(path==='main/main.cpp'){
+  const line='\tconst bool has_pending_resources_for_processing = RD::get_singleton() && RD::get_singleton()->has_pending_resources_for_processing();';
+  return edits.map(pair=>pair.map(value=>value.replace(line,'#ifdef RD_ENABLED\n'+line+'\n#else\n\tconst bool has_pending_resources_for_processing = false;\n#endif // RD_ENABLED')));
+ }
+ if(path==='platform/web/web_main.cpp'){
+  return edits.map(([before,after])=>{
+   const update=text=>text.replace('WebToolsEditorPlugin::initialize();','EditorNode::add_init_callback(&EditorDebuggerServerMessagePort::initialize);');
+   return [update(before),update(after).replace('#include "servers/audio/audio_driver_dummy.h"','#include "servers/audio/audio_driver_dummy.h"\n#include "scene/main/scene_tree.h"')];
+  });
+ }
+ if(path.endsWith('library_godot_audio.js'))return audioEdits48(edits);
+ if(path.endsWith('library_godot_input.js'))return [
+  ['GodotInputDragDrop.process(drop).then(function () {', 'return GodotInputDragDrop.process(drop).then(function () {\n\t\t\t\tif (ev.godotDropIsActive && !ev.godotDropIsActive()) throw new Error("E_WORKER_DROP_RETIRED");'],
+  ['callback(out);\n\t\t\t}).catch(function (err) {','callback(out);\n\t\t\t}).catch(function (err) {\n\t\t\t\tif (ev.godotDropComplete) throw err;'],
+  ['GodotInputDragDrop._process_event(ev, callback);',`let pending;
+                try {
+                    pending = GodotInputDragDrop._process_event(ev, callback);
+                } catch (error) {
+                    pending = Promise.reject(error);
+                }
+                pending.then(function () {
+                    if (ev.godotDropComplete) ev.godotDropComplete();
+                }, function (error) {
+                    if (ev.godotDropComplete) ev.godotDropComplete(error);
+                    else GodotRuntime.error(error);
+                });`],
+ ];
+ return edits;
+}
 export function patchWorkerRuntimeFile(path,source){
  if(path===WORKER_XR_PATH){
   if(hash(readFileSync(new URL('./patch-web-worker-xr.mjs',import.meta.url)))!==XR_IMPLEMENTATION_SHA256)throw Error('E_WORKER_XR_IMPLEMENTATION_DRIFT');
   return {...patchWorkerXR(source),patchId:WORKER_RUNTIME_PATCH};
  }
- const layout=layouts[path];if(!layout||typeof source!=='string')throw Error('E_WORKER_RUNTIME_PATCH_UNSUPPORTED: '+path);
+ const legacy=layouts[path];if(!legacy||typeof source!=='string')throw Error('E_WORKER_RUNTIME_PATCH_UNSUPPORTED: '+path);
+ const modern={sha256:baselines48[path],edits:edits48(path,legacy.edits)};
+ if(hash(source)===modern.sha256)return applyWorkerLayout(path,source,modern);
+ if(hash(source)!==legacy.sha256){
+  try{return applyWorkerLayout(path,source,modern);}catch{/* Try the separately pinned legacy layout. */}
+ }
+ return applyWorkerLayout(path,source,legacy);
+}
+function applyWorkerLayout(path,source,layout){
  let original=source;
  if(hash(source)!==layout.sha256){
   for(const [before,after]of [...layout.edits].reverse()){if(count(original,after)!==1)throw Error('E_WORKER_RUNTIME_PATCH_UNSUPPORTED: changed or partial '+path);original=original.replace(after,before);}

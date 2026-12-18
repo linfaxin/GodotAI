@@ -73,7 +73,7 @@ export function validateProductionApiCapture(ir,capture,engine,runtimeProfile=FU
  for(const item of engine.worklets)if(capture.worklets?.[path.basename(item.path)]!==item.sha256)throw Error('E_FULL_ENGINE_IDENTITY: Audio worklet differs from captured engine');
  if(!Array.isArray(ir.modules)||!ir.modules.length||ir.modules.some(name=>typeof name!=='string'||/godotai_api_probe|p0engineapiprobe/i.test(name))||new Set(ir.modules).size!==ir.modules.length)throw Error('E_FULL_ENGINE_MODULES: Missing production module list or inspector module present');
  if(!ir.modules.some(name=>name.toLowerCase()==='godotjs')||!ir.modules.includes('text_server_fb'))throw Error('E_FULL_ENGINE_MODULES: GodotJS and fallback text server are required');
- try{validateEngineProfile(runtimeProfile,{modules:ir.modules,classes:ir.classes});}catch(error){throw Error('E_FULL_ENGINE_MODULES: '+error.message);}
+ try{validateEngineProfile(runtimeProfile,{godotVersion:ir.engineVersion,modules:ir.modules,classes:ir.classes});}catch(error){throw Error('E_FULL_ENGINE_MODULES: '+error.message);}
  if(ir.instrumentation||ir.classes?.some(item=>/P0EngineApiProbe/.test(item.nativeName??item.name??'')))throw Error('E_FULL_ENGINE_INSPECTOR: Inspector API cannot be released');
  if(ir.schemaVersion!==1||ir.apiVersion!=='godotjs-engine-api/1'||!ir.engineVersion||!ir.bindingVersion||!['snake','camel'].includes(ir.bindingNaming))throw Error('E_FULL_ENGINE_API: Unsupported production API identity');
  if(capture.authoring!==undefined&&(capture.authoring?.version!==1||typeof capture.authoring?.runtimeMethod!=='boolean'))

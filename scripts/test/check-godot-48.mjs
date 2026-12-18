@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+/** Exercise both integration pipelines against a clean 4.8-stable checkout.
+ * Copy only patch inputs and never write into the supplied engine tree. */
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {cp, mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
+import {resolve, join} from 'node:path';
+import {runInNewContext} from 'node:vm';
+import {prepareNativeEngine} from './prepare-native-engine.mjs';
+import {applyWebEnginePatches} from '../release/patch-web-engine.mjs';
+import {WORKER_RUNTIME_PATHS, patchWorkerRuntimeFile} from '../release/patch-web-worker-runtime.mjs';
+import {patchNativeObserverFile} from '../release/patch-native-observer.mjs';
+
+const root = process.argv[2];
+if (!root) throw Error('Usage: node scripts/test/check-godot-48.mjs PATH_TO_CLEAN_4.8_STABLE');
+const source = resolve(root);
+const version = await readFile(join(source, 'version.py'), 'utf8');
+for (const line of ['major = 4', 'minor = 8', 'patch = 0', 'status = "stable"']) {
+    assert.ok(version.split(/\r?\n/).includes(line), 'Expected Godot 4.8-stable');
+}
+
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+
+async function verify(path, apply) {
+    const first = await apply(path);
+    const latest = new Map(first.map(record => [record.path, record.afterSha256]));
+    await apply(path);
+    for (const [file, hash] of latest) {
+        assert.equal(sha(await readFile(join(path, file))), hash, 'Patch drift on second pass for ' + file);
+    }
+    return latest;
+}
+
+function verifySampleDriver(code) {
+    const library = {};
+    const calls = [];
+    const bridge = {
+        sampleBus: (...args) => calls.push(args),
+        sampleStart: (id, stream, bus, offset, pitch, volumes) => calls.push([id, stream, bus, offset, pitch, volumes.length]),
+        samplePause: (...args) => calls.push(args),
+    };
+    runInNewContext(code, {
+        autoAddDeps() {}, mergeInto: Object.assign, LibraryManager: {library},
+        GodotRuntime: {parseString: String}, HEAPF32: new Float32Array(8), __godotWorkerAudio: bridge,
+    });
+    library.godot_audio_sample_bus_set_count(3);
+    library.godot_audio_sample_start(1, 2, 0, 0.5, 1, 0, 1);
+    assert.deepEqual(calls, [['count', 3], ['1', '2', 0, 0.5, 1, 8], ['1', true]]);
+}
+
+const scratch = resolve('work');
+await mkdir(scratch, {recursive: true});
+const tmp = await mkdtemp(join(scratch, 'godot-48-'));
+try {
+    for (const platform of ['native', 'web']) {
+        const target = join(tmp, platform);
+        const inputs = ['core', 'main', 'scene/main', 'servers', 'modules/godot_physics_2d', 'modules/jolt_physics'];
+        if (platform === 'web') inputs.push('platform/web', 'drivers/gles3', 'modules/webrtc', 'modules/websocket', 'modules/webxr');
+        for (const dir of inputs) await cp(join(source, dir), join(target, dir), {recursive: true});
+        const files = await verify(target, platform === 'native'
+            ? async path => (await prepareNativeEngine(path)).patches
+            : applyWebEnginePatches);
+        const node = 'scene/main/node.cpp';
+        const patched = await readFile(join(target, node), 'utf8');
+        assert.equal(patched.match(/jsb::NativeMutationScope/g)?.length, 3);
+        assert.throws(() => patchNativeObserverFile(node, patched + '\n'), /E_NATIVE_OBSERVER/);
+        if (platform === 'web') {
+            for (const path of WORKER_RUNTIME_PATHS) assert.ok(files.has(path), path);
+            verifySampleDriver(await readFile(join(target, 'platform/web/js/libs/library_godot_audio.js'), 'utf8'));
+            const engine = 'platform/web/js/engine/engine.js';
+            assert.throws(() => patchWorkerRuntimeFile(engine, patched), /E_WORKER_RUNTIME/);
+            assert.match(await readFile(join(target, 'servers/rendering/renderer_viewport.cpp'), 'utf8'),
+                /ViewportScope probe_scope[^;]+DisplayServerEnums::MAIN_WINDOW_ID/);
+        }
+        console.log(platform, files.size, 'files verified');
+    }
+} finally {
+    await rm(tmp, {recursive: true, force: true});
+}

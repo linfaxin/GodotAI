@@ -100,7 +100,12 @@ export function validateEngineExecution(executionModel,{resolvedBuildOptions,req
  for(const [name,expected]of [['threads',execution.wasmThreads],['proxy_to_pthread',execution.proxyToPthread],['dlink_enabled',false]])if(resolvedBuildOptions[name]!==expected)throw Error('E_BROWSER_EXECUTION: Resolved '+name+' differs from '+executionModel);
  return execution;
 }
-export function engineBuildArgs({profile:profileId=FULL_ENGINE_PROFILE,target='template_debug',jobs=4,lto='none',moduleMode='baseline',executionModel='window'}={}){
+// In 4.8 RegEx moved into core and two previously built-in features became modules.
+function modulesForVersion(modules, godotVersion) {
+ if(!/^4\.8(?:$|[.-]stable(?:$|[.+-]))/.test(godotVersion??''))return modules;
+ return [...modules.filter(name=>name!=='regex'),'tilemap','visual_shader'];
+}
+export function engineBuildArgs({godotVersion,profile:profileId=FULL_ENGINE_PROFILE,target='template_debug',jobs=4,lto='none',moduleMode='baseline',executionModel='window'}={}){
  const definition=getEngineProfile(profileId);
  const execution=engineExecution(executionModel);
  if(!['template_debug','template_release'].includes(target))throw Error('E_BROWSER_TARGET: Only template_debug/template_release are supported');
@@ -111,13 +116,14 @@ export function engineBuildArgs({profile:profileId=FULL_ENGINE_PROFILE,target='t
  if(lto==='thin')args.push(`linkflags=-Wl,--thinlto-jobs=${Number(jobs)}`);
  for(const [key,value]of Object.entries(definition.features))args.push(`${key}=${value?'yes':'no'}`);
  for(const name of definition.disabledModules)args.push(`module_${name}_enabled=no`);
- if(moduleMode==='explicit')for(const name of definition.modules)if(!['GodotJS','text_server_fb'].includes(name))args.push(`module_${name}_enabled=yes`);
+ if(moduleMode==='explicit')for(const name of modulesForVersion(definition.modules,godotVersion))if(!['GodotJS','text_server_fb'].includes(name))args.push(`module_${name}_enabled=yes`);
  return [...args,`-j${Number(jobs)}`];
 }
-export function validateEngineProfile(profileId,{modules,features,classes,forBuild=false}={}){
+export function validateEngineProfile(profileId,{godotVersion,modules,features,classes,forBuild=false}={}){
  const definition=getEngineProfile(profileId);
  if(!Array.isArray(modules)||!modules.length||new Set(modules).size!==modules.length)throw Error('E_ENGINE_MODULES: Missing or duplicate actual module list');
- const missing=definition.requiredModules.filter(name=>!modules.includes(name)),forbidden=modules.filter(name=>definition.forbiddenModules.includes(name)||!definition.allowedModules.includes(name)||(forBuild&&definition.disabledModules.includes(name)));
+ const allowed=modulesForVersion(definition.allowedModules,godotVersion);
+ const missing=modulesForVersion(definition.requiredModules,godotVersion).filter(name=>!modules.includes(name)),forbidden=modules.filter(name=>definition.forbiddenModules.includes(name)||!allowed.includes(name)||(forBuild&&definition.disabledModules.includes(name)));
  if(missing.length||forbidden.length)throw Error('E_ENGINE_MODULES: '+definition.id+' missing ['+missing.join(', ')+'] forbidden ['+forbidden.join(', ')+']');
  if(modules.some(name=>/godotai_api_probe|p0engineapiprobe/i.test(name)))throw Error('E_ENGINE_MODULES: Inspector cannot be released');
  if(features)for(const [name,expected]of Object.entries(definition.features))if(features[name]!==expected)throw Error('E_ENGINE_FEATURES: '+name+' does not match '+definition.id);
