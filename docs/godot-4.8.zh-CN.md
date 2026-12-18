@@ -11,6 +11,8 @@ Native 使用无窗口编辑器，Web 使用 Chromium。下列构建只启用回
 
 在已提交适配代码的仓库根目录运行。将 `SOURCE` 指向干净的上游 checkout。
 每个目标使用独立的源码目录，避免补丁和生成文件混用。
+Native 和 Web 构建脚本会在修改文件前检查已有构建目录的 Godot 版本。
+从 4.6.1 切到 4.8 时，请为手动指定的构建目录换一个路径。
 
 ```bash
 set -euo pipefail
@@ -155,8 +157,11 @@ node scripts/test/web-worker-transfer-probe.mjs --report "$WORK/proxy.json" \
 | Native C++ QuickJS-NG | 68 个用例、1,625 条断言通过 |
 | Native C++ V8 | 63 个用例、1,575 条断言通过 |
 | 二进制资源探针 | 浏览器 Worker 与 Node 的输出一致，Native 与单线程 Web 均成功加载同一份 PCK |
-| `pnpm test:browser:unit` | 691 项通过，无跳过，包含真实 pthread 释放及 WebGL 双目 XR |
+| `pnpm test:browser:unit` | 693 项通过，无跳过，包含真实 pthread 释放及 WebGL 双目 XR |
 | `proxy-pthread` | 宿主收到匹配的引擎开始、结束事件，退出码为 0。压力测试完成 100 轮、12,800 次带脚本对象传输 |
+
+在测试项目副本中禁用 Worker 后，尽管项目仍发出完成信号，
+`host-qjs` 和 `web-browser` 均报告缺少三轮 Worker 完成标记并判定失败。
 
 类型生成曾遗漏释放临时场景。对同一个双节点场景连续取三次资源描述，
 孤立节点增量从 6 降到 0。完整项目生成类型后也未再报告 CanvasItem、ObjectDB 或资源泄漏。
