@@ -1,8 +1,8 @@
-/** Bounded reader for ordinary, standalone, unencrypted Godot PCK v3 files.
+/** Bounded reader for ordinary, standalone, unencrypted Godot PCK v3 and v4 files.
  * Embedded executables, removals, deltas, encryption and sparse packs are not
  * admitted to ArtifactSets. No directory metadata is trusted without reading it. */
 export interface PckIndexEntry {readonly path:string;readonly offset:number;readonly bytes:number;readonly md5:string}
-export interface PckIndex {readonly formatVersion:3;readonly engineVersion:readonly [number,number,number];readonly entries:readonly PckIndexEntry[]}
+export interface PckIndex {readonly formatVersion:3|4;readonly engineVersion:readonly [number,number,number];readonly entries:readonly PckIndexEntry[]}
 export interface PckReadLimits {maxBytes?:number;maxFiles?:number;verifyContent?:boolean}
 const fail=(detail:string):never=>{throw Error('E_PCK_INDEX: '+detail);};
 const rotations=[7,12,17,22,5,9,14,20,4,11,16,23,6,10,15,21];
@@ -33,7 +33,9 @@ export function canonicalPckPath(value:string):string {
 export function readPckIndex(bytes:Uint8Array,limits:PckReadLimits={}):PckIndex {
  if(!(bytes instanceof Uint8Array)||bytes.byteLength<108||bytes.byteLength>(limits.maxBytes??256*1024*1024))return fail('Pack size exceeds bounds');
  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
- if(view.getUint32(0,true)!==0x43504447||view.getUint32(4,true)!==3||view.getUint32(20,true)!==2)return fail('Only standalone ordinary PCK v3 is supported');
+ // V4 adds a salt for encrypted sparse packs. Ordinary packs retain the V3 layout.
+ const formatVersion=view.getUint32(4,true);
+ if(view.getUint32(0,true)!==0x43504447||(formatVersion!==3&&formatVersion!==4)||view.getUint32(20,true)!==2)return fail('Only standalone ordinary PCK v3 or v4 is supported');
  const integer=(at:number)=>{const n=view.getBigUint64(at,true);if(n>BigInt(Number.MAX_SAFE_INTEGER))return fail('Unsafe 64-bit value');return Number(n);};
  const base=integer(24),directory=integer(32);
  if(base<104||directory<base||directory>bytes.length-4)return fail('Invalid data/directory offsets');
@@ -57,5 +59,5 @@ export function readPckIndex(bytes:Uint8Array,limits:PckReadLimits={}):PckIndex 
  }
  if(cursor!==bytes.length)return fail('Trailing directory bytes');
  let previous=base;for(const entry of [...entries].sort((a,b)=>a.offset-b.offset||a.bytes-b.bytes)){if(entry.bytes&&entry.offset<previous)return fail('Overlapping file data');previous=Math.max(previous,entry.offset+entry.bytes);}
- return Object.freeze({formatVersion:3 as const,engineVersion:Object.freeze([view.getUint32(8,true),view.getUint32(12,true),view.getUint32(16,true)] as [number,number,number]),entries:Object.freeze(entries)});
+ return Object.freeze({formatVersion,engineVersion:Object.freeze([view.getUint32(8,true),view.getUint32(12,true),view.getUint32(16,true)] as [number,number,number]),entries:Object.freeze(entries)});
 }

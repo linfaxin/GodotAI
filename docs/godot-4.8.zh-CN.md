@@ -157,6 +157,7 @@ node scripts/test/web-worker-transfer-probe.mjs --report "$WORK/proxy.json" \
 | 发布版 | Linux QuickJS-NG 和 Web 浏览器 JS 均输出 `GODOTJS_TEST_TEMPLATE_RELEASE` 和 `GODOTJS_TEST_PROJECT_COMPLETED` |
 | Native C++ QuickJS-NG | 68 个用例、1,625 条断言通过 |
 | Native C++ V8 | 63 个用例、1,575 条断言通过 |
+| Playground 资源包 | 官方 4.8 编辑器导出的普通 PCK v4 通过索引和内容校验，提取 36 项资源。SDK 仍写入 v3，读取支持 v3 和 v4 |
 | 二进制资源探针 | 浏览器 Worker 与 Node 的输出一致，Native 与单线程 Web 均成功加载同一份 PCK |
 | `pnpm test:browser:unit` | 693 项通过，无跳过，包含真实 pthread 释放及 WebGL 双目 XR |
 | `proxy-pthread` | 宿主收到匹配的引擎开始、结束事件，退出码为 0。压力测试完成 100 轮、12,800 次带脚本对象传输 |
