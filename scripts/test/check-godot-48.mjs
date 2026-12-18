@@ -30,7 +30,7 @@ async function verify(path, apply) {
     return latest;
 }
 
-function verifySampleDriver(code) {
+async function verifySampleDriver(code) {
     const library = {};
     const calls = [];
     const bridge = {
@@ -38,10 +38,23 @@ function verifySampleDriver(code) {
         sampleStart: (id, stream, bus, offset, pitch, volumes) => calls.push([id, stream, bus, offset, pitch, volumes.length]),
         samplePause: (...args) => calls.push(args),
     };
-    runInNewContext(code, {
+    const errors = [];
+    const failure = new Error('position worklet unavailable');
+    const createDriver = runInNewContext(code + '\nGodotSampleDriver', {
         autoAddDeps() {}, mergeInto: Object.assign, LibraryManager: {library},
-        GodotRuntime: {parseString: String}, HEAPF32: new Float32Array(8), __godotWorkerAudio: bridge,
+        GodotRuntime: {parseString: String, error: error => errors.push(error)}, HEAPF32: new Float32Array(8), __godotWorkerAudio: bridge,
     });
+    // A failed module load must not attempt to construct an unregistered processor.
+    const driver = createDriver({
+        sampleRate: 48000,
+        audioWorklet: {addModule: async () => { throw failure; }},
+        createBufferSource: () => ({start() {}, playbackRate: {}}),
+    }, 'position.js');
+    driver.createStream('sample', {length: 48000});
+    driver.createPlayback('voice', 'sample').start(0);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(errors, [failure]);
+
     library.godot_audio_sample_bus_set_count(3);
     library.godot_audio_sample_start(1, 2, 0, 0.5, 1, 0, 1);
     assert.deepEqual(calls, [['count', 3], ['1', '2', 0, 0.5, 1, 8], ['1', true]]);
@@ -76,7 +89,7 @@ try {
         }
         if (platform === 'web') {
             for (const path of WORKER_RUNTIME_PATHS) assert.ok(files.has(path), path);
-            verifySampleDriver(await readFile(join(target, 'platform/web/js/libs/library_godot_audio.js'), 'utf8'));
+            await verifySampleDriver(await readFile(join(target, 'platform/web/js/libs/library_godot_audio.js'), 'utf8'));
             const engine = 'platform/web/js/engine/engine.js';
             assert.throws(() => patchWorkerRuntimeFile(engine, patched), /E_WORKER_RUNTIME/);
             assert.match(await readFile(join(target, 'servers/rendering/renderer_viewport.cpp'), 'utf8'),

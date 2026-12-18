@@ -58,7 +58,8 @@ function apply(code, modern=false){
   // pooled ports before it releases the context and detaches callbacks.
   code=code.replace('audioPositionWorkletNodes.splice(0, audioPositionWorkletNodes.length);',
    'audioPositionWorkletNodes.splice(0).forEach((node) => node.port.close());')
-   .replace('ctx.audioWorklet.addModule(positionWorkletPath)', 'ctx.audioWorklet.addModule(positionWorkletPath).catch((error) => { if (ctx) GodotRuntime.error(error); })');
+   .replace('ctx.audioWorklet.addModule(positionWorkletPath)', 'ctx.audioWorklet.addModule(positionWorkletPath).then(() => true, (error) => { if (ctx) GodotRuntime.error(error); return false; })')
+   .replace('audioPositionWorkletPromise.then(attachWorklet)', 'audioPositionWorkletPromise.then((ready) => { if (ready) attachWorklet(); })');
  }else{
  for(const kind of Object.keys(targets))for(const name of targets[kind]){
   const allowed=audioLayouts.before[kind+'.'+name]??[];
@@ -126,7 +127,7 @@ function verify(code){for(const [name,hash]of Object.entries(fingerprints(code,t
 export function patchAudioLifecycle(code){
  const sha=createHash('sha256').update(code).digest('hex');
  if(sha==='1c64615d216285cada3917f85aabedc892315c117070adf6f4127231fbe0352c')return {code:apply(code,true),changed:true,patchId:AUDIO_LIFECYCLE_PATCH};
- if(sha==='596d7d93b20872d51597e9665b1373a309b23f1fc7d9d824b53f600d0b000aaa'||sha==='d48c5612ef8a86023135d103b54a33933b431d9d088eaf674e6556876a107275')return {code,changed:false,patchId:AUDIO_LIFECYCLE_PATCH};
+ if(sha==='bea348abe4fac04ee8125619daedf3f77e7f7515b1d7f0446c019e4c62db15cc'||sha==='54c7eae926fe5c16878f95145559649c472d926c46dc33694400eb549794dfc8')return {code,changed:false,patchId:AUDIO_LIFECYCLE_PATCH};
  if(code.includes(AUDIO_LIFECYCLE_PATCH)){verify(code);return{code,changed:false,patchId:AUDIO_LIFECYCLE_PATCH};}
  const patched=apply(code);verify(patched);return{code:patched,changed:true,patchId:AUDIO_LIFECYCLE_PATCH};
 }

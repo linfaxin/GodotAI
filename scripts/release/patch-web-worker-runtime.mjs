@@ -284,7 +284,7 @@ const baselines48={
  "platform/web/web_main.cpp": "517bed7b4e469d124e24e6b643f22866fb4603acb39d27243ca56cf65ba7cdc2",
  "platform/web/display_server_web.cpp": "da9f07d94066802d44d9ec7ef13e92cb5d979db7a9336178848e1e32bf2936bc",
  "platform/web/js/engine/engine.js": "208dc2f81b946f9a12224f48a0eb9885f0af302a408270b892e99a27c6d5dab8",
- "platform/web/js/libs/library_godot_audio.js": "d48c5612ef8a86023135d103b54a33933b431d9d088eaf674e6556876a107275",
+ "platform/web/js/libs/library_godot_audio.js": "54c7eae926fe5c16878f95145559649c472d926c46dc33694400eb549794dfc8",
  "platform/web/audio_driver_web.cpp": "98cda2c3b118370115ce068093676f898ba847be2c3b4d1bb55b315e9835cb01",
  "platform/web/js/libs/library_godot_input.js": "c44dedf40e2e693fd9fc82138ef2b0a684cb23646f8bdd5c9087ea567269aa3c",
  "servers/audio/audio_server.cpp": "fe8cdc3653a62c7232e12e50bec58b17ce41aa9ca6565e06c2cfd11fd54bcdea",
