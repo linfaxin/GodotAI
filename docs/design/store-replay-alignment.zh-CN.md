@@ -1,14 +1,16 @@
 # GodotAI Store 回放对齐实施方案
 
-> 恢复身份校验、面板接管失败提示和 11 步续玩回归已实现，见[第 34 版实施方案与验收结果](store-replay-alignment-v34.zh-CN.md)。历次评审与实验见[第 33 版](store-replay-alignment-v33.zh-CN.md)和[第 32 版](store-replay-alignment-v32.zh-CN.md)。
+**当前项目还没发布，不需要考虑向上兼容。** [第 41 版实施与验收结果](store-replay-alignment-v41.zh-CN.md)记录了工作台存档恢复和 CLI 跳跃接管两项回归。现行接口见[试玩手册](../playtest.zh-CN.md)。
 
-> 检查点错线修复、接管输入回归、严格滚动多级分支及发布顺序见[第 31 版实施方案与验收结果](store-replay-alignment-v31.zh-CN.md)。
+**历史记录**
 
-> 完整档按笔保留、普通项目接管和回归记录见[第 26 版实施方案](store-replay-alignment-v26.zh-CN.md)，包含副本验证、复跑命令和放行条件。现行接口见[试玩手册](../playtest.zh-CN.md)。
+- [第 34 版](store-replay-alignment-v34.zh-CN.md)覆盖恢复身份校验、接管失败提示和续玩回归。相关评审见[第 33 版](store-replay-alignment-v33.zh-CN.md)和[第 32 版](store-replay-alignment-v32.zh-CN.md)。
+- [第 31 版](store-replay-alignment-v31.zh-CN.md)覆盖检查点和多级分支，分批升级安排已取消。[第 26 版](store-replay-alignment-v26.zh-CN.md)记录完整档按笔保留和普通项目接管。
+- [第 22 版](store-replay-alignment-v22.zh-CN.md)记录十项差异的实现与回归。#68 对应[第 9 版](store-replay-alignment-v9.zh-CN.md)，#69 对应[第 15 版](store-replay-alignment-v15.zh-CN.md)。
 
-> 余下十项差异的修订、实现及回归结果见[第二十二版实施方案](store-replay-alignment-v22.zh-CN.md)。本文保留早期实现记录。#68 对应[第九版](store-replay-alignment-v9.zh-CN.md)，#69 对应[第十五版](store-replay-alignment-v15.zh-CN.md)。
+## 早期实施记录
 
-2026-12-15 · 第三轮联合评审后实施。基线为 [GodotAI 2a82c971](https://github.com/linfaxin/GodotAI/tree/2a82c971) 和 [1game-engine cf8ba3e7](https://github.com/1GameEngine/1game-engine/tree/cf8ba3e7)。本文取代上一版，当前行为见[试玩归档手册](../playtest.zh-CN.md)。
+2026-12-15 · 第三轮联合评审后实施。基线为 [GodotAI 2a82c971](https://github.com/linfaxin/GodotAI/tree/2a82c971) 和 [1game-engine cf8ba3e7](https://github.com/1GameEngine/1game-engine/tree/cf8ba3e7)。
 
 **本次包含六项开发和两项回归。** 结束录制并回看，拖到目标后可以立即点「继续原输入」。确认停帧后可以接管。保留现有时间线、回放队列和归档格式。
 

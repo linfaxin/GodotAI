@@ -5,6 +5,7 @@ import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { playtestDifferences } from '../../../packages/engine/dist/playtest/game.js';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { defaultTestDirectory } from './browser-harness.mjs';
 
@@ -225,6 +226,70 @@ if (godot) {
   const native = path.join(output, 'large-native.godotrecord');
   check('record', largeProject, '--site', site, '--input', largeInput, '--out', native, '--godot', godot);
   assert.equal(check('verify', native).through, 1);
+}
+
+// Handoff in midair, one tick before the reward. No input on that tick must keep right held.
+{
+  const release = [{ action: 'right', pressed: false }];
+  const suffix = [{ steps: 1 }, { steps: 1, input: release }];
+  const jumpInput = await script('jump-input', [
+    { steps: 1, input: [{ action: 'right', pressed: true }, { action: 'jump', pressed: true }] },
+    { steps: 1, input: [{ action: 'jump', pressed: false }] },
+    { steps: 10 },
+    ...suffix,
+  ]);
+  const jumpSource = path.join(output, 'jump-source.godotrecord');
+  const jumpBranch = path.join(output, 'jump-branch.godotrecord');
+  const capture = check('record', path.join(site, 'playtest/store-template.json'), '--site', site,
+    '--input', jumpInput, '--out', jumpSource);
+  assert.equal(capture.committedThrough, 14);
+
+  const baseline = await readPlaytestArchive(jumpSource, { stateOnly: true });
+  let before, reward, released;
+  try {
+    [before, reward, released] = baseline.archive.frames('original', 12, 14);
+  } finally {
+    baseline.close();
+  }
+  assert.deepEqual(before.held, ['right']);
+  assert.equal(before.store.score, 0);
+  assert.deepEqual(before.checkpoint.timers, [['reward', 13]]);
+  assert.deepEqual(reward.input, []);
+  assert.deepEqual(reward.held, ['right']);
+  assert.ok(reward.store.player.x > before.store.player.x);
+  assert.ok(reward.store.player.y < before.store.player.y);
+  assert.ok(reward.native.body.y > before.native.body.y);
+  assert.deepEqual(reward.effects.filter(event => event.name === 'reward').map(event => event.kind), ['timer', 'random']);
+  assert.equal(reward.store.score, 6);
+  assert.deepEqual(released.input, release);
+  assert.deepEqual(released.held, []);
+  assert.equal(released.store.player.x, reward.store.player.x);
+  assert.equal(released.store.score, 6);
+  assert.ok(!released.effects.some(event => event.name === 'reward'));
+
+  const child = check('branch', jumpSource, '--name', 'jump', '--step', '12', '--input-handoff', 'script',
+    '--input', await script('jump-tail', suffix), '--out', jumpBranch);
+  const { timeline, restoredFrom, recoveryEvidence } = child;
+  console.log('跳跃接管恢复路径', JSON.stringify({ timeline, restoredFrom, recoveryEvidence }));
+  assert.equal(child.committedThrough, 14);
+  assert.equal(timeline, 'jump');
+  assert.equal(restoredFrom, 12);
+  assert.deepEqual(recoveryEvidence.targetReadback, { kind: 'checkpoint', step: 12 });
+  assert.equal(recoveryEvidence.replayed, null);
+
+  const { archive, close } = await readPlaytestArchive(jumpBranch, { stateOnly: true });
+  try {
+    assert.equal(archive.frameTarget(timeline, 12).ownerPath, 'original');
+    for (const [step, expected] of [[13, reward], [14, released]]) {
+      const { frame, ownerPath } = archive.frameTarget(timeline, step);
+      assert.equal(ownerPath, 'jump');
+      assert.equal(frame.step, step);
+      assert.deepEqual(playtestDifferences(expected, frame), [], 'Jump diverged at step ' + step);
+      assert.deepEqual(frame.checkpoint, expected.checkpoint);
+    }
+  } finally {
+    close();
+  }
 }
 
 const report = { source, branched, nestedFile, originalVerifiedThrough: originalVerification.through,
