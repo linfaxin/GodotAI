@@ -267,22 +267,7 @@ Script* GodotJSScriptLanguage::create_script() const
 }
 #endif
 
-#if GODOT_4_8_OR_NEWER
-#ifdef TOOLS_ENABLED
-bool GodotJSScriptLanguage::JSEditorLanguage::validate(const String& p_code, const String& p_path, List<ScriptError>* r_errors, List<Warning>* r_warnings, List<String>* r_functions, HashSet<int>* r_safe_lines) const
-{
-    if (GodotJSScriptLanguage::get_singleton()->environment_->validate_script(p_path)) return true;
-    if (r_errors)
-    {
-        ScriptError error;
-        error.path = p_path;
-        error.message = "GodotJS script validation failed";
-        r_errors->push_back(error);
-    }
-    return false;
-}
-#endif
-#else
+#if !GODOT_4_8_OR_NEWER
 bool GodotJSScriptLanguage::validate(const String& p_script, const String& p_path, List<String>* r_functions, List<ScriptError>* r_errors, List<Warning>* r_warnings, HashSet<int>* r_safe_lines) const
 {
     if (environment_->validate_script(p_path))

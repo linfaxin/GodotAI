@@ -183,10 +183,7 @@ public:
 #if GODOT_4_8_OR_NEWER
 #ifdef TOOLS_ENABLED
 private:
-    struct JSEditorLanguage final : EditorLanguage
-    {
-        bool validate(const String& p_code, const String& p_path, List<ScriptError>* r_errors, List<Warning>* r_warnings, List<String>* r_functions, HashSet<int>* r_safe_lines) const override;
-    } editor_language_;
+    EditorLanguage editor_language_;
 public:
     EditorLanguage* get_editor_language() override { return &editor_language_; }
 #endif
