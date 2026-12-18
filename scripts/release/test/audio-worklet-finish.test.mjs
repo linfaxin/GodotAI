@@ -10,6 +10,16 @@ test('unselected threaded Worklet finishes without joining a thread it never sta
  assert.equal(unpatchAudioWorkletFinish(result.code),upstream);
  assert.deepEqual(patchAudioWorkletFinish(result.code),{code:result.code,changed:false,patchId:AUDIO_WORKLET_FINISH_PATCH});
 });
+test('Godot 4.8 already guards Worklet shutdown and reports no change',()=>{
+ const guarded=`void AudioDriverWorklet::finish_driver() {
+\tif (thread.is_started()) {
+\t\tquit = true; // Ask thread to quit.
+\t\tthread.wait_to_finish();
+\t}
+}`;
+ assert.deepEqual(patchAudioWorkletFinish(guarded),{code:guarded,changed:false,patchId:AUDIO_WORKLET_FINISH_PATCH});
+ assert.equal(unpatchAudioWorkletFinish(guarded),guarded);
+});
 test('Worklet guard composes without consuming other audio edits',()=>{
  const source='// unrelated start/audio-lifecycle patch\n'+upstream+'\n// unrelated driver implementation\n';
  const patched=patchAudioWorkletFinish(source).code;

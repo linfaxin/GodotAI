@@ -19,7 +19,7 @@ const sha=value=>createHash('sha256').update(value).digest('hex');
 export const AUDIO_WORKLET_FINISH_SOURCE_SPAN_SHA256=sha(original);
 export const AUDIO_WORKLET_FINISH_PATCHED_SPAN_SHA256=sha(patched);
 const occurrences=(source,value)=>source.split(value).length-1;
-const reject=()=>{throw Error('E_AUDIO_WORKLET_FINISH_PATCH_UNSUPPORTED: expected pinned Godot 4.6.1 threaded Worklet finish method');};
+const reject=()=>{throw Error('E_AUDIO_WORKLET_FINISH_PATCH_UNSUPPORTED: expected pinned Godot threaded Worklet finish method');};
 const upstream48=`void AudioDriverWorklet::finish_driver() {
 \tif (thread.is_started()) {
 \t\tquit = true; // Ask thread to quit.
@@ -36,7 +36,7 @@ function state(source){
 }
 export function patchAudioWorkletFinish(source){
  const current=state(source);
- return {code:current==='original'?source.replace(original,patched):source,changed:current!=='patched',patchId:AUDIO_WORKLET_FINISH_PATCH};
+ return {code:current==='original'?source.replace(original,patched):source,changed:current==='original',patchId:AUDIO_WORKLET_FINISH_PATCH};
 }
 export function unpatchAudioWorkletFinish(source){
  return state(source)==='patched'?source.replace(patched,original):source;

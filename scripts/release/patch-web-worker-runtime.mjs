@@ -1,4 +1,4 @@
-/** Checked Godot 4.6.1 ordinary Worker startup, audio imports and presentation ABI. */
+/** Checked Godot 4.6.1 and 4.8 ordinary Worker startup, audio imports and presentation ABI. */
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {WORKER_XR_PATH,patchWorkerXR} from './patch-web-worker-xr.mjs';
@@ -6,6 +6,139 @@ import {WEB_LIFECYCLE_MAIN_EDITS} from './patch-web-lifecycle.mjs';
 const XR_IMPLEMENTATION_SHA256='db56f5ade431932c9953c06511486adb1d26b6267ad62ac1beffba56fe2e599d';
 export const WORKER_RUNTIME_PATCH='godotjs-web-worker-runtime-v1';
 export const WORKER_RUNTIME_ABI=Object.freeze({protocolVersion:2,host:1,audio:1,presentation:1,lifecycle:1});
+// Exact upstream signatures, including whitespace, are patch anchors.
+// Keep each worker call beside its signature instead of rewriting parameter names.
+function sampleImport(name, parameters, body) {
+  const header = `\t${name}: function (${parameters}) {`;
+  return [header, header + `\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { ${body} }`];
+}
+
+const samples46 = [
+  sampleImport("godot_audio_sample_stream_is_registered", "streamObjectIdStrPtr",
+    "return Number(globalThis.__godotWorkerAudio.sampleIsRegistered(GodotRuntime.parseString(streamObjectIdStrPtr)));"),
+  sampleImport("godot_audio_sample_register_stream", "\n\t\tstreamObjectIdStrPtr,\n\t\tframesPtr,\n\t\tframesTotal,\n\t\tloopModeStrPtr,\n\t\tloopBegin,\n\t\tloopEnd\n\t",
+    "globalThis.__godotWorkerAudio.sampleRegister(GodotRuntime.parseString(streamObjectIdStrPtr), HEAPF32.subarray(framesPtr >> 2, (framesPtr >> 2) + framesTotal * 2), framesTotal, GodotRuntime.parseString(loopModeStrPtr), loopBegin, loopEnd); return;"),
+  sampleImport("godot_audio_sample_unregister_stream", "streamObjectIdStrPtr",
+    "globalThis.__godotWorkerAudio.sampleUnregister(GodotRuntime.parseString(streamObjectIdStrPtr)); return;"),
+  sampleImport("godot_audio_sample_start", "\n\t\tplaybackObjectIdStrPtr,\n\t\tstreamObjectIdStrPtr,\n\t\tbusIndex,\n\t\toffset,\n\t\tpitchScale,\n\t\tvolumePtr\n\t",
+    "globalThis.__godotWorkerAudio.sampleStart(GodotRuntime.parseString(playbackObjectIdStrPtr), GodotRuntime.parseString(streamObjectIdStrPtr), busIndex, offset, pitchScale, HEAPF32.subarray(volumePtr >> 2, (volumePtr >> 2) + 8)); return;"),
+  sampleImport("godot_audio_sample_stop", "playbackObjectIdStrPtr",
+    "globalThis.__godotWorkerAudio.sampleStop(GodotRuntime.parseString(playbackObjectIdStrPtr)); return;"),
+  sampleImport("godot_audio_sample_set_pause", "playbackObjectIdStrPtr, pause",
+    "globalThis.__godotWorkerAudio.samplePause(GodotRuntime.parseString(playbackObjectIdStrPtr), Boolean(pause)); return;"),
+  sampleImport("godot_audio_sample_is_active", "playbackObjectIdStrPtr",
+    "return Number(globalThis.__godotWorkerAudio.sampleIsActive(GodotRuntime.parseString(playbackObjectIdStrPtr)));"),
+  sampleImport("godot_audio_get_sample_playback_position", "playbackObjectIdStrPtr",
+    "return globalThis.__godotWorkerAudio.samplePosition(GodotRuntime.parseString(playbackObjectIdStrPtr));"),
+  sampleImport("godot_audio_sample_update_pitch_scale", "\n\t\tplaybackObjectIdStrPtr,\n\t\tpitchScale\n\t",
+    "globalThis.__godotWorkerAudio.samplePitch(GodotRuntime.parseString(playbackObjectIdStrPtr), pitchScale); return;"),
+  sampleImport("godot_audio_sample_set_volumes_linear", "\n\t\tplaybackObjectIdStrPtr,\n\t\tbusesPtr,\n\t\tbusesSize,\n\t\tvolumesPtr,\n\t\tvolumesSize\n\t",
+    "globalThis.__godotWorkerAudio.sampleVolumes(GodotRuntime.parseString(playbackObjectIdStrPtr), Array.from(HEAP32.subarray(busesPtr >> 2, (busesPtr >> 2) + busesSize)), HEAPF32.subarray(volumesPtr >> 2, (volumesPtr >> 2) + volumesSize)); return;"),
+  sampleImport("godot_audio_sample_bus_set_count", "count",
+    "globalThis.__godotWorkerAudio.sampleBus('count', count); return;"),
+  sampleImport("godot_audio_sample_bus_remove", "index",
+    "globalThis.__godotWorkerAudio.sampleBus('remove', index); return;"),
+  sampleImport("godot_audio_sample_bus_add", "atPos",
+    "globalThis.__godotWorkerAudio.sampleBus('add', atPos); return;"),
+  sampleImport("godot_audio_sample_bus_move", "fromPos, toPos",
+    "globalThis.__godotWorkerAudio.sampleBus('move', fromPos, toPos); return;"),
+  sampleImport("godot_audio_sample_bus_set_send", "bus, sendIndex",
+    "globalThis.__godotWorkerAudio.sampleBus('send', bus, sendIndex); return;"),
+  sampleImport("godot_audio_sample_bus_set_volume_db", "bus, volumeDb",
+    "globalThis.__godotWorkerAudio.sampleBus('volume', bus, volumeDb); return;"),
+  sampleImport("godot_audio_sample_bus_set_solo", "bus, enable",
+    "globalThis.__godotWorkerAudio.sampleBus('solo', bus, Boolean(enable)); return;"),
+  sampleImport("godot_audio_sample_bus_set_mute", "bus, enable",
+    "globalThis.__godotWorkerAudio.sampleBus('mute', bus, Boolean(enable)); return;"),
+  sampleImport("godot_audio_sample_set_finished_callback", "callbackPtr",
+    "const callback = GodotRuntime.get_func(callbackPtr); globalThis.__godotWorkerAudio.setFinishedCallback(function (id) { const ptr = GodotRuntime.allocString(id); try { callback(ptr); } finally { GodotRuntime.free(ptr); } }); return;"),
+];
+
+const samples48 = [
+  sampleImport("godot_audio_sample_stream_is_registered", "p_id",
+    "return Number(globalThis.__godotWorkerAudio.sampleIsRegistered(GodotRuntime.parseString(p_id)));"),
+  sampleImport("godot_audio_sample_register_stream", "p_id, p_frames, p_frames_count, p_loop_mode, p_loop_begin, p_loop_end",
+    "globalThis.__godotWorkerAudio.sampleRegister(GodotRuntime.parseString(p_id), HEAPF32.subarray(p_frames >> 2, (p_frames >> 2) + p_frames_count * 2), p_frames_count, GodotRuntime.parseString(p_loop_mode), p_loop_begin, p_loop_end); return;"),
+  sampleImport("godot_audio_sample_unregister_stream", "p_id",
+    "globalThis.__godotWorkerAudio.sampleUnregister(GodotRuntime.parseString(p_id)); return;"),
+  sampleImport("godot_audio_sample_start", "p_playback, p_stream, p_bus, p_offset, p_pitch_scale, p_volume, p_paused",
+    "globalThis.__godotWorkerAudio.sampleStart(GodotRuntime.parseString(p_playback), GodotRuntime.parseString(p_stream), p_bus, p_offset, p_pitch_scale, HEAPF32.subarray(p_volume >> 2, (p_volume >> 2) + 8)); if (p_paused) globalThis.__godotWorkerAudio.samplePause(GodotRuntime.parseString(p_playback), true); return;"),
+  sampleImport("godot_audio_sample_stop", "p_id",
+    "globalThis.__godotWorkerAudio.sampleStop(GodotRuntime.parseString(p_id)); return;"),
+  sampleImport("godot_audio_sample_set_pause", "p_id, p_pause",
+    "globalThis.__godotWorkerAudio.samplePause(GodotRuntime.parseString(p_id), Boolean(p_pause)); return;"),
+  sampleImport("godot_audio_sample_is_active", "p_id",
+    "return Number(globalThis.__godotWorkerAudio.sampleIsActive(GodotRuntime.parseString(p_id)));"),
+  sampleImport("godot_audio_get_sample_playback_position", "p_id",
+    "return globalThis.__godotWorkerAudio.samplePosition(GodotRuntime.parseString(p_id));"),
+  sampleImport("godot_audio_sample_update_pitch_scale", "p_id, p_pitch_scale",
+    "globalThis.__godotWorkerAudio.samplePitch(GodotRuntime.parseString(p_id), p_pitch_scale); return;"),
+  sampleImport("godot_audio_sample_set_volumes_linear", "p_id, p_buses, p_buses_size, p_volume, p_volume_size",
+    "globalThis.__godotWorkerAudio.sampleVolumes(GodotRuntime.parseString(p_id), Array.from(HEAP32.subarray(p_buses >> 2, (p_buses >> 2) + p_buses_size)), HEAPF32.subarray(p_volume >> 2, (p_volume >> 2) + p_volume_size)); return;"),
+  sampleImport("godot_audio_sample_bus_set_count", "p_count",
+    "globalThis.__godotWorkerAudio.sampleBus('count', p_count); return;"),
+  sampleImport("godot_audio_sample_bus_remove", "p_index",
+    "globalThis.__godotWorkerAudio.sampleBus('remove', p_index); return;"),
+  sampleImport("godot_audio_sample_bus_add", "p_index",
+    "globalThis.__godotWorkerAudio.sampleBus('add', p_index); return;"),
+  sampleImport("godot_audio_sample_bus_move", "p_from, p_to",
+    "globalThis.__godotWorkerAudio.sampleBus('move', p_from, p_to); return;"),
+  sampleImport("godot_audio_sample_bus_set_send", "p_index, p_send_index",
+    "globalThis.__godotWorkerAudio.sampleBus('send', p_index, p_send_index); return;"),
+  sampleImport("godot_audio_sample_bus_set_volume_db", "p_bus, p_volume_db",
+    "globalThis.__godotWorkerAudio.sampleBus('volume', p_bus, p_volume_db); return;"),
+  sampleImport("godot_audio_sample_bus_set_solo", "p_bus, p_enable",
+    "globalThis.__godotWorkerAudio.sampleBus('solo', p_bus, Boolean(p_enable)); return;"),
+  sampleImport("godot_audio_sample_bus_set_mute", "p_bus, p_enable",
+    "globalThis.__godotWorkerAudio.sampleBus('mute', p_bus, Boolean(p_enable)); return;"),
+  sampleImport("godot_audio_sample_set_finished_callback", "p_callback",
+    "const callback = GodotRuntime.get_func(p_callback); globalThis.__godotWorkerAudio.setFinishedCallback(function (id) { const ptr = GodotRuntime.allocString(id); try { callback(ptr); } finally { GodotRuntime.free(ptr); } }); return;"),
+];
+
+const audioEdits = samples => [
+  [
+    "\tgodot_audio_is_available: function () {",
+    "\tgodot_audio_is_available: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.available() ? 1 : 0; }"
+  ],
+  [
+    "\tgodot_audio_has_worklet: function () {",
+    "\tgodot_audio_has_worklet: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.hasWorklet() ? 1 : 0; }"
+  ],
+  [
+    "\tgodot_audio_has_script_processor: function () {",
+    "\tgodot_audio_has_script_processor: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return 0; }"
+  ],
+  [
+    "\tgodot_audio_init: function (\n\t\tp_mix_rate,\n\t\tp_latency,\n\t\tp_state_change,\n\t\tp_latency_update\n\t) {",
+    "\tgodot_audio_init: function (\n\t\tp_mix_rate,\n\t\tp_latency,\n\t\tp_state_change,\n\t\tp_latency_update\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { const audio = globalThis.__godotWorkerAudio; const result = audio.init(GodotRuntime.getHeapValue(p_mix_rate, 'i32'), p_latency, GodotRuntime.get_func(p_state_change), GodotRuntime.get_func(p_latency_update)); if (!result || !Number.isSafeInteger(result.sampleRate) || result.sampleRate <= 0 || !Number.isSafeInteger(result.channels) || result.channels < 1) throw new Error('E_WORKER_AUDIO_INIT'); GodotRuntime.setHeapValue(p_mix_rate, result.sampleRate, 'i32'); GodotOS.atexit(function (resolve, reject) { Promise.resolve(audio.close()).then(resolve, reject); }); return result.channels; }"
+  ],
+  [
+    "\tgodot_audio_resume: function () {",
+    "\tgodot_audio_resume: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.resume(); return; }"
+  ],
+  [
+    "\tgodot_audio_input_start: function () {",
+    "\tgodot_audio_input_start: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.inputStart(); }"
+  ],
+  [
+    "\tgodot_audio_input_stop: function () {",
+    "\tgodot_audio_input_stop: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.inputStop(); return; }"
+  ],
+  ...samples,
+  [
+    "\tgodot_audio_worklet_create: function (channels) {",
+    "\tgodot_audio_worklet_create: function (channels) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.streamCreate(channels); return 0; }"
+  ],
+  [
+    "\tgodot_audio_worklet_start_no_threads: function (\n\t\tp_out_buf,\n\t\tp_out_size,\n\t\tp_out_callback,\n\t\tp_in_buf,\n\t\tp_in_size,\n\t\tp_in_callback\n\t) {",
+    "\tgodot_audio_worklet_start_no_threads: function (\n\t\tp_out_buf,\n\t\tp_out_size,\n\t\tp_out_callback,\n\t\tp_in_buf,\n\t\tp_in_size,\n\t\tp_in_callback\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.streamStart({ outPtr: p_out_buf, outSamples: p_out_size, inPtr: p_in_buf, inSamples: p_in_size, outCallback: GodotRuntime.get_func(p_out_callback), inCallback: GodotRuntime.get_func(p_in_callback), heap: function () { return HEAPF32; } }); return; }"
+  ],
+  [
+    "\tgodot_audio_script_create: function (buffer_length, channel_count) {",
+    "\tgodot_audio_script_create: function (buffer_length, channel_count) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { throw new Error('E_WORKER_AUDIO_SCRIPT_PROCESSOR_UNSUPPORTED'); }"
+  ]
+];
+
 const layouts={
   "main/main.cpp": {
     "sha256": "248f7e34fbe5aa3a65275420264af33cca7d29e0ce353120a90b9aaf23e8927c",
@@ -81,124 +214,7 @@ const layouts={
   },
   "platform/web/js/libs/library_godot_audio.js": {
     "sha256": "8ad61bdce01b1d3ce833608feafe73cd18961aa740c60b5d02d53607f9a7865b",
-    "edits": [
-      [
-        "\tgodot_audio_is_available: function () {",
-        "\tgodot_audio_is_available: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.available() ? 1 : 0; }"
-      ],
-      [
-        "\tgodot_audio_has_worklet: function () {",
-        "\tgodot_audio_has_worklet: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.hasWorklet() ? 1 : 0; }"
-      ],
-      [
-        "\tgodot_audio_has_script_processor: function () {",
-        "\tgodot_audio_has_script_processor: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return 0; }"
-      ],
-      [
-        "\tgodot_audio_init: function (\n\t\tp_mix_rate,\n\t\tp_latency,\n\t\tp_state_change,\n\t\tp_latency_update\n\t) {",
-        "\tgodot_audio_init: function (\n\t\tp_mix_rate,\n\t\tp_latency,\n\t\tp_state_change,\n\t\tp_latency_update\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { const audio = globalThis.__godotWorkerAudio; const result = audio.init(GodotRuntime.getHeapValue(p_mix_rate, 'i32'), p_latency, GodotRuntime.get_func(p_state_change), GodotRuntime.get_func(p_latency_update)); if (!result || !Number.isSafeInteger(result.sampleRate) || result.sampleRate <= 0 || !Number.isSafeInteger(result.channels) || result.channels < 1) throw new Error('E_WORKER_AUDIO_INIT'); GodotRuntime.setHeapValue(p_mix_rate, result.sampleRate, 'i32'); GodotOS.atexit(function (resolve, reject) { Promise.resolve(audio.close()).then(resolve, reject); }); return result.channels; }"
-      ],
-      [
-        "\tgodot_audio_resume: function () {",
-        "\tgodot_audio_resume: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.resume(); return; }"
-      ],
-      [
-        "\tgodot_audio_input_start: function () {",
-        "\tgodot_audio_input_start: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.inputStart(); }"
-      ],
-      [
-        "\tgodot_audio_input_stop: function () {",
-        "\tgodot_audio_input_stop: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.inputStop(); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_stream_is_registered: function (streamObjectIdStrPtr) {",
-        "\tgodot_audio_sample_stream_is_registered: function (streamObjectIdStrPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return Number(globalThis.__godotWorkerAudio.sampleIsRegistered(GodotRuntime.parseString(streamObjectIdStrPtr))); }"
-      ],
-      [
-        "\tgodot_audio_sample_register_stream: function (\n\t\tstreamObjectIdStrPtr,\n\t\tframesPtr,\n\t\tframesTotal,\n\t\tloopModeStrPtr,\n\t\tloopBegin,\n\t\tloopEnd\n\t) {",
-        "\tgodot_audio_sample_register_stream: function (\n\t\tstreamObjectIdStrPtr,\n\t\tframesPtr,\n\t\tframesTotal,\n\t\tloopModeStrPtr,\n\t\tloopBegin,\n\t\tloopEnd\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleRegister(GodotRuntime.parseString(streamObjectIdStrPtr), HEAPF32.subarray(framesPtr >> 2, (framesPtr >> 2) + framesTotal * 2), framesTotal, GodotRuntime.parseString(loopModeStrPtr), loopBegin, loopEnd); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_unregister_stream: function (streamObjectIdStrPtr) {",
-        "\tgodot_audio_sample_unregister_stream: function (streamObjectIdStrPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleUnregister(GodotRuntime.parseString(streamObjectIdStrPtr)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_start: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tstreamObjectIdStrPtr,\n\t\tbusIndex,\n\t\toffset,\n\t\tpitchScale,\n\t\tvolumePtr\n\t) {",
-        "\tgodot_audio_sample_start: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tstreamObjectIdStrPtr,\n\t\tbusIndex,\n\t\toffset,\n\t\tpitchScale,\n\t\tvolumePtr\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleStart(GodotRuntime.parseString(playbackObjectIdStrPtr), GodotRuntime.parseString(streamObjectIdStrPtr), busIndex, offset, pitchScale, HEAPF32.subarray(volumePtr >> 2, (volumePtr >> 2) + 8)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_stop: function (playbackObjectIdStrPtr) {",
-        "\tgodot_audio_sample_stop: function (playbackObjectIdStrPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleStop(GodotRuntime.parseString(playbackObjectIdStrPtr)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_set_pause: function (playbackObjectIdStrPtr, pause) {",
-        "\tgodot_audio_sample_set_pause: function (playbackObjectIdStrPtr, pause) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.samplePause(GodotRuntime.parseString(playbackObjectIdStrPtr), Boolean(pause)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_is_active: function (playbackObjectIdStrPtr) {",
-        "\tgodot_audio_sample_is_active: function (playbackObjectIdStrPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return Number(globalThis.__godotWorkerAudio.sampleIsActive(GodotRuntime.parseString(playbackObjectIdStrPtr))); }"
-      ],
-      [
-        "\tgodot_audio_get_sample_playback_position: function (playbackObjectIdStrPtr) {",
-        "\tgodot_audio_get_sample_playback_position: function (playbackObjectIdStrPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.samplePosition(GodotRuntime.parseString(playbackObjectIdStrPtr)); }"
-      ],
-      [
-        "\tgodot_audio_sample_update_pitch_scale: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tpitchScale\n\t) {",
-        "\tgodot_audio_sample_update_pitch_scale: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tpitchScale\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.samplePitch(GodotRuntime.parseString(playbackObjectIdStrPtr), pitchScale); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_set_volumes_linear: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tbusesPtr,\n\t\tbusesSize,\n\t\tvolumesPtr,\n\t\tvolumesSize\n\t) {",
-        "\tgodot_audio_sample_set_volumes_linear: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tbusesPtr,\n\t\tbusesSize,\n\t\tvolumesPtr,\n\t\tvolumesSize\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleVolumes(GodotRuntime.parseString(playbackObjectIdStrPtr), Array.from(HEAP32.subarray(busesPtr >> 2, (busesPtr >> 2) + busesSize)), HEAPF32.subarray(volumesPtr >> 2, (volumesPtr >> 2) + volumesSize)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_set_count: function (count) {",
-        "\tgodot_audio_sample_bus_set_count: function (count) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('count', count); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_remove: function (index) {",
-        "\tgodot_audio_sample_bus_remove: function (index) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('remove', index); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_add: function (atPos) {",
-        "\tgodot_audio_sample_bus_add: function (atPos) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('add', atPos); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_move: function (fromPos, toPos) {",
-        "\tgodot_audio_sample_bus_move: function (fromPos, toPos) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('move', fromPos, toPos); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_set_send: function (bus, sendIndex) {",
-        "\tgodot_audio_sample_bus_set_send: function (bus, sendIndex) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('send', bus, sendIndex); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_set_volume_db: function (bus, volumeDb) {",
-        "\tgodot_audio_sample_bus_set_volume_db: function (bus, volumeDb) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('volume', bus, volumeDb); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_set_solo: function (bus, enable) {",
-        "\tgodot_audio_sample_bus_set_solo: function (bus, enable) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('solo', bus, Boolean(enable)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_set_mute: function (bus, enable) {",
-        "\tgodot_audio_sample_bus_set_mute: function (bus, enable) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('mute', bus, Boolean(enable)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_set_finished_callback: function (callbackPtr) {",
-        "\tgodot_audio_sample_set_finished_callback: function (callbackPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { const callback = GodotRuntime.get_func(callbackPtr); globalThis.__godotWorkerAudio.setFinishedCallback(function (id) { const ptr = GodotRuntime.allocString(id); try { callback(ptr); } finally { GodotRuntime.free(ptr); } }); return; }"
-      ],
-      [
-        "\tgodot_audio_worklet_create: function (channels) {",
-        "\tgodot_audio_worklet_create: function (channels) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.streamCreate(channels); return 0; }"
-      ],
-      [
-        "\tgodot_audio_worklet_start_no_threads: function (\n\t\tp_out_buf,\n\t\tp_out_size,\n\t\tp_out_callback,\n\t\tp_in_buf,\n\t\tp_in_size,\n\t\tp_in_callback\n\t) {",
-        "\tgodot_audio_worklet_start_no_threads: function (\n\t\tp_out_buf,\n\t\tp_out_size,\n\t\tp_out_callback,\n\t\tp_in_buf,\n\t\tp_in_size,\n\t\tp_in_callback\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.streamStart({ outPtr: p_out_buf, outSamples: p_out_size, inPtr: p_in_buf, inSamples: p_in_size, outCallback: GodotRuntime.get_func(p_out_callback), inCallback: GodotRuntime.get_func(p_in_callback), heap: function () { return HEAPF32; } }); return; }"
-      ],
-      [
-        "\tgodot_audio_script_create: function (buffer_length, channel_count) {",
-        "\tgodot_audio_script_create: function (buffer_length, channel_count) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { throw new Error('E_WORKER_AUDIO_SCRIPT_PROCESSOR_UNSUPPORTED'); }"
-      ]
-    ]
+    "edits": audioEdits(samples46)
   },
   "platform/web/audio_driver_web.cpp": {
     "sha256": "e73d98ad82ece2e1bfb6cb6e547f41bddaf075b80e81dc834ec5b8198afed6f7",
@@ -274,29 +290,6 @@ const baselines48={
  "servers/audio/audio_server.cpp": "fe8cdc3653a62c7232e12e50bec58b17ce41aa9ca6565e06c2cfd11fd54bcdea",
  "modules/webrtc/library_godot_webrtc.js": "c9321eb9398917f689f6a07b5265ca3b8b392e5080b81a6edd89d6084c948a6e"
 };
-function audioEdits48(edits){
- const signatures=[
-  'p_id','p_id, p_frames, p_frames_count, p_loop_mode, p_loop_begin, p_loop_end','p_id',
-  'p_playback, p_stream, p_bus, p_offset, p_pitch_scale, p_volume, p_paused',
-  'p_id','p_id, p_pause','p_id','p_id','p_id, p_pitch_scale',
-  'p_id, p_buses, p_buses_size, p_volume, p_volume_size',
-  'p_count','p_index','p_index','p_from, p_to','p_index, p_send_index',
-  'p_bus, p_volume_db','p_bus, p_enable','p_bus, p_enable','p_callback'
- ];
- return edits.map(([before,after],index)=>{
-  const signature=signatures[index-7];
-  if(!signature)return [before,after];
-  const args=before.slice(before.indexOf('(')+1,before.indexOf(')')).split(',').map(name=>name.trim());
-  const names=signature.split(', ');
-  const header=before.slice(0,before.indexOf('(')+1)+signature+') {';
-  let body=after.slice(before.length);
-  // Keep quoted operation names (notably sampleBus('count', count)) intact.
-  const parameters=new Map(args.map((arg,i)=>[arg,names[i]]));
-  body=body.replace(/'[^']*'|[a-zA-Z_]\w*/g,word=>parameters.get(word)??word);
-  if(names.includes('p_paused'))body=body.replace(' return;', ' if (p_paused) globalThis.__godotWorkerAudio.samplePause(GodotRuntime.parseString(p_playback), true); return;');
-  return [header,header+body];
- });
-}
 function edits48(path,edits){
  if(path==='main/main.cpp'){
   const line='\tconst bool has_pending_resources_for_processing = RD::get_singleton() && RD::get_singleton()->has_pending_resources_for_processing();';
@@ -308,7 +301,7 @@ function edits48(path,edits){
    return [update(before),update(after).replace('#include "servers/audio/audio_driver_dummy.h"','#include "servers/audio/audio_driver_dummy.h"\n#include "scene/main/scene_tree.h"')];
   });
  }
- if(path.endsWith('library_godot_audio.js'))return audioEdits48(edits);
+ if(path.endsWith('library_godot_audio.js'))return audioEdits(samples48);
  if(path.endsWith('library_godot_input.js'))return [
   ['GodotInputDragDrop.process(drop).then(function () {', 'return GodotInputDragDrop.process(drop).then(function () {\n\t\t\t\tif (ev.godotDropIsActive && !ev.godotDropIsActive()) throw new Error("E_WORKER_DROP_RETIRED");'],
   ['callback(out);\n\t\t\t}).catch(function (err) {','callback(out);\n\t\t\t}).catch(function (err) {\n\t\t\t\tif (ev.godotDropComplete) throw err;'],
