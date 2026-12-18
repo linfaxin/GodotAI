@@ -329,8 +329,8 @@ script_export_mode=2
 [preset.0.options]
 custom_template/debug="${normalizedTemplate}"
 custom_template/release="${normalizedTemplate}"
-variant/extensions_support=${process.env.GODOTJS_TEST_WEB_SINGLE_THREAD !== "1"}
-variant/thread_support=${process.env.GODOTJS_TEST_WEB_SINGLE_THREAD !== "1"}
+variant/extensions_support=${process.env.GODOTJS_TEST_WEB_EXTENSIONS !== "0"}
+variant/thread_support=true
 vram_texture_compression/for_desktop=true
 vram_texture_compression/for_mobile=false
 html/export_icon=true
@@ -746,7 +746,16 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
                         }
                     }
 
+                    if (/Godot Engine v|Build configuration:|\[worker-test\] session:\d+:done/.test(line)) {
+                        console.log(`[${label}] ${line}`);
+                    }
                     if (line.includes(testSentinel)) {
+                        // A completion message must not win the failure diagnostic grace period.
+                        if (failureSentinelLine !== null) {
+                            rejectWithTail(`${label}: reported failure sentinel: ${failureSentinelLine}`);
+                            return;
+                        }
+                        console.log(`[${label}] ${line}`);
                         resolveDone();
                     }
                 }

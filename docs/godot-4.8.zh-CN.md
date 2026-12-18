@@ -3,7 +3,8 @@
 本分支基于 Godot `4.8-stable`（`6b1d9928daae3867beddb1110a99468b4b09cf34`）。
 以下命令在 Linux x86_64 上运行，使用 Node 24、pnpm 10.11、SCons 4.10、
 Python 的 `zstandard` 包、Emscripten 6.0.12 和 Chromium。需要安装 Godot 编译依赖。
-回归目标为无窗口 QuickJS-NG 编辑器和单线程 Web 调试模板，使用精简模块集。
+回归目标为无窗口 QuickJS-NG 编辑器和多线程 Web 调试模板，使用精简模块集。
+测试项目会创建 JSWorker，要求启用线程。浏览器测试服务器提供跨源隔离响应头。
 
 ## 准备源码
 
@@ -43,10 +44,10 @@ common=(-j4 skip_js_runtime=yes optimize=none debug_symbols=no modules_enabled_b
   module_jpg_enabled=yes module_gdscript_enabled=yes module_freetype_enabled=yes
   module_svg_enabled=yes module_text_server_fb_enabled=yes)
 (cd "$N" && scons "${common[@]}" platform=linuxbsd target=editor arch=x86_64 \
-  use_quickjs_ng=yes tests=yes vulkan=no opengl3=no x11=no wayland=no alsa=no \
+  use_quickjs_ng=yes tests=yes module_zip_enabled=yes vulkan=no opengl3=no x11=no wayland=no alsa=no \
   pulseaudio=no dbus=no speechd=no udev=no sdl=no fontconfig=no accesskit=no)
 # 在已激活 emsdk 6.0.12 的 shell 中运行
-(cd "$B" && scons "${common[@]}" platform=web target=template_debug threads=no \
+(cd "$B" && scons "${common[@]}" platform=web target=template_debug threads=yes \
   dlink_enabled=no module_godot_physics_3d_enabled=yes module_websocket_enabled=yes \
   lto=none use_closure_compiler=no)
 ```
@@ -59,12 +60,13 @@ common=(-j4 skip_js_runtime=yes optimize=none debug_symbols=no modules_enabled_b
 ```bash
 export GODOT="$N/bin/godot.linuxbsd.editor.x86_64"
 export GODOTJS_TEST_HOST_QJS="$GODOT" GODOTJS_TEST_WEB_EXPORTER="$GODOT"
-export GODOTJS_TEST_WEB_BROWSER_TEMPLATE="$B/bin/godot.web.template_debug.wasm32.nothreads.zip"
-export GODOTJS_TEST_WEB_SINGLE_THREAD=1
+export GODOTJS_TEST_WEB_BROWSER_TEMPLATE="$B/bin/godot.web.template_debug.wasm32.zip"
+export GODOTJS_TEST_WEB_EXTENSIONS=0
 export GODOTJS_TEST_BROWSER="$(command -v chromium)" BROWSER_EXECUTABLE="$(command -v chromium)"
 "$GODOT" --version
 pnpm test -- --runtimes host-qjs,web-browser --skip-builds
-mkdir -p "$WORK/unit/modules"
+mkdir -p "$WORK/unit/modules" "$WORK/unit/tests"
+ln -s "$N/tests/data" "$WORK/unit/tests/data"
 ln -s "$PWD" "$WORK/unit/modules/GodotJS"
 (cd "$WORK/unit" && "$GODOT" --headless --test '--test-case=[jsb]*,[jsb.internal]*')
 node scripts/test/resource-format-probe.mjs --mode binary --godot "$GODOT" --out "$WORK/resources"

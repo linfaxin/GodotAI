@@ -1338,6 +1338,12 @@ namespace jsb
             return;
         }
 
+#if defined(WEB_ENABLED) && !defined(THREADS_ENABLED)
+        // The single-threaded Web build cannot start the backing Godot thread.
+        jsb_throw(isolate, "JSWorker requires a Web export template built with threads=yes");
+        return;
+#endif
+
         Environment* master = Environment::wrap(isolate);
         Worker* ptr = memnew(Worker);
         const NativeObjectID handle = master->bind_pointer(class_id, NativeClassType::Worker, ptr, self, 0);
