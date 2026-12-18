@@ -267,6 +267,41 @@ test('bounded checkpoint receipts report UTF-8 byte trimming and keep an indepen
   } finally { db.close(); }
 });
 
+test('diagnostic checkpoint identity counts toward the exact UTF-8 size limit', () => {
+  const limit = 8 * 1024 * 1024;
+  function measure(extra) {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const archive = PlaytestArchive.create(adapt(db), {
+        ...header, initial: { ...playing(0), store: { count: 0, payload: '' } },
+        contract: { ...contract, storeHistoryMode: 'detailed' },
+      });
+      for (let first = 1; first <= 320; first += 32) {
+        archive.append('original', Array.from({ length: 32 }, (_, index) => {
+          const step = first + index;
+          const payload = '帧'.repeat(8500) + 'x'.repeat(Math.floor(extra / 320) + Number(step <= extra % 320));
+          return { ...frame(step, { count: step, payload }), storeCommits: [{ reason: '前进', timestamp: step }] };
+        }));
+      }
+      const { history, coverage } = archive.checkpointStoreHistoryReceipt('original', 320);
+      assert.equal(coverage.bytes, Buffer.byteLength(history));
+      const dump = JSON.parse(history);
+      assert.equal(dump.coverage.toFrameId, archive.frameTarget('original', 320).frameId);
+      assert.equal(dump.frames.at(-1).state.count, 320);
+      return coverage;
+    } finally { db.close(); }
+  }
+  // Measure the serialized overhead instead of pinning it to a particular frame ID size.
+  const padding = limit - measure(0).bytes;
+  const exact = measure(padding);
+  assert.equal(exact.bytes, limit);
+  assert.equal(exact.entries, 321);
+  const trimmed = measure(padding + 1);
+  assert(trimmed.bytes <= limit);
+  assert.equal(trimmed.entries, 320);
+  assert.deepEqual(trimmed.reasons, ['byte_limit']);
+});
+
 test('Worker serializes history, preview and writes, and can cancel between history pages', async () => {
   // Use the production message handlers and a Node SQLite connection in place of the OPFS binding.
   const db = new DatabaseSync(':memory:');

@@ -1951,7 +1951,7 @@ export class PlaytestArchive {
     // for the exact UTF-8 size including coverage, IDs and the initial snapshot.
     const prefix = '{"frames":[';
     const strict = requirement && requirement !== 'diagnostic';
-    const toFrameId = strict ? this.idAt(ownerPath, at.step) : undefined;
+    const toFrameId = this.idAt(ownerPath, at.step);
     let size = 0, suffix = '';
     while (entries.length) {
       const base = entries[0];
@@ -1968,7 +1968,7 @@ export class PlaytestArchive {
         // A clip starting at step 1 keeps its initial state outside the visible range.
         fromFrameId: this.frameCoordinates(chain, base.step, base.step)[0].frameId,
         toFrameId,
-      } : undefined;
+      } : toFrameId ? { toFrameId } : undefined;
       const tail = JSON.stringify({ currentFrameIndex: entries.length - 1, initialState, tickedTimeMs, coverage });
       suffix = '],' + tail.slice(1);
       size = playtestBytes(prefix + suffix) + bytes - 1;

@@ -1,7 +1,7 @@
 // Exercise the visible controls with the real archive worker and preview.
 // Delay one first-write receipt so the native driver holds its commit barrier.
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -52,6 +52,33 @@ if (!values.archive) {
   await writeFile(input, JSON.stringify({ steps: Array.from({ length: 3 }, () => ({ steps: 90 })) }));
   const result = await recordPlaytest(projectPath, { site, input, out: fixture });
   assert.equal(result.ok, true, JSON.stringify(result));
+}
+
+// Keep the ordinary per-step counter intact. Six idle ticks advance the
+// history cutoff to the first commit without adding an input-only frame.
+async function recordIdleCounter(directory) {
+  const project = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+  const source = project.files['/src/Counter.ts']
+    .replace("historyRequirement: 'diagnostic'", 'historyRequirement: { commits: 3 }')
+    .replace("{ count: 0 });", "{ count: 0 }, undefined, { maxHistoryDuration: 100 });")
+    .replace('advance: (_step, input) => this.applyButtons(input),', `
+      advance: step => {
+        if (step === 1 || (step >= 8 && step <= 10))
+          this.store.update(draft => { draft.count = step === 1 ? 4 : step; });
+        if (step === 11) {
+          const history = this.store.storeHistory;
+          const score = history.getFrameInfoAt(history.getCurrentFrameIndex() - 3)!.state.count;
+          this.store.update(draft => { draft.count = 1000 + score; });
+        }
+      },`);
+  project.files['/src/Counter.ts'] = source;
+  const file = path.join(directory, 'idle-counter.json'), input = path.join(directory, 'idle-actions.json');
+  const archive = path.join(directory, 'idle.godotrecord');
+  await writeFile(file, JSON.stringify(project));
+  await writeFile(input, JSON.stringify({ steps: [{ steps: 11 }] }));
+  const result = await recordPlaytest(file, { site, input, out: archive });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  return archive;
 }
 
 // No production hook is exposed. For --refresh, compile the same entrypoint
@@ -124,6 +151,65 @@ async function takeOverWithOneInput(archiveId) {
   await page.waitForFunction(() => !!globalThis.releaseWrite);
   return capture;
 }
+async function openRecording(file, search = '') {
+  await page.goto(origin(editor) + search);
+  await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  await openPanel();
+  await control('file').setInputFiles(file);
+  const opened = await control('file').evaluate(input => globalThis.godotPlayground.open_playtest_archive({ file: input.files[0] }));
+  assert(opened.ok, JSON.stringify(opened));
+  const { archiveId } = await call('get_playtest_archive');
+  return { archiveId, timeline: 'original' };
+}
+
+async function checkHistoryRejection(file) {
+  const original = await openRecording(file, '?playtestCheckpointSeek=0');
+  const { archiveId } = original;
+  const head = () => call('read_playtest_frame', { ...original, step: 11 });
+  const before = await head();
+  assert.equal(before.frame.store.count, 1004);
+  const hint = '当前帧的历史不足，无法接管。请重新选帧。 · checkpoint-history-insufficient';
+  async function seek(step) {
+    const result = await call('seek_playtest_frame', { ...original, step });
+    assert.equal(result.parked.step, step);
+    assert.equal(result.verification.restoredFrom, undefined);
+    await openPanel();
+    await pausedAt(step);
+    assert(!(await control('status').textContent()).includes(hint));
+  }
+  async function unchanged() {
+    const state = await call('get_playtest_archive');
+    assert.equal(state.capture, undefined);
+    assert.equal(state.paths.length, 1);
+    assert.equal((await head()).frameId, before.frameId);
+    assert.equal(await page.evaluate(() => globalThis.captureTrace.firstWriteBytes.length), 0);
+  }
+  for (const button of ['takeover', 'continue-here']) {
+    await seek(7);
+    let confirmed = false;
+    if (button === 'continue-here') page.once('dialog', dialog => {
+      confirmed = dialog.type() === 'confirm' && dialog.message().includes('替换');
+      return dialog.accept();
+    });
+    await control(button).click();
+    await page.waitForFunction(hint => document.querySelector('#playtest-status').textContent.includes(hint), hint);
+    await pausedAt(7);
+    assert.equal(confirmed, button === 'continue-here');
+    await unchanged();
+  }
+  const host = await page.evaluate(input => globalThis.godotPlayground.continue_playtest_from_frame(input, AbortSignal.timeout(30_000)),
+    { ...original, step: 7, mode: 'fork', checkpointPolicy: 'replay-required' });
+  assert.deepEqual(host.error, { code: 'not_ready', message: '未进入录制，请核对停帧和历史 · checkpoint-history-insufficient' });
+  await unchanged();
+  await seek(10);
+  await control('takeover').click();
+  await page.waitForFunction(() => !!globalThis.godotPlayground.get_playtest_archive().result?.capture);
+  assert(!(await control('status').textContent()).includes(hint));
+  const { capture } = await call('get_playtest_archive');
+  await call('stop_playtest_replay', { archiveId, capture });
+  console.log('Both buttons rejected step 7 without a write, host error preserved, step 10 accepted');
+}
+
 const now = () => page.evaluate(() => performance.now());
 try {
   browser = await launchBrowser({ headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
@@ -159,6 +245,8 @@ try {
           if (request.op === 'fork-and-append-first') {
             if (globalThis.holdWrite) this.blocked = request.id;
             trace.writes.push([request.parent, request.cut, request.path, request.frame.step]);
+          }
+          if (request.op === 'fork-and-append-first' || request.op === 'continue-and-append-first') {
             trace.firstWriteBytes.push(new TextEncoder().encode(JSON.stringify(request)).byteLength);
           }
           if (request.op === 'finish') trace.finishes.push([request.path, request.state, request.through]);
@@ -172,14 +260,8 @@ try {
     };
   });
   page.on('pageerror', error => console.error(error.message));
-  await page.goto(origin(editor));
-  await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
-  await openPanel();
-  await control('file').setInputFiles(fixture);
-  const opened = await control('file').evaluate(input => globalThis.godotPlayground.open_playtest_archive({ file: input.files[0] }));
-  assert(opened.ok, JSON.stringify(opened));
-  const { archiveId } = await call('get_playtest_archive');
-  const original = { archiveId, timeline: 'original' };
+  const original = await openRecording(fixture);
+  const { archiveId } = original;
   console.log('Opened', archiveId);
   const first = await call('seek_playtest_frame', { ...original, step: 5 });
   assert.equal(first.parked.step, 5);
@@ -340,6 +422,11 @@ try {
   assert.deepEqual(second.slice(0, 2), ['original', paused.parked.step]);
   const final = await call('get_playtest_archive');
   await call('stop_playtest_replay', { archiveId, capture: final.capture });
+  if (values.strict) {
+    const directory = await mkdtemp(path.join(out, 'idle-'));
+    try { await checkHistoryRejection(await recordIdleCounter(directory)); }
+    finally { await rm(directory, { recursive: true, force: true }); }
+  }
   await writeFile(path.join(out, 'results.json'), JSON.stringify({ elapsed, writing, trace: secondTrace, cutState, anchors, live, paused, second }, null, 2));
 } catch (error) {
   if (page) console.error(JSON.stringify(await page.evaluate(() => ({

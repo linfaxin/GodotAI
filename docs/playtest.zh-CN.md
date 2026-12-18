@@ -832,7 +832,7 @@ pnpm --filter @godot-js/playground test:browser:playtest-online \
 
 在试玩契约中声明 `storage: true`，并以 `new ControlledPlaytestStore(version, initial, seed, { storage: {} })` 启用独立存档。玩法在受控步内使用 `readStorage(key)` 和 `writeStorage(key, value)`。写入随玩法步提交，传入 `undefined` 删除键。存档最多 64 个键和 8 KiB，随初始状态和每帧归档。回放、检查点恢复和分叉都使用各自运行内的快照。CLI 录制可用 `--storage SAVE.json` 载入准备好的存档。
 
-宿主也可通过构造参数 `storageBinding` 提供独享的 KV 视图。`snapshot()` 提供当前运行的初始值，`replace(next, expected)` 以预期快照为条件同步替换。替换失败应保留原值并抛错，Store 不会发布这一笔玩法提交。归档恢复对绑定执行绝对替换，试玩、回放和候选运行分别提供自己的绑定。
+宿主也可通过构造参数 `storageBinding` 提供独享的 KV 视图。`snapshot()` 提供当前运行的初始值，`replace(next, expected)` 以预期快照为条件同步替换。替换失败应保留原值并抛错，Store 不会发布这一笔玩法提交。归档恢复对绑定执行绝对替换，试玩、回放和候选运行分别提供自己的绑定。 `seed-storage` 不会重新执行构造器。依赖归档值的派生状态应在注入后计算，或从恢复后的状态重建。
 
 同时开启契约与 Store 构造参数的 `scopedStorage: true` 后，初始值按 `{scope: {key: value}}` 提供。玩法通过 `store.storageScope('player')` 读键、列键、设置、删除和清空域，通过 `store.clearAllStorage()` 清空所有域，也可在受控帧内用 `store.replaceAllStorage(snapshot)` 替换完整存档。已有的 `readStorage` 和 `writeStorage` 使用 `default` 域。分域存档合计最多 64 个键和 8 KiB。
 
@@ -994,6 +994,8 @@ node scripts/playtest-archive.mjs frame history-page converted.godotrecord --tim
 驱动在修改 Store 和 KV 前，按运行时保留窗口计算加载后仍可用的历史。时间窗口以截止时刻及之前最后一次提交为基线。启用按笔保留后再取两者中较早的起点，仍受 8,192 条限制。基线本身不计入可撤销次数。只有初始化记录仍在且中间没有缺口，才算从初始化完整覆盖。导出独立片段时仍按项目最低要求检查首帧。能回看的片段在派生后仍需独立核验接管条件。历史不足时驱动返回 `checkpoint-history-insufficient`。有完整输入的工作台路径可重建后重放，缺失可执行前缀时仍可查阅帧。玩法必须长期保存的撤销栈应进入受控 Store。旧项目可沿用原有声明。初次恢复提交后取消、绘制失败或回执不匹配时，SDK 会关闭候选会话，宿主负责销毁对应实例。
 
 默认和 `diagnostic` 模式沿用帧末核验。声明 `commits`、`durationMs` 或 `full` 时，新录制及后续写入要求驱动支持逐笔核验，且归档已声明的保留时长必须匹配。严格重演会比较每笔的顺序、原因、模拟时间及状态，遇到差异会报告步号及从 0 开始的笔序。即使帧末值相同也会停止。v1 缺明细时仍核对帧末，缺口或合成基线尚在当前窗口内时禁止严格接管。v2 同构建严格重演一旦缺笔就在该步停止，缺口过期也不会恢复该次重演的接管资格。字节上限截短的历史不能代替自然裁剪。
+
+默认和 `diagnostic` 模式下，归档有帧 ID 时，读取的历史会携带 `coverage.toFrameId`。建议同时传入独立获取的恢复点 `expectedFrameId`。两者冲突时，新 SDK 在发送前拒绝，新驱动也会在安装前拒绝，均报 `invalid-checkpoint-history`。旧载荷缺少 ID 时仍可恢复，但无法据此判断历史是否来自其他分支。ID 相同也不能代替逐笔核验。
 
 **严格历史的恢复身份。** 声明 `commits`（含 `retain`）、`durationMs` 或 `full` 时，SDK 调用方须从同一归档快照读取恢复点的帧和历史。调用 `restore`、`restoreState` 或 `restoreInPlace` 时，将 `frameTarget` 返回的恢复点 ID 传给 `expectedFrameId`。如果从较早的检查点重演到选中帧，使用 `recoveryFor` 返回的恢复点 ID、帧和历史。不要从待安装的历史反推这个 ID。
 

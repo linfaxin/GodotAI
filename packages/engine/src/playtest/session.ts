@@ -1,6 +1,6 @@
 import { isProjectData } from '../browser/protocol.js';
 import { CAPTURE_FRAME_BYTES, frameChecksum, splitCaptureFrame } from './capture-frame-parts.js';
-import { CHECKPOINT_HISTORY_CHUNK_CHARS, MAX_CHECKPOINT_HISTORY_BYTES, MAX_CHECKPOINT_HISTORY_INLINE_BYTES } from './store-history.js';
+import { CHECKPOINT_HISTORY_CHUNK_CHARS, CheckpointHistory, MAX_CHECKPOINT_HISTORY_INLINE_BYTES } from './store-history.js';
 import { retainedCommits, checkpointHistoryError, playtestSimulationStep, MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON,
   requiresCommitComparison, validPlaytestCheckpoint, validPlaytestContract,
   type PlaytestCaptureStatus, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
@@ -496,13 +496,16 @@ export class PlaytestSession {
     }
     if (history === undefined) return {};
     const identity = expectedFrameId === undefined ? {} : { expectedFrameId };
-    if (history.length > MAX_CHECKPOINT_HISTORY_BYTES || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES)
-      throw Error('Invalid checkpoint Store history');
-    // Legacy v1 drivers may install a sibling history without checking the selected frame.
-    if (!options.compareCommits && this.contract?.version === 1) {
-      const error = checkpointHistoryError(this.contract.historyRequirement, history, frame.step,
-        undefined, undefined, undefined, { expectedFrameId });
-      if (error === 'invalid-checkpoint-history') throw new PlaytestCommandRejected(error);
+    // Explicit comparison above already bounded and decoded the history.
+    if (!options.compareCommits) {
+      const requirement = this.contract?.historyRequirement;
+      if (expectedFrameId !== undefined || requirement && requirement !== 'diagnostic') {
+        const parsed = CheckpointHistory.read(history);
+        if (!parsed) throw Error('Invalid checkpoint Store history');
+        const error = checkpointHistoryError(requirement, parsed, frame.step,
+          undefined, undefined, undefined, { expectedFrameId });
+        if (error === 'invalid-checkpoint-history') throw new PlaytestCommandRejected(error);
+      } else if (!CheckpointHistory.fits(history)) throw Error('Invalid checkpoint Store history');
     }
     if (history.length <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES &&
       playtestBytes(JSON.stringify(history)) <= MAX_CHECKPOINT_HISTORY_INLINE_BYTES) return { history, ...identity };

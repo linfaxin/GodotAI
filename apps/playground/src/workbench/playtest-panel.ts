@@ -3080,7 +3080,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   }
 
   async function startTakeover(source: PlaytestArchiveSummary, head: PlaytestPath, anchor: FrameAnchor, signal: AbortSignal,
-    { replace, window, onFirstWrite, checkpointPolicy }: { replace?: PlaytestContinuationExpectation; window: number;
+    { replace, window, onFirstWrite, checkpointPolicy, fromPanel }: { fromPanel?: true; replace?: PlaytestContinuationExpectation; window: number;
       onFirstWrite?: (receipt: FirstContinuationWrite) => void; checkpointPolicy?: PlaytestContinuationInput['checkpointPolicy'] }) {
     const path = head.id;
     if (source.header.clip) throw new PlaytestArchiveError('clip_read_only', '接管需要打开片段的源归档');
@@ -3144,7 +3144,9 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
         target.runtimeStopped = true;
         await current.end('takeover-rejected');
         await target.finished;
-        throw new PlaytestArchiveError('not_ready', '未进入录制，请核对停帧和历史 · ' + error.message);
+        const hint = fromPanel && step > 0 && error.message === 'checkpoint-history-insufficient'
+          ? '当前帧的历史不足，无法接管。请重新选帧。' : '未进入录制，请核对停帧和历史';
+        throw new PlaytestArchiveError('not_ready', hint + ' · ' + error.message);
       }
       const reason = signal.aborted ? 'takeover-cancelled' : 'takeover-unconfirmed';
       await Promise.all([current.end(reason), active === run ? stopPreview() : undefined]);
@@ -3188,7 +3190,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     }
     if (replace?.intent === 'fork') label('将保留原记录并新建分支');
     await startTakeover(source, source.paths.find(timeline => timeline.id === path)!, { step, frameId }, signal,
-      { replace, window });
+      { replace, window, fromPanel: true });
   }
   bind('playtest-takeover', signal => takeOver(signal, false));
   bind('playtest-continue-here', signal => takeOver(signal, true));
