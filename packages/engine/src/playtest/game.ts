@@ -10,7 +10,7 @@ import { freezePlaytestData, playtestBytes, playtestJSON, type PlaytestObject, t
 import { LIVE_STORE_CHANNEL, MAX_LIVE_STORE_BYTES, liveStoreError, liveStoreJSON, liveStorePredicateJSON, liveStoreSequence, readLiveStoreCommand,
   type LiveStoreCapabilities, type LiveStoreCommand, type LiveStoreHistoryWireEntry, type LiveStoreOperation, type LiveStoreWireResult } from './live.js';
 import { decodePlaytestStore, encodePlaytestStore } from './archive-store-codec.js';
-import { CHECKPOINT_HISTORY_CHUNK_CHARS, firstRetainedHistoryIndex, fixedHistoryCutoffStep, MAX_CHECKPOINT_HISTORY_BYTES,
+import { CHECKPOINT_HISTORY_CHUNK_CHARS, CheckpointHistory, firstRetainedHistoryIndex, fixedHistoryCutoffStep, MAX_CHECKPOINT_HISTORY_BYTES,
   MAX_DENSE_STORE_COMMITS_PER_STEP, MAX_DENSE_STORE_HISTORY_BYTES, MAX_DETAILED_STORE_COMMITS_PER_STEP, MAX_STORE_COMMITS_PER_STEP,
   MAX_STORE_HISTORY_FRAMES, StoreHistory, type StoreCommit, type StoreHistoryDump } from './store-history.js';
 export { MAX_PLAYTEST_DATA_DEPTH, playtestBytes, playtestJSON, type PlaytestObject, type PlaytestValue } from './playtest-data.js';
@@ -286,11 +286,19 @@ export function checkpointHistoryError(requirement: PlaytestHistoryRequirement |
   history: unknown, step: number, retentionMs?: number, fixedStep?: number, strictInitial?: PlaytestObject,
   target?: { expectedFrameId?: unknown; contractVersion?: PlaytestContract['version'] }) {
   const insufficient = 'checkpoint-history-insufficient';
-  if (!strictInitial && (!requirement || requirement === 'diagnostic')) return;
-  if (typeof history !== 'string' || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES) return insufficient;
+  const diagnostic = !strictInitial && (!requirement || requirement === 'diagnostic');
+  if (diagnostic && target?.expectedFrameId === undefined) return;
+  const dump = CheckpointHistory.read(history)?.dump;
+  if (diagnostic) {
+    // Malformed diagnostic histories still fail at installation.
+    const id = dump?.coverage?.toFrameId;
+    if (id !== undefined && id !== target?.expectedFrameId) return 'invalid-checkpoint-history';
+    return;
+  }
+  if (dump == null) return insufficient;
   const retained = retainedCommits(requirement);
   try {
-    const { frames, coverage, tickedTimeMs, initialState, currentFrameIndex } = JSON.parse(history);
+    const { frames, coverage, tickedTimeMs, initialState, currentFrameIndex } = dump;
     // Only v1 archives with no ID on either side may use positional restore.
     // A coverage-only query (no target) never authorizes an installation.
     if (target) {
@@ -300,10 +308,10 @@ export function checkpointHistoryError(requirement: PlaytestHistoryRequirement |
     }
     if (!coverage || coverage.toStep !== step || !Array.isArray(frames) || !frames.length
       || coverage.entries !== frames.length || currentFrameIndex !== frames.length - 1
-      || !Number.isSafeInteger(coverage.fromStep) || coverage.fromStep < 0 || coverage.fromStep > step
-      || !Number.isSafeInteger(coverage.fromIndex) || coverage.fromIndex < 0
+      || coverage.fromStep === undefined || !Number.isSafeInteger(coverage.fromStep) || coverage.fromStep < 0 || coverage.fromStep > step
+      || coverage.fromIndex === undefined || !Number.isSafeInteger(coverage.fromIndex) || coverage.fromIndex < 0
       || !Array.isArray(coverage.gaps) || coverage.gaps.some((gap: number) =>
-        !Number.isSafeInteger(gap) || gap > coverage.fromStep || gap >= step)) return insufficient;
+        !Number.isSafeInteger(gap) || gap > coverage.fromStep! || gap >= step)) return insufficient;
     // Installing a checkpoint immediately settles the Store at the target time.
     const cutoff = historyCutoffMs(tickedTimeMs, retentionMs ?? Infinity, fixedStep);
     const first = firstRetainedHistoryIndex(frames, currentFrameIndex, cutoff, retained);
@@ -995,11 +1003,10 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     let preparedHistory: ReturnType<StoreHistory<State>['prepareRestore']> | undefined;
     let includesInitial = false;
     if (history !== undefined) {
-      if (typeof history !== 'string' || playtestBytes(history) > MAX_CHECKPOINT_HISTORY_BYTES)
-        throw Error('Invalid checkpoint Store history');
-      const dump = JSON.parse(history) as StoreHistoryDump<State> & { coverage?: { fromStep: number } };
+      const dump = CheckpointHistory.read(history)?.dump;
+      if (!dump) throw Error('Invalid checkpoint Store history');
       includesInitial = dump.coverage?.fromStep === 0;
-      preparedHistory = this.#history.prepareRestore(dump);
+      preparedHistory = this.#history.prepareRestore(dump as StoreHistoryDump<State>);
       if (preparedHistory.time !== time || preparedHistory.cursor !== preparedHistory.frames.length - 1
         || includesInitial && JSON.stringify(preparedHistory.initial) !== JSON.stringify(this.#history.getInitialState())
         || preparedHistory.frames.at(-1)!.tickedTimeMs > time
@@ -2189,15 +2196,16 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         const presenter = this.game.restore;
         const { frame, steps } = message;
         const staged = this.checkpointHistoryParts.length > 0;
-        const history = this.takeCheckpointHistory(message);
+        const rawHistory = this.takeCheckpointHistory(message);
         if (contract.version === 2 && (staged || message.stagedHistory === true || message.historyChecksum !== undefined)
-          && (message.stagedHistory !== true || typeof history !== 'string' || message.historyChecksum !== frameChecksum([history]))) {
+          && (message.stagedHistory !== true || typeof rawHistory !== 'string' || message.historyChecksum !== frameChecksum([rawHistory]))) {
           reject('invalid-checkpoint-history'); break;
         }
         const compareCommits = message.compareCommits === true;
         if (compareCommits && playtestJSON(this.initial.store) !== playtestJSON(this.game.store.storeHistory.getInitialState())) {
           reject('baseline-differs'); break;
         }
+        const history = rawHistory === undefined ? undefined : CheckpointHistory.read(rawHistory) ?? null;
         if (isObject(frame) && typeof frame.step === 'number') {
           const error = checkpointHistoryError(contract.historyRequirement, history, frame.step, this.game.store.storeHistory.retentionMs,
             contract.variableDelta ? undefined : typeof frame.simulationStep === 'number' ? frame.simulationStep : frame.step,

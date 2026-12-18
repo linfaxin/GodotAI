@@ -1,5 +1,7 @@
 # GodotAI Store 回放对齐实施方案
 
+> 恢复身份校验、面板接管失败提示和 11 步续玩回归已实现，见[第 34 版实施方案与验收结果](store-replay-alignment-v34.zh-CN.md)。历次评审与实验见[第 33 版](store-replay-alignment-v33.zh-CN.md)和[第 32 版](store-replay-alignment-v32.zh-CN.md)。
+
 > 检查点错线修复、接管输入回归、严格滚动多级分支及发布顺序见[第 31 版实施方案与验收结果](store-replay-alignment-v31.zh-CN.md)。
 
 > 完整档按笔保留、普通项目接管和回归记录见[第 26 版实施方案](store-replay-alignment-v26.zh-CN.md)，包含副本验证、复跑命令和放行条件。现行接口见[试玩手册](../playtest.zh-CN.md)。

@@ -481,3 +481,71 @@ test('same-time press after takeover inherits input time and sees the new held s
   assert.deepEqual(cold.store.read(), rows[3].store);
   assert.equal(cold.events.findLast(e => e.kind === 'frame').frame.inputTimeMs, 1096);
 });
+
+test('reselect after idle rejection, then persist the same first move as continuous play with private KV', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'playtest-reselect-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'archive.db');
+  const config = {
+    game: { ...denseProject, storage: true, historyRequirement: { commits: 3 } }, retention: 100,
+    advance(store, step) {
+      if (step === 1) write(store, 4);
+      if (step >= 8 && step <= 10) write(store, step);
+      if (step === 11) {
+        const history = store.storeHistory;
+        const score = history.getFrameInfoAt(history.getCurrentFrameIndex() - 3).state.count;
+        write(store, 1000 + score);
+        store.writeStorage('score', score);
+      }
+    },
+  };
+  function run() {
+    let saved = { score: 0 };
+    return { ...config, storageBinding: {
+      snapshot: () => saved,
+      replace(next, expected) { assert.deepEqual(expected, saved); saved = next; },
+    } };
+  }
+  const original = run();
+  const db = new DatabaseSync(file);
+  const { archive, read } = await record(t, 11, original, db);
+  const digest = await archive.timelineDigest('original', 11);
+  const end = archive.frameTarget('original', 11);
+  const originalSave = original.storageBinding.snapshot();
+  assert.equal(originalSave.score, 4);
+  for (const step of [7, 10]) {
+    const replay = run();
+    const { session, store, events, tick, capture } = driver(t, replay);
+    await session.prepare(archive.header, 11, step, read, strict);
+    for (let n = 1; n <= step; n++) tick(n);
+    assert.equal(events.at(-1).kind, 'parked');
+    assert.deepEqual(counts(store), step === 7 ? [4] : [4, 8, 9, 10]);
+    assert.equal(replay.storageBinding.snapshot().score, 0);
+    const attempt = session.send('takeover', { step, manual: true, positionId: 0, ...strict });
+    if (step === 7) {
+      await assert.rejects(attempt, insufficient);
+      assert(!events.some(event => event.kind === 'frame'));
+      assert.equal(archive.paths().length, 1);
+      continue;
+    }
+    await attempt;
+    const first = await capture(11);
+    assert.deepEqual([first.store.count, first.storage.score], [1004, 4]);
+    assert.deepEqual(first.store, end.frame.store);
+    assert.deepEqual(first.storage, end.frame.storage);
+    assert.equal(replay.storageBinding.snapshot().score, 4);
+    assert.equal(original.storageBinding.snapshot(), originalSave);
+    archive.forkAndAppendFirst('child', 'original', step, first, undefined, archive.frameTarget('original', step).frameId);
+    archive.finish('child', 'complete');
+  }
+  db.close();
+  const reopened = new DatabaseSync(file);
+  try {
+    const saved = PlaytestArchive.open(adaptPlaytestDatabase(reopened));
+    assert.equal(await saved.timelineDigest('original', 11), digest);
+    const child = saved.frameTarget('child', 11);
+    assert.notEqual(child.frameId, end.frameId);
+    assert.deepEqual(child.frame.store, end.frame.store);
+    assert.deepEqual(child.frame.storage, end.frame.storage);
+  } finally { reopened.close(); }
+});

@@ -1,3 +1,4 @@
+import { playtestBytes } from './playtest-data.js';
 import { applyStoreOperations, readStoreOperations, snapshotStore, type StoreObject, type StoreOperation, type StoreSnapshot } from './store.js';
 
 export interface StoreHistoryFrame<State> {
@@ -39,6 +40,31 @@ export const MAX_STORE_HISTORY_FRAMES = 8192;
 export const MAX_CHECKPOINT_HISTORY_INLINE_BYTES = 96 * 1024;
 export const MAX_CHECKPOINT_HISTORY_BYTES = 8 * 1024 * 1024;
 export const CHECKPOINT_HISTORY_CHUNK_CHARS = 16 * 1024;
+
+// One bounded decode per message. Only local callers can pass the result on
+// to the installer. A malformed dump is still distinguished from no history.
+export class CheckpointHistory {
+  readonly dump: (StoreHistoryDump<StoreObject> & { coverage?: {
+    toFrameId?: string; fromStep?: number; fromIndex?: number; toStep?: number;
+    entries?: number; gaps?: number[]; synthetic?: boolean;
+  } }) | null;
+  private constructor(text: string) {
+    try { this.dump = JSON.parse(text); }
+    catch { this.dump = null; }
+  }
+
+  static fits(text: unknown): text is string {
+    // A UTF-16 code unit contributes at most three UTF-8 bytes, exactly one for ASCII.
+    return typeof text === 'string' && text.length <= MAX_CHECKPOINT_HISTORY_BYTES
+      && (text.length * 3 <= MAX_CHECKPOINT_HISTORY_BYTES || !/[^\x00-\x7f]/.test(text)
+        || playtestBytes(text) <= MAX_CHECKPOINT_HISTORY_BYTES);
+  }
+
+  static read(value: unknown) {
+    if (value instanceof CheckpointHistory) return value;
+    return this.fits(value) ? new CheckpointHistory(value) : undefined;
+  }
+}
 
 /** Last eligible fixed tick, including the exact boundary. Never subtract two rounded clocks. */
 export function fixedHistoryCutoffStep(simulationStep: number, durationMs: number, tickRate: number) {
