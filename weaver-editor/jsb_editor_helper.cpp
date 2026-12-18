@@ -341,6 +341,9 @@ Dictionary GodotJSEditorHelper::get_resource_type_descriptor(const String& p_pat
         descriptor[jsb_string_name(name)] = "PackedScene";
         descriptor[jsb_string_name(arguments)] = generic_arguments;
 
+        // This temporary root never enters the SceneTree. Retire it and its children
+        // after the current codegen callbacks, as in get_scene_nodes().
+        instantiated_scene->queue_free();
         return descriptor;
     }
 
