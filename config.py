@@ -2,11 +2,11 @@
 import os
 
 def can_build(env, platform):
-    module_path = os.path.dirname(os.path.abspath("jsb.h"))
-    module_name = os.path.basename(module_path)
-
-    # `regex` is required for `internal/jsb_source_map_cache`
-    if not os.path.isfile("core/string/regex.h"):
+    # 4.8 moved RegEx into core and split TileMapLayer into its own module.
+    module_name = getattr(env, "current_module", os.path.basename(os.path.dirname(__file__)))
+    if os.path.isfile("core/string/regex.h"):
+        env.module_add_dependencies(module_name, ["tilemap"])
+    else:
         env.module_add_dependencies(module_name, ["regex"])
     return True
 
