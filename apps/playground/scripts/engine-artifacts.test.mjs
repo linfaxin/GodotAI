@@ -124,6 +124,20 @@ test('publishing keeps old immutable builds and default resolution automatically
  const raw=await resolvePlaygroundEngine({repository,profile:'engine-2d-v1',templatePath:rawTemplate,development:true});assert.equal(raw.report,undefined);assert.equal(raw.sourceCertified,false);
 });
 
+test('Godot source version constrains explicit and default Web reports',async t=>{
+ const root=await workspace(t),source=await engineBuildFixture(path.join(root,'source'));
+ const config={repository:root,profile:'engine-2d-v1',godotSource:root};
+ await writeFile(path.join(root,'version.py'),'major = 4\nminor = 8\npatch = 0\nstatus = "stable"\n');
+ const paths=browserEnginePaths({...config,godotVersion:'4.8.stable'});
+ await mkdir(paths.artifactDirectory,{recursive:true});
+ await copyFile(source.reportPath,paths.reportPath);
+ for(const reportPath of [undefined,source.reportPath]){
+  await assert.rejects(resolvePlaygroundEngine({...config,reportPath}),/Godot 4\.6\.1.*does not match requested 4\.8/);
+ }
+ const resolved=await resolvePlaygroundEngine({repository:root,reportPath:source.reportPath,godotVersion:'4.6.1.stable'});
+ assert.equal(resolved.report.godotVersion,source.report.godotVersion);
+});
+
 test('ordinary build resolution fails closed for missing, uncertified, mismatched or modified inputs',async t=>{
  const root=await workspace(t),repository=path.join(root,'repository');await mkdir(repository);
  await assert.rejects(resolvePlaygroundEngine({repository,profile:'engine-2d-v1'}),/E_PLAYGROUND_SOURCE/);
@@ -209,7 +223,7 @@ test('the product CLI infers native configuration but requires Worker proof befo
  const root=await workspace(t),source=await engineBuildFixture(path.join(root,'source'),{target:'template_release',lto:'thin',moduleMode:'explicit'}),out=path.join(root,'portable');await packageBrowserEngineArtifact({report:source.reportPath,out});
  const host=path.join(root,'host');await writeFile(host,'#!/bin/sh\necho REACHED_RESOURCE_EXPORTER >&2\nexit 37\n');await chmod(host,0o755);
  const env={...process.env,GODOT:host,GODOT_IMPORTER:host,GODOT_WEB_TEMPLATE:path.join(out,'engine-template.zip')};
- for(const key of ['ENGINE_BUILD_REPORT','ENGINE_PROFILE','ENGINE_TARGET','ENGINE_LTO','ENGINE_MODULE_MODE','JOBS'])delete env[key];
+ for(const key of ['GODOT_SOURCE','ENGINE_BUILD_REPORT','ENGINE_PROFILE','ENGINE_TARGET','ENGINE_LTO','ENGINE_MODULE_MODE','JOBS'])delete env[key];
  const args=['apps/playground/scripts/build.mjs','--out',path.join(root,'site'),'--work-dir',path.join(root,'work'),'--skip-sdk-build'];
  for(const extra of [[],['--engine-report',path.join(out,'engine-report.json')]]){
   const result=spawnSync(process.execPath,[...args,...extra],{cwd:repo,encoding:'utf8',env});assert.equal(result.status,1);assert.match(result.stderr,/E_WORKER_RUNTIME_ABI/);assert.doesNotMatch(result.stderr,/REACHED_RESOURCE_EXPORTER|E_PLAYGROUND_ENGINE_REPORT/);

@@ -1,6 +1,18 @@
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 
+// Official and custom builds of the same stable release share an engine version.
+export function godotRelease(version) {
+    return version?.replace(/[.-]stable(?:[.+-].*)?$/, '');
+}
+
+export function isResourceToolVersion(version, expected) {
+    if (typeof version !== 'string') return false;
+    const release = godotRelease(version);
+    return ['4.6.1', '4.8'].includes(release) &&
+        (!expected || release === godotRelease(expected));
+}
+
 // Match the engine's version string, which omits a zero patch number.
 export function sourceVersion(root) {
     const file = join(root, 'version.py');

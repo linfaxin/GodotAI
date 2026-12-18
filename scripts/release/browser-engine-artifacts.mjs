@@ -3,7 +3,7 @@ import {spawnSync} from 'node:child_process';
 import path from 'node:path';
 import {assertInputScriptBuildProof,assertScriptDiagnosticsBuildProof,assertInputScriptRuntimeExports,canonical,digest} from './web-release-utils.mjs';
 import {engineBuildArgs,getEngineProfile,validateEngineProfile} from './engine-profiles.mjs';
-import {sourceVersion} from './godot-version.mjs';
+import {godotRelease,sourceVersion} from './godot-version.mjs';
 import {isSourceCertified} from './engine-build-proof.mjs';
 
 /** The namespace covers all resolved build switches. Scheduling alone does not
@@ -12,7 +12,7 @@ export function browserEnginePaths({repository,godotVersion='4.6.1.stable',profi
  const args=engineBuildArgs({godotVersion,profile,target,lto,moduleMode,jobs,executionModel});
  // The baseline SCons switches can be identical across incompatible source trees.
  // Keep existing 4.6.1 artifacts discoverable under their original paths.
- const version=godotVersion.split(/[.-]stable/)[0];
+ const version=godotRelease(godotVersion);
  const configurationId=digest(canonical({version:1,...(version==='4.6.1'?{}:{godotVersion:version}),args:args.filter(value=>!/^\-j\d+$/.test(value))}));
  const parts=[profile,...(executionModel==='window'?[]:[executionModel]),target,moduleMode,lto,configurationId.slice(0,16)];
  const artifactDirectory=path.resolve(repository,'work/playground',...parts);
@@ -78,7 +78,9 @@ export async function resolvePlaygroundEngine(configuration){
  const variant=browserEngineVariant(report);
  const selected={profile:configuration.profile??report?.runtimeProfile??'full-engine-v1',target:configuration.target??report?.engineTarget??'template_debug',lto:configuration.lto??variant.lto??'none',moduleMode:configuration.moduleMode??variant.moduleMode??'baseline',jobs:configuration.jobs??variant.jobs??4,executionModel:configuration.executionModel??variant.executionModel??'window'};
  getEngineProfile(selected.profile);
- const godotVersion=configuration.godotVersion??report?.godotVersion??(configuration.godotSource?sourceVersion(configuration.godotSource):undefined);
+ const source=configuration.godotSource?sourceVersion(configuration.godotSource):undefined;
+ const godotVersion=configuration.godotVersion??source??report?.godotVersion??'4.6.1.stable';
+ if(source&&godotRelease(source)!==godotRelease(godotVersion))throw Error('E_PLAYGROUND_ENGINE_REPORT: Godot source and requested version differ');
  const defaults=browserEnginePaths({...selected,repository,godotVersion});
  if(!reportPath&&!configuration.templatePath&&await exists(defaults.reportPath)){
   // A default namespace is itself a configuration selection. A misplaced
@@ -87,6 +89,9 @@ export async function resolvePlaygroundEngine(configuration){
  }
  if(!reportPath&&!development)throw Error('E_PLAYGROUND_SOURCE: Missing engine build report; build the selected profile/target/module-mode/LTO first, pass --engine-report, or use --development for an uncertified local template');
  if(report&&(report.kind!=='godot-js-browser-engine-build'||!['built',...(development?['existing-development']:[])].includes(report.status)||report.runtimeProfile!==selected.profile||report.engineTarget!==selected.target))throw Error('E_PLAYGROUND_ENGINE_REPORT: profile, target or build status mismatch');
+ if(report&&godotRelease(report.godotVersion)!==godotRelease(godotVersion)){
+  throw Error(`E_PLAYGROUND_ENGINE_REPORT: Godot ${report.godotVersion??'unknown'} does not match requested ${godotVersion}`);
+ }
  if(!development&&(!report?.sourceCertified||!isSourceCertified(report)))throw Error('E_PLAYGROUND_SOURCE: A source-certified engine report is required; use --development only for an uncertified local template');
  const actual=browserEngineVariant(report);
  if(report&&(actual.executionModel??'window')!==selected.executionModel)throw Error('E_PLAYGROUND_ENGINE_REPORT: execution model differs from the requested configuration');

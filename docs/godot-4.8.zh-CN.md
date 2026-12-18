@@ -66,8 +66,9 @@ common=(-j4 skip_js_runtime=yes debug_symbols=no modules_enabled_by_default=no
 
 ## 验证
 
-`GODOT` 用于生成测试项目的 TypeScript 声明。显式指定矩阵使用的运行时、导出器和模板，
-以免 `--skip-builds` 复用 `tests/bin` 中其他版本的产物。
+`GODOT` 用于生成测试项目的 TypeScript 声明。显式指定矩阵使用的运行时、导出器和模板。
+矩阵在生成类型前核对各编辑器的版本，并从 Linux 发布版和 Web 的启动日志中核对模板版本。
+即使传入 `--skip-builds`，混用 4.6.1 和 4.8 也会令测试失败。
 
 ```bash
 export GODOT="$N/bin/godot.linuxbsd.editor.x86_64"
