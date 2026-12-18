@@ -166,6 +166,10 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
  return planned.map(({record})=>record);
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
- if(!process.argv[2])throw Error('Usage: node patch-web-engine.mjs <godot-source> [--experimental-playtest-physics]');
- console.log(JSON.stringify(await applyWebEnginePatches(resolve(process.argv[2]),{experimentalPhysics:process.argv.includes('--experimental-playtest-physics')})));
+ if(!process.argv[2])throw Error('Usage: node patch-web-engine.mjs <godot-source> [--threads | --experimental-playtest-physics]');
+ // GameProbe and InputScript entry points are compiled only for threadless Web.
+ console.log(JSON.stringify(await applyWebEnginePatches(resolve(process.argv[2]),{
+  gameProbe:!process.argv.includes('--threads'),
+  experimentalPhysics:process.argv.includes('--experimental-playtest-physics'),
+ })));
 }

@@ -71,6 +71,14 @@ try {
             assert.throws(() => patchWorkerRuntimeFile(engine, patched), /E_WORKER_RUNTIME/);
             assert.match(await readFile(join(target, 'servers/rendering/renderer_viewport.cpp'), 'utf8'),
                 /ViewportScope probe_scope[^;]+DisplayServerEnums::MAIN_WINDOW_ID/);
+            // A directory previously used by the threadless build must also be reusable.
+            await verify(target, path => applyWebEnginePatches(path, {gameProbe: false}));
+            for (const file of ['platform/web/web_main.cpp', 'servers/rendering/renderer_viewport.cpp',
+                'servers/rendering/rendering_server_default.cpp', 'drivers/gles3/rasterizer_gles3.cpp']) {
+                assert.doesNotMatch(await readFile(join(target, file), 'utf8'), /jsb::game_probe::/, file);
+            }
+            const restored = await verify(target, applyWebEnginePatches);
+            for (const [path, hash] of files) assert.equal(restored.get(path), hash, path);
         }
         console.log(platform, files.size, 'files verified');
     }

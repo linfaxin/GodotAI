@@ -5,6 +5,7 @@
 Python 的 `zstandard` 包、Emscripten 6.0.12 和 Chromium。需要安装 Godot 编译依赖。
 回归目标为无窗口 QuickJS-NG 编辑器和多线程 Web 调试模板，使用精简模块集。
 测试项目会创建 JSWorker，要求启用线程。浏览器测试服务器提供跨源隔离响应头。
+补丁命令的 `--threads` 会关闭只支持单线程的 GameProbe 和 InputScript。
 
 ## 准备源码
 
@@ -33,7 +34,7 @@ done
 mkdir -p "$N/modules/GodotJS/quickjs-ng"
 git -C quickjs-ng archive HEAD | tar -xf - -C "$N/modules/GodotJS/quickjs-ng"
 node scripts/test/prepare-native-engine.mjs --godot-source "$N" --out "$WORK/native.json"
-node scripts/release/patch-web-engine.mjs "$B" > "$WORK/web.json"
+node scripts/release/patch-web-engine.mjs "$B" --threads > "$WORK/web.json"
 ```
 
 ## 编译
@@ -75,3 +76,19 @@ pnpm test:browser:unit
 
 检查矩阵中的 `host-qjs` 和 `web-browser` 均为 `PASS`，C++ 测试计数大于零且无失败。
 资源探针用浏览器 Worker 生成二进制资源，比较 Node 端输出，再由 Native 加载生成的 PCK。
+
+## 本次验证结果
+
+使用上述精简配置，分别运行了两个目标。浏览器为 Chromium 154。
+
+| 检查 | 结果 |
+| --- | --- |
+| Native C++ 的 `[jsb]` 和 `[jsb.internal]` | 68 个用例、1,625 条断言通过 |
+| `host-qjs` 和 `web-browser` | 均为 `PASS`，各完成 3 轮 JSWorker 通信并输出 `GODOTJS_TEST_PROJECT_COMPLETED` |
+| 二进制资源探针 | 浏览器 Worker 与 Node 的输出一致，Native 与单线程 Web 均成功加载同一份 PCK |
+| `pnpm test:browser:unit` | 689 项通过，跳过真实 pthread 释放和 GPU 双目 XR 两项 |
+
+单线程 Web 另测了脚本启动、节点挂载、属性读写和不支持 JSWorker 时的异常处理。
+本次未覆盖 V8、JSC、Web QuickJS 或发布模板。Native 没有启用 3D 物理和系统字体。
+无窗口编辑器在生成类型和导出时会报告字体不可用，退出时还会报告未释放的 RID 和资源。
+这些日志在 4.6.1 的同类构建中也有出现，仍需单独排查。
