@@ -3,13 +3,17 @@ import {spawnSync} from 'node:child_process';
 import path from 'node:path';
 import {assertInputScriptBuildProof,assertScriptDiagnosticsBuildProof,assertInputScriptRuntimeExports,canonical,digest} from './web-release-utils.mjs';
 import {engineBuildArgs,getEngineProfile,validateEngineProfile} from './engine-profiles.mjs';
+import {sourceVersion} from './godot-version.mjs';
 import {isSourceCertified} from './engine-build-proof.mjs';
 
 /** The namespace covers all resolved build switches. Scheduling alone does not
  * change it; ThinLTO's link parallelism is a real recorded linker argument. */
-export function browserEnginePaths({repository,profile='full-engine-v1',target='template_debug',lto='none',moduleMode='baseline',jobs=4,executionModel='window'}){
- const args=engineBuildArgs({profile,target,lto,moduleMode,jobs,executionModel});
- const configurationId=digest(canonical({version:1,args:args.filter(value=>!/^\-j\d+$/.test(value))}));
+export function browserEnginePaths({repository,godotVersion='4.6.1.stable',profile='full-engine-v1',target='template_debug',lto='none',moduleMode='baseline',jobs=4,executionModel='window'}){
+ const args=engineBuildArgs({godotVersion,profile,target,lto,moduleMode,jobs,executionModel});
+ // The baseline SCons switches can be identical across incompatible source trees.
+ // Keep existing 4.6.1 artifacts discoverable under their original paths.
+ const version=godotVersion.split(/[.-]stable/)[0];
+ const configurationId=digest(canonical({version:1,...(version==='4.6.1'?{}:{godotVersion:version}),args:args.filter(value=>!/^\-j\d+$/.test(value))}));
  const parts=[profile,...(executionModel==='window'?[]:[executionModel]),target,moduleMode,lto,configurationId.slice(0,16)];
  const artifactDirectory=path.resolve(repository,'work/playground',...parts);
  return {configurationId,artifactDirectory,reportPath:path.join(artifactDirectory,'engine-report.json'),templatePath:path.join(artifactDirectory,'engine-template.zip'),buildDirectory:path.resolve(repository,'../work/godotjs-web',...parts)};
@@ -74,7 +78,8 @@ export async function resolvePlaygroundEngine(configuration){
  const variant=browserEngineVariant(report);
  const selected={profile:configuration.profile??report?.runtimeProfile??'full-engine-v1',target:configuration.target??report?.engineTarget??'template_debug',lto:configuration.lto??variant.lto??'none',moduleMode:configuration.moduleMode??variant.moduleMode??'baseline',jobs:configuration.jobs??variant.jobs??4,executionModel:configuration.executionModel??variant.executionModel??'window'};
  getEngineProfile(selected.profile);
- const defaults=browserEnginePaths({...selected,repository});
+ const godotVersion=configuration.godotVersion??report?.godotVersion??(configuration.godotSource?sourceVersion(configuration.godotSource):undefined);
+ const defaults=browserEnginePaths({...selected,repository,godotVersion});
  if(!reportPath&&!configuration.templatePath&&await exists(defaults.reportPath)){
   // A default namespace is itself a configuration selection. A misplaced
   // report must not silently switch it to another recipe.

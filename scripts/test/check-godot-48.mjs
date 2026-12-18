@@ -6,6 +6,7 @@ import {createHash} from 'node:crypto';
 import {cp, mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
 import {resolve, join} from 'node:path';
 import {runInNewContext} from 'node:vm';
+import {sourceVersion} from '../release/godot-version.mjs';
 import {patchAudioServerFinish} from '../release/patch-web-audio-server-finish.mjs';
 import {prepareNativeEngine} from './prepare-native-engine.mjs';
 import {applyWebEnginePatches} from '../release/patch-web-engine.mjs';
@@ -15,10 +16,7 @@ import {patchNativeObserverFile} from '../release/patch-native-observer.mjs';
 const root = process.argv[2];
 if (!root) throw Error('Usage: node scripts/test/check-godot-48.mjs PATH_TO_CLEAN_4.8_STABLE');
 const source = resolve(root);
-const version = await readFile(join(source, 'version.py'), 'utf8');
-for (const line of ['major = 4', 'minor = 8', 'patch = 0', 'status = "stable"']) {
-    assert.ok(version.split(/\r?\n/).includes(line), 'Expected Godot 4.8-stable');
-}
+assert.equal(sourceVersion(source), '4.8.stable', 'Expected Godot 4.8-stable');
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 

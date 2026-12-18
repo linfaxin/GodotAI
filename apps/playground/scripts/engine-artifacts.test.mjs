@@ -25,6 +25,12 @@ test('default artifact/build paths isolate both module modes and LTO recipes',()
  assert.equal(browserEnginePaths({repository:repo,jobs:2}).configurationId,browserEnginePaths({repository:repo,jobs:8}).configurationId);
  assert.notEqual(browserEnginePaths({repository:repo,lto:'thin',jobs:2}).configurationId,browserEnginePaths({repository:repo,lto:'thin',jobs:8}).configurationId);
  assert.throws(()=>browserEnginePaths({repository:repo,moduleMode:'unknown'}),/E_BROWSER_MODULE_MODE/);
+ for(const moduleMode of ['baseline','explicit']){
+  const previous=browserEnginePaths({repository:repo,moduleMode,godotVersion:'4.6.1.stable'});
+  const current=browserEnginePaths({repository:repo,moduleMode,godotVersion:'4.8.stable'});
+  for(const key of ['configurationId','reportPath','buildDirectory'])assert.notEqual(previous[key],current[key],key);
+  assert.deepEqual(current,browserEnginePaths({repository:repo,moduleMode,godotVersion:'4.8.stable.custom_build'}));
+ }
  const window=browserEnginePaths({repository:repo}),worker=browserEnginePaths({repository:repo,executionModel:'proxy-pthread'});
  for(const key of ['configurationId','reportPath','templatePath','buildDirectory'])assert.notEqual(window[key],worker[key],key);
  const environment={...process.env};for(const name of ['GODOT_WEB_BUILD_DIR','ENGINE_BUILD_REPORT','WEB_TEMPLATE_OUT'])delete environment[name];
@@ -42,9 +48,10 @@ test('the real shell wrapper isolates parallel recipes and preserves current rep
  const node=path.join(bin,'node');
  await writeFile(node,'#!'+process.execPath+'\n'+`const fs=require('node:fs'),{spawnSync}=require('node:child_process'),args=process.argv.slice(2);if(args[0]==='scripts/test/build-browser-engine.mjs'){fs.writeFileSync(process.env.CAPTURE_ARGS,JSON.stringify(args));process.exit(42);}const r=spawnSync(process.execPath,args,{stdio:'inherit'});process.exit(r.status??1);\n`);await chmod(node,0o755);
  for(const name of ['emcc','scons']){const filename=path.join(bin,name);await writeFile(filename,'#!/bin/sh\nexit 0\n');await chmod(filename,0o755);}
+ await writeFile(path.join(root,'version.py'),'major = 4\nminor = 8\npatch = 0\nstatus = "stable"\n');
  const outcomes=await Promise.all(['none','thin'].flatMap(lto=>['baseline','explicit'].map(async moduleMode=>{
-  const paths=browserEnginePaths({repository,profile:'engine-2d-v1',target:'template_release',lto,moduleMode});await mkdir(path.dirname(paths.reportPath),{recursive:true});await writeFile(paths.reportPath,'last successful report');
-  const capture=path.join(root,lto+'-'+moduleMode+'.json'),env={...process.env,PATH:bin+path.delimiter+process.env.PATH,GODOT_SOURCE:'/fixture/unused',ENGINE_PROFILE:'engine-2d-v1',ENGINE_TARGET:'template_release',ENGINE_LTO:lto,ENGINE_MODULE_MODE:moduleMode,JOBS:'4',CAPTURE_ARGS:capture};
+  const paths=browserEnginePaths({repository,godotVersion:'4.8.stable',profile:'engine-2d-v1',target:'template_release',lto,moduleMode});await mkdir(path.dirname(paths.reportPath),{recursive:true});await writeFile(paths.reportPath,'last successful report');
+  const capture=path.join(root,lto+'-'+moduleMode+'.json'),env={...process.env,PATH:bin+path.delimiter+process.env.PATH,GODOT_SOURCE:root,ENGINE_PROFILE:'engine-2d-v1',ENGINE_TARGET:'template_release',ENGINE_LTO:lto,ENGINE_MODULE_MODE:moduleMode,JOBS:'4',CAPTURE_ARGS:capture};
   for(const name of ['ENGINE_BUILD_REPORT','GODOT_WEB_BUILD_DIR','WEB_TEMPLATE_OUT'])delete env[name];
   await assert.rejects(promisify(execFile)('bash',['apps/playground/scripts/build-web-engine.sh'],{cwd:repository,env}),error=>error.code===42);
   const args=JSON.parse(await readFile(capture)),value=flag=>args[args.indexOf(flag)+1];
