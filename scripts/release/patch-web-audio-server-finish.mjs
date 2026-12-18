@@ -66,11 +66,17 @@ const after=`void AudioServer::finish() {
 
 	buses.clear();
 }`;
+// Godot 4.8 retains the same finish sequence and server-owned queues.
+const supported = new Map([
+ [AUDIO_SERVER_FINISH_SOURCE_SHA256, AUDIO_SERVER_FINISH_PATCHED_SHA256],
+ ['fe8cdc3653a62c7232e12e50bec58b17ce41aa9ca6565e06c2cfd11fd54bcdea', '2a645898f81e5035ba8bc6d149e45e5d856c101833fb942f8578c1fa6d0e790d'],
+]);
 export function patchAudioServerFinish(source){
  const digest=hash(source);
- if(digest===AUDIO_SERVER_FINISH_PATCHED_SHA256)return {code:source,patchId:AUDIO_SERVER_FINISH_PATCH};
- if(digest!==AUDIO_SERVER_FINISH_SOURCE_SHA256)throw Error('E_AUDIO_SERVER_FINISH_PATCH_UNSUPPORTED: expected pinned Godot AudioServer');
+ if([...supported.values()].includes(digest))return {code:source,patchId:AUDIO_SERVER_FINISH_PATCH};
+ const expected=supported.get(digest);
+ if(!expected)throw Error('E_AUDIO_SERVER_FINISH_PATCH_UNSUPPORTED: expected pinned Godot AudioServer');
  const code=source.replace(before,after);
- if(hash(code)!==AUDIO_SERVER_FINISH_PATCHED_SHA256)throw Error('E_AUDIO_SERVER_FINISH_PATCH_UNSUPPORTED: unexpected patch result');
+ if(hash(code)!==expected)throw Error('E_AUDIO_SERVER_FINISH_PATCH_UNSUPPORTED: unexpected patch result');
  return {code,patchId:AUDIO_SERVER_FINISH_PATCH};
 }

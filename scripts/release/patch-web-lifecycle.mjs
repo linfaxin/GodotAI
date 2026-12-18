@@ -99,6 +99,12 @@ export function patchWebLifecycleFile(path,source){
   return {...result,code,changed:code!==source};
  }
  let layout=layouts[path];
+ if(path==='platform/web/web_main.cpp'&&source.includes('EditorDebuggerServerMessagePort::initialize')){
+  // 4.8 no longer includes SceneTree transitively in the proxy entry point.
+  layout={sha256:'517bed7b4e469d124e24e6b643f22866fb4603acb39d27243ca56cf65ba7cdc2',
+   edits:WEB_LIFECYCLE_MAIN_EDITS.map(([before,after])=>[before,
+    before==='#include <cstdlib>'?after+'\n#include "scene/main/scene_tree.h"':after])};
+ }
  if(layout&&source.includes('queue_delete(RequiredParam<Object> p_object)')){
   const sha256=path.endsWith('.h')?'d59a176f9a0e7a1ef45ccae890c8544f27b6db6686507269eb4575ba01fd61a9':'44ba9e84b53c91450b262de2075735c40a1b75aa0f34a25348e570fa3be94eba';
   layout={sha256,edits:layout.edits.map(pair=>pair.map(text=>text.replace('rp_object','p_object')))};

@@ -6,6 +6,7 @@ import {createHash} from 'node:crypto';
 import {cp, mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
 import {resolve, join} from 'node:path';
 import {runInNewContext} from 'node:vm';
+import {patchAudioServerFinish} from '../release/patch-web-audio-server-finish.mjs';
 import {prepareNativeEngine} from './prepare-native-engine.mjs';
 import {applyWebEnginePatches} from '../release/patch-web-engine.mjs';
 import {WORKER_RUNTIME_PATHS, patchWorkerRuntimeFile} from '../release/patch-web-worker-runtime.mjs';
@@ -52,18 +53,29 @@ const scratch = resolve('work');
 await mkdir(scratch, {recursive: true});
 const tmp = await mkdtemp(join(scratch, 'godot-48-'));
 try {
-    for (const platform of ['native', 'web']) {
+    for (const platform of ['native', 'web', 'proxy-pthread']) {
         const target = join(tmp, platform);
         const inputs = ['core', 'main', 'scene/main', 'servers', 'modules/godot_physics_2d', 'modules/jolt_physics'];
-        if (platform === 'web') inputs.push('platform/web', 'drivers/gles3', 'modules/webrtc', 'modules/websocket', 'modules/webxr');
+        if (platform !== 'native') inputs.push('platform/web', 'drivers/gles3', 'modules/webrtc', 'modules/websocket', 'modules/webxr');
         for (const dir of inputs) await cp(join(source, dir), join(target, dir), {recursive: true});
-        const files = await verify(target, platform === 'native'
-            ? async path => (await prepareNativeEngine(path)).patches
-            : applyWebEnginePatches);
+        const apply = {
+            native: async path => (await prepareNativeEngine(path)).patches,
+            web: applyWebEnginePatches,
+            'proxy-pthread': path => applyWebEnginePatches(path, {executionModel: 'proxy-pthread'}),
+        }[platform];
+        const files = await verify(target, apply);
         const node = 'scene/main/node.cpp';
         const patched = await readFile(join(target, node), 'utf8');
         assert.equal(patched.match(/jsb::NativeMutationScope/g)?.length, 3);
         assert.throws(() => patchNativeObserverFile(node, patched + '\n'), /E_NATIVE_OBSERVER/);
+        if (platform === 'proxy-pthread') {
+            const audio = await readFile(join(target, 'servers/audio/audio_server.cpp'), 'utf8');
+            assert.match(audio, /GODOTJS_AUDIO_SERVER_FINISH_V1/);
+            assert.throws(() => patchAudioServerFinish(audio + '\n'), /E_AUDIO_SERVER_FINISH_PATCH_UNSUPPORTED/);
+            const entry = await readFile(join(target, 'platform/web/web_main.cpp'), 'utf8');
+            assert.match(entry, /GODOTJS_WEB_LIFECYCLE_V1/);
+            assert.doesNotMatch(entry, /GODOTJS_WORKER_RUNTIME_V1/);
+        }
         if (platform === 'web') {
             for (const path of WORKER_RUNTIME_PATHS) assert.ok(files.has(path), path);
             verifySampleDriver(await readFile(join(target, 'platform/web/js/libs/library_godot_audio.js'), 'utf8'));

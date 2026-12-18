@@ -54,7 +54,7 @@ function layoutFor(path,source){
  const base=layouts[path];
  if(path!=='platform/web/js/libs/library_godot_audio.js'||!source.includes('GodotAudio.sample_driver'))return base;
  const position="worklet = new AudioWorkletNode(/** @type {!AudioContext} */ (ctx), 'godot-position-reporting-processor');";
- return {hashes:['596d7d93b20872d51597e9665b1373a309b23f1fc7d9d824b53f600d0b000aaa'],edits:[
+ return {hashes:['d48c5612ef8a86023135d103b54a33933b431d9d088eaf674e6556876a107275','596d7d93b20872d51597e9665b1373a309b23f1fc7d9d824b53f600d0b000aaa'],edits:[
   base.edits[0],
   [position,position+"\n\t\t\t\tif (!GodotRuntime.own_resource('port', worklet.port)) { worklet.disconnect(); return; }"],
   base.edits[2],base.edits[3],
