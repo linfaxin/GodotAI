@@ -608,17 +608,18 @@ if is_defined("JSB_WITH_WEB"):
     env.AddJSPre([ "impl/web/js/jsbb.impl.js" ])
     env.AddJSLibraries([ "impl/web/js/library_godotjs_jsbi.js" ])
 
-    if check_godot_version_newer_than(4, 8, 0):
-        # Emscripten 6.0.2 removed pre/postMainLoop from the default API.
-        # This flag replaces the entire list, so retain the 6.0.12 defaults
-        # alongside the WebKit presentation hooks used by the patched loader.
-        incoming_api = (
-            "ENVIRONMENT,arguments,canvas,dynamicLibraries,elementPointerLock,instantiateWasm,"
-            "locateFile,monitorRunDependencies,noExitRuntime,noInitialRun,onAbort,onExit,"
-            "onRuntimeInitialized,postRun,preInit,preRun,print,printErr,setStatus,statusMessage,"
-            "stderr,stdin,stdout,thisProgram,wasm,websocket,preMainLoop,postMainLoop"
-        )
-        env.Append(LINKFLAGS=["-sINCOMING_MODULE_JS_API=" + incoming_api])
+# The patched Web loader is shared by the browser JS and QuickJS backends.
+if jsb_platform == "web" and check_godot_version_newer_than(4, 8, 0):
+    # Emscripten 6.0.2 removed pre/postMainLoop from the default API.
+    # This flag replaces the entire list, so retain the 6.0.12 defaults
+    # alongside the WebKit presentation hooks used by the patched loader.
+    incoming_api = (
+        "ENVIRONMENT,arguments,canvas,dynamicLibraries,elementPointerLock,instantiateWasm,"
+        "locateFile,monitorRunDependencies,noExitRuntime,noInitialRun,onAbort,onExit,"
+        "onRuntimeInitialized,postRun,preInit,preRun,print,printErr,setStatus,statusMessage,"
+        "stderr,stdin,stdout,thisProgram,wasm,websocket,preMainLoop,postMainLoop"
+    )
+    env.Append(LINKFLAGS=["-sINCOMING_MODULE_JS_API=" + incoming_api])
 
 if is_defined("JSB_WITH_JAVASCRIPTCORE"):
     env_jsb.add_source_files(module_obj, "impl/jsc/*.cpp")
