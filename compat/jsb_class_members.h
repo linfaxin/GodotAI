@@ -13,7 +13,7 @@ namespace jsb
     // Only reflect members declared here. The JS prototype supplies inherited members.
     struct PropertyBinding
     {
-        Variant::Type type;
+        const PropertyInfo *info;
         int index;
         StringName getter, setter;
         MethodBind *_getptr, *_setptr;
@@ -29,7 +29,6 @@ namespace jsb
     {
         StringName name, inherits;
         HashMap<StringName, PropertyBinding> property_setget;
-        HashMap<StringName, PropertyInfo> property_map;
         HashMap<StringName, MethodBind*> method_map;
         HashMap<StringName, MethodInfo> signal_map;
         HashMap<StringName, EnumBinding> enum_map;
@@ -49,9 +48,8 @@ namespace jsb
                     case Type::PROPERTY:
                     {
                         const auto& p = data.property;
-                        property_map.insert(entry.key, *p.property_info);
                         property_setget.insert(entry.key, PropertyBinding{
-                            p.property_info->type, p.index,
+                            p.property_info, p.index,
                             p.getter ? p.getter->get_name() : StringName(),
                             p.setter ? p.setter->get_name() : StringName(),
                             const_cast<MethodBind*>(p.getter), const_cast<MethodBind*>(p.setter)});

@@ -175,11 +175,11 @@ namespace jsb
             set_field(isolate, context, object, "type", property_info.type);
         }
 
-        void build_property_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const StringName& property_name, const PropertyBinding& getset_info, const v8::Local<v8::Object>& object)
+        void build_property_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const PropertyInfo& property, const PropertyBinding& getset_info, const v8::Local<v8::Object>& object)
         {
-            set_field(isolate, context, object, "internal_name", property_name);
-            set_field(isolate, context, object, "name", internal::NamingUtil::get_member_name(property_name));
-            set_field(isolate, context, object, "type", getset_info.type);
+            set_field(isolate, context, object, "internal_name", property.name);
+            set_field(isolate, context, object, "name", internal::NamingUtil::get_member_name(property.name));
+            set_field(isolate, context, object, "type", property.type);
             set_field(isolate, context, object, "index", getset_info.index);
             set_field(isolate, context, object, "setter", internal::NamingUtil::get_member_name(getset_info.setter));
             set_field(isolate, context, object, "getter", internal::NamingUtil::get_member_name(getset_info.getter));
@@ -380,14 +380,17 @@ namespace jsb
                     if (internal::StringNames::get_singleton().is_ignored(pair.key)) continue;
 
                     JSB_HANDLE_SCOPE(isolate);
-                    const StringName& property_name = pair.key;
                     const PropertyBinding& getset_info = pair.value;
-                    const PropertyInfo& property_info = class_info.property_map.get(property_name);
+#if GODOT_4_8_OR_NEWER
+                    const PropertyInfo& property_info = *getset_info.info;
+#else
+                    const PropertyInfo& property_info = class_info.property_map.get(pair.key);
+#endif
                     v8::Local<v8::Object> getset_info_obj = v8::Object::New(isolate);
                     v8::Local<v8::Object> property_info_obj = v8::Object::New(isolate);
                     set_field(isolate, context, getset_info_obj, "info", property_info_obj);
                     build_property_info(isolate, context, property_info, property_info_obj, false);
-                    build_property_info(isolate, context, property_name, getset_info, getset_info_obj);
+                    build_property_info(isolate, context, property_info, getset_info, getset_info_obj);
                     properties_obj->Set(context, index++, getset_info_obj).Check();
                     if (pair.value.index >= 0)
                     {

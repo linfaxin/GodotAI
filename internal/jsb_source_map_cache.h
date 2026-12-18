@@ -3,11 +3,6 @@
 
 #include "jsb_internal_pch.h"
 #include "jsb_source_map.h"
-#if __has_include("core/string/regex.h")
-#include "core/string/regex.h"
-#else
-#include "modules/regex/regex.h"
-#endif
 
 namespace jsb::internal
 {
