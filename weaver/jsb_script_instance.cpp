@@ -1,5 +1,8 @@
 #include "jsb_script_instance.h"
 #include "jsb_script_language.h"
+#if JSB_WITH_V8
+#include "../impl/v8/jsb_v8_property.h"
+#endif
 
 GodotJSScriptInstance::GodotJSScriptInstance()
     : runtime_instance_token_(jsb::next_runtime_script_identity()) {
@@ -203,8 +206,13 @@ RuntimeScriptAccess write_runtime_script_scalar(const RuntimeScriptSnapshot& sna
         return result;
     }
     result.entered = true;
+#if JSB_WITH_V8
+    const bool written = impl::set_runtime_property(context, self, key, converted);
+    if (caught.has_caught() || !written) {
+#else
     const v8::Maybe<bool> written = self->Set(context, key, converted);
     if (caught.has_caught() || written.IsNothing() || !written.FromMaybe(false)) {
+#endif
         clear_runtime_access_exception(isolate);
         result.reason = "setter_failed";
     }

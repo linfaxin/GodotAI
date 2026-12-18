@@ -162,7 +162,13 @@ TEST_CASE("[jsb][SceneTree] runtime properties strict scalars preserve values an
     const auto clamped = runtime_metadata_property(metadata, "clamped_health");
     CHECK(write_runtime_script_scalar(snapshot, clamped, int64_t(140)).reason == nullptr);
     CHECK(int64_t(read_runtime_script_scalar(snapshot, clamped).value) == 100);
+#if JSB_WITH_V8
+    REQUIRE(runtime_metadata_eval(env, "globalThis.__savedSet = Reflect.set; Reflect.set = () => true;"));
+#endif
     const RuntimeScriptAccess rejected = write_runtime_script_scalar(snapshot, runtime_metadata_property(metadata, "getter_only"), int64_t(8));
+#if JSB_WITH_V8
+    REQUIRE(runtime_metadata_eval(env, "Reflect.set = globalThis.__savedSet; delete globalThis.__savedSet;"));
+#endif
     CHECK(rejected.entered);
     REQUIRE(rejected.reason);
     CHECK(String(rejected.reason) == "setter_failed");

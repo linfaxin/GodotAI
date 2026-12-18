@@ -1,4 +1,7 @@
 #include "jsb_environment.h"
+#if JSB_WITH_V8
+#include "../impl/v8/jsb_v8_property.h"
+#endif
 
 #include "jsb_bridge_module_loader.h"
 #include "jsb_godot_module_loader.h"
@@ -302,6 +305,9 @@ namespace jsb
 
                 context->SetAlignedPointerInEmbedderData(kContextEmbedderData, this);
                 context_.Reset(isolate_, context);
+#if JSB_WITH_V8
+                impl::install_reflect_set(context);
+#endif
 
                 // init module cache, and register the global 'require' function
                 {
