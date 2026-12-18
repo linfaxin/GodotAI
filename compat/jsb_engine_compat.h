@@ -131,7 +131,11 @@ jsb_force_inline StringName _scs_create(const char (&literal)[N], bool p_static)
 #include "main/main.h"
 #include "main/performance.h"
 
+#if __has_include("core/string/regex.h")
+#include "core/string/regex.h"
+#else
 #include "modules/regex/regex.h"
+#endif
 
 #include "scene/main/node.h"
 #include "scene/resources/packed_scene.h"

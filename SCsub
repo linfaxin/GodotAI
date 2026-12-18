@@ -466,7 +466,7 @@ env_jsb = env_modules.Clone()
 module_obj = []
 
 print(f"godot engine: {version_info['major']}.{version_info['minor']}")
-check("regex" in env.module_list, "Currently, the 'regex' module is required for using GodotJS. Please rebuild the engine with it enabled.")
+check(check_godot_version_newer_than(4, 8, 0) or "regex" in env.module_list, "Currently, the 'regex' module is required for using GodotJS. Please rebuild the engine with it enabled.")
 
 # Dependencies are installed explicitly from the module root before running SCons.
 # Build only the embedded scripts; ecosystem packages have a separate build.

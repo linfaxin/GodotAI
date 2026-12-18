@@ -69,9 +69,8 @@ namespace jsb
     // Environment it-self is NOT thread-safe.
     class Environment : public std::enable_shared_from_this<Environment>
     {
-#ifdef TESTS_ENABLED
+        // Godot 4.8 restricts TESTS_ENABLED to main/. Only the test header defines this friend.
         friend struct BindingIdentityTestAccess;
-#endif
     private:
         struct AsyncCall
         {

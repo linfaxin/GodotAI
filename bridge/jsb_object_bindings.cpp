@@ -1,3 +1,4 @@
+#include "../compat/jsb_class_members.h"
 #include "jsb_object_bindings.h"
 #include "jsb_transpiler.h"
 #include "jsb_type_convert.h"
@@ -25,10 +26,11 @@ namespace jsb
         v8::HandleScope handle_scope(isolate);
 
         jsb_check(p_class_info);
+        const ClassMembers& members = reflect_members(*p_class_info);
 
-        String class_name = internal::NamingUtil::get_class_name(p_class_info->name);
+        String class_name = internal::NamingUtil::get_class_name(members.name);
         const NativeClassID class_id = p_env->add_native_class(NativeClassType::GodotObject, class_name);
-        JSB_LOG(VeryVerbose, "expose godot type %s(%d) as %s", p_class_info->name, class_id, class_name);
+        JSB_LOG(VeryVerbose, "expose godot type %s(%d) as %s", members.name, class_id, class_name);
 
         // construct type template
         {
@@ -36,19 +38,19 @@ namespace jsb
             impl::ClassBuilder class_builder = ObjectTemplate::create(p_env, class_id);
 
             //NOTE all singleton object will overwrite the class itself in 'godot' module, so we need make all things defined on PrototypeTemplate.
-            const bool is_singleton_class = Engine::get_singleton()->has_singleton(p_class_info->name);
+            const bool is_singleton_class = Engine::get_singleton()->has_singleton(members.name);
             auto static_builder = is_singleton_class ? class_builder.Instance() : class_builder.Static();
 
 #if JSB_EXCLUDE_GETSET_METHODS
             HashSet<StringName> omitted_methods;
 #endif
             // class: properties (getset)
-            for (const KeyValue<StringName, ::ClassDB::PropertySetGet>& pair : p_class_info->property_setget)
+            for (const KeyValue<StringName, PropertyBinding>& pair : members.property_setget)
             {
                 if (internal::StringNames::get_singleton().is_ignored(pair.key)) continue;
 
                 const StringName& property_name = internal::NamingUtil::get_member_name(pair.key);
-                const ::ClassDB::PropertySetGet& getset_info = pair.value;
+                const PropertyBinding& getset_info = pair.value;
 
                 if (pair.value.index >= 0)
                 {
@@ -79,7 +81,7 @@ namespace jsb
             }
 
             // class: methods
-            for (const KeyValue<StringName, MethodBind*>& pair : p_class_info->method_map)
+            for (const KeyValue<StringName, MethodBind*>& pair : members.method_map)
             {
 #if JSB_EXCLUDE_GETSET_METHODS
                 if (omitted_methods.has(pair.key)) continue;
@@ -97,14 +99,14 @@ namespace jsb
                 }
             }
 
-             if (p_class_info->name == jsb_string_name(Object))
+             if (members.name == jsb_string_name(Object))
              {
                  // class: special methods
                  class_builder.Instance().Method(jsb_literal(free), _godot_object_free);
              }
 
              // class: signals
-             for (const KeyValue<StringName, MethodInfo>& pair : p_class_info->signal_map)
+             for (const KeyValue<StringName, MethodInfo>& pair : members.signal_map)
              {
                  v8::HandleScope handle_scope_for_signal(isolate);
                  String signal_name = internal::NamingUtil::get_member_name(pair.key);
@@ -115,7 +117,7 @@ namespace jsb
              HashSet<StringName> enum_consts;
 
              // class: enum (nested in class)
-             for (const KeyValue<StringName, ClassDB::ClassInfo::EnumInfo>& pair : p_class_info->enum_map)
+             for (const KeyValue<StringName, EnumBinding>& pair : members.enum_map)
              {
                  v8::HandleScope handle_scope_for_enum(isolate);
                  impl::ClassBuilder::EnumDeclaration enumeration = static_builder.Enum(internal::NamingUtil::get_enum_name(pair.key));
@@ -123,7 +125,7 @@ namespace jsb
                  {
                      const String& js_enum_name = internal::NamingUtil::get_enum_value_name(enum_value_name);
                      jsb_not_implemented(js_enum_name.contains("."), "hierarchically nested definition is currently not supported");
-                     const auto& const_it = p_class_info->constant_map.find(enum_value_name);
+                     const auto& const_it = members.constant_map.find(enum_value_name);
                      jsb_check(const_it);
                      enumeration.Value(js_enum_name, const_it->value);
                      enum_consts.insert(enum_value_name);
@@ -131,7 +133,7 @@ namespace jsb
              }
 
              // class: constants
-             for (const KeyValue<StringName, int64_t>& pair : p_class_info->constant_map)
+             for (const KeyValue<StringName, int64_t>& pair : members.constant_map)
              {
                  if (enum_consts.has(pair.key)) continue;
                  const String& js_const_name = (String) internal::NamingUtil::get_constant_name(pair.key);
@@ -150,7 +152,7 @@ namespace jsb
                 // It's safe to expect that the base class is fully built,
                 // because single inheritance is used in Godot (which means a reflect_bind class will only be accessed until it's fully built).
                 class_builder.Inherit(super_class_info->clazz);
-                JSB_LOG(VeryVerbose, "%s (%d) extends %s (%d)", p_class_info->name, class_id, p_class_info->inherits_ptr->name, super_class_id);
+                JSB_LOG(VeryVerbose, "%s (%d) extends %s (%d)", members.name, class_id, reflected_name(p_class_info->inherits_ptr), super_class_id);
             }
 
             // preparation for return
@@ -159,8 +161,8 @@ namespace jsb
 
                 class_info->clazz = class_builder.Build();
                 jsb_check(!class_info->clazz.IsEmpty());
-                jsb_check(class_info->name == internal::NamingUtil::get_class_name(p_class_info->name));
-                JSB_LOG(VeryVerbose, "build class info %s (%d) exposed as %s, addr: %s", p_class_info->name, class_id, class_info->name, class_info.ptr());
+                jsb_check(class_info->name == internal::NamingUtil::get_class_name(members.name));
+                JSB_LOG(VeryVerbose, "build class info %s (%d) exposed as %s, addr: %s", members.name, class_id, class_info->name, class_info.ptr());
                 if (r_class_id) *r_class_id = class_id;
                 return class_info;
             }

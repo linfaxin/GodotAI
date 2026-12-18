@@ -1,3 +1,9 @@
+#include "scene/main/scene_tree.h"
+#if __has_include("servers/display/display_server.h")
+#include "servers/display/display_server.h"
+#else
+#include "servers/display_server.h"
+#endif
 #include "jsb_editor_plugin.h"
 #include "jsb_docked_panel.h"
 #include "jsb_export_plugin.h"

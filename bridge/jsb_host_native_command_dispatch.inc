@@ -18,7 +18,7 @@
             if ((physics && root->stage != "physics") || (transform && root->stage != "physics" && root->stage != "process")
                 || ((shader || process_command || projection) && root->stage != "process")
                 || ((cleanup || focus || play) && root->stage.is_empty())) { fail("E_COMMAND_PHASE: command outside authorized phase"); return; }
-            MethodBind* binding = ClassDB::get_method(node->get_class(), method);
+            const MethodBind* binding = ClassDB::get_method(node->get_class(), method);
             if (!binding) { fail("E_COMMAND: method not found"); return; }
             const auto input = info[3].As<v8::Array>();
             if (!internal::VariantUtil::check_argc(binding->is_vararg(), input->Length(), binding->get_default_argument_count(), binding->get_argument_count()))

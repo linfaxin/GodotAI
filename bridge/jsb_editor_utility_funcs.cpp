@@ -1,3 +1,4 @@
+#include "../compat/jsb_class_members.h"
 #include "jsb_editor_utility_funcs.h"
 #include "jsb_type_convert.h"
 #include "jsb_environment.h"
@@ -174,7 +175,7 @@ namespace jsb
             set_field(isolate, context, object, "type", property_info.type);
         }
 
-        void build_property_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const StringName& property_name, const ClassDB::PropertySetGet& getset_info, const v8::Local<v8::Object>& object)
+        void build_property_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const StringName& property_name, const PropertyBinding& getset_info, const v8::Local<v8::Object>& object)
         {
             set_field(isolate, context, object, "internal_name", property_name);
             set_field(isolate, context, object, "name", internal::NamingUtil::get_member_name(property_name));
@@ -315,7 +316,7 @@ namespace jsb
             }
         }
 
-        void build_enum_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const Variant::Type variant, const StringName &enum_name, const ClassDB::ClassInfo::EnumInfo& enum_info, const v8::Local<v8::Object>& object)
+        void build_enum_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const Variant::Type variant, const StringName &enum_name, const EnumBinding& enum_info, const v8::Local<v8::Object>& object)
         {
             v8::Local<v8::Object> values_object = v8::Object::New(isolate);
             int index = 0;
@@ -330,7 +331,7 @@ namespace jsb
             set_field(isolate, context, object, JSB_GET_FIELD_NAME_PRESET(enum_info, is_bitfield));
         }
 
-        void build_enum_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const ConstantHashMap& constants, const StringName &enum_name, const ClassDB::ClassInfo::EnumInfo& enum_info, const v8::Local<v8::Object>& object)
+        void build_enum_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const ConstantHashMap& constants, const StringName &enum_name, const EnumBinding& enum_info, const v8::Local<v8::Object>& object)
         {
             v8::Local<v8::Object> values_object = v8::Object::New(isolate);
             int index = 0;
@@ -358,7 +359,7 @@ namespace jsb
             const HashMap<StringName, ClassDB::ClassInfo>::Iterator class_it = ClassDB::classes.find(class_name);
 
             jsb_check(class_it != ClassDB::classes.end());
-            const ClassDB::ClassInfo& class_info = class_it->value;
+            const ClassMembers& class_info = reflect_members(class_it->value);
             set_field(isolate, context, class_info_obj, "name", internal::NamingUtil::get_class_name(class_name));
             set_field(isolate, context, class_info_obj, "internal_name", class_name);
             set_field(isolate, context, class_info_obj, "super", internal::NamingUtil::get_class_name(class_info.inherits));
@@ -374,13 +375,13 @@ namespace jsb
                 v8::Local<v8::Array> properties_obj = v8::Array::New(isolate);
                 set_field(isolate, context, class_info_obj, "properties", properties_obj);
                 int index = 0;
-                for (const KeyValue<StringName, ClassDB::PropertySetGet>& pair : class_info.property_setget)
+                for (const KeyValue<StringName, PropertyBinding>& pair : class_info.property_setget)
                 {
                     if (internal::StringNames::get_singleton().is_ignored(pair.key)) continue;
 
                     JSB_HANDLE_SCOPE(isolate);
                     const StringName& property_name = pair.key;
-                    const ClassDB::PropertySetGet& getset_info = pair.value;
+                    const PropertyBinding& getset_info = pair.value;
                     const PropertyInfo& property_info = class_info.property_map.get(property_name);
                     v8::Local<v8::Object> getset_info_obj = v8::Object::New(isolate);
                     v8::Local<v8::Object> property_info_obj = v8::Object::New(isolate);
@@ -464,10 +465,10 @@ namespace jsb
             // class: gd virtual methods
             {
                 JSB_HANDLE_SCOPE(isolate);
-                v8::Local<v8::Array> methods_obj = v8::Array::New(isolate, (int) class_info.virtual_methods_map.size());
+                v8::Local<v8::Array> methods_obj = v8::Array::New(isolate, (int) class_it->value.virtual_methods_map.size());
                 set_field(isolate, context, class_info_obj, "virtual_methods", methods_obj);
                 int index = 0;
-                for (const KeyValue<StringName, MethodInfo>& pair : class_info.virtual_methods_map)
+                for (const KeyValue<StringName, MethodInfo>& pair : class_it->value.virtual_methods_map)
                 {
                     JSB_HANDLE_SCOPE(isolate);
                     v8::Local<v8::Object> method_info_obj = v8::Object::New(isolate);
@@ -486,10 +487,10 @@ namespace jsb
                 set_field(isolate, context, class_info_obj, "enums", enums_obj);
                 int index = 0;
                 const ConstantHashMap& constants = class_info.constant_map;
-                for (const KeyValue<StringName, ClassDB::ClassInfo::EnumInfo>& pair : class_info.enum_map)
+                for (const KeyValue<StringName, EnumBinding>& pair : class_info.enum_map)
                 {
                     JSB_HANDLE_SCOPE(isolate);
-                    const ClassDB::ClassInfo::EnumInfo& enum_info = pair.value;
+                    const EnumBinding& enum_info = pair.value;
                     v8::Local<v8::Object> enum_info_obj = v8::Object::New(isolate);
                     set_field(isolate, context, enum_info_obj, "name", internal::NamingUtil::get_enum_name(pair.key));
                     build_enum_info(isolate, context, constants, pair.key, enum_info, enum_info_obj);
@@ -725,7 +726,7 @@ namespace jsb
                 JSB_HANDLE_SCOPE(isolate);
                 List<StringName> enumerations;
                 Variant::get_enumerations_for_enum(TYPE, enum_name, &enumerations);
-                ClassDB::ClassInfo::EnumInfo enum_info;
+                EnumBinding enum_info;
                 for (const StringName& enumeration : enumerations)
                 {
                     enum_info.constants.push_back(enumeration);
@@ -840,7 +841,7 @@ namespace jsb
                 JSB_HANDLE_SCOPE(isolate);
                 List<StringName> enumerations;
                 Variant::get_enumerations_for_enum(TYPE, enum_name, &enumerations);
-                ClassDB::ClassInfo::EnumInfo enum_info;
+                EnumBinding enum_info;
                 for (const StringName& enumeration : enumerations)
                 {
                     enum_info.constants.push_back(enumeration);

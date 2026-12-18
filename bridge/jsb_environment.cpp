@@ -1,3 +1,4 @@
+#include "../compat/jsb_class_members.h"
 #include "jsb_environment.h"
 
 #include "jsb_bridge_module_loader.h"
@@ -1940,7 +1941,7 @@ namespace jsb
             return nullptr;
         }
 
-        String class_name = internal::NamingUtil::get_class_name(p_class_info->name);
+        String class_name = internal::NamingUtil::get_class_name(reflected_name(p_class_info));
 
         if (const NativeClassID* it = godot_classes_index_.getptr(class_name))
         {

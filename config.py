@@ -6,7 +6,8 @@ def can_build(env, platform):
     module_name = os.path.basename(module_path)
 
     # `regex` is required for `internal/jsb_source_map_cache`
-    env.module_add_dependencies(module_name, ["regex"])
+    if not os.path.isfile("core/string/regex.h"):
+        env.module_add_dependencies(module_name, ["regex"])
     return True
 
 def get_opts(platform):

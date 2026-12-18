@@ -123,7 +123,7 @@ Dictionary GodotJSEditorHelper::_build_node_type_descriptor(jsb::JSEnvironment& 
     }
 
     ScriptInstance* script_instance = p_node->get_script_instance();
-    GodotJSScript* script = script_instance != nullptr ? Object::cast_to<GodotJSScript>(*script_instance->get_script()) : nullptr;
+    GodotJSScript* script = script_instance != nullptr ? Object::cast_to<GodotJSScript>(Ref<Script>(script_instance->get_script()).ptr()) : nullptr;
 
     if (script != nullptr)
     {
@@ -159,7 +159,12 @@ Dictionary GodotJSEditorHelper::_build_node_type_descriptor(jsb::JSEnvironment& 
 
             if (animation_mixer)
             {
-                List<StringName> library_names;
+#if GODOT_4_8_OR_NEWER
+                using AnimationNames = LocalVector<StringName>;
+#else
+                using AnimationNames = List<StringName>;
+#endif
+                AnimationNames library_names;
                 animation_mixer->get_animation_library_list(&library_names);
 
                 Dictionary animation_libraries_object_literal;
@@ -173,7 +178,7 @@ Dictionary GodotJSEditorHelper::_build_node_type_descriptor(jsb::JSEnvironment& 
 
                     Array animation_names_union_array;
 
-                    List<StringName> animation_names;
+                    AnimationNames animation_names;
                     library->get_animation_list(&animation_names);
 
                     for (const StringName& animation_name : animation_names)
@@ -340,7 +345,7 @@ Dictionary GodotJSEditorHelper::get_resource_type_descriptor(const String& p_pat
     }
 
     ScriptInstance* script_instance = resource->get_script_instance();
-    GodotJSScript* script = script_instance != nullptr ? Object::cast_to<GodotJSScript>(*script_instance->get_script()) : nullptr;
+    GodotJSScript* script = script_instance != nullptr ? Object::cast_to<GodotJSScript>(Ref<Script>(script_instance->get_script()).ptr()) : nullptr;
 
     if (script != nullptr)
     {
@@ -363,7 +368,11 @@ Dictionary GodotJSEditorHelper::get_resource_type_descriptor(const String& p_pat
     }
     else
     {
+#if GODOT_4_8_OR_NEWER
+        String class_name = script->is_script_valid()
+#else
         String class_name = script->is_valid()
+#endif
             ? static_cast<String>(script->get_global_name())
             : ResourceLoader::get_resource_script_class(p_path);
 

@@ -1,3 +1,4 @@
+#include "../compat/jsb_class_members.h"
 #include "jsb_engine_api.h"
 
 #include "../internal/jsb_naming_util.h"
@@ -134,12 +135,12 @@ Dictionary describe_engine_api() {
         cls["exposed"] = ClassDB::is_class_exposed(name); cls["enabled"] = ClassDB::is_class_enabled(name);
         cls["constructible"] = ClassDB::can_instantiate(name); cls["abstract"] = ClassDB::is_abstract(name); cls["virtual"] = ClassDB::is_virtual(name);
         Array methods, properties, signals, constants, enums;
-        const ClassDB::ClassInfo *class_info = ClassDB::classes.getptr(name);
+        const ClassMembers& members = reflect_members(ClassDB::classes.get(name));
         HashSet<StringName> absorbed_methods;
         List<PropertyInfo> property_list; ClassDB::get_property_list(name, &property_list, true);
         for (const PropertyInfo &property : property_list) {
             Dictionary info = property_info(property);
-            const ClassDB::PropertySetGet *getset = class_info ? class_info->property_setget.getptr(property.name) : nullptr;
+            const PropertyBinding *getset = members.property_setget.getptr(property.name);
             if (getset) {
                 info["getter"] = getset->getter; info["setter"] = getset->setter; info["index"] = getset->index;
                 const bool ignored = internal::StringNames::get_singleton().is_ignored(property.name);

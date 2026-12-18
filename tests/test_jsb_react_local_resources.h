@@ -9,7 +9,11 @@
 #if GODOT_4_7_OR_NEWER
 #include "core/object/callable_mp.h"
 #else
+#if __has_include("core/object/callable_mp.h")
+#include "core/object/callable_mp.h"
+#else
 #include "core/object/callable_method_pointer.h"
+#endif
 #endif
 #include "scene/resources/packed_scene.h"
 #include "scene/resources/2d/capsule_shape_2d.h"

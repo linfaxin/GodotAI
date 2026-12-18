@@ -25,8 +25,24 @@ const layouts={
   ['\tobject_slots[slot].object = nullptr;\n\n\tspin_lock.unlock();','\tobject_slots[slot].object = nullptr;\n\n\tspin_lock.unlock();\n#ifdef MODULE_GODOTJS_ENABLED\n\t// Identity is retired; never call into a registry under ObjectDB spin_lock.\n\tjsb::native_observer_retired(ObjectID(t));\n#endif'],
  ]},
 };
+// 4.8 extracts RequiredParam<Node> into child before mutation.
+const layouts48=Object.fromEntries(Object.entries(layouts).map(([path,layout])=>[path,{
+ sha256:({
+  'scene/main/node.h':'d78ac032333000083afb1b402815d8513720f9a6bd65a2bf1af94fec6234799c',
+  'scene/main/node.cpp':'6f17dea9b517b22a2a68503f0751c0e61f9d07b024c8af17af45d8487e9976cc',
+  'core/object/object.cpp':'30dfcec325a5d332bec098d168604bed46dd704c7c3d551b83d4a2b1f09bd38b',
+ })[path],
+ edits:layout.edits.map(edit=>edit[0].includes('p_child->data.parent')?edit.map(s=>s.replaceAll('p_child->','child->')):edit)
+}]));
 export function patchNativeObserverFile(path,source){
- const layout=layouts[path];if(!layout||typeof source!=='string')throw Error('E_NATIVE_OBSERVER_PATCH_UNSUPPORTED: '+path);
+ const revision=layouts48[path];
+ if(revision&&typeof source==='string'&&(hash(source)===revision.sha256||source.includes('GODOTJS_NATIVE_OBSERVER_V1')||source.includes('jsb::NativeMutationScope')||source.includes('jsb::native_observer_retired'))){
+  try{return applyLayout(path,source,revision);}catch(error){if(hash(source)===revision.sha256)throw error;}
+ }
+ return applyLayout(path,source,layouts[path]);
+}
+function applyLayout(path,source,layout){
+ if(!layout||typeof source!=='string')throw Error('E_NATIVE_OBSERVER_PATCH_UNSUPPORTED: '+path);
  let original=source;
  if(hash(source)!==layout.sha256){
   for(const [before,after]of [...layout.edits].reverse()){

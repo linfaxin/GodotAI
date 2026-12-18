@@ -25,7 +25,7 @@
 #include "scene/gui/line_edit.h"
 #include "scene/gui/label.h"
 #include "scene/gui/rich_text_label.h"
-#include "scene/2d/tile_map_layer.h"
+
 #include "scene/2d/path_2d.h"
 
 #if !defined(_3D_DISABLED)
@@ -125,6 +125,15 @@
 #include "core/io/image.h"
 #include <atomic>
 #include <cmath>
+
+#include "../compat/jsb_physics_types.h"
+#if GODOT_4_8_OR_NEWER
+#include "modules/tilemap/tile_map_layer.h"
+using JSBAnimationNames = LocalVector<StringName>;
+#else
+#include "scene/2d/tile_map_layer.h"
+using JSBAnimationNames = List<StringName>;
+#endif
 
 namespace jsb
 {

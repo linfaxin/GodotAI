@@ -37,7 +37,11 @@ public:
 
 #pragma region ScriptIntance Implementation
     virtual Object* get_owner() override { return owner_; }
+#if GODOT_4_8_OR_NEWER
+    GodotJSScript* get_script() const override { return script_.ptr(); }
+#else
     virtual Ref<Script> get_script() const override { return script_; }
+#endif
     virtual ScriptLanguage* get_language() override { return script_->get_language(); }
 #pragma endregion
 
