@@ -10,12 +10,14 @@ export interface WorkerAudioHostOptions {
   onInputStatus?: (state: 'pending' | 'active' | 'denied' | 'stopped', error?: Error) => void;
   timeoutMs?: number; onError?: (error: Error) => void;
 }
-interface HostSample { buffer: AudioBuffer; bytes: number; loopMode: string; loopBegin: number; loopEnd: number }
+// Godot 4.8 Web mixer order: L, R, SL, SR, C, LFE.
+const GODOT_CHANNELS = [0, 1, 4, 5, 2, 3];
+interface HostSample { buffer: AudioBuffer; bytes: number; loop: boolean; loopBegin: number; loopEnd: number }
 interface HostBus { input: GainNode; gain: GainNode; gate: GainNode; send: HostBus | null; db: number; muted: boolean; solo: boolean }
 interface VoiceEdge { bus: HostBus; splitter: ChannelSplitterNode; gains: GainNode[]; merger: ChannelMergerNode }
 interface HostVoice {
   id: string; epoch: number; sampleId: string; sample: HostSample; buffer: AudioBuffer; source: AudioBufferSourceNode | null;
-  positionNode: AudioWorkletNode; edges: VoiceEdge[]; paused: boolean; pitch: number; offset: number; cursor: number; startedAt: number; position: number; positionCommandSeq: number; positionAcknowledged: boolean; startPending: boolean;
+  positionNode: AudioWorkletNode; edges: VoiceEdge[]; paused: boolean; pitch: number; positionCommandSeq: number; positionAcknowledged: boolean;
 }
 
 /** Owns browser audio objects on the main thread; the engine and React remain in their Worker. */
@@ -197,8 +199,20 @@ export class WorkerAudioHost {
       case 'unregister': this.unregister(data.id); break;
       case 'start': this.startVoice(data); break;
       case 'stop': { const voice = this.voice(data); if (voice) this.removeVoice(voice, false); break; }
-      case 'pause': { const voice = this.voice(data); if (voice) { this.fencePosition(voice, data.seq, !!data.paused); this.pauseVoice(voice, data.paused); } break; }
-      case 'pitch': { const voice = this.voice(data); if (voice) { this.fencePosition(voice, data.seq, voice.paused); this.pitchVoice(voice, data.pitch); } break; }
+      case 'pause':
+      case 'pitch': {
+        const voice = this.voice(data); if (!voice) break;
+        if (data.operation === 'pause') {
+          voice.paused = data.paused;
+          if (voice.paused) this.disconnectSource(voice);
+        } else {
+          if (!Number.isFinite(data.pitch) || data.pitch <= 0) throw new Error('Invalid sample pitch');
+          voice.pitch = data.pitch;
+          if (voice.source) voice.source.playbackRate.value = voice.pitch;
+        }
+        this.fencePosition(voice, data.seq);
+        break;
+      }
       case 'volumes': { const voice = this.voice(data); if (voice) this.volumes(voice, data.buses, data.volumes); break; }
       case 'bus': this.busCommand(data); break;
       default: throw new Error(`Unknown audio operation ${data.operation}`);
@@ -264,7 +278,11 @@ export class WorkerAudioHost {
     const buffer = this.context!.createBuffer(2, data.frames, this.context!.sampleRate);
     const planar = new Float32Array(data.buffer);
     buffer.copyToChannel(planar.subarray(0, data.frames), 0); buffer.copyToChannel(planar.subarray(data.frames), 1);
-    this.samples.set(data.id, { buffer, bytes, loopMode: data.loopMode, loopBegin: data.loopBegin, loopEnd: data.loopEnd }); this.sampleBytes += bytes;
+    // Godot 4.8 supplies loop points in mix-rate frames. A zero end means the end of the buffer.
+    let loopBegin = data.loopBegin, loopEnd = Math.min(data.loopEnd || data.frames, data.frames);
+    if (!(loopBegin >= 0 && loopBegin < loopEnd)) { loopBegin = 0; loopEnd = data.frames; }
+    this.samples.set(data.id, { buffer, bytes, loop: data.loopMode !== 'disabled', loopBegin, loopEnd });
+    this.sampleBytes += bytes;
   }
   private unregister(id: string): void {
     const sample = this.samples.get(id); if (!sample) return;
@@ -282,74 +300,48 @@ export class WorkerAudioHost {
     for (let channel = 0; channel < 2; channel++) buffer.copyToChannel(sample.buffer.getChannelData(channel), channel);
     const positionNode = this.createWorklet('godot-worker-position', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     positionNode.connect(this.gate!);
-    const voice: HostVoice = { id: data.id, epoch: data.voiceEpoch, sampleId: data.streamId, sample, buffer, source: null, positionNode, edges: [], paused: false, pitch: data.pitch, offset: data.offset, cursor: data.offset, startedAt: 0, position: data.offset, positionCommandSeq: data.seq, positionAcknowledged: false, startPending: true };
+    const voice: HostVoice = { id: data.id, epoch: data.voiceEpoch, sampleId: data.streamId, sample, buffer, source: null, positionNode, edges: [], paused: false, pitch: data.pitch, positionCommandSeq: data.seq, positionAcknowledged: false };
+    const { loop, loopBegin, loopEnd } = sample;
+    const offset = data.offset * buffer.sampleRate;
+    const startFrame = loop && offset >= loopEnd ? loopBegin : offset;
     positionNode.port.onmessage = (event) => {
       const report = event.data;
-      if (this.stopping || this.voices.get(voice.id) !== voice || report.voiceEpoch !== voice.epoch || report.commandSeq !== voice.positionCommandSeq || !Number.isSafeInteger(report.frames) || report.frames < 0) return;
-      if (report.type === 'position-generation-ack') {
-        voice.positionAcknowledged = true;
-        if (voice.startPending && !voice.paused && !voice.source) {
-          try { this.connectSource(voice); voice.startPending = false; }
-          catch (error) { this.removeVoice(voice, false); this.error(error); return; }
-        }
-      } else if (report.type !== 'position' || !voice.positionAcknowledged || voice.paused) return;
-      // Preserve the existing Web API: output-frame time, not a pitch-scaled/wrapped source playhead.
-      // The resume cursor below is separate; public position is never synthesized from a Host clock.
-      voice.position = voice.offset + report.frames / this.context!.sampleRate;
-      this.post({ type: 'position', id: voice.id, voiceEpoch: voice.epoch, commandSeq: voice.positionCommandSeq, position: voice.position });
+      if (this.stopping || this.voices.get(voice.id) !== voice || report.voiceEpoch !== voice.epoch || report.commandSeq !== voice.positionCommandSeq || !Number.isFinite(report.frames) || report.frames < 0) return;
+      if (report.type === 'position-generation-ack') voice.positionAcknowledged = true;
+      else if (report.type !== 'position' || !voice.positionAcknowledged || voice.paused) return;
+
+      // Resume from the same pitch-scaled frame count we expose to Godot, including the last partial report.
+      let frame = startFrame + report.frames;
+      if (loop && frame >= loopEnd) frame = loopBegin + (frame - loopEnd) % (loopEnd - loopBegin);
+      const position = frame / buffer.sampleRate;
+      if (!voice.paused && !voice.source) {
+        try { this.connectSource(voice, position); }
+        catch (error) { this.removeVoice(voice, false); this.error(error); return; }
+      }
+      this.post({ type: 'position', id: voice.id, voiceEpoch: voice.epoch, commandSeq: voice.positionCommandSeq, position });
     };
     positionNode.onprocessorerror = () => this.error(new Error('Sample position processor failed'));
     this.voices.set(voice.id, voice); this.voiceBytes += sample.bytes;
-    try { this.volumes(voice, [data.bus], data.volume); this.fencePosition(voice, data.seq, false, true); }
+    try { this.volumes(voice, [data.bus], data.volume); this.fencePosition(voice, data.seq); }
     catch (error) { this.removeVoice(voice, false); throw error; }
   }
-  private fencePosition(voice: HostVoice, commandSeq: number, paused: boolean, reset = false): void {
+  private fencePosition(voice: HostVoice, commandSeq: number): void {
     voice.positionCommandSeq = commandSeq; voice.positionAcknowledged = false;
-    voice.positionNode.port.postMessage({ type: 'position-generation', voiceEpoch: voice.epoch, commandSeq, paused, reset });
+    voice.positionNode.port.postMessage({ type: 'position-generation', voiceEpoch: voice.epoch, commandSeq, paused: voice.paused, pitch: voice.pitch });
   }
   private voice(data: any): HostVoice | undefined { const voice = this.voices.get(data.id); return voice?.epoch === data.voiceEpoch ? voice : undefined; }
-  private connectSource(voice: HostVoice): void {
+  private connectSource(voice: HostVoice, position: number): void {
     const source = this.context!.createBufferSource(); source.buffer = voice.buffer; source.playbackRate.value = voice.pitch;
-    // Preserve the existing web backend's repeat semantics: forward/backward repeat the decoded buffer.
-    source.loop = (voice.sample.loopMode === 'forward' || voice.sample.loopMode === 'backward') && voice.buffer.duration > 0;
+    source.loop = voice.sample.loop;
     if (source.loop) {
-      // The upstream ended/restart path repeats from playback offset, not the Sample loop metadata.
-      // WebAudio loopEnd=0 falls back to the whole buffer, so set both endpoints explicitly.
-      source.loopStart = voice.offset < voice.buffer.duration ? voice.offset : 0;
-      source.loopEnd = voice.buffer.duration;
-      // WebAudio clamps a looping start beyond its end to that end, then enters the loop at its start.
-      if (voice.cursor >= source.loopEnd) voice.cursor = source.loopStart;
+      source.loopStart = voice.sample.loopBegin / voice.buffer.sampleRate;
+      source.loopEnd = voice.sample.loopEnd / voice.buffer.sampleRate;
     }
     voice.source = source;
     for (const edge of voice.edges) source.connect(edge.splitter);
     source.connect(voice.positionNode);
     source.onended = () => { if (voice.source === source && !voice.paused && this.voices.get(voice.id) === voice) this.removeVoice(voice, true); };
-    voice.startedAt = this.context!.currentTime;
-    source.start(0, voice.cursor);
-  }
-  private accumulateCursor(voice: HostVoice): void {
-    if (!voice.paused && voice.source) {
-      voice.cursor += Math.max(0, this.context!.currentTime - voice.startedAt) * voice.pitch;
-      if (voice.source.loop && voice.buffer.duration > 0) {
-        const duration = voice.buffer.duration;
-        let start = voice.source.loopStart, end = voice.source.loopEnd;
-        if (!(Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > 0 && start < end)) { start = 0; end = duration; }
-        else { end = Math.min(end, duration); if (start >= end) { start = 0; end = duration; } }
-        const length = end - start;
-        if (length > 0 && voice.cursor >= end) voice.cursor = start + (voice.cursor - end) % length;
-      }
-      voice.startedAt = this.context!.currentTime;
-    }
-  }
-  private pauseVoice(voice: HostVoice, paused: boolean): void {
-    if (voice.paused === paused) return;
-    if (paused) { this.accumulateCursor(voice); voice.paused = true; this.disconnectSource(voice); }
-    else { voice.paused = false; voice.startPending = true; }
-  }
-  private pitchVoice(voice: HostVoice, pitch: number): void {
-    if (!Number.isFinite(pitch) || pitch <= 0) throw new Error('Invalid sample pitch');
-    this.accumulateCursor(voice); voice.pitch = pitch;
-    if (voice.source) voice.source.playbackRate.value = pitch;
+    source.start(0, position);
   }
   private disconnectSource(voice: HostVoice): void {
     const source = voice.source; voice.source = null;
@@ -365,18 +357,24 @@ export class WorkerAudioHost {
   private clearEdge(edge: VoiceEdge): void { edge.splitter.disconnect(); for (const gain of edge.gains) gain.disconnect(); edge.merger.disconnect(); }
   private volumes(voice: HostVoice, indices: number[], volumes: number[]): void {
     if (volumes.length !== indices.length * 8) throw new Error('Native sample volume array must contain eight values per bus');
+    // Each update describes the complete set of outputs. Keep the position worklet connected.
+    if (voice.edges.length !== indices.length || indices.some(index => !voice.edges.some(edge => edge.bus === this.buses[index]))) {
+      for (const edge of voice.edges) {
+        voice.source?.disconnect(edge.splitter);
+        this.clearEdge(edge);
+      }
+      voice.edges.length = 0;
+    }
     indices.forEach((index, offset) => {
       const bus = this.buses[index]; if (!bus) throw new Error('Sample volume references an invalid bus');
       let edge = voice.edges.find((entry) => entry.bus === bus);
       if (!edge) {
         const splitter = this.context!.createChannelSplitter(6); const merger = this.context!.createChannelMerger(6);
         const gains = Array.from({ length: 6 }, () => this.context!.createGain());
-        // Same routing as Godot 4.6's browser backend, including its L -> LFE feed.
-        for (let channel = 0; channel < 6; channel++) { splitter.connect(gains[channel]!, channel === 5 ? 0 : channel); gains[channel]!.connect(merger, 0, channel); }
+        for (let channel = 0; channel < 6; channel++) { splitter.connect(gains[channel]!, channel); gains[channel]!.connect(merger, 0, channel); }
         merger.connect(bus.input); edge = { bus, splitter, merger, gains }; voice.edges.push(edge); voice.source?.connect(splitter);
       }
-      const godotChannels = [0, 1, 7, 8, 3, 4];
-      for (let channel = 0; channel < 6; channel++) edge.gains[channel]!.gain.value = volumes[offset * 8 + godotChannels[channel]!] ?? 0;
+      for (let channel = 0; channel < 6; channel++) edge.gains[channel]!.gain.value = volumes[offset * 8 + GODOT_CHANNELS[channel]!]!;
     });
   }
   private makeBus(send: HostBus | null): HostBus {

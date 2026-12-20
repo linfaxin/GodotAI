@@ -2004,12 +2004,6 @@ namespace jsb
         return false;
     }
 
-    bool Environment::validate_script(const String &p_path)
-    {
-        //TODO try to compile?
-        return true;
-    }
-
     bool Environment::release_function(ObjectCacheID p_func_id)
     {
         this->check_internal_state();

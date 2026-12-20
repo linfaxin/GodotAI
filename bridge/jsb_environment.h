@@ -433,9 +433,6 @@ namespace jsb
          */
         Error load(const String& p_name, JavaScriptModule** r_module = nullptr);
 
-        //TODO is there a simple way to compile (validate) the script without any side effect?
-        bool validate_script(const String& p_path);
-
         NativeObjectID crossbind(Object* p_this, ScriptClassID p_class_id, const Variant** p_args, int p_argcount);
 
         void rebind(Object* p_this, ScriptClassID p_class_id);
