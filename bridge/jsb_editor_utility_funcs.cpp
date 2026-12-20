@@ -1,4 +1,4 @@
-#include "../compat/jsb_class_members.h"
+#include "core/object/gdtype.h"
 #include "jsb_editor_utility_funcs.h"
 #include "jsb_type_convert.h"
 #include "jsb_environment.h"
@@ -6,12 +6,6 @@
 #include "core/object/script_language.h"
 #if JSB_WITH_EDITOR_UTILITY_FUNCS
 #include "modules/GodotJS/weaver-editor/jsb_editor_plugin.h"
-#endif
-
-#if GODOT_4_6_OR_NEWER
-using ConstantHashMap = AHashMap<StringName, int64_t>;
-#else
-using ConstantHashMap = HashMap<StringName, int64_t>;
 #endif
 
 #if JSB_WITH_EDITOR_UTILITY_FUNCS
@@ -175,14 +169,14 @@ namespace jsb
             set_field(isolate, context, object, "type", property_info.type);
         }
 
-        void build_property_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const PropertyInfo& property, const PropertyBinding& getset_info, const v8::Local<v8::Object>& object)
+        void build_property_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const PropertyInfo& property, const GDType::Member::Property& getset_info, const v8::Local<v8::Object>& object)
         {
             set_field(isolate, context, object, "internal_name", property.name);
             set_field(isolate, context, object, "name", internal::NamingUtil::get_member_name(property.name));
             set_field(isolate, context, object, "type", property.type);
             set_field(isolate, context, object, "index", getset_info.index);
-            set_field(isolate, context, object, "setter", internal::NamingUtil::get_member_name(getset_info.setter));
-            set_field(isolate, context, object, "getter", internal::NamingUtil::get_member_name(getset_info.getter));
+            set_field(isolate, context, object, "setter", internal::NamingUtil::get_member_name(getset_info.setter ? getset_info.setter->get_name() : StringName()));
+            set_field(isolate, context, object, "getter", internal::NamingUtil::get_member_name(getset_info.getter ? getset_info.getter->get_name() : StringName()));
         }
 
         void build_constructor_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const FConstructorInfo& constructor_info, const v8::Local<v8::Object>& object)
@@ -316,30 +310,27 @@ namespace jsb
             }
         }
 
-        void build_enum_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const Variant::Type variant, const StringName &enum_name, const EnumBinding& enum_info, const v8::Local<v8::Object>& object)
+        void build_enum_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const Variant::Type variant, const StringName &enum_name, const List<StringName>& enumerations, const v8::Local<v8::Object>& object)
         {
             v8::Local<v8::Object> values_object = v8::Object::New(isolate);
-            int index = 0;
-            for (List<StringName>::ConstIterator it = enum_info.constants.begin(); it != enum_info.constants.end(); ++it, ++index)
+            for (const StringName& literal : enumerations)
             {
-                const String name = internal::NamingUtil::get_enum_value_name(*it);
+                const String name = internal::NamingUtil::get_enum_value_name(literal);
                 bool valid = true;
-                int value = Variant::get_enum_value(variant, enum_name, *it, &valid);
+                int value = Variant::get_enum_value(variant, enum_name, literal, &valid);
                 values_object->Set(context, impl::Helper::new_string(isolate, name), v8::Number::New(isolate, value)).Check();
             }
             set_field(isolate, context, object, "literals", values_object);
-            set_field(isolate, context, object, JSB_GET_FIELD_NAME_PRESET(enum_info, is_bitfield));
+            set_field(isolate, context, object, "is_bitfield", false);
         }
 
-        void build_enum_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const ConstantHashMap& constants, const StringName &enum_name, const EnumBinding& enum_info, const v8::Local<v8::Object>& object)
+        void build_enum_info(v8::Isolate* isolate, const v8::Local<v8::Context>& context, const GDType::EnumInfo& enum_info, const v8::Local<v8::Object>& object)
         {
             v8::Local<v8::Object> values_object = v8::Object::New(isolate);
-            int index = 0;
-            for (List<StringName>::ConstIterator it = enum_info.constants.begin(); it != enum_info.constants.end(); ++it, ++index)
+            for (const auto& item : enum_info.values)
             {
-                int64_t value = constants.get(*it);
-                const String name = internal::NamingUtil::get_enum_value_name(*it);
-                values_object->Set(context, impl::Helper::new_string(isolate, name), v8::Number::New(isolate, value)).Check();
+                const String name = internal::NamingUtil::get_enum_value_name(item.key);
+                values_object->Set(context, impl::Helper::new_string(isolate, name), v8::Number::New(isolate, item.value)).Check();
             }
             set_field(isolate, context, object, "literals", values_object);
             set_field(isolate, context, object, JSB_GET_FIELD_NAME_PRESET(enum_info, is_bitfield));
@@ -359,10 +350,12 @@ namespace jsb
             const HashMap<StringName, ClassDB::ClassInfo>::Iterator class_it = ClassDB::classes.find(class_name);
 
             jsb_check(class_it != ClassDB::classes.end());
-            const ClassMembers& class_info = reflect_members(class_it->value);
+            using MemberType = GDType::Member::Type;
+            const GDType& type = *class_it->value.gdtype;
+            const auto& members = type.members(true);
             set_field(isolate, context, class_info_obj, "name", internal::NamingUtil::get_class_name(class_name));
             set_field(isolate, context, class_info_obj, "internal_name", class_name);
-            set_field(isolate, context, class_info_obj, "super", internal::NamingUtil::get_class_name(class_info.inherits));
+            set_field(isolate, context, class_info_obj, "super", internal::NamingUtil::get_class_name(type.get_super_type_name()));
 
 #if JSB_EXCLUDE_GETSET_METHODS
             HashSet<StringName> omitted_methods;
@@ -370,60 +363,47 @@ namespace jsb
             // class: properties
             {
                 JSB_HANDLE_SCOPE(isolate);
-                // intentionally new array without a length from `class_info.property_setget.size()`,
-                // because ignoring items causes holes in the "properties" array which would be `undefined`
                 v8::Local<v8::Array> properties_obj = v8::Array::New(isolate);
                 set_field(isolate, context, class_info_obj, "properties", properties_obj);
                 int index = 0;
-                for (const KeyValue<StringName, PropertyBinding>& pair : class_info.property_setget)
+                for (const auto& pair : members)
                 {
+                    if (pair.value.type != MemberType::PROPERTY) continue;
                     if (internal::StringNames::get_singleton().is_ignored(pair.key)) continue;
 
                     JSB_HANDLE_SCOPE(isolate);
-                    const PropertyBinding& getset_info = pair.value;
-#if GODOT_4_8_OR_NEWER
-                    const PropertyInfo& property_info = *getset_info.info;
-#else
-                    const PropertyInfo& property_info = class_info.property_map.get(pair.key);
-#endif
+                    const auto& getset_info = pair.value.payload.property;
+                    const PropertyInfo& property_info = *getset_info.property_info;
                     v8::Local<v8::Object> getset_info_obj = v8::Object::New(isolate);
                     v8::Local<v8::Object> property_info_obj = v8::Object::New(isolate);
                     set_field(isolate, context, getset_info_obj, "info", property_info_obj);
                     build_property_info(isolate, context, property_info, property_info_obj, false);
                     build_property_info(isolate, context, property_info, getset_info, getset_info_obj);
                     properties_obj->Set(context, index++, getset_info_obj).Check();
-                    if (pair.value.index >= 0)
-                    {
-                        // we do not exclude get/set methods in this case, because the method may not be covered by all properties
-                    }
-                    else
-                    {
 #if JSB_EXCLUDE_GETSET_METHODS
-                        if (internal::VariantUtil::is_valid_name(getset_info.getter)) omitted_methods.insert(getset_info.getter);
-                        if (internal::VariantUtil::is_valid_name(getset_info.setter)) omitted_methods.insert(getset_info.setter);
-#endif
+                    if (getset_info.index < 0)
+                    {
+                        if (getset_info.getter) omitted_methods.insert(getset_info.getter->get_name());
+                        if (getset_info.setter) omitted_methods.insert(getset_info.setter->get_name());
                     }
+#endif
                 }
             }
 
             // class: methods
             {
                 JSB_HANDLE_SCOPE(isolate);
-#if JSB_EXCLUDE_GETSET_METHODS
-                constexpr int len = 0;
-#else
-                const int len = (int) class_info.method_map.size();
-#endif
-                const v8::Local<v8::Array> methods_obj = v8::Array::New(isolate, len);
+                const v8::Local<v8::Array> methods_obj = v8::Array::New(isolate);
                 set_field(isolate, context, class_info_obj, "methods", methods_obj);
                 int index = 0;
-                for (const KeyValue<StringName, MethodBind*>& pair : class_info.method_map)
+                for (const auto& pair : members)
                 {
+                    if (pair.value.type != MemberType::METHOD) continue;
 #if JSB_EXCLUDE_GETSET_METHODS
                     if (omitted_methods.has(pair.key)) continue;
 #endif
                     JSB_HANDLE_SCOPE(isolate);
-                    MethodBind const * const method_bind = pair.value;
+                    const MethodBind* method_bind = pair.value.payload.method;
                     v8::Local<v8::Object> method_info_obj = v8::Object::New(isolate);
                     build_method_info(isolate, context, method_bind, method_info_obj);
                     methods_obj->Set(context, index++, method_info_obj).Check();
@@ -441,9 +421,10 @@ namespace jsb
                 {
                     int index = 0;
 
-                    for (const KeyValue<StringName, MethodBind*>& pair : class_info.method_map)
+                    for (const auto& pair : members)
                     {
-                        MethodBind const * const method_bind = pair.value;
+                        if (pair.value.type != MemberType::METHOD) continue;
+                        const MethodBind* method_bind = pair.value.payload.method;
 
                         if (method_bind->is_static())
                         {
@@ -486,17 +467,16 @@ namespace jsb
             // class: enums
             {
                 JSB_HANDLE_SCOPE(isolate);
-                v8::Local<v8::Array> enums_obj = v8::Array::New(isolate, (int) class_info.enum_map.size());
+                v8::Local<v8::Array> enums_obj = v8::Array::New(isolate);
                 set_field(isolate, context, class_info_obj, "enums", enums_obj);
                 int index = 0;
-                const ConstantHashMap& constants = class_info.constant_map;
-                for (const KeyValue<StringName, EnumBinding>& pair : class_info.enum_map)
+                for (const auto& pair : members)
                 {
+                    if (pair.value.type != MemberType::ENUM) continue;
                     JSB_HANDLE_SCOPE(isolate);
-                    const EnumBinding& enum_info = pair.value;
                     v8::Local<v8::Object> enum_info_obj = v8::Object::New(isolate);
                     set_field(isolate, context, enum_info_obj, "name", internal::NamingUtil::get_enum_name(pair.key));
-                    build_enum_info(isolate, context, constants, pair.key, enum_info, enum_info_obj);
+                    build_enum_info(isolate, context, *pair.value.payload.enum_info, enum_info_obj);
                     enums_obj->Set(context, index++, enum_info_obj).Check();
                 }
             }
@@ -505,15 +485,16 @@ namespace jsb
             {
                 JSB_HANDLE_SCOPE(isolate);
 
-                v8::Local<v8::Array> constants_obj = v8::Array::New(isolate, (int) class_info.constant_map.size());
+                v8::Local<v8::Array> constants_obj = v8::Array::New(isolate);
                 set_field(isolate, context, class_info_obj, "constants", constants_obj);
                 int index = 0;
-                for (const KeyValue<StringName, int64_t>& pair : class_info.constant_map)
+                for (const auto& pair : members)
                 {
+                    if (pair.value.type != MemberType::INTEGER_CONSTANT) continue;
                     JSB_HANDLE_SCOPE(isolate);
                     v8::Local<v8::Object> constant_info_obj = v8::Object::New(isolate);
                     set_field(isolate, context, constant_info_obj, "name", internal::NamingUtil::get_constant_name(pair.key));
-                    set_field(isolate, context, constant_info_obj, "value", pair.value);
+                    set_field(isolate, context, constant_info_obj, "value", pair.value.payload.integer_constant.value);
                     constants_obj->Set(context, index++, constant_info_obj).Check();
                 }
             }
@@ -522,16 +503,17 @@ namespace jsb
             {
                 JSB_HANDLE_SCOPE(isolate);
 
-                v8::Local<v8::Array> signals_obj = v8::Array::New(isolate, (int) class_info.signal_map.size());
+                v8::Local<v8::Array> signals_obj = v8::Array::New(isolate);
                 set_field(isolate, context, class_info_obj, "signals", signals_obj);
                 int index = 0;
-                for (const KeyValue<StringName, MethodInfo>& pair : class_info.signal_map)
+                for (const auto& pair : members)
                 {
+                    if (pair.value.type != MemberType::SIGNAL) continue;
                     JSB_HANDLE_SCOPE(isolate);
                     v8::Local<v8::Object> signal_info_obj = v8::Object::New(isolate);
                     set_field(isolate, context, signal_info_obj, "internal_name", pair.key);
                     set_field(isolate, context, signal_info_obj, "name", internal::NamingUtil::get_member_name(pair.key));
-                    build_signal_info(isolate, context, pair.value, signal_info_obj);
+                    build_signal_info(isolate, context, *pair.value.payload.signal, signal_info_obj);
                     signals_obj->Set(context, index++, signal_info_obj).Check();
                 }
             }
@@ -729,14 +711,9 @@ namespace jsb
                 JSB_HANDLE_SCOPE(isolate);
                 List<StringName> enumerations;
                 Variant::get_enumerations_for_enum(TYPE, enum_name, &enumerations);
-                EnumBinding enum_info;
-                for (const StringName& enumeration : enumerations)
-                {
-                    enum_info.constants.push_back(enumeration);
-                }
                 v8::Local<v8::Object> enum_info_obj = v8::Object::New(isolate);
                 set_field(isolate, context, enum_info_obj, "name", enum_name);
-                build_enum_info(isolate, context, TYPE, enum_name, enum_info, enum_info_obj);
+                build_enum_info(isolate, context, TYPE, enum_name, enumerations, enum_info_obj);
                 enums_obj->Set(context, index++, enum_info_obj).Check();
             }
         }
@@ -771,7 +748,6 @@ namespace jsb
 
         return class_info_obj;
     }
-
 
     template<typename T>
     static v8::Local<v8::Value> generate_primitive_type_utilities(v8::Isolate* isolate, const v8::Local<v8::Context>& context)
@@ -844,14 +820,9 @@ namespace jsb
                 JSB_HANDLE_SCOPE(isolate);
                 List<StringName> enumerations;
                 Variant::get_enumerations_for_enum(TYPE, enum_name, &enumerations);
-                EnumBinding enum_info;
-                for (const StringName& enumeration : enumerations)
-                {
-                    enum_info.constants.push_back(enumeration);
-                }
                 v8::Local<v8::Object> enum_info_obj = v8::Object::New(isolate);
                 set_field(isolate, context, enum_info_obj, "name", enum_name);
-                build_enum_info(isolate, context, TYPE, enum_name, enum_info, enum_info_obj);
+                build_enum_info(isolate, context, TYPE, enum_name, enumerations, enum_info_obj);
                 enums_obj->Set(context, index++, enum_info_obj).Check();
             }
         }

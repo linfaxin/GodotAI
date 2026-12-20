@@ -2,9 +2,7 @@
 #include "jsb_script_language.h"
 #include "../internal/jsb_internal.h"
 
-#if GODOT_4_7_OR_NEWER
 #include "core/object/callable_mp.h"
-#endif
 
 #define JSB_NEW_MONITOR(MonitorName) \
     monitor_names_.push_back(JSB_MODULE_NAME_STRING "/" # MonitorName);\

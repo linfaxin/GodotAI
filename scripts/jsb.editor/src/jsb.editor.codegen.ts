@@ -63,16 +63,15 @@ function chain_mutators(...mutators: Array<(line: string) => string>) {
         return mutators.reduce((line, mutator) => mutator(line), line);
     };
 }
-function mutate_parameter_type(name: string | string[], type: string) {
-    const parameters = (Array.isArray(name) ? name : [name]).map(value => names.get_parameter(value));
-    const pattern = parameters.map(value => value.replace(/\./g, "\\.")).join("|");
+function mutate_parameter_type(name: string, type: string) {
+    name = names.get_parameter(name);
     return function (line: string) {
         const replaced = line.replace(
-            new RegExp(`([,(] *)(${pattern})\\??: .+?( ?[,)/])`, "g"),
-            `$1$2: ${type}$3`,
+            new RegExp(`([,(] *)${name.replace(/\./g, "\\.")}\\??: .+?( ?[,)/])`, "g"),
+            `$1${name}: ${type}$2`,
         );
         if (replaced === line) {
-            throw new Error(`Failed to mutate "${parameters.join(" or ")}" parameter's type: ${line}`);
+            throw new Error(`Failed to mutate "${name}" parameter's type: ${line}`);
         }
         return replaced;
     };
@@ -359,15 +358,14 @@ const TypeMutations: Record<string, TypeMutation> = {
                 "func",
                 "Callable<(a: GArrayElement<T>, b: GArrayElement<T>) => boolean>",
             ),
-            // Godot 4.8 renamed the Array callback parameter from method to callable.
-            all: mutate_parameter_type(["method", "callable"], "Callable<(value: GArrayElement<T>) => boolean>"),
-            any: mutate_parameter_type(["method", "callable"], "Callable<(value: GArrayElement<T>) => boolean>"),
+            all: mutate_parameter_type("callable", "Callable<(value: GArrayElement<T>) => boolean>"),
+            any: mutate_parameter_type("callable", "Callable<(value: GArrayElement<T>) => boolean>"),
             filter: chain_mutators(
-                mutate_parameter_type(["method", "callable"], "Callable<(value: GArrayElement<T>) => boolean>"),
+                mutate_parameter_type("callable", "Callable<(value: GArrayElement<T>) => boolean>"),
                 mutate_return_type("GArray<GArrayElement<T>>"),
             ),
             map: chain_mutators(
-                mutate_parameter_type(["method", "callable"], "Callable<(value: GArrayElement<T>) => U>"),
+                mutate_parameter_type("callable", "Callable<(value: GArrayElement<T>) => U>"),
                 mutate_return_type("GArray<U>"),
                 mutate_template("U extends GAny"),
             ),

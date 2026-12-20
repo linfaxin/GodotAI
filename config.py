@@ -1,13 +1,10 @@
 # config.py
-import os
+import version
 
 def can_build(env, platform):
-    # 4.8 moved RegEx into core and split TileMapLayer into its own module.
-    module_name = getattr(env, "current_module", os.path.basename(os.path.dirname(__file__)))
-    if os.path.isfile("core/string/regex.h"):
-        env.module_add_dependencies(module_name, ["tilemap"])
-    else:
-        env.module_add_dependencies(module_name, ["regex"])
+    if (version.major, version.minor, version.patch, version.status) != (4, 8, 0, "stable"):
+        raise RuntimeError("GodotJS requires Godot 4.8-stable")
+    env.module_add_dependencies(env.current_module, ["tilemap"])
     return True
 
 def get_opts(platform):

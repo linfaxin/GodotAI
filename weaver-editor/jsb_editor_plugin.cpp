@@ -1,17 +1,11 @@
 #include "scene/main/scene_tree.h"
-#if __has_include("servers/display/display_server.h")
 #include "servers/display/display_server.h"
-#else
-#include "servers/display_server.h"
-#endif
 #include "jsb_editor_plugin.h"
 #include "jsb_docked_panel.h"
 #include "jsb_export_plugin.h"
 #include "../internal/jsb_react_manifest.h"
 
-#if GODOT_4_7_OR_NEWER
 #include "core/object/callable_mp.h"
-#endif
 
 #define JSB_TYPE_ROOT "typings"
 
@@ -347,11 +341,7 @@ Error GodotJSEditorPlugin::apply_file(const jsb::weaver::InstallFileInfo &p_file
     if ((p_file.hint & jsb::weaver::CH_REPLACE_VARS) != 0)
     {
         String parsed;
-#if GODOT_4_5_OR_NEWER
         parsed.append_utf8(data, (int) size);
-#else
-        parsed.parse_utf8(data, (int) size);
-#endif
         parsed = parsed.replacen("__OUT_DIR__", jsb::internal::Settings::get_jsb_out_dir_name());
         parsed = parsed.replacen("__BUILD_INFO_FILE__", jsb::internal::Settings::get_tsbuildinfo_path());
         parsed = parsed.replacen("__SRC_DIR__", "../../../");  // locate typescripts at the project root path for better dev experience
@@ -363,11 +353,7 @@ Error GodotJSEditorPlugin::apply_file(const jsb::weaver::InstallFileInfo &p_file
     else if ((p_file.hint & jsb::weaver::CH_D_TS) != 0 && target_name.ends_with(".d.ts"))
     {
         String parsed;
-#if GODOT_4_5_OR_NEWER
         parsed.append_utf8(data, (int) size);
-#else
-        parsed.parse_utf8(data, (int) size);
-#endif
         outfile->store_string(mutate_types(parsed));
     }
     else
@@ -420,11 +406,7 @@ bool GodotJSEditorPlugin::verify_file(const jsb::weaver::InstallFileInfo& p_file
         if ((p_file.hint & jsb::weaver::CH_D_TS) != 0 && target_name.ends_with(".d.ts"))
         {
             String parsed;
-#if GODOT_4_5_OR_NEWER
             parsed.append_utf8(data, (int) size);
-#else
-            parsed.parse_utf8(data, (int) size);
-#endif
             mutated_data = mutate_types(parsed);
             size = mutated_data.length();
         }

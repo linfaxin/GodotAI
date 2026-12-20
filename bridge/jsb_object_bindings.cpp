@@ -1,4 +1,4 @@
-#include "../compat/jsb_class_members.h"
+#include "core/object/gdtype.h"
 #include "jsb_object_bindings.h"
 #include "jsb_transpiler.h"
 #include "jsb_type_convert.h"
@@ -26,11 +26,14 @@ namespace jsb
         v8::HandleScope handle_scope(isolate);
 
         jsb_check(p_class_info);
-        const ClassMembers& members = reflect_members(*p_class_info);
+        using MemberType = GDType::Member::Type;
+        const GDType& type = *p_class_info->gdtype;
+        // Inherited members come from the JS prototype.
+        const auto& members = type.members(true);
 
-        String class_name = internal::NamingUtil::get_class_name(members.name);
+        String class_name = internal::NamingUtil::get_class_name(type.get_name());
         const NativeClassID class_id = p_env->add_native_class(NativeClassType::GodotObject, class_name);
-        JSB_LOG(VeryVerbose, "expose godot type %s(%d) as %s", members.name, class_id, class_name);
+        JSB_LOG(VeryVerbose, "expose godot type %s(%d) as %s", type.get_name(), class_id, class_name);
 
         // construct type template
         {
@@ -38,56 +41,58 @@ namespace jsb
             impl::ClassBuilder class_builder = ObjectTemplate::create(p_env, class_id);
 
             //NOTE all singleton object will overwrite the class itself in 'godot' module, so we need make all things defined on PrototypeTemplate.
-            const bool is_singleton_class = Engine::get_singleton()->has_singleton(members.name);
+            const bool is_singleton_class = Engine::get_singleton()->has_singleton(type.get_name());
             auto static_builder = is_singleton_class ? class_builder.Instance() : class_builder.Static();
 
 #if JSB_EXCLUDE_GETSET_METHODS
             HashSet<StringName> omitted_methods;
 #endif
             // class: properties (getset)
-            for (const KeyValue<StringName, PropertyBinding>& pair : members.property_setget)
+            for (const auto& pair : members)
             {
+                if (pair.value.type != MemberType::PROPERTY) continue;
                 if (internal::StringNames::get_singleton().is_ignored(pair.key)) continue;
 
                 const StringName& property_name = internal::NamingUtil::get_member_name(pair.key);
-                const PropertyBinding& getset_info = pair.value;
+                const auto& getset_info = pair.value.payload.property;
 
-                if (pair.value.index >= 0)
+                if (getset_info.index >= 0)
                 {
                     const int remap_index = (int) p_env->get_variant_info_collection().properties2.size();
                     internal::FPropertyInfo2 property_info2;
-                    property_info2.getter_func = getset_info._getptr;
-                    property_info2.setter_func = getset_info._setptr;
-                    property_info2.index = pair.value.index;
+                    property_info2.getter_func = getset_info.getter;
+                    property_info2.setter_func = getset_info.setter;
+                    property_info2.index = getset_info.index;
                     p_env->get_variant_info_collection().properties2.append(property_info2);
 
                     class_builder.Instance().Property(property_name,
-                        getset_info._getptr ? _godot_object_get2 : nullptr,
-                        getset_info._setptr ? _godot_object_set2 : nullptr, remap_index);
+                        getset_info.getter ? _godot_object_get2 : nullptr,
+                        getset_info.setter ? _godot_object_set2 : nullptr, remap_index);
                     // we do not exclude get/set methods in this case, because the method may not be covered by all properties
                 }
                 else
                 {
                     // not using `property_collection_` in this case due to lower memory cost
                     class_builder.Instance().Property(property_name,
-                        getset_info._getptr ? _godot_object_method : nullptr, (void*) getset_info._getptr,
-                        getset_info._setptr ? _godot_object_method : nullptr, (void*) getset_info._setptr);
+                        getset_info.getter ? _godot_object_method : nullptr, (void*) getset_info.getter,
+                        getset_info.setter ? _godot_object_method : nullptr, (void*) getset_info.setter);
 
 #if JSB_EXCLUDE_GETSET_METHODS
-                    if (internal::VariantUtil::is_valid_name(getset_info.getter)) omitted_methods.insert(getset_info.getter);
-                    if (internal::VariantUtil::is_valid_name(getset_info.setter)) omitted_methods.insert(getset_info.setter);
+                    if (getset_info.getter) omitted_methods.insert(getset_info.getter->get_name());
+                    if (getset_info.setter) omitted_methods.insert(getset_info.setter->get_name());
 #endif
                 }
             }
 
             // class: methods
-            for (const KeyValue<StringName, MethodBind*>& pair : members.method_map)
+            for (const auto& pair : members)
             {
+                if (pair.value.type != MemberType::METHOD) continue;
 #if JSB_EXCLUDE_GETSET_METHODS
                 if (omitted_methods.has(pair.key)) continue;
 #endif
                 const StringName& method_name = internal::NamingUtil::get_member_name(pair.key);
-                const MethodBind* method_bind = pair.value;
+                const MethodBind* method_bind = pair.value.payload.method;
 
                 if (method_bind->is_static())
                 {
@@ -99,47 +104,46 @@ namespace jsb
                 }
             }
 
-             if (members.name == jsb_string_name(Object))
+             if (type.get_name() == jsb_string_name(Object))
              {
                  // class: special methods
                  class_builder.Instance().Method(jsb_literal(free), _godot_object_free);
              }
 
              // class: signals
-             for (const KeyValue<StringName, MethodInfo>& pair : members.signal_map)
+             for (const auto& pair : members)
              {
+                 if (pair.value.type != MemberType::SIGNAL) continue;
                  v8::HandleScope handle_scope_for_signal(isolate);
                  String signal_name = internal::NamingUtil::get_member_name(pair.key);
                  const v8::Local<v8::String> signal_name_js = p_env->get_string_name_cache().get_string_value(isolate, pair.key);
                  class_builder.Instance().Property(signal_name, _godot_object_signal_get, signal_name_js.As<v8::Value>());
              }
 
-             HashSet<StringName> enum_consts;
-
              // class: enum (nested in class)
-             for (const KeyValue<StringName, EnumBinding>& pair : members.enum_map)
+             for (const auto& pair : members)
              {
+                 if (pair.value.type != MemberType::ENUM) continue;
                  v8::HandleScope handle_scope_for_enum(isolate);
                  impl::ClassBuilder::EnumDeclaration enumeration = static_builder.Enum(internal::NamingUtil::get_enum_name(pair.key));
-                 for (const StringName& enum_value_name : pair.value.constants)
+                 for (const auto& item : pair.value.payload.enum_info->values)
                  {
-                     const String& js_enum_name = internal::NamingUtil::get_enum_value_name(enum_value_name);
+                     const String& js_enum_name = internal::NamingUtil::get_enum_value_name(item.key);
                      jsb_not_implemented(js_enum_name.contains("."), "hierarchically nested definition is currently not supported");
-                     const auto& const_it = members.constant_map.find(enum_value_name);
-                     jsb_check(const_it);
-                     enumeration.Value(js_enum_name, const_it->value);
-                     enum_consts.insert(enum_value_name);
+                     enumeration.Value(js_enum_name, item.value);
                  }
              }
 
              // class: constants
-             for (const KeyValue<StringName, int64_t>& pair : members.constant_map)
+             for (const auto& pair : members)
              {
-                 if (enum_consts.has(pair.key)) continue;
+                 if (pair.value.type != MemberType::INTEGER_CONSTANT) continue;
+                 const auto& constant = pair.value.payload.integer_constant;
+                 if (constant.enum_info) continue;
                  const String& js_const_name = (String) internal::NamingUtil::get_constant_name(pair.key);
                  jsb_not_implemented(js_const_name.contains("."), "hierarchically nested definition is currently not supported");
 
-                 static_builder.Value(pair.key, pair.value);
+                 static_builder.Value(pair.key, constant.value);
              }
 
             // set `class_id` on the exposed godot native class for the convenience when finding it from any subclasses in javascript.
@@ -152,7 +156,7 @@ namespace jsb
                 // It's safe to expect that the base class is fully built,
                 // because single inheritance is used in Godot (which means a reflect_bind class will only be accessed until it's fully built).
                 class_builder.Inherit(super_class_info->clazz);
-                JSB_LOG(VeryVerbose, "%s (%d) extends %s (%d)", members.name, class_id, reflected_name(p_class_info->inherits_ptr), super_class_id);
+                JSB_LOG(VeryVerbose, "%s (%d) extends %s (%d)", type.get_name(), class_id, type.get_super_type_name(), super_class_id);
             }
 
             // preparation for return
@@ -161,8 +165,8 @@ namespace jsb
 
                 class_info->clazz = class_builder.Build();
                 jsb_check(!class_info->clazz.IsEmpty());
-                jsb_check(class_info->name == internal::NamingUtil::get_class_name(members.name));
-                JSB_LOG(VeryVerbose, "build class info %s (%d) exposed as %s, addr: %s", members.name, class_id, class_info->name, class_info.ptr());
+                jsb_check(class_info->name == internal::NamingUtil::get_class_name(type.get_name()));
+                JSB_LOG(VeryVerbose, "build class info %s (%d) exposed as %s, addr: %s", type.get_name(), class_id, class_info->name, class_info.ptr());
                 if (r_class_id) *r_class_id = class_id;
                 return class_info;
             }

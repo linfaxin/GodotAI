@@ -76,11 +76,7 @@ namespace jsb::internal
                 }
             }
 
-#if GODOT_4_5_OR_NEWER || JSB_GDEXTENSION
             const String output = buffer.is_empty() ? String::utf8(rd_line.ptr(), rd_line.size()) : String(buffer.ptr());
-#else
-            const String output = buffer.is_empty() ? String::utf8(rd_line.ptr(), rd_line.size()) : String(buffer.ptr(), num);
-#endif
             if (!output.is_empty())
             {
                 JSB_PROCESS_LOG(Log, "[%s] %s", proc_name, output);
@@ -337,11 +333,7 @@ namespace jsb::internal
         {
             if (rd_line.is_empty()) return;
             String line;
-#if GODOT_4_5_OR_NEWER
             if (line.append_utf8(rd_line.ptr()) == OK) JSB_PROCESS_LOG(Log, "[%s] %s", proc_name, line);
-#else
-            if (line.parse_utf8(rd_line.ptr()) == OK) JSB_PROCESS_LOG(Log, "[%s] %s", proc_name, line);
-#endif
             rd_line.clear();
         }
 

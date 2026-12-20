@@ -3,9 +3,7 @@
 #include "jsb_editor_plugin.h"
 #include "../compat/jsb_compat.h"
 
-#if GODOT_4_7_OR_NEWER
 #include "core/object/callable_mp.h"
-#endif
 
 void GodotJSREPL::_bind_methods()
 {
@@ -14,11 +12,7 @@ void GodotJSREPL::_bind_methods()
 
 GodotJSREPL::GodotJSREPL()
 {
-#if GODOT_4_5_OR_NEWER
     sn_backlog_flush_ = StringName("_backlog_flush");
-#else
-    sn_backlog_flush_ = _scs_create("_backlog_flush");
-#endif
     //TODO list all created realm instances in REPL, interact with the currently selected one.
 
     input_submitting_ = false;
@@ -151,13 +145,13 @@ void GodotJSREPL::_notification(int p_what)
 
 void GodotJSREPL::_update_theme()
 {
-    jsb::ButtonCompat::set_icon(gc_button_, get_editor_theme_icon("CollapseTree"));
-    jsb::ButtonCompat::set_icon(clear_button_, get_editor_theme_icon("Clear"));
+    gc_button_->set_button_icon(get_editor_theme_icon("CollapseTree"));
+    clear_button_->set_button_icon(get_editor_theme_icon("Clear"));
     if (generate_types_button_)
     {
-        jsb::ButtonCompat::set_icon(generate_types_button_, get_editor_theme_icon("BoxMesh"));
+        generate_types_button_->set_button_icon(get_editor_theme_icon("BoxMesh"));
     }
-    jsb::ButtonCompat::set_icon(install_project_files_button_, get_editor_theme_icon("Window"));
+    install_project_files_button_->set_button_icon(get_editor_theme_icon("Window"));
     check_tsc();
 }
 
@@ -166,12 +160,12 @@ void GodotJSREPL::check_tsc()
 #if JSB_USE_TYPESCRIPT
     if (GodotJSEditorPlugin* editor_plugin = GodotJSEditorPlugin::get_singleton(); editor_plugin && editor_plugin->is_tsc_watching())
     {
-        jsb::ButtonCompat::set_icon(start_tsc_button_, get_editor_theme_icon("Stop"));
+        start_tsc_button_->set_button_icon(get_editor_theme_icon("Stop"));
         start_tsc_button_->set_tooltip_text(TTR("Stop tsc"));
     }
     else
     {
-        jsb::ButtonCompat::set_icon(start_tsc_button_, get_editor_theme_icon("GodotJSRun"));
+        start_tsc_button_->set_button_icon(get_editor_theme_icon("GodotJSRun"));
         start_tsc_button_->set_tooltip_text(TTR("Start tsc (watch)"));
     }
 #endif

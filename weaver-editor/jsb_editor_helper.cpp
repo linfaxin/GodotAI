@@ -4,7 +4,6 @@
 #include "../bridge/jsb_callable.h"
 #include "../bridge/jsb_type_convert.h"
 #include "../weaver/jsb_script.h"
-#include "../compat/jsb_scene_types.h"
 
 #include "editor/gui/editor_toaster.h"
 #include "scene/animation/animation_mixer.h"
@@ -160,7 +159,7 @@ Dictionary GodotJSEditorHelper::_build_node_type_descriptor(jsb::JSEnvironment& 
 
             if (animation_mixer)
             {
-                JSBAnimationNames library_names;
+                LocalVector<StringName> library_names;
                 animation_mixer->get_animation_library_list(&library_names);
 
                 Dictionary animation_libraries_object_literal;
@@ -174,7 +173,7 @@ Dictionary GodotJSEditorHelper::_build_node_type_descriptor(jsb::JSEnvironment& 
 
                     Array animation_names_union_array;
 
-                    JSBAnimationNames animation_names;
+                    LocalVector<StringName> animation_names;
                     library->get_animation_list(&animation_names);
 
                     for (const StringName& animation_name : animation_names)
@@ -367,11 +366,7 @@ Dictionary GodotJSEditorHelper::get_resource_type_descriptor(const String& p_pat
     }
     else
     {
-#if GODOT_4_8_OR_NEWER
         String class_name = script->is_script_valid()
-#else
-        String class_name = script->is_valid()
-#endif
             ? static_cast<String>(script->get_global_name())
             : ResourceLoader::get_resource_script_class(p_path);
 

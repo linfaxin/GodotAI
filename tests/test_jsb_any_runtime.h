@@ -505,11 +505,7 @@ console.assert(!gd.is_instance_valid(inst));
 
     TEST_CASE("[jsb] RefCounted objects")
     {
-#if GODOT_4_8_OR_NEWER
         Ref<CoreBind::WeakRef> weak_ref;
-#else
-        Ref<WeakRef> weak_ref;
-#endif
         weak_ref.instantiate();
         {
             GodotJSScriptLanguageIniter initer;

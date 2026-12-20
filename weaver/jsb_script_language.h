@@ -3,7 +3,7 @@
 
 #include "../bridge/jsb_bridge.h"
 #include "../compat/jsb_compat.h"
-#if GODOT_4_8_OR_NEWER && defined(TOOLS_ENABLED)
+#ifdef TOOLS_ENABLED
 #include "core/object/editor_language.h"
 #endif
 
@@ -159,53 +159,28 @@ public:
     virtual void thread_enter() override;
     virtual void thread_exit() override;
 
-    virtual bool is_control_flow_keyword(ConstStringRefCompat p_keyword) const override;
-    virtual Vector<ScriptTemplate> get_built_in_templates(ConstStringNameRefCompat p_object) override;
+    virtual bool is_control_flow_keyword(const String& p_keyword) const override;
+    virtual Vector<ScriptTemplate> get_built_in_templates(const StringName& p_object) override;
 
-#if GODOT_4_5_OR_NEWER
     virtual Vector<String> get_reserved_words() const override;
 
     virtual Vector<String> get_doc_comment_delimiters() const override;
     virtual Vector<String> get_comment_delimiters() const override;
     virtual Vector<String> get_string_delimiters() const override;
-#else
-    virtual Vector<String> get_reserved_words() const;
 
-    virtual void get_reserved_words(List<String>* p_words) const override;
-    virtual void get_doc_comment_delimiters(List<String>* p_delimiters) const override;
-    virtual void get_comment_delimiters(List<String>* p_delimiters) const override;
-    virtual void get_string_delimiters(List<String>* p_delimiters) const override;
-#endif
-
-#if !GODOT_4_7_OR_NEWER
-    virtual Script* create_script() const override;
-#endif
-#if GODOT_4_8_OR_NEWER
 #ifdef TOOLS_ENABLED
 private:
     EditorLanguage editor_language_;
 public:
     EditorLanguage* get_editor_language() override { return &editor_language_; }
 #endif
-#else
-    virtual bool validate(const String& p_script, const String& p_path = "", List<String>* r_functions = nullptr, List<ScriptError>* r_errors = nullptr, List<Warning>* r_warnings = nullptr, HashSet<int>* r_safe_lines = nullptr) const override;
-#endif
     virtual Ref<Script> make_template(const String& p_template, const String& p_class_name, const String& p_base_class_name) const override;
     virtual void reload_all_scripts() override;
-#if !GODOT_4_8_OR_NEWER
-    virtual void get_recognized_extensions(List<String>* p_extensions) const override;
-#endif
 
     virtual bool supports_documentation() const override { return true; }
 
-#if GODOT_4_3_OR_NEWER
-#if GODOT_4_8_OR_NEWER
     virtual void reload_scripts(const Array& p_scripts) override;
-#else
-    virtual void reload_scripts(const Array& p_scripts, bool p_soft_reload) override;
-#endif
     virtual void profiling_set_save_native_calls(bool p_enable) override;
-#endif
 
 #pragma region DEFAULTLY AND PARTIALLY SUPPORTED
     virtual String get_name() const override;
@@ -218,23 +193,10 @@ public:
 #endif
 
     virtual bool is_using_templates() override { return true; }
-#if !GODOT_4_6_OR_NEWER
-#ifndef DISABLE_DEPRECATED
-    virtual bool has_named_classes() const override { return false; }
-#endif // DISABLE_DEPRECATED
-#endif // !GODOT_4_6_OR_NEWER
     virtual bool supports_builtin_mode() const override { return false; }
 
-#if !GODOT_4_8_OR_NEWER
-    virtual int find_function(const String& p_function, const String& p_code) const override { return -1; }
-#endif
     virtual String make_function(const String& p_class, const String& p_name, const PackedStringArray& p_args) const override { return ""; }
 
-#if !GODOT_4_8_OR_NEWER
-    virtual void auto_indent_code(String& p_code, int p_from_line, int p_to_line) const override
-    {
-    }
-#endif
     virtual void add_global_constant(const StringName& p_variable, const Variant& p_value) override
     {
     }
@@ -255,11 +217,7 @@ public:
     }
     virtual String debug_parse_stack_level_expression(int p_level, const String& p_expression, int p_max_subitems, int p_max_depth) override { return ""; }
     virtual Vector<StackInfo> debug_get_current_stack_info() override { return {}; }
-#if GODOT_4_8_OR_NEWER
     virtual void reload_tool_script(const Ref<Script>& p_script) override;
-#else
-    virtual void reload_tool_script(const Ref<Script>& p_script, bool p_soft_reload) override;
-#endif
 
     virtual void get_public_functions(List<MethodInfo>* p_functions) const override
     {
@@ -279,11 +237,7 @@ public:
 
     virtual bool handles_global_class_type(const String& p_type) const override;
 
-#if GODOT_4_4_OR_NEWER
     virtual String get_global_class_name(const String &p_path, String *r_base_type = nullptr, String *r_icon_path = nullptr, bool *r_is_abstract = nullptr, bool *r_is_tool = nullptr) const override;
-#else
-    virtual String get_global_class_name(const String& p_path, String* r_base_type = nullptr, String* r_icon_path = nullptr) const override;
-#endif
 
 #pragma endregion
 

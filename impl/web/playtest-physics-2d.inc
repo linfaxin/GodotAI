@@ -1,18 +1,9 @@
 // Compiled inside GodotPhysics2D only in builds with the controlled playtest hook.
 #include "modules/godot_physics_2d/godot_body_pair_2d.h"
 #include "core/io/json.h"
-#if __has_include("core/object/callable_mp.h")
 #include "core/object/callable_mp.h"
-#else
-#include "core/object/callable_method_pointer.h"
-#endif
 
 struct GodotPlaytestPhysics2D {
-#ifndef PS2DE
-	// Godot 4.8 defines PS2DE for enums previously declared on PhysicsServer2D.
-	using PS2DE = PhysicsServer2D;
-#endif
-
 	static constexpr int MAX_BODIES = 64;
 	static constexpr int MAX_PAIRS = 96;
 	static constexpr int MAX_SNAPSHOT = 16 * 1024;

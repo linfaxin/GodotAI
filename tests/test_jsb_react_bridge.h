@@ -6,11 +6,7 @@
 #include "../bridge/jsb_type_convert.h"
 #include "../bridge/jsb_react_bridge.h"
 #include "scene/main/node.h"
-#if __has_include("core/object/callable_mp.h")
 #include "core/object/callable_mp.h"
-#else
-#include "core/object/callable_method_pointer.h"
-#endif
 #include <atomic>
 #if JSB_WITH_LEGACY_REACT
 

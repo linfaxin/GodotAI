@@ -280,7 +280,6 @@ Error GodotJSScript::reload(bool p_keep_state)
 }
 
 #ifdef TOOLS_ENABLED
-#if GODOT_4_4_OR_NEWER
 StringName GodotJSScript::get_doc_class_name() const
 {
     //TODO not verified
@@ -288,7 +287,6 @@ StringName GodotJSScript::get_doc_class_name() const
     if (!docs.is_empty()) return docs[0].name;
     return {};
 }
-#endif
 
 Vector<DocData::ClassDoc> GodotJSScript::get_documentation() const
 {
@@ -305,10 +303,8 @@ Vector<DocData::ClassDoc> GodotJSScript::get_documentation() const
     class_doc_data.brief_description = script_class_info_.doc.brief_description;
     class_doc_data.is_deprecated = script_class_info_.doc.is_deprecated;
     class_doc_data.is_experimental = script_class_info_.doc.is_experimental;
-#if GODOT_4_3_OR_NEWER
     class_doc_data.deprecated_message = script_class_info_.doc.deprecated_message;
     class_doc_data.experimental_message = script_class_info_.doc.experimental_message;
-#endif
     class_doc_data.script_path = get_path();
     for (const auto& item : script_class_info_.properties)
     {
@@ -317,10 +313,8 @@ Vector<DocData::ClassDoc> GodotJSScript::get_documentation() const
         property_doc_data.description = item.value.doc.brief_description;
         property_doc_data.is_deprecated = item.value.doc.is_deprecated;
         property_doc_data.is_experimental = item.value.doc.is_experimental;
-#if GODOT_4_3_OR_NEWER
         property_doc_data.deprecated_message = item.value.doc.deprecated_message;
         property_doc_data.experimental_message = item.value.doc.experimental_message;
-#endif
         class_doc_data.properties.append(property_doc_data);
     }
 
@@ -465,13 +459,8 @@ bool GodotJSScript::get_property_default_value(const StringName& p_property, Var
         : false;
 }
 
-#if GODOT_4_5_OR_NEWER
 const Variant GodotJSScript::get_rpc_config() const
-#elif GODOT_4_4_OR_NEWER
-Variant GodotJSScript::get_rpc_config() const
-#else
 const Variant GodotJSScript::get_rpc_config() const
-#endif
 {
     ensure_module_loaded();
     jsb_check(loaded_);

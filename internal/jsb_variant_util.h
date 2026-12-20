@@ -123,7 +123,6 @@ namespace jsb::internal
             return p_argc <= p_expected_num && p_argc + p_default_num >= p_expected_num;
         }
 
-#if GODOT_4_4_OR_NEWER
         jsb_force_inline static String to_snake_case_id(const String& p_name)
         {
             return p_name.to_snake_case().validate_ascii_identifier();
@@ -133,17 +132,6 @@ namespace jsb::internal
         {
             return p_name.to_pascal_case().validate_ascii_identifier();
         }
-#else
-        jsb_force_inline static String to_snake_case_id(const String& p_name)
-        {
-            return p_name.to_snake_case().validate_identifier();
-        }
-
-        jsb_force_inline static String to_pascal_case_id(const String& p_name)
-        {
-            return p_name.to_pascal_case().validate_identifier();
-        }
-#endif
 
         jsb_force_inline static Variant::Type get_element_type(Variant::Type p_type)
         {
@@ -157,9 +145,7 @@ namespace jsb::internal
                 Variant::VECTOR2,   // PACKED_VECTOR2_ARRAY
                 Variant::VECTOR3,   // PACKED_VECTOR3_ARRAY
                 Variant::COLOR,     // PACKED_COLOR_ARRAY
-#if GODOT_4_3_OR_NEWER
                 Variant::VECTOR4,   // PACKED_VECTOR4_ARRAY
-#endif
             };
             static_assert(Variant::VARIANT_MAX - Variant::PACKED_BYTE_ARRAY == std::size(mappings));
             jsb_check(p_type - Variant::PACKED_BYTE_ARRAY >= 0 && p_type - Variant::PACKED_BYTE_ARRAY < ::std::size(mappings));

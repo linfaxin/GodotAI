@@ -43,24 +43,11 @@ namespace jsb::internal
 
                 p_recursion_count++;
 
-#if GODOT_4_5_OR_NEWER
                 for (const KeyValue<Variant, Variant>& entry : original)
                 {
                     dict_clone[structured_clone(entry.key, p_clone_map, r_valid, p_recursion_count)] =
                             structured_clone(entry.value, p_clone_map, r_valid, p_recursion_count);
                 }
-#else
-                List<Variant> keys;
-                original.get_key_list(&keys);
-
-                List<Variant>::Element *E = keys.front();
-                for (; E; E = E->next())
-                {
-                    Variant key = E->get();
-                    dict_clone[structured_clone(key, p_clone_map, r_valid, p_recursion_count)] =
-                        structured_clone(original[key], p_clone_map, r_valid, p_recursion_count);
-                }
-#endif
 
                 clone = dict_clone;
                 break;

@@ -124,7 +124,7 @@
 #include <atomic>
 #include <cmath>
 
-#include "../compat/jsb_scene_types.h"
+#include "modules/tilemap/tile_map_layer.h"
 
 namespace jsb { namespace {
 enum Operation { READ,SET,CALL,TOUCH,FORGET,DISPOSE_SCOPE,FINALIZE,REGISTER_ASSET,CONNECT,DISCONNECT,QUIESCE };
@@ -537,7 +537,6 @@ struct EngineHostOperations::Impl {
             for(KeyValue<uint64_t,Owned>& pair:root.nodes)if(Control* control=Object::cast_to<Control>(resolve(root,NativeObjectID(pair.key))))for(const KeyValue<StringName,NodePath>& entry:pair.value.focus_paths)if(control->is_inside_tree())control->set(entry.key,entry.value);
             return {};
         }
-
 
  void disconnect(uint64_t id){auto found=connections.find(id);if(found==connections.end())return;auto& connection=*found->second;if(Node* emitter=Object::cast_to<Node>(compat::ObjectDB::get_instance(connection.emitter)))if(emitter->is_connected(connection.signal,connection.callable))emitter->disconnect(connection.signal,connection.callable);if(auto root=roots.find(connection.scope);root!=roots.end())root->second->connections.erase(id);connection.callback.Reset();connections.erase(found);}
  void forget(Root& root,NativeObjectID key){if(root.operations){if(!root.deferred_forget.has(key))root.deferred_forget.push_back(key);return;}Vector<uint64_t> ending;for(uint64_t id:root.connections){auto found=connections.find(id);if(found!=connections.end()&&found->second->node==key)ending.push_back(id);}for(uint64_t id:ending)disconnect(id);Owned* state=root.nodes.getptr(*key);if(!state)return;if(state->tween.is_valid())state->tween->kill();for(const KeyValue<StringName,Ref<Tween>>& item:state->property_tweens)if(item.value.is_valid())item.value->kill();if(Node* node=Object::cast_to<Node>(compat::ObjectDB::get_instance(state->object))){if(state->text_limit.is_valid()&&node->is_connected("text_changed",state->text_limit))node->disconnect("text_changed",state->text_limit);}root.nodes.erase(*key);}

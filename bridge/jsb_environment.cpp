@@ -1,4 +1,4 @@
-#include "../compat/jsb_class_members.h"
+#include "core/object/gdtype.h"
 #include "jsb_environment.h"
 #if JSB_WITH_V8
 #include "../impl/v8/jsb_v8_property.h"
@@ -30,11 +30,7 @@
 #include "../jsb_project_preset.h"
 
 #ifdef TOOLS_ENABLED
-#if GODOT_4_5_OR_NEWER
 #include "editor/settings/editor_settings.h"
-#else
-#include "editor/editor_settings.h"
-#endif
 #endif
 #include "main/performance.h"
 #include "core/io/resource_loader.h"
@@ -328,13 +324,8 @@ namespace jsb
                 {
                     // Lazy loading accepts every ClassDB class, including
                     // internal classes omitted from generated public types.
-#if GODOT_4_6_OR_NEWER
                     LocalVector<StringName> registered_class_list;
                     ClassDB::get_class_list(registered_class_list);
-#else
-                    List<StringName> registered_class_list;
-                    ClassDB::get_class_list(&registered_class_list);
-#endif
 
                     for (auto it = registered_class_list.begin(); it != registered_class_list.end(); ++it)
                     {
@@ -1893,13 +1884,8 @@ namespace jsb
             if (internal::Settings::get_camel_case_bindings_enabled()
                 && !ClassDB::classes.has(names.get_original_name(p_type_name)))
             {
-#if GODOT_4_6_OR_NEWER
                 LocalVector<StringName> registered_class_list;
                 ClassDB::get_class_list(registered_class_list);
-#else
-                List<StringName> registered_class_list;
-                ClassDB::get_class_list(&registered_class_list);
-#endif
                 for (const StringName& original_name : registered_class_list)
                 {
                     if (internal::NamingUtil::get_class_name(original_name) == p_type_name)
@@ -1947,7 +1933,7 @@ namespace jsb
             return nullptr;
         }
 
-        String class_name = internal::NamingUtil::get_class_name(reflected_name(p_class_info));
+        String class_name = internal::NamingUtil::get_class_name(p_class_info->gdtype->get_name());
 
         if (const NativeClassID* it = godot_classes_index_.getptr(class_name))
         {
