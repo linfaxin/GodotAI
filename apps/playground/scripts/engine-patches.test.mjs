@@ -21,6 +21,7 @@ import {RUNTIME_PROPERTIES_QUIT_PATCH} from '../../../scripts/release/patch-runt
 async function fixture(root){
  const sources={
   SConstruct:'# source-only fixture',
+  'version.py':'major = 4\nminor = 6\npatch = 1\nstatus = "stable"\n',
   'platform/web/js/libs/library_godot_runtime.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-runtime.js',import.meta.url),'utf8'),
   'platform/web/js/libs/library_godot_display.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-display.js',import.meta.url),'utf8'),
   'modules/websocket/library_godot_websocket.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-websocket.js',import.meta.url),'utf8'),
