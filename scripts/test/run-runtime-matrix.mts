@@ -657,7 +657,8 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
 
     const exportPath = join(exportDir, "index.html");
     const restorePreset = generateExportPreset(templatePath, exportPath, "Web");
-    const exportMode = label === "web-release" ? "--export-release" : "--export-debug";
+    const expectRelease = label === "web-release";
+    const exportMode = expectRelease ? "--export-release" : "--export-debug";
 
     try {
         runCommand(`${label} export`, exporterPath, ["--headless", "--path", projectPath, exportMode, "Web", exportPath], {
@@ -847,8 +848,8 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
                             rejectWithTail(mismatch);
                             return;
                         }
-                        if (label === "web-release" && !observedRelease) {
-                            rejectWithTail("Web did not start a release template");
+                        if (observedRelease !== expectRelease) {
+                            rejectWithTail(`${label} expected a ${expectRelease ? "release" : "debug"} template, got ${observedRelease ? "release" : "debug"}`);
                             return;
                         }
                         // A completion message must not win the failure diagnostic grace period.

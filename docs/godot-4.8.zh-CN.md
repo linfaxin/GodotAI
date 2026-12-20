@@ -129,6 +129,7 @@ pnpm test -- --runtimes host-v8,host-qjs,linux-release,web-release,web-browser,w
 
 `--check-editor-cleanup` 会检查类型生成后的 CanvasItem、ObjectDB 和资源泄漏日志。
 发布目标需要显式选择，使用 `--export-release`，并要求运行时报告 `template_release`。
+`web-browser` 和 `web-qjs` 要求调试模板。使用 `--skip-builds` 时，矩阵也会检查实际运行的模板模式。
 导出预设包含 `config/test.notcsv`，以便验证 Papa Parse 读取实际文件。
 Native 检查 `OS.execute` 能启动 Node。Web 未提供 `EngineConfig.onExecute`，检查返回值为 -1 且输出为空。
 浏览器断言失败和 GodotJS 报告的未捕获异常都会使测试失败。
