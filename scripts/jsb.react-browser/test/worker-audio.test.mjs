@@ -72,8 +72,12 @@ test('multiple retired registrations of the same id keep independent byte and co
 });
 function block(seq, values, extra = {}) { return { ...identity, type: 'block', blockId: seq, blockSeq: seq, frames: values.length/2, channels: 2, format: 'f32-interleaved', buffer: new Float32Array(values).buffer, ...extra }; }
 
+class FakeParam {
+  value = 1;
+  setValueAtTime(value, time) { this.value = value; this.time = time; }
+}
 class FakeNode {
-  constructor() { this.connections = []; this.gain = { value: 1, setValueAtTime: value => { this.gain.value = value; } }; }
+  constructor() { this.connections = []; this.gain = new FakeParam(); }
   connect(node, output = 0, input = 0) { this.connections.push({node, output, input}); return node; }
   disconnect(target) { this.connections = target ? this.connections.filter(({node}) => node !== target) : []; }
 }
@@ -84,7 +88,7 @@ class FakeContext {
   createChannelMerger() { return new FakeNode(); }
   createMediaStreamSource() { return new FakeNode(); }
   createBuffer(channels, frames, sampleRate) { const data = Array.from({length: channels}, () => new Float32Array(frames)); return { length: frames, duration: frames/sampleRate, sampleRate, copyToChannel(input, channel) { data[channel].set(input); }, getChannelData: channel => data[channel] }; }
-  createBufferSource() { const source = new FakeNode(); source.playbackRate = { value: 1 }; source.starts = []; source.start = (...args) => { source.starts.push(args); }; source.stop = () => source.onended?.(); this.sources.push(source); return source; }
+  createBufferSource() { const source = new FakeNode(); source.playbackRate = new FakeParam(); source.starts = []; source.start = (...args) => { source.starts.push(args); }; source.stop = () => source.onended?.(); this.sources.push(source); return source; }
   async resume() { this.state = 'running'; this.onstatechange?.(); }
   async close() { this.state = 'closed'; this.onstatechange?.(); }
 }
@@ -121,7 +125,14 @@ function integration(options = {}, externalPorts) {
           processor.postMessage({ ...identity, type: 'metrics', outputPeak: 0, outputChecks: 0, transferredChunksOwned: record.queue.queuedBlocks + record.capture.outstanding });
           record.direct.postMessage({ ...identity, type: 'pcm-flushed' }); processor.postMessage({ ...identity, type: 'flushed' });
         }
-      } else if (name === 'godot-worker-position') { record.counter=new WorkerAudioPositionCounter();processor.onmessage=({data})=>{const ack=record.counter.configure(data);if(ack){record.generation=ack;processor.postMessage(ack);}};
+      } else if (name === 'godot-worker-position') {
+        const counter = new WorkerAudioPositionCounter(), scale = new FakeParam();
+        node.parameters = new Map([['scale', scale]]);
+        record.processFrames = frames => counter.processFrames(frames, scale.value);
+        processor.onmessage = ({data}) => {
+          const ack = counter.configure(data);
+          if (ack) { record.generation = ack; processor.postMessage(ack); }
+        };
       } else if (name === 'godot-worker-meter') processor.onmessage = () => { processor.postMessage({ ...identity, type: 'output-metrics', outputPeak: .25, outputChecks: 10 }); processor.postMessage({ ...identity, type: 'meter-flushed' }); };
       return node;
     }
@@ -249,7 +260,7 @@ test('native samples retain planar data, actual host playback, pause/pitch and r
   assert.notEqual(original.buffer.getChannelData(0).buffer,planar.buffer);assert(Math.abs(original.buffer.getChannelData(1)[0]-.5)<1e-6);
   f.bridge.samplePause('v',true);await turn();assert.equal(f.bridge.sampleIsActive('v'),true);
   f.bridge.samplePitch('v',2);f.bridge.samplePause('v',false);await turn();assert.equal(f.context.sources.length,2);assert.equal(f.context.sources[1].playbackRate.value,2);
-  const position=f.processors.find(record=>record.node.name==='godot-worker-position');position.processor.postMessage(position.counter.processFrames(2049));await turn();assert.equal(f.bridge.samplePosition('v'),2/48000);
+  const position=f.processors.find(record=>record.node.name==='godot-worker-position');position.processor.postMessage(position.processFrames(2049));await turn();assert.equal(f.bridge.samplePosition('v'),2/48000);
   f.bridge.sampleVolumes('v',[1,2],new Float32Array(16).fill(.5));f.bridge.sampleBus('volume',1,-6);f.bridge.sampleBus('send',2,1);f.bridge.sampleBus('solo',2,true);f.bridge.sampleBus('mute',1,true);f.bridge.sampleBus('move',2,1);f.bridge.sampleBus('add',3);f.bridge.sampleBus('remove',3);await turn();
   assert.equal(f.host.snapshot().voices,1);assert.equal(f.host.snapshot().voiceBytes,32);
   f.bridge.sampleStop('v');await turn();assert.equal(f.host.snapshot().voices,0);assert.equal(f.host.snapshot().voiceBytes,0);
@@ -274,6 +285,23 @@ test('sample volume updates replace routes and keep each bus within its own eigh
   assert.deepEqual(gains(), [[0, 0, 0, 0, 0, 0]]);
   assert.equal(old.connections.length, 0);
   assert.equal(source.connections.length, 2, 'remaining bus and position worklet stay connected');
+});
+
+test('removing a muted bus disconnects its samples and sends until explicitly rerouted', async t => {
+  const f = integration(); await ready(f); t.after(() => f.host.close());
+  f.bridge.sampleBus('count', 3);
+  f.bridge.sampleBus('send', 2, 1);
+  f.bridge.sampleRegister('s', new Float32Array(8), 4, 'forward', 0, 4);
+  f.bridge.sampleStart('v', 's', 1, 0, 1, new Float32Array(8).fill(1)); await turn();
+  const source = f.context.sources[0];
+  f.bridge.sampleBus('mute', 1, true);
+  f.bridge.sampleBus('remove', 1); await turn();
+  assert.deepEqual(source.connections.map(({node}) => node.name), ['godot-worker-position']);
+  assert.equal(f.host.buses[1].gate.connections.length, 0);
+  f.bridge.sampleBus('send', 1, 0);
+  f.bridge.sampleVolumes('v', [1], new Float32Array(8).fill(1)); await turn();
+  assert.equal(source.connections.length, 2);
+  assert.equal(f.host.buses[1].gate.connections.length, 1);
 });
 
 test('a failed sample graph construction releases every admitted voice and rejects the run',async()=>{
@@ -374,14 +402,14 @@ test('huge project latency fails before worklet allocation and native setup2 adm
 test('late sample positions after pause/pitch cannot cross either port or superseded generation ACKs',async()=>{
  const f=integration();await ready(f);f.bridge.sampleRegister('s',new Float32Array(96000),48000,'disabled',0,0);f.bridge.sampleStart('v','s',0,0,1,new Float32Array(8).fill(1));await turn();
  const position=f.processors.find(record=>record.node.name==='godot-worker-position'),old=position.generation;
- position.processor.postMessage(position.counter.processFrames(2400));await turn();assert.equal(f.bridge.samplePosition('v'),.05);
+ position.processor.postMessage(position.processFrames(2400));await turn();assert.equal(f.bridge.samplePosition('v'),.05);
  f.bridge.samplePause('v',true);
  position.processor.postMessage({...old,type:'position',frames:48000});await turn();assert.equal(f.bridge.samplePosition('v'),.05,'pre-pause report must not move the paused native position');
- assert.equal(position.counter.processFrames(2400),undefined,'the actual render counter freezes on a pause barrier');const pausedGeneration=position.generation;
+ assert.equal(position.processFrames(2400),undefined,'the actual render counter freezes on a pause barrier');const pausedGeneration=position.generation;
  f.bridge.samplePitch('v',2);position.processor.postMessage({...pausedGeneration,type:'position',frames:96000});await turn();assert.equal(f.bridge.samplePosition('v'),.05,'pre-pitch report must not pass the new command generation');
  // Even an ACK already emitted on the node port cannot reopen a superseded generation.
  position.processor.postMessage({...old,type:'position-generation-ack',frames:192000});await turn();assert.equal(f.bridge.samplePosition('v'),.05);
- f.bridge.samplePause('v',false);await turn();assert.equal(f.context.sources.at(-1).playbackRate.value,2);position.processor.postMessage(position.counter.processFrames(2400));await turn();assert.equal(f.bridge.samplePosition('v'),.15,'only frames rendered after the pitch change advance at twice the rate');await f.host.close();
+ f.bridge.samplePause('v',false);await turn();assert.equal(f.context.sources.at(-1).playbackRate.value,2);position.processor.postMessage(position.processFrames(2400));await turn();assert.equal(f.bridge.samplePosition('v'),.15,'only frames rendered after the pitch change advance at twice the rate');await f.host.close();
 });
 
 test('Worker locally fences a queued position even before its pause/pitch command reaches the host',async()=>{
@@ -411,12 +439,15 @@ test('sample playhead and resume follow the registered loop across pitch changes
   const source = f.context.sources[0];
   assert.deepEqual([source.starts[0][1], source.loop, source.loopStart, source.loopEnd], [0, true, 1, 3]);
   const position = f.processors.find(record => record.node.name === 'godot-worker-position');
-  position.processor.postMessage(position.counter.processFrames(24000)); await turn();
+  position.processor.postMessage(position.processFrames(24000)); await turn();
   assert.equal(f.bridge.samplePosition('v'), 1);
+  f.context.currentTime = .5;
   f.bridge.samplePitch('v', .5); await turn();
-  position.processor.postMessage(position.counter.processFrames(432000)); await turn();
+  assert.equal(source.playbackRate.time, .5);
+  assert.equal(position.node.parameters.get('scale').time, source.playbackRate.time);
+  position.processor.postMessage(position.processFrames(432000)); await turn();
   assert.equal(f.bridge.samplePosition('v'), 1.5);
-  assert.equal(position.counter.processFrames(127), undefined);
+  assert.equal(position.processFrames(127), undefined);
   f.bridge.samplePause('v', true); await turn();
   f.bridge.samplePause('v', false); await turn();
   const resumed = f.context.sources.at(-1);
@@ -439,7 +470,7 @@ test('Godot Web enables all loop modes and uses the buffer end when loopEnd is z
 
 // Execute the registered production processor, not the integration fixture's simulated process().
 let processorModuleSequence=0;
-async function productionProcessor() {
+async function productionProcessor(name = 'godot-worker-audio') {
  const classes=new Map(),[main,processor]=ports();
  const oldProcessor=globalThis.AudioWorkletProcessor,oldRegister=globalThis.registerProcessor;
  try {
@@ -448,12 +479,23 @@ async function productionProcessor() {
   const source=new URL(import.meta.resolve('@godot-js/engine/browser/dedicated/worker-audio-worklet'));
   source.searchParams.set('capture-regression',String(++processorModuleSequence));
   await import(source.href);
-  return {instance:new (classes.get('godot-worker-audio'))(),main};
+  return {instance:new (classes.get(name))(),main};
  } finally {
   if(oldProcessor===undefined)delete globalThis.AudioWorkletProcessor;else globalThis.AudioWorkletProcessor=oldProcessor;
   if(oldRegister===undefined)delete globalThis.registerProcessor;else globalThis.registerProcessor=oldRegister;
  }
 }
+
+test('position worklet uses the scale of each rendered quantum between control messages', async () => {
+  const {instance, main} = await productionProcessor('godot-worker-position');
+  const reports = [];
+  main.onmessage = ({data}) => reports.push(data);
+  main.postMessage({type:'position-generation', voiceEpoch:1, commandSeq:1, paused:false}); await turn();
+  const input = [[new Float32Array(128)]];
+  for (let i = 0; i < 16; i++) instance.process(input, [], {scale: Float32Array.of(i < 8 ? 2 : .5)});
+  await turn();
+  assert.equal(reports.at(-1).frames, 1024 * 2 + 1024 * .5);
+});
 
 test('capture admission covers one native driver period at every rate without multiplying surround duration',()=>{
  assert.equal(estimateWorkerAudioPcm(3,8000,2,{...DEFAULT_AUDIO_LIMITS,streamBlockFrames:300}).captureBlockFrames,384,'custom minimum blocks are quantum aligned too');

@@ -120,17 +120,17 @@ export class WorkerAudioPositionCounter {
   private outputFrames = 0;
   private voiceEpoch = 0;
   private commandSeq = 0;
-  private pitch = 0;
+  private paused = true;
   configure(data: any): { type: 'position-generation-ack'; frames: number; voiceEpoch: number; commandSeq: number } | undefined {
     if (data.type !== 'position-generation' || !Number.isSafeInteger(data.voiceEpoch) || data.voiceEpoch < 1 || !Number.isSafeInteger(data.commandSeq) || data.commandSeq < 1 || data.commandSeq <= this.commandSeq || (this.voiceEpoch !== 0 && data.voiceEpoch !== this.voiceEpoch)) return;
     this.voiceEpoch = data.voiceEpoch; this.commandSeq = data.commandSeq;
-    this.pitch = data.paused ? 0 : data.pitch;
+    this.paused = data.paused;
     this.outputFrames = 0;
     return { type: 'position-generation-ack', frames: this.frames, voiceEpoch: this.voiceEpoch, commandSeq: this.commandSeq };
   }
-  processFrames(frames: number): { type: 'position'; frames: number; voiceEpoch: number; commandSeq: number } | undefined {
-    if (!this.pitch || frames < 1) return;
-    this.frames += frames * this.pitch;
+  processFrames(frames: number, scale: number): { type: 'position'; frames: number; voiceEpoch: number; commandSeq: number } | undefined {
+    if (this.paused || frames < 1) return;
+    this.frames += frames * scale;
     this.outputFrames += frames;
     if (this.outputFrames < 2048) return;
     this.outputFrames = 0;
@@ -200,10 +200,16 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
     }
   }
   class GodotWorkerPositionProcessor extends AudioWorkletProcessor {
+    static get parameterDescriptors() {
+      return [{ name: 'scale', defaultValue: 1, automationRate: 'k-rate' }];
+    }
     private readonly counter = new WorkerAudioPositionCounter();
     constructor(options?: unknown) { super(options); this.port.onmessage = (event) => { const ack = this.counter.configure(event.data); if (ack) this.port.postMessage(ack); }; }
-    process(inputs: Float32Array[][]): boolean {
-      if (inputs[0]?.[0]) { const report = this.counter.processFrames(inputs[0][0].length); if (report) this.port.postMessage(report); }
+    process(inputs: Float32Array[][], _outputs: Float32Array[][], parameters: { scale: Float32Array }): boolean {
+      if (inputs[0]?.[0]) {
+        const report = this.counter.processFrames(inputs[0][0].length, parameters.scale[0]!);
+        if (report) this.port.postMessage(report);
+      }
       return true;
     }
   }

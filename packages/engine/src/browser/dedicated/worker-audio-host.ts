@@ -208,7 +208,7 @@ export class WorkerAudioHost {
         } else {
           if (!Number.isFinite(data.pitch) || data.pitch <= 0) throw new Error('Invalid sample pitch');
           voice.pitch = data.pitch;
-          if (voice.source) voice.source.playbackRate.value = voice.pitch;
+          if (voice.source) this.applyPitch(voice, voice.source);
         }
         this.fencePosition(voice, data.seq);
         break;
@@ -327,11 +327,18 @@ export class WorkerAudioHost {
   }
   private fencePosition(voice: HostVoice, commandSeq: number): void {
     voice.positionCommandSeq = commandSeq; voice.positionAcknowledged = false;
-    voice.positionNode.port.postMessage({ type: 'position-generation', voiceEpoch: voice.epoch, commandSeq, paused: voice.paused, pitch: voice.pitch });
+    voice.positionNode.port.postMessage({ type: 'position-generation', voiceEpoch: voice.epoch, commandSeq, paused: voice.paused });
   }
   private voice(data: any): HostVoice | undefined { const voice = this.voices.get(data.id); return voice?.epoch === data.voiceEpoch ? voice : undefined; }
+  private applyPitch(voice: HostVoice, source: AudioBufferSourceNode): void {
+    // Schedule both k-rate parameters on the same audio timeline.
+    const time = this.context!.currentTime;
+    source.playbackRate.setValueAtTime(voice.pitch, time);
+    voice.positionNode.parameters.get('scale')!.setValueAtTime(voice.pitch, time);
+  }
   private connectSource(voice: HostVoice, position: number): void {
-    const source = this.context!.createBufferSource(); source.buffer = voice.buffer; source.playbackRate.value = voice.pitch;
+    const source = this.context!.createBufferSource(); source.buffer = voice.buffer;
+    this.applyPitch(voice, source);
     source.loop = voice.sample.loop;
     if (source.loop) {
       source.loopStart = voice.sample.loopBegin / voice.buffer.sampleRate;
@@ -350,19 +357,21 @@ export class WorkerAudioHost {
   private removeVoice(voice: HostVoice, notify: boolean): void {
     if (this.voices.get(voice.id) !== voice) return;
     this.voices.delete(voice.id); this.voiceBytes -= voice.sample.bytes; this.disconnectSource(voice);
-    for (const edge of voice.edges) this.clearEdge(edge);
+    for (const edge of voice.edges) this.clearEdge(voice, edge);
     voice.positionNode.port.onmessage = null; voice.positionNode.disconnect(); voice.positionNode.port.close();
     if (notify) this.post({ type: 'finished', id: voice.id, voiceEpoch: voice.epoch });
   }
-  private clearEdge(edge: VoiceEdge): void { edge.splitter.disconnect(); for (const gain of edge.gains) gain.disconnect(); edge.merger.disconnect(); }
+  private clearEdge(voice: HostVoice, edge: VoiceEdge): void {
+    voice.source?.disconnect(edge.splitter);
+    edge.splitter.disconnect();
+    for (const gain of edge.gains) gain.disconnect();
+    edge.merger.disconnect();
+  }
   private volumes(voice: HostVoice, indices: number[], volumes: number[]): void {
     if (volumes.length !== indices.length * 8) throw new Error('Native sample volume array must contain eight values per bus');
     // Each update describes the complete set of outputs. Keep the position worklet connected.
     if (voice.edges.length !== indices.length || indices.some(index => !voice.edges.some(edge => edge.bus === this.buses[index]))) {
-      for (const edge of voice.edges) {
-        voice.source?.disconnect(edge.splitter);
-        this.clearEdge(edge);
-      }
+      for (const edge of voice.edges) this.clearEdge(voice, edge);
       voice.edges.length = 0;
     }
     indices.forEach((index, offset) => {
@@ -384,9 +393,14 @@ export class WorkerAudioHost {
   }
   private removeBus(index: number): void {
     if (index <= 0 || index >= this.buses.length) throw new Error('Cannot remove master or invalid sample bus');
-    const bus = this.buses[index]!; const master = this.buses[0]!;
-    for (const voice of this.voices.values()) for (const edge of voice.edges) if (edge.bus === bus) { edge.merger.disconnect(); edge.merger.connect(master.input); edge.bus = master; }
-    for (const other of this.buses) if (other.send === bus) { other.send = master; other.gate.disconnect(); other.gate.connect(master.input); }
+    const bus = this.buses[index]!;
+    for (const voice of this.voices.values()) {
+      const target = voice.edges.findIndex(edge => edge.bus === bus);
+      if (target < 0) continue;
+      this.clearEdge(voice, voice.edges[target]!);
+      voice.edges.splice(target, 1);
+    }
+    for (const other of this.buses) if (other.send === bus) { other.send = null; other.gate.disconnect(); }
     bus.input.disconnect(); bus.gain.disconnect(); bus.gate.disconnect(); this.buses.splice(index, 1); this.updateBusGates();
   }
   private busCommand(data: any): void {

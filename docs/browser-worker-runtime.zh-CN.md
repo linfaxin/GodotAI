@@ -160,9 +160,9 @@ Native v6 在 `AudioDriverWeb::register_sample` 的实际 C++ 路径先检查停
 
 Godot 4.8 将循环起止点换算为混音采样率下的帧数。首次播放从指定 offset 开始，后续按 `loopBegin` 和 `loopEnd` 循环，结束帧为零时使用音频末尾。与 Godot Web 一致，所有非 `disabled` 模式都使用 Web Audio 的循环播放。
 
-position Worklet 按每次渲染时的 pitch 累计源音频帧。Host 用同一份计数计算循环回绕、公开播放位置和暂停后的恢复位置。暂停时断开音源，恢复时等待 Worklet 确认最新命令，再从确认的位置播放。voice epoch 和命令序号用于排除迟到的进度报告。
+Host 在同一音频时间设置音源的 `playbackRate` 和 position Worklet 的 `scale`。Worklet 按每个渲染块的 `k-rate` 参数累计源音频帧。Host 用同一份计数计算循环回绕、公开播放位置和暂停后的恢复位置。暂停时断开音源，恢复时等待 Worklet 确认最新命令，再从确认的位置播放。voice epoch 和命令序号用于排除迟到的进度报告。
 
-每次更新音量都传入完整的总线列表。列表中的总线发生变化时，Host 清理旧连接并重新连接输出，保留 position Worklet。每条总线独立读取 8 个增益值，按 Godot 4.8 Web 的声道顺序映射到 6 个输出。
+每次更新音量都传入完整的总线列表。列表中的总线发生变化时，Host 清理旧连接并重新连接输出，保留 position Worklet。删除总线时，Host 断开通往它的采样和总线发送连接，直到收到新的路由指令。每条总线独立读取 8 个增益值，按 Godot 4.8 Web 的声道顺序映射到 6 个输出。
 
 全局音频重置需要新 Worker。同一 run 内恢复 AudioContext 或重新启动输入时沿用当前 audio epoch，停止后重新播放 sample 时分配新的 voice epoch。
 
