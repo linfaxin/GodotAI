@@ -11,5 +11,6 @@ export type EngineExecutionModel='window'|'proxy-pthread';
 export interface EngineExecution {schemaVersion:1;executionModel:EngineExecutionModel;wasmThreads:boolean;proxyToPthread:boolean;requiresCrossOriginIsolation:boolean;hostProtocolVersion:1;}
 export function engineExecution(executionModel?:string):EngineExecution;
 export function validateEngineExecution(executionModel:string,observations?:{resolvedBuildOptions?:Record<string,unknown>;requireResolved?:boolean}):EngineExecution;
+export function modulesForVersion(modules:readonly string[],godotVersion?:string):readonly string[];
 export function engineBuildArgs(configuration?:{godotVersion?:string;profile?:string;target?:string;jobs?:number|string;lto?:string;moduleMode?:string;executionModel?:string}):string[];
 export function validateEngineProfile(profileId:string,observations:{godotVersion?:string;modules:string[];features?:Record<string,boolean>;classes?:Array<string|{nativeName?:string;name?:string}>;forBuild?:boolean}):EngineProfile;

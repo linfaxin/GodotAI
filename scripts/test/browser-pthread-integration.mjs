@@ -8,7 +8,7 @@ import {createRequire} from 'node:module';
 import {serveIsolatedBrowserPair} from './browser-server.mjs';
 import {buildEngineVendor} from '../../apps/playground/scripts/full-engine-release.mjs';
 import {resolveBrowserExecutable} from './browser-launch.mjs';
-import {getEngineProfile,FULL_ENGINE_PROFILE,WORKER_RUNTIME_ABI} from '../release/engine-profiles.mjs';
+import {getEngineProfile,modulesForVersion,FULL_ENGINE_PROFILE,WORKER_RUNTIME_ABI} from '../release/engine-profiles.mjs';
 import {assertWorkerSdkBuildFrozen} from '../../apps/playground/scripts/worker-sdk-proof.mjs';
 
 const repository=fileURLToPath(new URL('../../',import.meta.url));
@@ -19,7 +19,7 @@ const cleanupComplete=value=>value&&value.status==='complete'&&value.errors.leng
 async function deadline(operation,label,ms=90000){let timer;try{return await Promise.race([operation,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('E_WORKER_DEADLINE: '+label)),ms);})]);}finally{clearTimeout(timer);}}
 const parse=values=>Object.fromEntries(values.reduce((rows,value,index)=>value.startsWith('--')?[...rows,[value.slice(2),values[index+1]?.startsWith('--')?true:values[index+1]??true]]:rows,[]));
 
-export function workerProbeFiles(vendor,{hang=false,stopAudioBeforeQuit=false,runtimeProfile=FULL_ENGINE_PROFILE}={}) {
+export function workerProbeFiles(vendor,{hang=false,stopAudioBeforeQuit=false,runtimeProfile=FULL_ENGINE_PROFILE,godotVersion}={}) {
  const profile=getEngineProfile(runtimeProfile);
  const main=`const G=require('godot'),J=require('godot-jsb'),React=require('res://.playground/vendor.js').React,R=require('res://.playground/vendor.js').engineReact;
 const host=globalThis.__godotjsRuntimeHost;
@@ -30,7 +30,7 @@ exports.default=class WorkerProbe extends G.Node2D{
   this.entry=host.openEntry();
   this.frames=0;this.physicsFrames=0;this.collided=false;this.echo=false;this.inputs=0;this.reactValue=0;
   J.internal.native_runtime.scheduleCheckpoint(()=>{this.lifecycle=require('res://worker-react-probe.js').run(G,R,React,{entry:this.entry.capability});});
-  const ir=J.internal.get_engine_api(),classes=new Set(ir.classes.map(item=>item.nativeName??item.name));assert(${JSON.stringify(profile.requiredModules)}.every(name=>ir.modules.includes(name)),'profile required module set');assert(${JSON.stringify(profile.forbiddenModules)}.every(name=>!ir.modules.includes(name)),'profile forbidden module set');assert(${JSON.stringify(profile.requiredClasses)}.every(name=>classes.has(name)),'profile required classes');assert(${JSON.stringify(profile.forbiddenClasses)}.every(name=>!classes.has(name)),'profile forbidden classes');
+  const ir=J.internal.get_engine_api(),classes=new Set(ir.classes.map(item=>item.nativeName??item.name));assert(${JSON.stringify(modulesForVersion(profile.requiredModules,godotVersion))}.every(name=>ir.modules.includes(name)),'profile required module set');assert(${JSON.stringify(profile.forbiddenModules)}.every(name=>!ir.modules.includes(name)),'profile forbidden module set');assert(${JSON.stringify(profile.requiredClasses)}.every(name=>classes.has(name)),'profile required classes');assert(${JSON.stringify(profile.forbiddenClasses)}.every(name=>!classes.has(name)),'profile forbidden classes');
   this.mount=new G.Node();this.add_child(this.mount);
   this.root=R.createRoot(this.mount,{entry:this.entry.capability,autoProcess:false,onError:(error,info)=>host.reportDiagnostic({kind:info.kind,message:String(error),stack:info.stack})});
   const self=this;
@@ -118,7 +118,7 @@ export async function runWorkerIntegration({engineReport,sdkProof,out,loops=3,br
  await build({entryPoints:[path.join(repository,'packages/engine/src/browser/engine-session.ts')],bundle:true,format:'iife',globalName:'EngineHost',platform:'browser',target:'es2022',outfile:path.join(site,'session.js')});
  const {packProject}=await import('@godot-js/project-tools/pck');
  const vendor=await buildEngineVendor();
- const files=workerProbeFiles(vendor,{stopAudioBeforeQuit,runtimeProfile}),pack=packProject(files).pack;
+ const files=workerProbeFiles(vendor,{stopAudioBeforeQuit,runtimeProfile,godotVersion:report.godotVersion}),pack=packProject(files).pack;
  await writeFile(path.join(site,'project.pck'),pack);
  await writeFile(path.join(site,'preview.html'),`<!doctype html><link rel="icon" href="data:,"><button id="unlock" style="position:fixed;top:0;left:0;z-index:10000">Enable audio</button><canvas id="canvas" width="320" height="240" tabindex="0"></canvas><script src="session.js"></script><script src="engine/godot.js"></script><script>
  window.probe={documentId:crypto.randomUUID(),events:[],roles:[],progress:[],errors:[],exits:[],sessions:[],ready:false};

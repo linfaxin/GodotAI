@@ -101,7 +101,7 @@ export function validateEngineExecution(executionModel,{resolvedBuildOptions,req
  return execution;
 }
 // In 4.8 RegEx moved into core and two previously built-in features became modules.
-function modulesForVersion(modules, godotVersion) {
+export function modulesForVersion(modules, godotVersion) {
  if(!/^4\.8(?:$|[.-]stable(?:$|[.+-]))/.test(godotVersion??''))return modules;
  return [...modules.filter(name=>name!=='regex'),'tilemap','visual_shader'];
 }
