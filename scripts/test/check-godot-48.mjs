@@ -18,6 +18,13 @@ if (!root) throw Error('Usage: node scripts/test/check-godot-48.mjs PATH_TO_CLEA
 const source = resolve(root);
 assert.equal(sourceVersion(source), '4.8.stable', 'Expected Godot 4.8-stable');
 
+// These guards now ship upstream. They must hold before our patches run.
+assert.match(await readFile(join(source, 'platform/web/audio_driver_web.cpp'), 'utf8'),
+    /void AudioDriverWorklet::finish_driver\(\) \{\s+if \(thread\.is_started\(\)\) \{/);
+assert.doesNotMatch(await readFile(join(source, 'platform/web/detect.py'), 'utf8'), /"_emscripten_proxy_main"/);
+assert.match(await readFile(join(source, 'drivers/gles3/storage/texture_storage.cpp'), 'utf8'),
+    /_create_render_target_backbuffer\(RenderTarget \*rt\) \{[^}]*MAX\(1, Image::get_image_required_mipmaps/);
+
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
 async function verify(path, apply) {
@@ -78,6 +85,7 @@ try {
         const node = 'scene/main/node.cpp';
         const patched = await readFile(join(target, node), 'utf8');
         assert.equal(patched.match(/jsb::NativeMutationScope/g)?.length, 3);
+        assert.match(patched, /NativeMutationScope godotjs_mutation\(get_instance_id\(\), child->get_instance_id\(\)\)/);
         assert.throws(() => patchNativeObserverFile(node, patched + '\n'), /E_NATIVE_OBSERVER/);
         if (platform === 'proxy-pthread') {
             const audio = await readFile(join(target, 'servers/audio/audio_server.cpp'), 'utf8');

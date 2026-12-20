@@ -86,6 +86,7 @@ async function fixture(t, certifiedSource = false) {
 test('existing template stays development and cannot become certified by a flag', async t => {
   const f = await fixture(t);
   const recorded = resolve(f.root, 'recorded.json');
+  await assert.rejects(buildBrowserEngine({ 'existing-template': f.report.template.path, out: recorded, development: true, 'godot-version': '4.6.1' }), /E_ENGINE_VERSION/);
   await buildBrowserEngine({ 'existing-template': f.report.template.path, out: recorded, development: true, 'godot-version': '4.8', target: 'template_debug' });
   const result = await buildRelease({ ...f.configuration, 'engine-report': recorded });
   assert.equal(result.sourceCertified, false); assert.equal(result.certified, false);

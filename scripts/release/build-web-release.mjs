@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { canonical, digest, fail, options, required, json, writeJson, filesIn, relativePath, safePath, within, identity, assertCommit, assertHash, inspectRelease, assertSourcePatchChains, assertRuntimeWriteBuildProof, assertRuntimePropertiesBuildProof, assertGameProbeBuildProof,assertInputScriptBuildProof,assertInputScriptRuntimeExports,assertRuntimeCallBuildProof,assertScriptDiagnosticsBuildProof } from './web-release-utils.mjs';
 import { patchOptionalPwa, OPTIONAL_PWA_PATCH } from './patch-web-optional-pwa.mjs';
+import { godotRelease } from './godot-version.mjs';
 import { checkAudioGlue, AUDIO_LIFECYCLE_PATCH } from './patch-web-audio-lifecycle.mjs';
 import {loadProductionApiProfiles,buildEngineVendor,assembleFullEngineRelease} from '../../apps/playground/scripts/full-engine-release.mjs';
 import {createTypeSnapshot} from '../../apps/playground/scripts/build-shell.mjs';
@@ -28,6 +29,7 @@ export async function buildRelease(configuration) {
   const reportPath = resolve(required(configuration['engine-report'], '--engine-report'));
   const configPath = resolve(required(configuration.assets, '--assets'));
   const config = await json(configPath), report = await json(reportPath);
+  if (godotRelease(report.godotVersion) !== '4.8') fail('E_ENGINE_VERSION', 'Web releases require Godot 4.8-stable');
   const identities=[configuration.profile,config.runtimeProfile,report.runtimeProfile].filter(value=>value!==undefined);
   const runtimeProfile=identities[0]??'legacy-profiles-v1';
   if(identities.some(value=>value!==runtimeProfile))fail('E_RELEASE_PROFILE','Build configuration and engine report identify different profiles');
