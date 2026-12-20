@@ -76,7 +76,7 @@ test('runtime call proof is optional for older artifacts and binds its ABI, WASM
 
 test('the quit accessor is not script bound, composes with both lifecycle headers and is idempotent',async()=>{
   const path='scene/main/scene_tree.h';
-  const source=await readFile(new URL('../../test/fixtures/godot-4.6.1-scene-tree.h',import.meta.url),'utf8');
+  const source=await readFile(new URL('../../test/fixtures/godot-4.8-scene-tree.h',import.meta.url),'utf8');
   for(const lifecycle of [patchWebLifecycleFile,patchNativeLifecycleFile]) {
     const before=lifecycle(path,source).code;
     const patch=patchRuntimePropertiesQuitFile(path,before);

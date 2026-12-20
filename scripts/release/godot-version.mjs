@@ -9,7 +9,7 @@ export function godotRelease(version) {
 export function isResourceToolVersion(version, expected) {
     if (typeof version !== 'string') return false;
     const release = godotRelease(version);
-    return ['4.6.1', '4.8'].includes(release) &&
+    return release === '4.8' &&
         (!expected || release === godotRelease(expected));
 }
 
@@ -29,6 +29,7 @@ export function sourceVersion(root) {
 // Check before copying or patching anything in a reused SCons tree.
 export function checkBuildVersion(source, destination) {
     const requested = sourceVersion(source);
+    if (requested !== '4.8.stable') throw new Error(`Expected Godot 4.8-stable, found ${requested} in ${source}`);
     if (existsSync(join(destination, 'SConstruct'))) {
         const existing = sourceVersion(destination);
         if (existing !== requested) {

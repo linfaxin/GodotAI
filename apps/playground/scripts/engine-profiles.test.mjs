@@ -22,7 +22,7 @@ test('actual modules, features and classes must prove the requested profile',()=
  const two=ENGINE_PROFILES['engine-2d-v1'];
  const evidence={modules:[...two.modules],features:{...two.features},classes:[...two.requiredClasses,'Vector3','Transform3D']};
  assert.equal(validateEngineProfile(two.id,evidence),two);
- assert.throws(()=>validateEngineProfile(two.id,{...evidence,modules:evidence.modules.filter(name=>name!=='regex')}),/E_ENGINE_MODULES/);
+ assert.throws(()=>validateEngineProfile(two.id,{...evidence,modules:evidence.modules.filter(name=>name!=='tilemap')}),/E_ENGINE_MODULES/);
  assert.throws(()=>validateEngineProfile(two.id,{...evidence,modules:[...evidence.modules,'gltf']}),/E_ENGINE_MODULES/);
  assert.throws(()=>validateEngineProfile(two.id,{...evidence,modules:[...evidence.modules,'untracked_module']}),/E_ENGINE_MODULES/);
  assert.doesNotThrow(()=>validateEngineProfile(two.id,{...evidence,modules:[...evidence.modules,'objectdb_profiler']}));
@@ -32,7 +32,7 @@ test('actual modules, features and classes must prove the requested profile',()=
 
 test('general 2D builds remove unsupported Web networking and snapshot tools without removing gameplay capabilities',()=>{
  const two=getEngineProfile('engine-2d-v1'),full=getEngineProfile('full-engine-v1');
- for(const name of ['gdscript','text_server_fb','freetype','msdfgen','godot_physics_2d','navigation_2d','ogg','vorbis','mp3','interactive_music','noise','websocket','webrtc','multiplayer','mbedtls','webp','basis_universal','regex'])assert.ok(two.requiredModules.includes(name),name);
+ for(const name of ['gdscript','text_server_fb','freetype','msdfgen','godot_physics_2d','navigation_2d','ogg','vorbis','mp3','interactive_music','noise','websocket','webrtc','multiplayer','mbedtls','webp','basis_universal','tilemap','visual_shader'])assert.ok(two.requiredModules.includes(name),name);
  for(const name of ['disable_advanced_gui','disable_physics_2d','disable_navigation_2d'])assert.equal(two.features[name],false,name);
  for(const moduleMode of ['baseline','explicit']){
   const args=engineBuildArgs({profile:two.id,moduleMode});
@@ -68,14 +68,14 @@ test('worker execution preserves the full capability profile and requires resolv
 test('Godot 4.8 profiles require tilemap and visual_shader with RegEx in core',()=>{
  for(const profile of Object.values(ENGINE_PROFILES)){
   const godotVersion='4.8.stable.custom_build';
-  const modules=[...profile.modules.filter(name=>name!=='regex'),'tilemap','visual_shader'];
+  const modules=profile.modules;
   assert.equal(validateEngineProfile(profile.id,{godotVersion,modules,forBuild:true}),profile);
   for(const name of ['tilemap','visual_shader']){
    assert.throws(()=>validateEngineProfile(profile.id,{godotVersion,modules:modules.filter(m=>m!==name)}),/E_ENGINE_MODULES/);
   }
-  assert.throws(()=>validateEngineProfile(profile.id,{godotVersion:'4.6.1.stable',modules}),/E_ENGINE_MODULES/);
-  assert.throws(()=>validateEngineProfile(profile.id,{godotVersion,modules:profile.modules}),/E_ENGINE_MODULES/);
-  const args=engineBuildArgs({godotVersion,profile:profile.id,moduleMode:'explicit'});
+  assert.throws(()=>validateEngineProfile(profile.id,{godotVersion:'4.6.1.stable',modules}),/E_ENGINE_VERSION/);
+  assert.throws(()=>validateEngineProfile(profile.id,{godotVersion,modules:[...modules,'regex']}),/E_ENGINE_MODULES/);
+  const args=engineBuildArgs({profile:profile.id,moduleMode:'explicit'});
   assert.ok(args.includes('module_tilemap_enabled=yes'));
   assert.ok(args.includes('module_visual_shader_enabled=yes'));
   assert.ok(!args.includes('module_regex_enabled=yes'));

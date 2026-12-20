@@ -14,20 +14,19 @@ import {PLAYTEST_PATCH} from '../../../scripts/release/patch-web-playtest.mjs';
 import {PLAYTEST_PHYSICS_2D_PATCH,PLAYTEST_PHYSICS_2D_PATHS} from '../../../scripts/release/patch-playtest-physics-2d.mjs';
 import {PLAYTEST_JOLT_PATCH,PLAYTEST_JOLT_PATHS} from '../../../scripts/release/patch-playtest-jolt.mjs';
 import {THREADLESS_GROUP_WAIT_ORIGINAL} from '../../../scripts/release/patch-web-threadless-groups.mjs';
-import {PROXY_ENTRY_ORIGINAL,patchProxyEntry} from '../../../scripts/release/patch-web-proxy-entry.mjs';
 import {patchShaderUtf8} from '../../../scripts/release/patch-web-shader-utf8.mjs';
 import {RUNTIME_PROPERTIES_QUIT_PATCH} from '../../../scripts/release/patch-runtime-properties-quit.mjs';
 
 async function fixture(root){
  const sources={
   SConstruct:'# source-only fixture',
-  'version.py':'major = 4\nminor = 6\npatch = 1\nstatus = "stable"\n',
-  'platform/web/js/libs/library_godot_runtime.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-runtime.js',import.meta.url),'utf8'),
-  'platform/web/js/libs/library_godot_display.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-display.js',import.meta.url),'utf8'),
-  'modules/websocket/library_godot_websocket.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-websocket.js',import.meta.url),'utf8'),
-  'scene/main/node.h':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-node.h',import.meta.url),'utf8'),
-  'scene/main/node.cpp':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-node.cpp',import.meta.url),'utf8'),
-  'core/object/object.cpp':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-object.cpp',import.meta.url),'utf8'),
+  'version.py':'major = 4\nminor = 8\npatch = 0\nstatus = "stable"\n',
+  'platform/web/js/libs/library_godot_runtime.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-runtime.js',import.meta.url),'utf8'),
+  'platform/web/js/libs/library_godot_display.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-display.js',import.meta.url),'utf8'),
+  'modules/websocket/library_godot_websocket.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-websocket.js',import.meta.url),'utf8'),
+  'scene/main/node.h':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-node.h',import.meta.url),'utf8'),
+  'scene/main/node.cpp':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-node.cpp',import.meta.url),'utf8'),
+  'core/object/object.cpp':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-object.cpp',import.meta.url),'utf8'),
   'servers/physics_2d/physics_server_2d.h':'\tvirtual PhysicsDirectBodyState2D *body_get_direct_state(RID p_body) = 0;',
   'servers/physics_2d/physics_server_2d.cpp':'void PhysicsServer2D::_bind_methods() {',
   'servers/physics_2d/physics_server_2d_wrap_mt.h':'\t/* JOINT API */',
@@ -63,31 +62,29 @@ async function fixture(root){
    '\tClassDB::bind_method(D_METHOD("get_axis", "negative_action", "positive_action"), &Input::get_axis);',
    '\tClassDB::bind_method(D_METHOD("action_release", "action"), &Input::action_release);', '}', '',
   ].join('\n'),
-  'platform/web/detect.py':await readFile(new URL('./fixtures/godot-4.6.1-web-detect.py',import.meta.url),'utf8'),
   'platform/web/SCsub':'sys_env.Depends(build[0], sys_env["JS_LIBS"])\n',
-  'platform/web/js/patches/patch_em_gl.js':await readFile(new URL('./fixtures/godot-4.6.1-patch-em-gl.js',import.meta.url),'utf8'),
+  'platform/web/js/patches/patch_em_gl.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-patch-em-gl.js',import.meta.url),'utf8'),
   'core/object/worker_thread_pool.cpp':THREADLESS_GROUP_WAIT_ORIGINAL,
-  'platform/web/js/engine/config.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-config.js',import.meta.url),'utf8'),
-  'servers/audio/audio_server.cpp':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-audio-server.cpp',import.meta.url),'utf8'),
-  'main/main.cpp':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-main.cpp',import.meta.url),'utf8'),
+  'platform/web/js/engine/config.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-config.js',import.meta.url),'utf8'),
+  'servers/audio/audio_server.cpp':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-audio-server.cpp',import.meta.url),'utf8'),
+  'main/main.cpp':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-main.cpp',import.meta.url),'utf8'),
   'servers/rendering/rendering_server_default.cpp':'void RenderingServerDefault::draw(bool p_present, double frame_step) {\n\tif (create_thread) {\n\t} else {\n\t\t_draw(p_present, frame_step);\n\t}\n}\n',
   'servers/rendering/renderer_viewport.cpp':'void RendererViewport::draw_viewports(bool p_swap_buffers) {\n\t\t\t// render standard mono camera\n\t\t\t_draw_viewport(vp);\n\t\t\t\t\tRSG::rasterizer->blit_render_targets_to_screen(vp->viewport_to_screen, &blit, 1);\n}\n',
-  'drivers/gles3/rasterizer_gles3.cpp':'void RasterizerGLES3::_blit_render_target_to_screen() {\n\tglBindTexture(GL_TEXTURE_2D, 0);\n}\n\n// is this p_screen useless\n',
-  'platform/web/web_main.cpp':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-web-main.cpp',import.meta.url),'utf8'),
-  'scene/main/scene_tree.h':await readFile(new URL('../../../scripts/test/fixtures/godot-4.6.1-scene-tree.h',import.meta.url),'utf8'),
-  'scene/main/scene_tree.cpp':await readFile(new URL('../../../scripts/test/fixtures/godot-4.6.1-scene-tree.cpp',import.meta.url),'utf8'),
-  'platform/web/display_server_web.cpp':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-display-server-web.cpp',import.meta.url),'utf8'),
-  'platform/web/audio_driver_web.cpp':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-audio-driver-web.cpp',import.meta.url),'utf8'),
-  'platform/web/js/engine/engine.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-engine.js',import.meta.url),'utf8'),
+  'drivers/gles3/rasterizer_gles3.cpp':'void RasterizerGLES3::_blit_render_target_to_screen() {\n\tglBindTexture(target, 0);\n}\n\n// is this p_screen useless\n',
+  'platform/web/web_main.cpp':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-web-main.cpp',import.meta.url),'utf8'),
+  'scene/main/scene_tree.h':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-scene-tree.h',import.meta.url),'utf8'),
+  'scene/main/scene_tree.cpp':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-scene-tree.cpp',import.meta.url),'utf8'),
+  'platform/web/display_server_web.cpp':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-display-server-web.cpp',import.meta.url),'utf8'),
+  'platform/web/audio_driver_web.cpp':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-audio-driver-web.cpp',import.meta.url),'utf8'),
+  'platform/web/js/engine/engine.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-engine.js',import.meta.url),'utf8'),
   'drivers/gles3/shaders/scene.glsl':'out highp vec3 vertex_interp;\nvoid main() {\n\tgl_PointSize = point_size;\n}\n#[fragment]\nin highp vec3 vertex_interp;\nvoid main() {\n#CODE : FRAGMENT\n#endif // !USE_SHADOW_TO_OPACITY\n}\n',
   'servers/rendering/renderer_rd/shaders/scene_forward_aa_inc.glsl':'#ifdef ALPHA_HASH_USED\nhalf compute_alpha_hash_threshold(vec3 pos, float scale) { return half(0.5); }\n#endif // ALPHA_HASH_USED\n',
-  'drivers/gles3/storage/texture_storage.cpp':'void TextureStorage::_create_render_target_backbuffer(RenderTarget *rt) {\nint count = MAX(1, Image::get_image_required_mipmaps(width, height, format) - 4);\n\tif (rt->size.x > 40 && rt->size.y > 40) { allocate(); }\n}\nvoid TextureStorage::_clear_render_target(RenderTarget *rt) {}',
   'scene/main/viewport.cpp':'tooltip_owner->add_child(gui.tooltip_popup);',
-  'platform/web/js/libs/library_godot_os.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-os.js',import.meta.url),'utf8'),
-  'platform/web/js/libs/library_godot_audio.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-audio.js',import.meta.url),'utf8'),
-  'platform/web/js/libs/library_godot_input.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-input.js',import.meta.url),'utf8'),
-  'modules/webrtc/library_godot_webrtc.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-webrtc.js',import.meta.url),'utf8'),
-  'modules/webxr/native/library_godot_webxr.js':await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-webxr.js',import.meta.url),'utf8'),
+  'platform/web/js/libs/library_godot_os.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-os.js',import.meta.url),'utf8'),
+  'platform/web/js/libs/library_godot_audio.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-audio.js',import.meta.url),'utf8'),
+  'platform/web/js/libs/library_godot_input.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-input.js',import.meta.url),'utf8'),
+  'modules/webrtc/library_godot_webrtc.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-webrtc.js',import.meta.url),'utf8'),
+  'modules/webxr/native/library_godot_webxr.js':await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-webxr.js',import.meta.url),'utf8'),
  };
  for(const [path,source]of Object.entries(sources)){await mkdir(dirname(join(root,path)),{recursive:true});await writeFile(join(root,path),source);}
  return sources;
@@ -107,7 +104,7 @@ test('local patch CLI and the actual CI snapshot builder produce identical engin
  const out=join(root,'report.json');
  await buildBrowserEngine({'godot-source':source,'build-dir':built,out,'snapshot-only':true,scons:process.execPath,emcc:process.execPath});
  const report=JSON.parse(await readFile(out,'utf8'));
- assert.equal(report.status,'snapshotted');assert.equal(report.recipe.patches.length,49);
+ assert.equal(report.status,'snapshotted');assert.equal(report.recipe.patches.length,46);
  assert(!report.recipe.patches.some(record=>record.patchId===PLAYTEST_PHYSICS_2D_PATCH));
  assert(!report.recipe.patches.some(record=>record.patchId===PLAYTEST_JOLT_PATCH));
  const playtest=report.recipe.patches.filter(record=>record.patchId===PLAYTEST_PATCH);
@@ -150,7 +147,6 @@ test('local patch CLI and the actual CI snapshot builder produce identical engin
   assert.equal(await readFile(join(local,patch.path),'utf8'),await readFile(join(built,patch.path),'utf8'));
  }
  assert.match(await readFile(join(built,'drivers/gles3/shaders/scene.glsl'),'utf8'),/alpha < alpha_hash_threshold/);
- assert.match(await readFile(join(built,'drivers/gles3/storage/texture_storage.cpp'),'utf8'),/rt->size.x > 0 && rt->size.y > 0/);
  assert.match(await readFile(join(built,'scene/main/viewport.cpp'),'utf8'),/Node::INTERNAL_MODE_BACK/);
  const again=await applyWebEnginePatches(local);
  for(const path of new Set(again.map(patch=>patch.path))){
@@ -199,17 +195,8 @@ test('an unsupported presentation config rejects the whole patch plan before any
  for(const [path,source]of Object.entries(sources))assert.equal(await readFile(join(root,path),'utf8'),source,path);
 });
 
-test('proxy entry patch removes only the obsolete runtime export and is idempotent',async()=>{
- const source=await readFile(new URL('./fixtures/godot-4.6.1-web-detect.py',import.meta.url),'utf8');
- const first=patchProxyEntry(source);assert.equal(first.code.includes(PROXY_ENTRY_ORIGINAL),false);assert.match(first.code,/callMain/);
- assert.deepEqual(patchProxyEntry(first.code),first);
- assert.throws(()=>patchProxyEntry(source+PROXY_ENTRY_ORIGINAL),/E_PROXY_ENTRY_PATCH_UNSUPPORTED/);
- assert.throws(()=>patchProxyEntry('unsupported detect.py'),/E_PROXY_ENTRY_PATCH_UNSUPPORTED/);
- assert.throws(()=>patchProxyEntry(first.code.replace('Exported callMain','changed callMain')),/E_PROXY_ENTRY_PATCH_UNSUPPORTED/);
-});
-
 test('shader source decoding works without Emscripten UTF8Decoder on normal and shared heaps',async()=>{
- const original=await readFile(new URL('./fixtures/godot-4.6.1-patch-em-gl.js',import.meta.url),'utf8');
+ const original=await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-patch-em-gl.js',import.meta.url),'utf8');
  const patched=patchShaderUtf8(original);assert.deepEqual(patchShaderUtf8(patched.code),patched);
  assert.throws(()=>patchShaderUtf8(original+'\n'),/E_SHADER_UTF8_PATCH_UNSUPPORTED/);
  assert.throws(()=>patchShaderUtf8(patched.code.replace('godotShaderDecoder.decode','unknownDecoder.decode')),/E_SHADER_UTF8_PATCH_UNSUPPORTED/);
@@ -305,7 +292,7 @@ test('proxy-pthread snapshots retain the native pthread patch set without the De
  const out=join(root,'report.json');
  await buildBrowserEngine({'godot-source':source,'build-dir':built,out,'execution-model':'proxy-pthread','snapshot-only':true,scons:process.execPath,emcc:process.execPath});
  const report=JSON.parse(await readFile(out,'utf8'));
- assert.equal(report.execution.executionModel,'proxy-pthread');assert.equal(report.recipe.patches.length,28);
+ assert.equal(report.execution.executionModel,'proxy-pthread');assert.equal(report.recipe.patches.length,25);
  assert.equal(report.execution.lifecycleAbi,1);assert.equal(report.lifecyclePatch.abi,1);
  assert.equal(report.runtimeAbi,undefined);assert.equal(report.workerPatch,undefined);
  const quit=report.recipe.patches.filter(record=>record.patchId===RUNTIME_PROPERTIES_QUIT_PATCH);

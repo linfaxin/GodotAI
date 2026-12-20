@@ -44,7 +44,9 @@ test('reused model assets must match the export profile and Godot release',async
  await writeFile(path.join(project,'generated/resource-inputs.json'),JSON.stringify(inputs));
  await assert.rejects(readResourceInputs(project,'full-engine-v1','4.8.stable'),/4\.6\.1.*expected 4\.8/);
  await assert.rejects(readResourceInputs(project,'engine-2d-v1','4.8.stable'),/expected engine-2d-v1/);
- assert.deepEqual(await readResourceInputs(project,'full-engine-v1','4.6.1.stable.custom_build'),inputs);
+ inputs.importer.version='4.8.stable.official';
+ await writeFile(path.join(project,'generated/resource-inputs.json'),JSON.stringify(inputs));
+ assert.deepEqual(await readResourceInputs(project,'full-engine-v1','4.8.stable.custom_build'),inputs);
 });
 
 test('resource closure rejects missing roots and removed imported/remapped dependencies',()=>{

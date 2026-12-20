@@ -15,6 +15,7 @@ test('Native and Web builds reject a reused tree from a different Godot version'
  await mkdir(destination);
  await writeFile(join(destination,'SConstruct'),'');
  await writeFile(join(destination,'version.py'),'major = 4\nminor = 6\npatch = 1\nstatus = "stable"\n');
+ assert.throws(()=>checkBuildVersion(destination,root),/Expected Godot 4\.8-stable/);
  assert.throws(()=>checkBuildVersion(root,destination),/contains 4\.6\.1\.stable, requested 4\.8\.stable/);
  await writeFile(join(destination,'version.py'),current);
  assert.equal(checkBuildVersion(root,destination),'4.8.stable');

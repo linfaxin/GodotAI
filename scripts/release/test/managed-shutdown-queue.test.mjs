@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import {MANAGED_SHUTDOWN_PATHS,patchManagedShutdownQueue,unpatchManagedShutdownQueue,managedShutdownBuildProof} from '../patch-managed-shutdown-queue.mjs';
 import {patchWebLifecycleFile} from '../patch-web-lifecycle.mjs';
 import {patchNativeLifecycleFile} from '../patch-native-lifecycle.mjs';
-const fixture=path=>new URL('../../test/fixtures/'+(path==='main/main.cpp'?'godot-4.6.1-main-cleanup.cpp':'godot-4.6.1-scene-tree.cpp'),import.meta.url);
+const fixture=path=>new URL('../../test/fixtures/'+(path==='main/main.cpp'?'godot-4.8-main.cpp':'godot-4.8-scene-tree.cpp'),import.meta.url);
 const hash=value=>createHash('sha256').update(value).digest('hex');
 
 test('managed shutdown drops message/group business calls while preserving native deletion',async()=>{

@@ -10,7 +10,7 @@
   "target": {
     "sourceCommit": "b1d8b3f",
     "sourceDiffHash": "0000000000000000000000000000000000000000000000000000000000000000",
-    "godotVersion": "4.6.1",
+    "godotVersion": "4.8",
     "buildFlags": {
       "debug": false
     },

@@ -26,9 +26,9 @@ test('default artifact/build paths isolate both module modes and LTO recipes',()
  assert.notEqual(browserEnginePaths({repository:repo,lto:'thin',jobs:2}).configurationId,browserEnginePaths({repository:repo,lto:'thin',jobs:8}).configurationId);
  assert.throws(()=>browserEnginePaths({repository:repo,moduleMode:'unknown'}),/E_BROWSER_MODULE_MODE/);
  for(const moduleMode of ['baseline','explicit']){
-  const previous=browserEnginePaths({repository:repo,moduleMode,godotVersion:'4.6.1.stable'});
+  assert.throws(()=>browserEnginePaths({repository:repo,moduleMode,godotVersion:'4.6.1.stable'}),/E_ENGINE_VERSION/);
   const current=browserEnginePaths({repository:repo,moduleMode,godotVersion:'4.8.stable'});
-  for(const key of ['configurationId','reportPath','buildDirectory'])assert.notEqual(previous[key],current[key],key);
+  assert.deepEqual(browserEnginePaths({repository:repo,moduleMode}),current);
   assert.deepEqual(current,browserEnginePaths({repository:repo,moduleMode,godotVersion:'4.8.stable.custom_build'}));
  }
  const window=browserEnginePaths({repository:repo}),worker=browserEnginePaths({repository:repo,executionModel:'proxy-pthread'});
@@ -130,11 +130,13 @@ test('Godot source version constrains explicit and default Web reports',async t=
  await writeFile(path.join(root,'version.py'),'major = 4\nminor = 8\npatch = 0\nstatus = "stable"\n');
  const paths=browserEnginePaths({...config,godotVersion:'4.8.stable'});
  await mkdir(paths.artifactDirectory,{recursive:true});
- await copyFile(source.reportPath,paths.reportPath);
- for(const reportPath of [undefined,source.reportPath]){
+ const stale=path.join(root,'stale.json');
+ await writeFile(stale,JSON.stringify({...source.report,godotVersion:'4.6.1.stable'}));
+ await copyFile(stale,paths.reportPath);
+ for(const reportPath of [undefined,stale]){
   await assert.rejects(resolvePlaygroundEngine({...config,reportPath}),/Godot 4\.6\.1.*does not match requested 4\.8/);
  }
- const resolved=await resolvePlaygroundEngine({repository:root,reportPath:source.reportPath,godotVersion:'4.6.1.stable'});
+ const resolved=await resolvePlaygroundEngine({repository:root,reportPath:source.reportPath,godotVersion:'4.8.stable'});
  assert.equal(resolved.report.godotVersion,source.report.godotVersion);
 });
 

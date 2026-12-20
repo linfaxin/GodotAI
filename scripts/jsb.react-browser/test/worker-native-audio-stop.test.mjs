@@ -13,7 +13,7 @@ import {previewDiagnostic} from '../dist/protocol.js';
 import {createWorkerCapture} from '../../../packages/engine/dist/browser/dedicated/worker-observation.js';
 import {patchWorkerRuntimeFile,WORKER_RUNTIME_PATHS,WORKER_RUNTIME_ABI} from '../../release/patch-web-worker-runtime.mjs';
 
-const original=await readFile(new URL('./fixtures/godot-4.6.1-audio-driver-web.cpp',import.meta.url),'utf8');
+const original=await readFile(new URL('../../test/fixtures/godot-4.8-audio-driver-web.cpp',import.meta.url),'utf8');
 const native=patchWorkerRuntimeFile('platform/web/audio_driver_web.cpp',original).code;
 const register=native.match(/void AudioDriverWeb::register_sample\([^]*?\n\}/)?.[0];
 const admission=register?.match(/const bool sample_cancelled = EM_ASM_INT\(\{([^]*?)\}, frames_total\);/)?.[1];

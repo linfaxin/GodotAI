@@ -27,7 +27,7 @@ source/binary/fixture/mode tuples; it does not claim a fresh test execution.
 
 ```sh
 node scripts/test/react-native-build.mts \
-  --godot-source /path/to/godot-4.6.1 \
+  --godot-source /path/to/godot-4.8 \
   --out /tmp/godot-react-qjs --engine qjs --scons /path/to/scons
 node scripts/test/react-native-test.mts \
   --native-report /tmp/godot-react-qjs/react-native-build.json
@@ -45,7 +45,7 @@ Fontconfig remains enabled through Godot's dynamic system-library wrapper;
 `libfontconfig.so.1` must be available for editor imports/exports to produce a
 clean diagnostic log.
 
-The isolated engine copy uses an explicit Godot 4.6.1 **build recipe change**:
+The isolated engine copy uses an explicit Godot 4.8 **build recipe change**:
 `FONTCONFIG_ENABLED` is defined on the Linux/BSD platform compilation environment
 instead of globally. Before applying this optimization, the script scans all
 native source files and requires the macro to occur only in `os_linuxbsd.h/cpp`,

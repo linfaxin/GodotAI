@@ -1,6 +1,6 @@
 # GodotJS browser playground
 
-A static Monaco workbench with a TypeScript compiler Worker and an ordinary Dedicated Worker running Godot, GodotJS and React together. Godot 4.6.1's normal Web module set supplies engine capabilities. The main thread provides DOM/input, presentation and AudioContext/AudioWorklet hosts; transport uses transferable ArrayBuffers without SharedArrayBuffer or cross-origin isolation.
+A static Monaco workbench with a TypeScript compiler Worker and an ordinary Dedicated Worker running Godot, GodotJS and React together. Godot 4.8's normal Web module set supplies engine capabilities. The main thread provides DOM/input, presentation and AudioContext/AudioWorklet hosts; transport uses transferable ArrayBuffers without SharedArrayBuffer or cross-origin isolation.
 
 Ordinary build/dev commands and demos use Worker execution. The legacy entry has been removed. The framework is still pre-launch and its architecture is changing frequently. Prioritize maintainable designs and working core flows under the [framework development and review principles](../../CONTRIBUTING.md#framework-development-stage-and-reviews). See the [Worker runtime and delivery contract](../../docs/browser-worker-runtime.zh-CN.md) for runtime behavior and release validation.
 
@@ -320,10 +320,10 @@ pnpm build:engine-js
 pnpm build:packages
 ```
 
-Use the same Godot release (4.6.1 or 4.8 stable) for the GodotJS editor built from this checkout, the full-module single-thread Web template and the importer with glTF support. Official and custom builds of the same release can be used together. Set `GODOT`, `GODOT_IMPORTER` and `GODOT_WEB_TEMPLATE` as appropriate.
+Use Godot 4.8-stable for the GodotJS editor built from this checkout, the full-module single-thread Web template and the importer with glTF support. Official and custom builds of the same release can be used together. Set `GODOT`, `GODOT_IMPORTER` and `GODOT_WEB_TEMPLATE` as appropriate.
 
 ```sh
-export GODOT_SOURCE=/path/to/godot-4.6.1
+export GODOT_SOURCE=/path/to/godot-4.8
 bash apps/playground/scripts/build-web-engine.sh
 GODOT=/path/to/godotjs-editor \
 GODOT_IMPORTER=/path/to/godot-editor \
@@ -337,7 +337,7 @@ Reuse prepared assets with `node apps/playground/scripts/build.mjs --skip-assets
 
 Build, dev and test commands use Worker in `dist`, `dist-2d-debug`, `dist-2d-release` and `dist-full-release`. Explicit `--out`, `PLAYGROUND_DIRECTORY` and `PLAYGROUND_TEST_DIRECTORY` override locations. Frontend refresh for Worker sites requires artifact receipt v2. Rebuild older releases with the ordinary build command. Shell-only test fixtures use `dist-shell`, and SDK conformance uses `dist-conformance`.
 
-The default product build reads the matching engine report produced by the Web wrapper. The configuration hash includes the Godot version, profile, target, module mode and LTO. Keep `GODOT_SOURCE` set for both commands when building with 4.8, or pass the matching `--engine-report`. Without either, lookup defaults to 4.6.1. When both are set, the report must match the source version. Each successful engine build is retained in an immutable report-hash directory; the current report points to that archive. Use `--engine-report` for another certified build, or keep `engine-report.json` beside an explicit `GODOT_WEB_TEMPLATE`. Missing or invalid source evidence fails before resource export. An uncertified local template requires `--development` and cannot receive a site acceptance seal.
+The default product build reads the matching engine report produced by the Web wrapper. The configuration hash includes the Godot version, profile, target, module mode and LTO. Keep `GODOT_SOURCE` set for both commands or pass the matching `--engine-report`. When both are set, the report must match the source version. Each successful engine build is retained in an immutable report-hash directory; the current report points to that archive. Use `--engine-report` for another certified build, or keep `engine-report.json` beside an explicit `GODOT_WEB_TEMPLATE`. Missing or invalid source evidence fails before resource export. An uncertified local template requires `--development` and cannot receive a site acceptance seal.
 
 Explicit and adjacent reports both supply unspecified profile, target, LTO and module-mode defaults. Explicit CLI/environment choices remain constraints and must match the report. Published current reports can be repackaged after the original build tree is removed: compiler logs are located beside the report or its referenced immutable ZIP and verified against the recorded hash. Publication rejects output paths overlapping source reports, ZIPs, logs or immutable artifact files before creating any output.
 
@@ -363,7 +363,7 @@ Each preview verifies its engine and worklet bytes, receives the compiled projec
 
 ## Validation
 
-The native project tests use `GODOT` or `tests/bin/godot-host-qjs`. When building that host from Godot 4.6.1, run `pnpm prepare:native --godot-source /path/to/godot-4.6.1` before SCons so the engine can drain script and React cleanup before exiting.
+The native project tests use `GODOT` or `tests/bin/godot-host-qjs`. When building that host from Godot 4.8, run `pnpm prepare:native --godot-source /path/to/godot-4.8` before SCons so the engine can drain script and React cleanup before exiting.
 
 ```sh
 pnpm --filter @godot-js/playground typecheck
@@ -385,7 +385,7 @@ Run `test:browser:runtime-call` once per Full/debug Worker Direct candidate. Set
 
 Use a Full Engine debug Dedicated Worker Direct site for each template. The current template advertises `gameProbe: 1` and `inputScript: 1`. The previous Game Probe template from `e80c754` advertises `gameProbe: 1`. Build both sites with the same SDK outputs from the current checkout. Keep the template archives, sites and reports in separate directories.
 
-If the sites already exist, use their original bytes. To build new sites, verify both portable template directories first. Each contains the template ZIP, the original and portable engine reports, and the compiler log. When rebuilding a template from source, use a separate build directory outside both source trees, the Godot `4.6.1-stable` Git checkout, and Emscripten `4.0.11`. Build the previous template from the previous checkout and assemble both sites from the current checkout. Use a verified Godot 4.6.1 editor for resource preparation and export. The full resource set needs glTF and Ogg support.
+If the sites already exist, use their original bytes. To build new sites, verify both portable template directories first. Each contains the template ZIP, the original and portable engine reports, and the compiler log. When rebuilding a template from source, use a separate build directory outside both source trees, the Godot `4.8-stable` Git checkout, and Emscripten `6.0.12`. Build the previous template from the previous checkout and assemble both sites from the current checkout. Use a verified Godot 4.8 editor for resource preparation and export. The full resource set needs glTF and Ogg support.
 
 Run the following commands from the repository root after `pnpm install --frozen-lockfile` and `pnpm build`. Set `COMPAT_NEW_TEMPLATE`, `COMPAT_OLD_TEMPLATE`, `COMPAT_NEW_SITE`, `COMPAT_OLD_SITE` and `COMPAT_REPORTS` to absolute paths. For site builds, also set `GODOT`, `GODOT_IMPORTER` and `PLAYWRIGHT_CHROMIUM_EXECUTABLE`. Keep `GODOT_WEB_TEMPLATE` unset so each build uses the ZIP named in its own report.
 

@@ -46,7 +46,7 @@ export interface LoadedEngine {
   Engine: GodotConstructor;
   basePath: string;
   wasmSha256: string;
-  /** Install on this instance before init(), using Godot 4.6.1's module-config hook. */
+  /** Install on this instance before init(), using Godot 4.8's module-config hook. */
   installWorklets(instance: GodotInstance): void;
   installRuntimeAssets(instance:GodotInstance):void;
   engineScriptUrl:string;
@@ -350,7 +350,7 @@ export async function fetchVerifiedAsset(asset: VerifiedAsset, options: { signal
   return verifyAndDecodeAsset(bytes, asset, {signal, maxStoredBytes: max, maxDecodedBytes: maxDecoded});
 }
 
-/** Godot 4.6.1's public Engine.load synchronously starts one fetch. This adapter
+/** Godot 4.8's public Engine.load synchronously starts one fetch. This adapter
  * supplies the verified response at that exact point and fails closed otherwise.
  * It runs before any project code and restores fetch before returning. */
 export async function injectVerifiedWasm(Engine: GodotConstructor, wasmUrl: string, bytes: Uint8Array, scope: Pick<typeof globalThis, 'fetch'> = globalThis): Promise<string> {
@@ -427,7 +427,7 @@ export async function loadVerifiedEngine(release: VerifiedRelease, options: { si
   const installWorklets = (instance: GodotInstance) => {
     if (disposed) throw new Error('E_ENGINE_DISPOSED');
     if (verifiedWorklets.size === 0&&execution.executionModel==='window'&&!verifiedWorkers.size) return;
-    // This is the instance config used by the unmodified Godot 4.6.1 Engine.init.
+    // This is the instance config used by the unmodified Godot 4.8 Engine.init.
     // Patching its factory leaves the SDK and other engine instances untouched.
     const config = (instance as unknown as { config?: Config }).config;
     if (!config || typeof config.getModuleConfig !== 'function') throw new Error('E_ENGINE_WORKLET_API');

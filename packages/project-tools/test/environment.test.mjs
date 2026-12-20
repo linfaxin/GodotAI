@@ -9,7 +9,7 @@ import {nativeReleaseFixture, sealRelease, digest} from '../../engine/test/fixtu
 import {engineApiFixture} from '../../engine/test/fixtures/engine-api-fixture.mjs';
 
 const encode = value => new TextEncoder().encode(value);
-async function fixture({version = '4.6.1.stable.custom_build', ir = true, camel = false} = {}) {
+async function fixture({version = '4.8.stable.custom_build', ir = true, camel = false} = {}) {
   const f = await nativeReleaseFixture();
   f.manifest.engine.version = version;
   const setIr = (naming, profile) => {
@@ -102,7 +102,7 @@ test('compressed snapshots are decoded once and unsupported engines have no gues
   f.bytes = await f.reseal();
   const result = await prepareCompilerEnvironmentInput(f.options()); assert.equal(result.input.declarations['/godot/index.d.ts'], f.types['/godot/index.d.ts']);
   await assert.rejects(prepareCompilerEnvironmentInput(f.options({readRawAsset: async asset => asset.encoding ? decoded : f.files.get(asset.path)})), /E_ASSET_LENGTH|E_ASSET_HASH/);
-  for (const version of ['4.6.3.stable', '4.6.10.stable', 'unknown']) {
+  for (const version of ['4.6.3.stable', '4.80.stable', 'unknown']) {
     const newer = await fixture({version}); const base = await prepareCompilerEnvironmentInput(newer.options()); assert.equal(base.facts.resources.status, 'unknown');
   }
 });

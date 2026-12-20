@@ -29,7 +29,7 @@ for(const profile of ['full-engine-v1','engine-2d-v1'])test(profile+' candidate 
  const resourceAsset={path:'resource.bin',bytes:resourceBytes.length,sha256:sha256(resourceBytes)};
  const writeResources=version=>writeFile(path.join(site,'resource-build.json'),JSON.stringify({runtimeProfile:profile,engineReleaseId:release.id,exporter:{path:'/fixture/godot',version,sha256:'a'.repeat(64)},generatedManifest:resourceAsset,output:resourceAsset,demoPack:resourceAsset}));
  await writeFile(path.join(site,'index.html'),'original');
- await writeResources('4.6.1.stable.fixture');
+ await writeResources('4.8.stable.fixture');
  await assert.rejects(sealSiteAcceptance(site,reports,{begin:true}),/E_SITE_RESOURCE_TOOL: exporter/);
  await writeResources('4.8.stable.fixture');
  await sealSiteAcceptance(site,reports,{begin:true});

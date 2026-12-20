@@ -1,18 +1,23 @@
 # Godot 4.8 回归
 
-本分支基于 Godot `4.8-stable`（`6b1d9928daae3867beddb1110a99468b4b09cf34`）。
+Native、Web 和 Playground 统一使用 Godot `4.8-stable`（`6b1d9928daae3867beddb1110a99468b4b09cf34`）。
 以下命令在 Linux x86_64 上运行，使用 Node 24、pnpm 10.11、SCons 4.10、
 Python 的 `zstandard` 包、Emscripten 6.0.12 和 Chromium。需要安装 Godot 编译依赖。
 Native 使用无窗口编辑器，Web 使用 Chromium。下列构建只启用回归所需的模块。
 测试项目会创建 JSWorker，要求启用线程。浏览器测试服务器提供跨源隔离响应头。
 补丁命令的 `--threads` 会关闭只支持单线程的 GameProbe 和 InputScript。
 
+4.8 将 RegEx 移入核心。显式 Web 构建同时启用 `tilemap` 与 `visual_shader`。
+Web 模板沿用上游的 Worklet 线程退出检查、代理入口和画布缓冲分配。
+音频上下文退出、播放对象回收和 Worker 回调仍由项目补丁处理。
+资源工具继续写入 PCK v3，并能读取 v3 和 v4。切换版本后需重新生成导入缓存与发布清单。
+
 ## 准备源码
 
 在已提交适配代码的仓库根目录运行。将 `SOURCE` 指向干净的上游 checkout。
 每个目标使用独立的源码目录，避免补丁和生成文件混用。
 Native 和 Web 构建脚本会在修改文件前检查已有构建目录的 Godot 版本。
-从 4.6.1 切到 4.8 时，请为手动指定的构建目录换一个路径。
+升级时为新引擎创建独立构建目录。切换前的版本可从 Git 历史恢复。
 
 ```bash
 set -euo pipefail
@@ -69,7 +74,7 @@ common=(-j4 skip_js_runtime=yes debug_symbols=no modules_enabled_by_default=no
 `GODOT` 用于生成测试项目的 TypeScript 声明。显式指定矩阵使用的运行时、导出器和模板。
 矩阵在生成类型前核对各编辑器的版本，并从 Linux 发布版和 Web 的启动日志中核对模板版本。
 具名后端目标还会核对测试项目报告的 `godot-jsb.impl`。即使传入 `--skip-builds`，
-混用 4.6.1 和 4.8，或把 V8 当作 QuickJS 运行，都会令测试失败。
+矩阵会拒绝旧版引擎及与目标不符的 JavaScript 运行时。
 
 ```bash
 export GODOT="$N/bin/godot.linuxbsd.editor.x86_64"

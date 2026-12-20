@@ -8,7 +8,7 @@
 # **GodotJS**
 
 <p align="center">
-  TypeScript/JavaScript support for Godot 4.x, including the browser's JavaScript runtime and a complete Godot Web engine.
+  TypeScript/JavaScript support for Godot 4.8-stable, including the browser's JavaScript runtime and a complete Godot Web engine.
 </p>
 
 <p align="center">
@@ -20,6 +20,8 @@
 For full documentation, visit [godotjs.github.io](https://godotjs.github.io/documentation/getting-started/).
 
 The [engine goals and platform boundaries](docs/engine-goals.zh-CN.md) define the AI game creation platform use case, engine responsibilities and reusable integration contracts.
+Build the editor, export templates and resource importer against **Godot 4.8-stable**. See the [Native and Web regression guide](docs/godot-4.8.zh-CN.md) for the pinned revision and commands.
+
 The [GodotAI product strategy](docs/product-strategy.zh-CN.md) describes the playtest-centered creation workbench, the toolchain for third-party platforms, and how to validate each stage.
 The [reviewed runtime properties and Summer API plan V2](docs/design/runtime-properties-and-summer-api-v2.zh-CN.md) defines typed exported scalar access, the Summer operation subset, implementation contracts, parallel work packages and real Playground validation gates.
 See the Playground guide for current API coverage and instructions for replaying the verified lifecycle demo. The console design records the initial implementation and its browser acceptance. [API coverage](apps/playground/README.md#agent-tools) · [Lifecycle demo](apps/playground/README.md#lifecycle-events) · [Console design](docs/design/playground-api-console.zh-CN.md)

@@ -28,12 +28,12 @@ const stages: Record<string, unknown> = {};
 // Each verifier owns its editor settings. Parallel headless editors must not
 // compete for the optional V8 inspector's fixed default port.
 const editorSettingsDirectory = join(work, "xdg-config", "godot");
-const inheritedSettings = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "godot", "editor_settings-4.6.tres");
+const inheritedSettings = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "godot", "editor_settings-4.8.tres");
 let settings = existsSync(inheritedSettings) ? readFileSync(inheritedSettings, "utf8") : '[gd_resource type="EditorSettings" format=3]\n\n[resource]\n';
 const inspectorSetting = "GodotJS/debugger/editor_port = 0";
 settings = /^GodotJS\/debugger\/editor_port\s*=.*$/m.test(settings) ? settings.replace(/^GodotJS\/debugger\/editor_port\s*=.*$/m, inspectorSetting) : `${settings}\n${inspectorSetting}\n`;
 mkdirSync(editorSettingsDirectory, { recursive: true });
-writeFileSync(join(editorSettingsDirectory, "editor_settings-4.6.tres"), settings);
+writeFileSync(join(editorSettingsDirectory, "editor_settings-4.8.tres"), settings);
 process.env.XDG_CONFIG_HOME = dirname(editorSettingsDirectory);
 stages.inspectorIsolation = { runtimeDebuggerPort: 0, editorDebuggerPort: 0, editorSettingsDirectory };
 function inspectorErrors(text: string): string[] {

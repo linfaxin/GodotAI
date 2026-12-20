@@ -22,9 +22,9 @@ GODOT_WEB_TEMPLATE=/path/to/godot.web.template_debug.wasm32.nothreads.zip \
 node tests/browser-preflight/prepare.mjs /path/to/site
 ```
 
-Build Godot 4.6.1 with this module, Emscripten 4.0.11, `platform=web`,
+Build Godot 4.8 with this module, Emscripten 6.0.12, `platform=web`,
 `target=template_debug`, `threads=no`, `dlink_enabled=no`, `skip_js_runtime=yes`,
-and the default browser JS backend (no QuickJS/V8). Enable GodotJS, regex,
+and the default browser JS backend (no QuickJS/V8). Enable GodotJS, tilemap,
 FreeType, and the fallback text server; retain the GLES3 renderer. Preparation
 extracts the engine and audio worklets using `unzip`. Alternatively copy those
 four files from the template into `site/assets/` yourself.

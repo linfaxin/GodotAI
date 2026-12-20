@@ -14,7 +14,7 @@ export async function describeResourceTool(executable, expectedVersion){
   let file=executable;
   if(!file.includes(path.sep)){file=undefined;for(const directory of (process.env.PATH??"").split(path.delimiter)){const candidate=path.join(directory,executable);try{await fs.access(candidate,fs.constants.X_OK);file=candidate;break;}catch{}}if(!file)throw Error("Resource tool not found: "+executable);}
   const binary=await fs.realpath(file),version=run(binary,["--version"]).trim();
-  if(!isResourceToolVersion(version,expectedVersion))throw Error(`Resource tool uses Godot ${version}, expected ${expectedVersion??'4.6.1 or 4.8 stable'}`);
+  if(!isResourceToolVersion(version,expectedVersion))throw Error(`Resource tool uses Godot ${version}, expected ${expectedVersion??'4.8 stable'}`);
   return {path:binary,version,sha256:createHash("sha256").update(await fs.readFile(binary)).digest("hex")};
 }
 export async function readResourceInputs(project,runtimeProfile,godotVersion){

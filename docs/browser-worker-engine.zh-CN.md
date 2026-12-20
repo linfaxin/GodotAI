@@ -77,13 +77,13 @@ epoch hook 跨 native interop 与 `impl/web/bridge` 的 pre-JS glue。只有重�
 
 ## 构建候选
 
-使用仓库 `.node-version` 和 `package.json` 指定的 Node/pnpm。源构建需要 Emscripten、SCons、Python 和对应 Godot 源码。当前验证工具链为 Emscripten 4.0.11、Godot 4.6.1；实际版本、源快照、补丁和执行参数以每次报告为准。不要用请求参数替代真实 resolved flags。
+使用仓库 `.node-version` 和 `package.json` 指定的 Node/pnpm。源构建需要 Emscripten、SCons、Python 和对应 Godot 源码。当前验证工具链为 Emscripten 6.0.12、Godot 4.8；实际版本、源快照、补丁和执行参数以每次报告为准。不要用请求参数替代真实 resolved flags。
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm build
 node scripts/test/build-browser-engine.mjs \
-  --godot-source /path/to/godot-4.6.1 \
+  --godot-source /path/to/godot-4.8 \
   --build-dir /independent/full-proxy-pthread \
   --profile full-engine-v1 --execution-model proxy-pthread \
   --target template_debug --out /artifacts/worker-engine-report.json

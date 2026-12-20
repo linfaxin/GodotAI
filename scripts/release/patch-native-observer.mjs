@@ -1,4 +1,4 @@
-/** Pinned Godot 4.6.1 native identity/structure hooks. Hooks publish plain
+/** Pinned Godot 4.8 native identity/structure hooks. Hooks publish plain
  * facts; they never invoke JavaScript or retain raw pointers. */
 import {createHash} from 'node:crypto';
 import {readFile,writeFile} from 'node:fs/promises';
@@ -11,34 +11,21 @@ const hash=value=>createHash('sha256').update(value).digest('hex');
 const includes='\n#include "modules/modules_enabled.gen.h"\n#ifdef MODULE_GODOTJS_ENABLED\n#include "modules/GodotJS/bridge/jsb_native_hooks.h"\n#endif\n';
 const fence=(parent,child)=>`\n#ifdef MODULE_GODOTJS_ENABLED\n\tjsb::NativeMutationScope godotjs_mutation(${parent}, ${child});\n#endif\n`;
 const layouts={
- 'scene/main/node.h':{sha256:'2dfcad4738af6ff71527b053ce646daec3a4ef7f0ff3b4f7fa8fe24e54dd3ec3',edits:[
+ 'scene/main/node.h':{sha256:'d78ac032333000083afb1b402815d8513720f9a6bd65a2bf1af94fec6234799c',edits:[
   ['#pragma once','#pragma once\n\n// GODOTJS_NATIVE_OBSERVER_V1: matched Node and ObjectDB source hooks.\n#define GODOTJS_NATIVE_OBSERVER_ABI 1'],
  ]},
- 'scene/main/node.cpp':{sha256:'925a1e180fd32c4ba7a937a5cf1e9fae46a7deea7ba190e5f32e5d7dccb3d5d1',edits:[
+ 'scene/main/node.cpp':{sha256:'6f17dea9b517b22a2a68503f0751c0e61f9d07b024c8af17af45d8487e9976cc',edits:[
   ['#include "node.compat.inc"','#include "node.compat.inc"'+includes],
   ['void Node::_add_child_nocheck(Node *p_child, const StringName &p_name, InternalMode p_internal_mode) {','void Node::_add_child_nocheck(Node *p_child, const StringName &p_name, InternalMode p_internal_mode) {'+fence('get_instance_id()','p_child->get_instance_id()')],
   ['\tint motion_from = MIN(p_index, child_index);',fence('get_instance_id()','p_child->get_instance_id()')+'\n\tint motion_from = MIN(p_index, child_index);'],
-  ['\tERR_FAIL_COND(p_child->data.parent != this);\n\n\t/**','\tERR_FAIL_COND(p_child->data.parent != this);\n'+fence('get_instance_id()','p_child->get_instance_id()')+'\n\t/**'],
+  ['\tERR_FAIL_COND(child->data.parent != this);\n\n\t/**','\tERR_FAIL_COND(child->data.parent != this);\n'+fence('get_instance_id()','child->get_instance_id()')+'\n\t/**'],
  ]},
- 'core/object/object.cpp':{sha256:'c30136c7f3b8f2d21870a5c2d497ab97fff1b0b5a9fba136542a718cb3d6241e',edits:[
+ 'core/object/object.cpp':{sha256:'30dfcec325a5d332bec098d168604bed46dd704c7c3d551b83d4a2b1f09bd38b',edits:[
   ['#include "object.h"','#include "object.h"'+includes],
   ['\tobject_slots[slot].object = nullptr;\n\n\tspin_lock.unlock();','\tobject_slots[slot].object = nullptr;\n\n\tspin_lock.unlock();\n#ifdef MODULE_GODOTJS_ENABLED\n\t// Identity is retired; never call into a registry under ObjectDB spin_lock.\n\tjsb::native_observer_retired(ObjectID(t));\n#endif'],
  ]},
 };
-// 4.8 extracts RequiredParam<Node> into child before mutation.
-const layouts48=Object.fromEntries(Object.entries(layouts).map(([path,layout])=>[path,{
- sha256:({
-  'scene/main/node.h':'d78ac032333000083afb1b402815d8513720f9a6bd65a2bf1af94fec6234799c',
-  'scene/main/node.cpp':'6f17dea9b517b22a2a68503f0751c0e61f9d07b024c8af17af45d8487e9976cc',
-  'core/object/object.cpp':'30dfcec325a5d332bec098d168604bed46dd704c7c3d551b83d4a2b1f09bd38b',
- })[path],
- edits:layout.edits.map(edit=>edit[0].includes('p_child->data.parent')?edit.map(s=>s.replaceAll('p_child->','child->')):edit)
-}]));
 export function patchNativeObserverFile(path,source){
- const revision=layouts48[path];
- if(revision&&typeof source==='string'&&(hash(source)===revision.sha256||source.includes('GODOTJS_NATIVE_OBSERVER_V1')||source.includes('jsb::NativeMutationScope')||source.includes('jsb::native_observer_retired'))){
-  try{return applyLayout(path,source,revision);}catch(error){if(hash(source)===revision.sha256)throw error;}
- }
  return applyLayout(path,source,layouts[path]);
 }
 function applyLayout(path,source,layout){

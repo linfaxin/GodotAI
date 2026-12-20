@@ -240,7 +240,7 @@ export async function compileAssets(snapshot: ProjectSnapshot, options: {
         if (image.rgba.length * 4 + outputSize + 512 > limits.maxOutputBytes) fail("E_ASSET_BUDGET", "Image's text resource would exceed the output budget");
         const chunks: string[] = [];
         for (let offset = 0; offset < image.rgba.length; offset += 4096) { abort(); chunks.push(Array.from(image.rgba.subarray(offset, offset + 4096)).join(",")); }
-        // Godot 4.6.1 core/io/image.cpp::_set_data requires these five dictionary keys,
+        // Godot 4.8 core/io/image.cpp::_set_data requires these five dictionary keys,
         // with the format NAME ("RGBA8"), not its numeric FORMAT_RGBA8 enum value.
         text = `[gd_resource type="ImageTexture" load_steps=2 format=3]\n\n[sub_resource type="Image" id="Image_asset"]\ndata = {\n"data": PackedByteArray(${chunks.join(",")}),\n"format": "RGBA8",\n"height": ${image.height},\n"mipmaps": false,\n"width": ${image.width}\n}\n\n[resource]\nimage = SubResource("Image_asset")\n`;
       } else {

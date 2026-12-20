@@ -29,7 +29,7 @@
 
 ## 安装与共享 SDK 构建
 
-使用仓库的 Node 24 和锁定的 pnpm 版本，并固定 Godot 4.6.1 Git 源码、Emscripten 4.0.11 及 SCons 4.9.1。Emscripten、SCons 通过当前 shell 的 PATH 提供。
+使用仓库的 Node 24 和锁定的 pnpm 版本，并固定 Godot 4.8 Git 源码、Emscripten 6.0.12 及 SCons 4.10.0。Emscripten、SCons 通过当前 shell 的 PATH 提供。
 
 ```sh
 pnpm install --frozen-lockfile
@@ -38,14 +38,14 @@ pnpm build
 
 SDK 在矩阵前构建一次并冻结。后续两个 profile 的构建消费相同 SDK 字节，避免两个任务同时改写共享 `dist`。
 
-Godot 源码目录、模块仓库和引擎构建目录必须彼此独立。exporter/importer 使用兼容的完整 Godot 4.6.1 editor；禁用 3D 的开关只用于 Web 导出模板。
+Godot 源码目录、模块仓库和引擎构建目录必须彼此独立。exporter/importer 使用兼容的完整 Godot 4.8 editor；禁用 3D 的开关只用于 Web 导出模板。
 
 ## 构建 Web 模板
 
 使用本地 Web 构建入口。
 
 ```sh
-GODOT_SOURCE=/absolute/path/godot-4.6.1 \
+GODOT_SOURCE=/absolute/path/godot-4.8 \
 ENGINE_PROFILE=engine-2d-v1 \
 ENGINE_TARGET=template_debug \
 ENGINE_LTO=none \
@@ -68,7 +68,7 @@ wrapper 的独立引擎目录默认位于仓库父目录的 `work/godotjs-web/<p
 
 ```sh
 node scripts/test/build-browser-engine.mjs \
-  --godot-source /absolute/path/godot-4.6.1 \
+  --godot-source /absolute/path/godot-4.8 \
   --build-dir /absolute/independent/work/engine-2d-debug \
   --out /absolute/path/reports/engine-2d-debug.json \
   --profile engine-2d-v1 --target template_debug \
@@ -107,7 +107,7 @@ node apps/playground/scripts/browser-engine-profile-gate.mjs \
 
 ```sh
 GODOT=/absolute/path/godotjs-editor \
-GODOT_IMPORTER=/absolute/path/godot-4.6.1-editor \
+GODOT_IMPORTER=/absolute/path/godot-4.8-editor \
 node apps/playground/scripts/build.mjs \
   --profile engine-2d-v1 --target template_debug \
   --engine-report /absolute/path/reports/engine-2d-debug.json \

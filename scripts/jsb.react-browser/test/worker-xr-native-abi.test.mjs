@@ -4,8 +4,8 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {patchWorkerXR} from '../../release/patch-web-worker-xr.mjs';
 
-test('all 17 checked WebXR imports preserve native pointers, callback ownership and GL handle registration',async()=>{
- const upstream=await readFile(new URL('./fixtures/godot-4.6.1-webxr.js',import.meta.url),'utf8'),library={},heap=new Map(),strings=new Map(),functions=new Map(),freed=[],events=[];
+test('WebXR imports preserve native pointers, callback ownership and GL handle registration',async()=>{
+ const upstream=await readFile(new URL('../../test/fixtures/godot-4.8-webxr.js',import.meta.url),'utf8'),library={},heap=new Map(),strings=new Map(),functions=new Map(),freed=[],events=[];
  let pointer=4096,settings,callbacks,graphics,uninitialized=0,deleted=0,rate;
  const values=Array.from({length:16},(_,index)=>index+.5),input={target:values,targetRayMode:2,touchIndex:-1,grip:values,standardMapping:true,buttons:[.5,1],axes:[-.25,.75],handJoints:new Array(400).fill(.125),handRadii:new Array(25).fill(.01)};
  const gl={deleteTexture(){deleted++;}},scope={LibraryManager:{library},autoAddDeps(){},mergeInto:Object.assign,GL:{textures:[],getContext:()=>({GLctx:gl}),getNewId:table=>table.length},_emscripten_webgl_get_current_context:()=>1,
@@ -19,7 +19,7 @@ test('all 17 checked WebXR imports preserve native pointers, callback ownership 
  assert.equal(library.godot_webxr_is_supported(),1);
  functions.set(1,(mode,supported)=>events.push([strings.get(mode),supported]));library.godot_webxr_is_session_supported(text('immersive-ar'),1);assert.deepEqual(events.pop(),['immersive-ar',1]);
  functions.set(2,(...pointers)=>events.push(pointers.map(value=>strings.get(value))));functions.set(3,()=>events.push('ended'));functions.set(4,message=>events.push(strings.get(message)));functions.set(5,(type,id)=>events.push([type,id]));functions.set(6,message=>events.push(strings.get(message)));
- library.godot_webxr_initialize(text('immersive-ar'),text('local-floor'),text('hand-tracking, layers'),text('local,viewer'),2,3,4,5,6);
+ library.godot_webxr_initialize(text('immersive-ar'),text('local-floor'),text('hand-tracking, layers'),text('local,viewer'),false,2,3,4,5,6);
  assert.equal(settings.mode,'immersive-ar');assert.deepEqual(Array.from(settings.optionalFeatures),['hand-tracking','layers']);assert.deepEqual(Array.from(settings.referenceSpaces),['local','viewer']);
  const before=freed.length;callbacks.started('local','hand-tracking','opaque');assert.deepEqual(events.pop(),['local','hand-tracking','opaque']);assert.equal(freed.length-before,3);
  callbacks.failed('failure');assert.equal(events.pop(),'failure');callbacks.ended();assert.equal(events.pop(),'ended');callbacks.input(2,0);assert.deepEqual(events.pop(),[2,0]);callbacks.simple('reference_space_reset');assert.equal(events.pop(),'reference_space_reset');callbacks.wakeMainLoop();assert.deepEqual(events.splice(-2),['pause','resume']);
@@ -33,5 +33,7 @@ test('all 17 checked WebXR imports preserve native pointers, callback ownership 
  assert.equal(library.godot_webxr_get_frame_rate(),90);library.godot_webxr_update_target_frame_rate(72);assert.equal(rate,72);assert.equal(library.godot_webxr_get_supported_frame_rates(600),2);const rates=heap.get(600).value;assert.equal(heap.get(rates+4).value,90);
  const nativeRAF=()=>{};vm.runInContext('GodotWebXR.requestAnimationFrame',context)(nativeRAF);assert.equal(events.pop(),nativeRAF);
  library.godot_webxr_uninitialize();assert.equal(uninitialized,1);
- assert.equal(Object.keys(library).filter(name=>/^godot_webxr_\w+$/.test(name)&&!name.includes('__')).length,17);
+ // Godot 4.8 uses this extra import only with the Window's fallback framebuffer.
+ assert.doesNotThrow(()=>library.godot_webxr_commit_render_target(7,2));
+ assert.equal(Object.keys(library).filter(name=>/^godot_webxr_\w+$/.test(name)&&!name.includes('__')).length,18);
 });

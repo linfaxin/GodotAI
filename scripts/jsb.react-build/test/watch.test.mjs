@@ -24,7 +24,7 @@ async function project(t) {
   await fs.writeFile(executable, `#!${process.execPath}
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const args=process.argv.slice(2),root=args[args.indexOf('--path')+1];
-if(root.endsWith('binary-descriptor')){console.log('GODOT_REACT_NATIVE_DESCRIPTOR '+JSON.stringify({engine:'quickjs',godotVersion:'4.6.1.test',nativeRuntimeAbi:1,nativeBridgeAbi:'godot-engine-native/1'}));process.exit(0);}
+if(root.endsWith('binary-descriptor')){console.log('GODOT_REACT_NATIVE_DESCRIPTOR '+JSON.stringify({engine:'quickjs',godotVersion:'4.8.stable.test',nativeRuntimeAbi:1,nativeBridgeAbi:'godot-engine-native/1'}));process.exit(0);}
 if(args.includes('--import'))process.exit(0);
 const base=path.join(root,'generated/react'),active=JSON.parse(fs.readFileSync(path.join(base,'active.json'),'utf8'));
 const identity='stand-in:'+process.pid,name=process.pid+'-'+crypto.createHash('sha256').update(identity).digest('hex')+'.json';

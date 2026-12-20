@@ -128,7 +128,7 @@ both preparation and release construction. It can be packed and tested but
 cannot be officially published:
 
 ```sh
-node scripts/test/build-browser-engine.mjs --existing-template /path/to/template.zip --development --godot-version 4.6.1.stable.custom_build --target template_debug --out /artifacts/development-engine.json
+node scripts/test/build-browser-engine.mjs --existing-template /path/to/template.zip --development --godot-version 4.8.stable.custom_build --target template_debug --out /artifacts/development-engine.json
 node scripts/test/prepare-browser-playground.mjs --engine-report /artifacts/development-engine.json --out /artifacts/playground --development
 ```
 

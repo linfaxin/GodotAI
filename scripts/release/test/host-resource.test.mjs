@@ -23,7 +23,7 @@ test('host adoption patches compose with both native Web backends and reject edi
  for(const worker of [false,true]){
   const records=[];
   for(const path of HOST_RESOURCE_PATHS){
-   let before=await readFile(new URL('../../jsb.react-browser/test/fixtures/godot-4.6.1-'+fixture[path]+'.js',import.meta.url),'utf8');
+   let before=await readFile(new URL('../../test/fixtures/godot-4.8-'+fixture[path]+'.js',import.meta.url),'utf8');
    if(fixture[path]==='audio')before=patchAudioLifecycle(before).code;
    if(fixture[path]==='patch-em-gl')before=patchShaderUtf8(before).code;
    if(fixture[path]==='os')before=patchOptionalPwa(before).code;
@@ -42,7 +42,7 @@ test('host adoption patches compose with both native Web backends and reject edi
 });
 
 test('graphics ownership hooks install both before and after the Emscripten post-run checkpoint',async()=>{
- const path='platform/web/js/patches/patch_em_gl.js',before=await readFile(new URL('../../jsb.react-browser/test/fixtures/godot-4.6.1-patch-em-gl.js',import.meta.url),'utf8');
+ const path='platform/web/js/patches/patch_em_gl.js',before=await readFile(new URL('../../test/fixtures/godot-4.8-patch-em-gl.js',import.meta.url),'utf8');
  const patched=patchHostResourceFile(path,patchShaderUtf8(before).code).code;
  for(const initialized of [false,true]){
   const queued=[],owned=[],context={GLctx:{driver:'actual-context'}},initial=()=>7;

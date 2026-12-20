@@ -74,7 +74,16 @@ public:
 			--details_live;
 		}
 	};
+	struct StreamCount {
+	 int value = 0;
+	 int postdecrement() { return value--; }
+	 void set(int count) { value = count; }
+	} playback_stream_count;
 	struct AudioStreamPlaybackListNode {
+	 struct {
+	  bool removed = false;
+	  bool set_if_clear() { if (removed) return false; removed = true; return true; }
+	 } removed_from_playback_list;
 		Ref<AudioStreamPlayback> stream_playback;
 		AudioStreamPlaybackBusDetails *prev_bus_details = new AudioStreamPlaybackBusDetails;
 		std::atomic<AudioStreamPlaybackBusDetails *> bus_details{new AudioStreamPlaybackBusDetails};
@@ -122,7 +131,7 @@ int main() {
 						[](AudioServer::CallbackItem *c) { delete c; });
 			};
 		}
-		server.playback_list.insert(node);
+		server.playback_list.insert(node); ++server.playback_stream_count.value;
 		if (i == 3) server._delete_stream_playback_list_node(node); // Existing graveyard payload.
 	}
 	for (int i = 0; i < 2; ++i) {

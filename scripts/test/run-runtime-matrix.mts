@@ -1103,6 +1103,7 @@ async function main(): Promise<void> {
     const webQjsTemplate = needsWebQjs ? buildWebRuntime("qjs") : null;
 
     const expected = godotRelease(runCommand("project editor version", projectEditor, ["--version"]).trim());
+    if (expected !== "4.8") throw new Error(`GODOT must be Godot 4.8-stable, got ${expected}`);
     for (const binary of new Set([hostV8Binary, hostQjsBinary, hostJscBinary, needsAnyWeb && exporter])) {
         if (!binary || binary === projectEditor) continue;
         const version = runCommand("runtime version", binary, ["--version"]).trim();

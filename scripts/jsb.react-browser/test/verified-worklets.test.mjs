@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { gzipSync } from 'node:zlib';
 import { loadVerifiedEngine, validateRelease,injectVerifiedWasm } from '../dist/verified-loader.js';
@@ -168,11 +168,12 @@ test('post-load cancellation restores instance hooks and disposes worklets exact
   assert.equal(f.revoked.length, 3);
 });
 
-const sdkConfig = `${process.env.GODOT_SDK_ROOT ?? '/workspace/.godotai-sdk/godot-4.6.1'}/platform/web/js/engine/config.js`;
-test('adapter matches the actual unmodified Godot 4.6.1 Config factory', { skip: !existsSync(sdkConfig) }, async t => {
+const sdkConfig = new URL('../../test/fixtures/godot-4.8-config.js',import.meta.url);
+test('adapter matches the actual unmodified Godot 4.8 Config factory', async t => {
   const f = fixture(t);
   const Config = vm.runInNewContext(`${readFileSync(sdkConfig, 'utf8')}\nInternalConfig;`, { console, WebAssembly });
   const config = new Config({ executable: 'godot' }), original = config.getModuleConfig;
+  const originalDescriptor = Object.getOwnPropertyDescriptor(config, 'getModuleConfig');
   const loaded = await loadVerifiedEngine(f.release, { document: f.document });
   loaded.installWorklets({ config });
   const module = config.getModuleConfig('/verified/godot', new Response());
@@ -182,7 +183,7 @@ test('adapter matches the actual unmodified Godot 4.6.1 Config factory', { skip:
   assert.equal(module.locateFile('extension.wasm'), 'extension.wasm');
   loaded.dispose();
   assert.equal(config.getModuleConfig, original);
-  assert.equal(Object.hasOwn(config, 'getModuleConfig'), false, 'prototype method is restored without an own shadow');
+  assert.deepEqual(Object.getOwnPropertyDescriptor(config, 'getModuleConfig'), originalDescriptor);
 });
 
 function isolated(t){

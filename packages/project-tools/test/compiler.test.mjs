@@ -154,7 +154,7 @@ async function localRelease(t,{artifactSetAbi,historicalSdk}={}) {
   // These compiler fixtures carry sealed declarations without an API IR. An
   // advertised malformed IR must now be rejected by the shared environment.
   delete fixture.manifest.api.ir;
-  fixture.manifest.engine.version = '4.6.1';
+  fixture.manifest.engine.version = '4.8';
   if(artifactSetAbi){fixture.manifest.execution.artifactSetAbi=artifactSetAbi;fixture.manifest.engineId=await createEngineIdentity(nativeEngineIdentityInputs(fixture.manifest));}
   let suppliedTypes=fixture.types;
   if(historicalSdk){

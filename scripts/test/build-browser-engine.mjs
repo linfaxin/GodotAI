@@ -225,7 +225,7 @@ export async function buildBrowserEngine(configuration) {
   for (const source of [sourceRoot, moduleRoot]) {
     if (source === destination || destination.startsWith(`${source}${sep}`) || source.startsWith(`${destination}${sep}`)) fail('E_BROWSER_BUILD_DIR', '--build-dir must be independent of both source trees');
   }
-  const requestedVersion = checkBuildVersion(sourceRoot, destination);
+  checkBuildVersion(sourceRoot, destination);
   // Copy only when first preparing a build tree. Subsequent builds resync source
   // bytes without copying object files into or out of the developer checkout.
   await mkdir(destination, { recursive: true });
@@ -270,7 +270,7 @@ export async function buildBrowserEngine(configuration) {
   const godotSource = await snapshotBrowserSources(destination);
   godotSource.commit = godotCommit; godotSource.dirty = godotCommit === 'unknown' ? 'unknown' : git(sourceRoot, ['status', '--porcelain'])?.trim() ?? 'unknown';
   const scons = configuration.scons ?? 'scons';
-  const args=engineBuildArgs({godotVersion:requestedVersion,profile:runtimeProfile,target,jobs:configuration.jobs??4,lto:configuration.lto??'none',moduleMode:configuration['module-mode']??'baseline',executionModel:execution.executionModel});
+  const args=engineBuildArgs({profile:runtimeProfile,target,jobs:configuration.jobs??4,lto:configuration.lto??'none',moduleMode:configuration['module-mode']??'baseline',executionModel:execution.executionModel});
   const environment=Object.fromEntries(['EMCC_CORES','BINARYEN_CORES'].filter(name=>process.env[name]!==undefined).map(name=>[name,process.env[name]]));
   const toolchains = { environment, node:process.version, ...(process.env.EMSDK_NODE?{emsdkNode:await toolVersion(process.env.EMSDK_NODE,['--version'])}:{}), emscripten: await toolVersion(configuration.emcc ?? 'emcc', ['--version']), scons: await toolVersion(scons, ['--version']), python: await toolVersion(configuration.python ?? 'python3', ['--version']) };
   const recipe = { command: scons, args, environment, cwd: 'independent-build-tree', builderSha256: builder.sha256, patches, generatedNativeInputs: nativeBundles.map(name => `scripts/out/${name}`), featureCapture:{path:featureEvidencePath,hookSha256:digest(hook)} };

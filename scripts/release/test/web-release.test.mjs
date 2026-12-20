@@ -61,7 +61,7 @@ async function fixture(t, certifiedSource = false) {
   t.after(() => rm(root, { recursive: true, force: true }));
   async function file(path, contents) { const target = resolve(root, path); await mkdir(dirname(target), { recursive: true }); await writeFile(target, contents); return target; }
   const engine = resolve(root, 'engine'); await mkdir(engine);
-  const audioFixture = await readFile(new URL('../../jsb.react-browser/test/fixtures/godot-4.6.1-audio.js',import.meta.url),'utf8');
+  const audioFixture = await readFile(new URL('../../test/fixtures/godot-4.8-audio.js',import.meta.url),'utf8');
   await file('engine/godot.js', patchAudioLifecycle(audioFixture).code+'\nnavigator.serviceWorker.getRegistration().then(GodotPWA.updateState.bind(null, cb));');
   for (const name of ['godot.audio.worklet.js', 'godot.audio.position.worklet.js']) await file(`engine/${name}`, '/* fixture engine */');
   await file('engine/godot.wasm', Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -70,7 +70,7 @@ async function fixture(t, certifiedSource = false) {
   assert.equal(zipped.status, 0, 'zip is available');
   const source = { commit: 'a'.repeat(40), inputs: { 'source.cpp': digest('fixture source') } }; source.snapshotHash = digest(canonical(source.inputs));
   const recipe = { command: 'scons', args: ['threads=no', 'dlink_enabled=no', 'platform=web', 'use_quickjs_ng=no'] };
-  const report = { schemaVersion: 1, kind: 'godot-js-browser-engine-build', status: certifiedSource ? 'built' : 'existing-development', source, godotSource: source, recipe, recipeSha256: digest(canonical(recipe)), builder: { sha256: digest('fixture builder') }, toolchains: { emscripten: 'fixture only' }, versionEvidence: { sha256: digest('fixture header') }, godotVersion: '4.6.1.fixture', engineTarget: 'template_debug', template: { path: archive, sha256: digest(await readFile(archive)) } };
+  const report = { schemaVersion: 1, kind: 'godot-js-browser-engine-build', status: certifiedSource ? 'built' : 'existing-development', source, godotSource: source, recipe, recipeSha256: digest(canonical(recipe)), builder: { sha256: digest('fixture builder') }, toolchains: { emscripten: 'fixture only' }, versionEvidence: { sha256: digest('fixture header') }, godotVersion: '4.8.stable.fixture', engineTarget: 'template_debug', template: { path: archive, sha256: digest(await readFile(archive)) } };
   await writeJson(resolve(root, 'engine-report.json'), report);
   const config = {
     sdk: { development: await file('sdk-development.js', 'exports.sdk="development";'), production: await file('sdk-production.js', 'exports.sdk="production";') },
@@ -86,7 +86,7 @@ async function fixture(t, certifiedSource = false) {
 test('existing template stays development and cannot become certified by a flag', async t => {
   const f = await fixture(t);
   const recorded = resolve(f.root, 'recorded.json');
-  await buildBrowserEngine({ 'existing-template': f.report.template.path, out: recorded, development: true, 'godot-version': '4.6.1', target: 'template_debug' });
+  await buildBrowserEngine({ 'existing-template': f.report.template.path, out: recorded, development: true, 'godot-version': '4.8', target: 'template_debug' });
   const result = await buildRelease({ ...f.configuration, 'engine-report': recorded });
   assert.equal(result.sourceCertified, false); assert.equal(result.certified, false);
   assert.equal((await inspectRelease(f.dir)).engine.target, 'template_debug');

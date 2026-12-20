@@ -5,7 +5,7 @@ export const RESOURCE_UID_CACHE='res://.godot/uid_cache.bin';
 const maxId=0x7fffffffffffffffn,encoder=new TextEncoder(),decoder=new TextDecoder('utf-8',{fatal:true});
 export interface ResourceUidCacheReadResult {entries:ReadonlyMap<bigint,string>;diagnostics:EngineProjectDiagnostic[]}
 
-/** Godot 4.6.1 ResourceUID::text_to_id, including its historical z/9 behavior. */
+/** Godot 4.8 ResourceUID::text_to_id, including its historical z/9 behavior. */
 export function resourceUidTextToId(text:string):bigint|undefined {
  if(!text.startsWith('uid://')||text==='uid://<invalid>')return undefined;
  let id=0n;

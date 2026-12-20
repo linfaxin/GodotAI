@@ -22,9 +22,9 @@ This repository uses local verification. Continuous integration (CI) is unnecess
 ## Installation
 
 - Clone the source code of [godot](https://github.com/godotengine/godot):
-    - `git clone git@github.com:godotengine/godot.git` or
-    - `git clone https://github.com/godotengine/godot.git`
-- The browser engine recipes target Godot `4.6.1-stable`; use the source revision recorded in the candidate's build report. See the [Worker build guide](docs/browser-worker-engine.zh-CN.md) for its fixed Web toolchain and independent build directory.
+    - `git clone --branch 4.8-stable git@github.com:godotengine/godot.git` or
+    - `git clone --branch 4.8-stable https://github.com/godotengine/godot.git`
+- Native and Web builds require [Godot 4.8-stable](docs/godot-4.8.zh-CN.md). See the [Worker build guide](docs/browser-worker-engine.zh-CN.md) for its fixed Web toolchain and independent build directory.
 - Clone this module and put it into `godot/modules/GodotJS`:
     - `git clone git@github.com:godotjs/GodotJS.git godot/modules/GodotJS` or
     - `git clone https://github.com/godotjs/GodotJS.git godot/modules/GodotJS`

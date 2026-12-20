@@ -18,7 +18,7 @@ async function libraries() {
 async function transportFixture(directory) {
   const fixture=await nativeReleaseFixture();
   delete fixture.manifest.api.ir;
-  fixture.manifest.engine.version='4.6.1';
+  fixture.manifest.engine.version='4.8';
   fixture.manifest.execution.artifactSetAbi=1;
   fixture.manifest.runtimeAbi={protocolVersion:2,host:1,audio:1,presentation:1};
   const runtimeAssets={};

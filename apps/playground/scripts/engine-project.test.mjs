@@ -51,7 +51,7 @@ test('explicit engine launch uses the new ordinary script contract while keeping
 test('product compilation rechecks import receipts against the immutable source and final outputs',async()=>{
  const source='res://picture.png',output='res://.godot/imported/picture.ctex';
  const originals=new Map([[source,bytes('source')]]),converted=new Map([[output,bytes('converted')]]);
- const inspection={resource:source,sourcePaths:[source],converter:{id:'test-png',version:'1'},target:{resourceAbi:'godot/4.6',features:{}},parameters:{quality:1}};
+ const inspection={resource:source,sourcePaths:[source],converter:{id:'test-png',version:'1'},target:{resourceAbi:'godot/4.8',features:{}},parameters:{quality:1}};
  const receipt=await createImportReceipt({...inspection,files:originals,outputFiles:converted,outputPaths:[output]});
  const files={'/main.tscn':scene,'/picture.png':[...originals.get(source)],'/.godot/imported/picture.ctex':[...converted.get(output)],'/picture.png.import':'[remap]\npath="'+output+'"\n'};
  const options={runtime:'godot',mainScene:'/main.tscn',files,importChecks:[{receipt,inspection}]};

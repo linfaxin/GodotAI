@@ -13,7 +13,7 @@ export function packProject(input: ReadonlyMap<string, Uint8Array>, options: Pac
   for (const [name, value] of [['maxBytes', options.maxBytes], ['maxFiles', options.maxFiles]] as const)
     if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) throw new BrowserBuildError('E_PCK_BUDGET', 'Invalid ' + name);
   if (input.size > (options.maxFiles ?? 10000)) throw new BrowserBuildError('E_PCK_BUDGET', 'PCK file count exceeds budget');
-  const version = options.engineVersion ?? [4, 6, 1];
+  const version = options.engineVersion ?? [4, 8, 0];
   if (version.length !== 3 || version.some(n => !Number.isSafeInteger(n) || n < 0)) throw new BrowserBuildError('E_PCK_VERSION', 'Invalid engine version');
   const align = (n: number, to: number) => Math.ceil(n / to) * to;
   const encoder = new TextEncoder(), seen = new Set<string>();

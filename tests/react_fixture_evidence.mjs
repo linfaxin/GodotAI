@@ -17,7 +17,7 @@ export async function sdkFingerprint(){
 
 export async function isolateGodotEditor(){
   const xdgConfigHome=await fs.mkdtemp(path.join(os.tmpdir(),'godot-react-qa-editor-'));
-  const directory=path.join(xdgConfigHome,'godot'),editorSettings=path.join(directory,'editor_settings-4.6.tres');
+  const directory=path.join(xdgConfigHome,'godot'),editorSettings=path.join(directory,'editor_settings-4.8.tres');
   await fs.mkdir(directory,{recursive:true});
   await fs.writeFile(editorSettings,'[gd_resource type="EditorSettings" format=3]\n\n[resource]\nGodotJS/debugger/editor_port = 0\n');
   process.env.XDG_CONFIG_HOME=xdgConfigHome;

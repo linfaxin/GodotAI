@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { canonical, digest, fail, options, required, json, writeJson, filesIn, relativePath, safePath, within, identity, assertCommit, assertHash, inspectRelease, assertSourcePatchChains, assertRuntimeWriteBuildProof, assertRuntimePropertiesBuildProof, assertGameProbeBuildProof,assertInputScriptBuildProof,assertInputScriptRuntimeExports,assertRuntimeCallBuildProof,assertScriptDiagnosticsBuildProof } from './web-release-utils.mjs';
 import { patchOptionalPwa, OPTIONAL_PWA_PATCH } from './patch-web-optional-pwa.mjs';
-import { patchAudioLifecycle, AUDIO_LIFECYCLE_PATCH } from './patch-web-audio-lifecycle.mjs';
+import { checkAudioGlue, AUDIO_LIFECYCLE_PATCH } from './patch-web-audio-lifecycle.mjs';
 import {loadProductionApiProfiles,buildEngineVendor,assembleFullEngineRelease} from '../../apps/playground/scripts/full-engine-release.mjs';
 import {createTypeSnapshot} from '../../apps/playground/scripts/build-shell.mjs';
 import { assertGame2dCertification } from './game-2d-evidence.mjs';
@@ -84,7 +84,7 @@ export async function buildRelease(configuration) {
         assertGameProbeBuildProof(report, {wasmSha256, javascriptSha256: digest(bytes)});
         assertInputScriptBuildProof(report, {wasmSha256, javascriptSha256: digest(bytes)});
         if (inputScriptWasm) assertInputScriptRuntimeExports(bytes, inputScriptWasm);
-        for (const [apply, patchId] of [[patchOptionalPwa, OPTIONAL_PWA_PATCH], [patchAudioLifecycle, AUDIO_LIFECYCLE_PATCH]]) {
+        for (const [apply, patchId] of [[patchOptionalPwa, OPTIONAL_PWA_PATCH], [checkAudioGlue, AUDIO_LIFECYCLE_PATCH]]) {
           const beforeSha256 = digest(bytes);
           const sourcePatch = report.recipe?.patches?.find(patch => patch.patchId === patchId);
           // Optimizers may remove the marker comment. A successful source build

@@ -8,12 +8,12 @@ import {isSourceCertified} from './engine-build-proof.mjs';
 
 /** The namespace covers all resolved build switches. Scheduling alone does not
  * change it; ThinLTO's link parallelism is a real recorded linker argument. */
-export function browserEnginePaths({repository,godotVersion='4.6.1.stable',profile='full-engine-v1',target='template_debug',lto='none',moduleMode='baseline',jobs=4,executionModel='window'}){
- const args=engineBuildArgs({godotVersion,profile,target,lto,moduleMode,jobs,executionModel});
+export function browserEnginePaths({repository,godotVersion='4.8.stable',profile='full-engine-v1',target='template_debug',lto='none',moduleMode='baseline',jobs=4,executionModel='window'}){
+ const args=engineBuildArgs({profile,target,lto,moduleMode,jobs,executionModel});
  // The baseline SCons switches can be identical across incompatible source trees.
- // Keep existing 4.6.1 artifacts discoverable under their original paths.
  const version=godotRelease(godotVersion);
- const configurationId=digest(canonical({version:1,...(version==='4.6.1'?{}:{godotVersion:version}),args:args.filter(value=>!/^\-j\d+$/.test(value))}));
+ if(version!=='4.8')throw Error('E_ENGINE_VERSION: Expected Godot 4.8-stable, got '+godotVersion);
+ const configurationId=digest(canonical({version:1,godotVersion:version,args:args.filter(value=>!/^\-j\d+$/.test(value))}));
  const parts=[profile,...(executionModel==='window'?[]:[executionModel]),target,moduleMode,lto,configurationId.slice(0,16)];
  const artifactDirectory=path.resolve(repository,'work/playground',...parts);
  return {configurationId,artifactDirectory,reportPath:path.join(artifactDirectory,'engine-report.json'),templatePath:path.join(artifactDirectory,'engine-template.zip'),buildDirectory:path.resolve(repository,'../work/godotjs-web',...parts)};
@@ -79,7 +79,7 @@ export async function resolvePlaygroundEngine(configuration){
  const selected={profile:configuration.profile??report?.runtimeProfile??'full-engine-v1',target:configuration.target??report?.engineTarget??'template_debug',lto:configuration.lto??variant.lto??'none',moduleMode:configuration.moduleMode??variant.moduleMode??'baseline',jobs:configuration.jobs??variant.jobs??4,executionModel:configuration.executionModel??variant.executionModel??'window'};
  getEngineProfile(selected.profile);
  const source=configuration.godotSource?sourceVersion(configuration.godotSource):undefined;
- const godotVersion=configuration.godotVersion??source??report?.godotVersion??'4.6.1.stable';
+ const godotVersion=configuration.godotVersion??source??report?.godotVersion??'4.8.stable';
  if(source&&godotRelease(source)!==godotRelease(godotVersion))throw Error('E_PLAYGROUND_ENGINE_REPORT: Godot source and requested version differ');
  const defaults=browserEnginePaths({...selected,repository,godotVersion});
  if(!reportPath&&!configuration.templatePath&&await exists(defaults.reportPath)){

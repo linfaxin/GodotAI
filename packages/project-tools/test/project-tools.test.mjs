@@ -80,7 +80,7 @@ test('supplied multi-source maps preserve source indices and source contents',()
 
 test('resource receipts track conversion inputs, target, parameters, dependencies and outputs',async()=>{
  const sources=new Map([['res://image.png',enc.encode('png')],['res://palette.json',enc.encode('palette')]]),outputs=new Map([['res://.godot/imported/image.ctex',enc.encode('converted')]]);
- const inspection={resource:'res://image.png',uid:'uid://bb',files:sources,converter:{id:'png-to-ctex',version:'1'},target:{resourceAbi:'godot/4.6',features:{compression:'lossless'}},parameters:{scale:1},sourcePaths:[...sources.keys()]};
+ const inspection={resource:'res://image.png',uid:'uid://bb',files:sources,converter:{id:'png-to-ctex',version:'1'},target:{resourceAbi:'godot/4.8',features:{compression:'lossless'}},parameters:{scale:1},sourcePaths:[...sources.keys()]};
  const receipt=await createImportReceipt({...inspection,outputFiles:outputs,outputPaths:[...outputs.keys()]});
  const document=await createEngineProjectDocument({files:files(),launch:{kind:'scene',source:'project'},importReceipts:[receipt]});
  assert.deepEqual((await readProjectDocument(await writeProjectDocument(document))).document.importReceipts,[receipt]);

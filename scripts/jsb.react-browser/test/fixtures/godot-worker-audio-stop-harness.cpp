@@ -11,7 +11,7 @@ static int native_allocations = 0, instantiations = 0, starts = 0, mixes = 0, re
 static std::vector<float> registered;
 #define ERR_FAIL_COND_MSG(condition, message) do { if (condition) { ++native_errors; return; } } while (false)
 #define EM_ASM_INT(...) (++admission_calls, admission_result)
-struct Math { static bool is_finite(double value) { return std::isfinite(value); } };
+struct Math { static float round(float value) { return std::round(value); } static bool is_finite(double value) { return std::isfinite(value); } };
 struct CharString { std::string value; const char *get_data() const { return value.c_str(); } };
 struct String {
  std::string value;
@@ -57,7 +57,7 @@ struct AudioSample {
  enum class LoopMode { LOOP_DISABLED, LOOP_FORWARD, LOOP_PINGPONG, LOOP_BACKWARD };
  LoopMode loop_mode = LoopMode::LOOP_FORWARD;
  Ref<AudioStream> stream;
- int loop_begin = 0, loop_end = 25;
+ int sample_rate = 200, loop_begin = 0, loop_end = 50;
 };
 class AudioDriverWeb {
  int mix_rate = 100;

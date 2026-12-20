@@ -8,17 +8,17 @@ import {spawnSync} from 'node:child_process';
 import {patchWorkerRuntimeFile,WORKER_RUNTIME_PATHS} from '../../release/patch-web-worker-runtime.mjs';
 
 const nativePath='servers/audio/audio_server.cpp';
-const original=await readFile(new URL('./fixtures/godot-4.6.1-audio-server.cpp',import.meta.url),'utf8');
-const safeList=await readFile(new URL('./fixtures/godot-4.6.1-safe-list.h',import.meta.url),'utf8');
+const original=await readFile(new URL('../../test/fixtures/godot-4.8-audio-server.cpp',import.meta.url),'utf8');
+const safeList=await readFile(new URL('../../test/fixtures/godot-4.8-safe-list.h',import.meta.url),'utf8');
 const sha=source=>createHash('sha256').update(source).digest('hex');
 const method=source=>source.match(/void AudioServer::finish\(\) \{[\s\S]*?\n\}/)?.[0];
 const patched=patchWorkerRuntimeFile(nativePath,original).code;
 const deletion=original.match(/void AudioServer::_delete_stream_playback_list_node\([^]*?\n\}/)?.[0];
 assert(method(original)&&method(patched)&&deletion);
 
-test('shutdown patch pins upstream 4.6.1, composes once, and rejects changed or partial ownership cleanup',()=>{
- assert.equal(sha(original),'d1b2e1c2cc909035f836d7446b07190788e8f41e4a4d59218be50f9a4096fe22');
- assert.equal(sha(safeList),'b9cd8f7c2faf6bf906fbc7a09b84e7503792c34618405ce43159740986a98aff');
+test('shutdown patch pins upstream 4.8, composes once, and rejects changed or partial ownership cleanup',()=>{
+ assert.equal(sha(original),'fe8cdc3653a62c7232e12e50bec58b17ce41aa9ca6565e06c2cfd11fd54bcdea');
+ assert.equal(sha(safeList),'6863e310c7ea2a7241f7565579e5bc29622f6c313146b28b69a174072ca9520a');
  assert(WORKER_RUNTIME_PATHS.includes(nativePath));assert.equal(WORKER_RUNTIME_PATHS.length,10);
  assert.equal(patchWorkerRuntimeFile(nativePath,original).changed,true);assert.equal(patchWorkerRuntimeFile(nativePath,patched).changed,false);
  for(const changed of [original+'\n// drift',patched.replace('sample_playback_list.clear();','sample_playback_list.clear(); // altered'),patched.replace('playback_list.maybe_cleanup();\n\t{','playback_list.maybe_cleanup();\n\t/* partial */ {')])assert.throws(()=>patchWorkerRuntimeFile(nativePath,changed),/E_WORKER_RUNTIME_PATCH_UNSUPPORTED/);
@@ -79,7 +79,16 @@ struct AudioDriverManager {static Driver driver;static int get_driver_count(){re
 Driver AudioDriverManager::driver;
 class AudioServer {
 public:
+ struct StreamCount {
+  int value = 0;
+  int postdecrement() { return value--; }
+  void set(int count) { value = count; }
+ } playback_stream_count;
  struct AudioStreamPlaybackListNode {
+  struct {
+   bool removed = false;
+   bool set_if_clear() { if (removed) return false; removed = true; return true; }
+  } removed_from_playback_list;
   enum PlaybackState {PLAYING,FADE_OUT_TO_DELETION,AWAITING_DELETION};
   std::atomic<PlaybackState> state=PLAYING;Ref<AudioStreamPlayback> stream_playback;
   std::atomic<AudioStreamPlaybackBusDetails*>bus_details=nullptr;AudioStreamPlaybackBusDetails*prev_bus_details=nullptr;
@@ -88,7 +97,7 @@ public:
  SafeList<AudioStreamPlaybackBusDetails*>bus_details_graveyard,bus_details_graveyard_frame_old;
  std::vector<Ref<AudioSamplePlayback>>sample_playback_list;std::vector<Bus*>buses;
  void finish();void _delete_stream_playback_list_node(AudioStreamPlaybackListNode*);
- AudioStreamPlaybackListNode*add(std::shared_ptr<AudioStreamPlayback> playback,AudioStreamPlaybackListNode::PlaybackState state){auto*node=new AudioStreamPlaybackListNode;node->stream_playback=Ref<AudioStreamPlayback>(std::move(playback));node->state.store(state);node->bus_details.store(new AudioStreamPlaybackBusDetails);node->prev_bus_details=new AudioStreamPlaybackBusDetails;playback_list.insert(node);return node;}
+ AudioStreamPlaybackListNode*add(std::shared_ptr<AudioStreamPlayback> playback,AudioStreamPlaybackListNode::PlaybackState state){auto*node=new AudioStreamPlaybackListNode;node->stream_playback=Ref<AudioStreamPlayback>(std::move(playback));node->state.store(state);node->bus_details.store(new AudioStreamPlaybackBusDetails);node->prev_bus_details=new AudioStreamPlaybackBusDetails;playback_list.insert(node); ++playback_stream_count.value;return node;}
 };
 ${deletion.replace('delete p;', '++node_deletes; delete p;')}
 ${finish}

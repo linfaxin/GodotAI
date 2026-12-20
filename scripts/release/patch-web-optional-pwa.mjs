@@ -1,4 +1,4 @@
-/** Tracked Godot 4.6.1 JavaScript-glue compatibility patch. Cross-site sandboxed
+/** Tracked Godot 4.8 JavaScript-glue compatibility patch. Cross-site sandboxed
  * previews can deny ServiceWorker.getRegistration; this optional PWA discovery
  * must not emit an unhandled rejection. No native or WASM bytes are changed. */
 import { readFile, writeFile } from 'node:fs/promises';
@@ -10,7 +10,7 @@ export function patchOptionalPwa(code) {
   if (code.includes(OPTIONAL_PWA_PATCH)) return { code, changed: false, patchId: OPTIONAL_PWA_PATCH };
   const pattern = /navigator\.serviceWorker\.getRegistration\(\)\.then\(GodotPWA\.updateState\.bind\(null,\s*cb\)\)/g;
   const matches = [...code.matchAll(pattern)];
-  if (matches.length !== 1) throw new Error(`E_PWA_PATCH_UNSUPPORTED: expected one Godot 4.6.1 PWA callback, found ${matches.length}`);
+  if (matches.length !== 1) throw new Error(`E_PWA_PATCH_UNSUPPORTED: expected one Godot 4.8 PWA callback, found ${matches.length}`);
   const match = matches[0];
   if (code.slice(match.index + match[0].length).trimStart().startsWith('.catch(')) return { code, changed: false, patchId: OPTIONAL_PWA_PATCH };
   return { code: code.replace(pattern, call => `${call}.catch(function () { /* ${OPTIONAL_PWA_PATCH}: optional third-party PWA discovery */ })`), changed: true, patchId: OPTIONAL_PWA_PATCH };

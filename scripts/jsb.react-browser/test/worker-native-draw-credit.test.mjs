@@ -8,14 +8,14 @@ import {spawnSync} from 'node:child_process';
 import {runInNewContext} from 'node:vm';
 import {patchWorkerRuntimeFile,WORKER_RUNTIME_PATHS} from '../../release/patch-web-worker-runtime.mjs';
 
-const original=await readFile(new URL('./fixtures/godot-4.6.1-main.cpp',import.meta.url),'utf8');
+const original=await readFile(new URL('../../test/fixtures/godot-4.8-main.cpp',import.meta.url),'utf8');
 const patched=patchWorkerRuntimeFile('main/main.cpp',original).code;
 const draw=source=>source.slice(source.indexOf('\tGodotProfileZoneGrouped(_profile_zone, "RenderingServer::draw");'),source.indexOf('\n\tprocess_ticks =',source.indexOf('\tGodotProfileZoneGrouped(_profile_zone, "RenderingServer::draw");')));
 const helper=patched.slice(patched.indexOf('#ifdef WEB_ENABLED\n#include <emscripten/emscripten.h>'),patched.indexOf('\n/* Static members */'));
 const iteration=source=>source.slice(source.indexOf('bool Main::iteration() {'),source.indexOf('\nvoid Main::cleanup('));
 
 test('checked draw patch is pinned, idempotent, ten-path and leaves the rest of iteration byte-identical',()=>{
- assert.equal(createHash('sha256').update(original).digest('hex'),'248f7e34fbe5aa3a65275420264af33cca7d29e0ce353120a90b9aaf23e8927c');
+ assert.equal(createHash('sha256').update(original).digest('hex'),'8ae41f727f4825757293fc992658b2b29bd515df6714b8c7816ea97be9a06857');
  assert.equal(WORKER_RUNTIME_PATHS.length,10);
  assert.equal(patchWorkerRuntimeFile('main/main.cpp',patched).changed,false);
  assert.throws(()=>patchWorkerRuntimeFile('main/main.cpp',patched.replace('godot_worker_draw_step_debt += scaled_step;','godot_worker_draw_step_debt = scaled_step;')),/E_WORKER_RUNTIME_PATCH_UNSUPPORTED/);
@@ -72,7 +72,12 @@ static void close(double a,double b){assert(std::abs(a-b)<1e-10);}
 int main(){auto*r=RenderingServer::get_singleton();auto*e=Engine::get_singleton();reset();
 #ifdef WEB_ENABLED
  credit=false;iterate(.1);iterate(.2);iterate(0);assert(r->steps.empty()&&e->frames==0&&physics==3&&process==3&&audio==3);credit=true;iterate(.4);assert(r->steps.size()==1&&e->frames==1);close(r->steps.back(),.7);iterate(.01);close(r->steps.back(),.01);
- reset();credit=false;r->enabled=false;iterate(.2);assert(r->steps.empty()&&checks==0);RD::get_singleton()->pending=true;iterate(.3);assert(r->steps.size()==1&&!r->presents.back()&&checks==0);close(r->steps.back(),.3);
+ reset();credit=false;r->enabled=false;iterate(.2);assert(r->steps.empty()&&checks==0);RD::get_singleton()->pending=true;iterate(.3);
+#ifdef RD_ENABLED
+ assert(r->steps.size()==1&&!r->presents.back()&&checks==0);close(r->steps.back(),.3);
+#else
+ assert(r->steps.empty()&&checks==0);
+#endif
  reset();credit=false;OS::get_singleton()->low=true;r->changed=false;iterate(.4);assert(checks==0);r->changed=true;iterate(.2);assert(r->changed&&r->steps.empty());credit=true;iterate(.1);close(r->steps.back(),.3);
  reset();credit=false;force_redraw_requested=true;iterate(.25);assert(force_redraw_requested&&r->steps.empty());credit=true;iterate(.5);assert(!force_redraw_requested);close(r->steps.back(),.75);
  reset();credit=false;DisplayServer::get_singleton()->window=false;force_redraw_requested=true;iterate(.3);assert(r->steps.empty()&&checks==0&&force_redraw_requested);DisplayServer::get_singleton()->additional=true;iterate(.2);credit=true;iterate(.1);close(r->steps.back(),.3);
@@ -92,7 +97,7 @@ test('production C++ draw boundary preserves simulation, shader time, user rende
  assert.equal(spawnSync(compiler,['--version'],{stdio:'ignore'}).status,0,'native compiler is required');
  const directory=await mkdtemp(join(tmpdir(),'worker-native-draw-'));t.after(()=>rm(directory,{recursive:true,force:true}));
  const code=harness.replace('\nHELPER\n','\n'+helper.replace(/^#include[^\n]*\n/gm,'')+'\n').replace('\nDRAW\n','\n'+draw(patched)+'\n');
- for(const [name,defines]of [['web-xr',['WEB_ENABLED']],['web-no-xr',['WEB_ENABLED','XR_DISABLED']],['native',[]]]){
+ for(const [name,defines]of [['web-xr',['WEB_ENABLED','RD_ENABLED']],['web-no-xr',['WEB_ENABLED','XR_DISABLED']],['native',['RD_ENABLED']]]){
   const file=join(directory,name+'.cpp'),binary=join(directory,name);await writeFile(file,code);
   const build=spawnSync(compiler,['-std=c++17','-O1',...defines.map(v=>'-D'+v),file,'-o',binary],{encoding:'utf8',timeout:20000});assert.equal(build.status,0,name+': '+build.stderr);
   const run=spawnSync(binary,[],{encoding:'utf8',timeout:10000});assert.equal(run.status,0,name+': '+run.stderr+' '+run.stdout);
