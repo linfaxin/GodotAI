@@ -1,4 +1,5 @@
 import { print } from "godot";
+import { impl } from "godot-jsb";
 
 export const TEST_COMPLETION_SENTINEL = "GODOTJS_TEST_PROJECT_COMPLETED";
 export const TEST_FAILURE_SENTINEL_PREFIX = "GODOTJS_TEST_PROJECT_FAILED:";
@@ -61,5 +62,5 @@ export function reportTestCompleted(): void {
 		return;
 	}
 	// GodotJS filters console.log in native release builds.
-	print(TEST_COMPLETION_SENTINEL);
+	print(`${TEST_COMPLETION_SENTINEL} impl=${impl}`);
 }

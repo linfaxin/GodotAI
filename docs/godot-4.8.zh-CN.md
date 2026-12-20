@@ -68,7 +68,8 @@ common=(-j4 skip_js_runtime=yes debug_symbols=no modules_enabled_by_default=no
 
 `GODOT` 用于生成测试项目的 TypeScript 声明。显式指定矩阵使用的运行时、导出器和模板。
 矩阵在生成类型前核对各编辑器的版本，并从 Linux 发布版和 Web 的启动日志中核对模板版本。
-即使传入 `--skip-builds`，混用 4.6.1 和 4.8 也会令测试失败。
+具名后端目标还会核对测试项目报告的 `godot-jsb.impl`。即使传入 `--skip-builds`，
+混用 4.6.1 和 4.8，或把 V8 当作 QuickJS 运行，都会令测试失败。
 
 ```bash
 export GODOT="$N/bin/godot.linuxbsd.editor.x86_64"
@@ -142,6 +143,7 @@ node scripts/test/build-browser-engine.mjs --godot-source "$SOURCE" \
   --build-dir "$WORK/proxy" --out "$WORK/proxy.json" --target template_release \
   --profile engine-2d-v1 --execution-model proxy-pthread --jobs 2
 GODOTJS_WEB_ENGINE_REPORT="$WORK/proxy.json" GODOT_XR_GPU_TEST=1 pnpm test:browser:unit
+node scripts/test/browser-pthread-integration.mjs --engine-report "$WORK/proxy.json" --out "$WORK/pthread"
 node scripts/test/web-worker-transfer-probe.mjs --report "$WORK/proxy.json" \
   --out "$WORK/transfer" --rounds 100 --batch 64
 ```

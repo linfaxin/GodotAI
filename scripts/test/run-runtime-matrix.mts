@@ -297,10 +297,30 @@ function runHostProject(label: string, binaryPath: string) {
     checkProjectOutput(label, output);
 }
 
+// Release targets select a build mode, not a particular JavaScript backend.
+const backendPrefixes: Record<string, string> = {
+    "host-v8": "v8-",
+    "host-qjs": "quickjs-",
+    "host-jsc": "JavaScriptCore",
+    "web-browser": "jsbi-",
+    "web-qjs": "quickjs-",
+};
+
+function backendMismatch(label: string, output: string) {
+    const expected = backendPrefixes[label];
+    const impl = output.match(/GODOTJS_TEST_PROJECT_COMPLETED impl=(\S+)/)?.[1];
+    return expected && !impl?.startsWith(expected)
+        ? `${label} reported impl=${impl ?? "unknown"}, expected ${expected}`
+        : null;
+}
+
 function checkProjectOutput(label: string, output: string) {
     if (!output.includes(testSentinel)) {
         throw new Error(`${label} did not reach sentinel log: ${testSentinel}`);
     }
+
+    const mismatch = backendMismatch(label, output);
+    if (mismatch) throw new Error(mismatch);
 
     const failureLines = collectFailureSentinelLines(output);
     if (failureLines.length > 0) {
@@ -822,7 +842,7 @@ async function runWebProject(label: string, exporterPath: string, templatePath: 
                         console.log(`[${label}] ${line}`);
                     }
                     if (line.includes(testSentinel)) {
-                        const mismatch = versionMismatch(label, engineVersion, expected);
+                        const mismatch = versionMismatch(label, engineVersion, expected) ?? backendMismatch(label, line);
                         if (mismatch) {
                             rejectWithTail(mismatch);
                             return;
