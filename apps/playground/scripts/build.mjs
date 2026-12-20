@@ -5,7 +5,7 @@ import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
 import {build} from "esbuild";
 import {catalog} from "../src/catalog.ts";
-import {describeResourceTool,prepareAssets} from "./prepare-assets.mjs";
+import {describeResourceTool,prepareAssets,readResourceInputs} from "./prepare-assets.mjs";
 import {buildFrontend} from "./build-frontend.mjs";
 import {buildPreviewHost} from './build-preview-host.mjs';
 import {buildDemoRuntime} from './build-demo-runtime.mjs';
@@ -38,16 +38,23 @@ const workspace=path.resolve(argument('--work-dir')??path.join(repo,'work/playgr
 if([repo,app,seedProject,dist].some(directory=>directory===workspace||directory.startsWith(workspace+path.sep))||workspace.startsWith(seedProject+path.sep)||workspace.startsWith(dist+path.sep))throw Error('Build work directory must be a dedicated workspace independent of source project and output');
 const exporter=await describeResourceTool(host,engineReport?.godotVersion);
 await fs.mkdir(workspace,{recursive:true});
-if(!process.argv.includes('--skip-assets')){await fs.rm(project,{recursive:true,force:true});await fs.mkdir(project,{recursive:true});for(const name of ['project.godot','main.tscn','shaders'])await fs.cp(path.join(seedProject,name),path.join(project,name),{recursive:true});}
-else{const prepared=argument('--resource-project');if(prepared){await fs.rm(project,{recursive:true,force:true});await fs.cp(path.resolve(prepared),project,{recursive:true});}await fs.access(path.join(project,'generated/assets.js'));}
+if(!process.argv.includes('--skip-assets')){
+ await fs.rm(project,{recursive:true,force:true});await fs.mkdir(project,{recursive:true});
+ for(const name of ['project.godot','main.tscn','shaders'])await fs.cp(path.join(seedProject,name),path.join(project,name),{recursive:true});
+ await prepareAssets({runtimeProfile,project,godotVersion:exporter.version,workDirectory:path.join(workspace,'asset-project'),importer:process.env.GODOT_IMPORTER??host});
+}else{
+ const prepared=argument('--resource-project');
+ if(prepared){await fs.rm(project,{recursive:true,force:true});await fs.cp(path.resolve(prepared),project,{recursive:true});}
+ await fs.access(path.join(project,'generated/assets.js'));
+}
+const resourceInputs=await readResourceInputs(project,runtimeProfile,exporter.version);
 const verifyTemplate=async()=>{if(sha(await fs.readFile(template))!==templateHash)throw Error("Web template changed during export; finish the engine build, then rebuild the playground.");if(engineReportPath&&sha(await fs.readFile(engineReportPath))!==engineReportSha256)throw Error('Engine report changed during export; rebuild the playground.');};
 const write=(name,text)=>fs.writeFile(path.join(dist,name),text);
-await fs.mkdir(dist,{recursive:true});await fs.mkdir(path.join(project,".godot/GodotJS"),{recursive:true});await fs.mkdir(path.join(project,"generated"),{recursive:true});
+await fs.mkdir(dist,{recursive:true});await fs.mkdir(path.join(project,".godot/GodotJS"),{recursive:true});
 await invalidateSiteDelivery(dist);
 await fs.rm(path.join(dist,'engine-release.json'),{force:true});
 if(!process.argv.includes("--skip-sdk-build")){console.log("Building engine and React SDK");console.log(run('pnpm',['--filter','@godot-js/react-browser...','build'],repo));}
 const sdkBuild=await proveWorkerSdkBuild(repo);
-if(!process.argv.includes("--skip-assets"))await prepareAssets({runtimeProfile,project,godotVersion:exporter.version,workDirectory:path.join(workspace,'asset-project'),importer:process.env.GODOT_IMPORTER??host});
 const publicCatalog=await Promise.all(profileCatalog(catalog,runtimeProfile).map(async demo=>({...demo,runtime:'react',source:await fs.readFile(path.join(app,'src/demos',demo.file),'utf8')})));
 await write('catalog.json',JSON.stringify(publicCatalog));
 for(const name of ['host.ts','generated/vendor.js','generated/defaults.js','.godot/GodotJS/host.js'])await fs.rm(path.join(project,name),{force:true});
@@ -90,7 +97,6 @@ await fs.copyFile(path.join(project,'generated/assets.js'),path.join(dist,'resou
 await buildDemoRuntime(dist,{project:path.join(dist,'resource-inputs'),runtimeProfile});
 await buildFrontend(dist,undefined,{runtimeProfile,previewHost,executionModel,engineTarget:target,playtest:fullRelease.runtimeAbi?.playtest===1});
 await write('shell-profile.json',JSON.stringify({schemaVersion:2,runtimeProfile,executionModel,shellOnly:false}));
-const resourceInputs=JSON.parse(await fs.readFile(path.join(project,'generated/resource-inputs.json'),'utf8'));
 const resourceReport={...resourceInputs,conversionImporter:runtimeProfile==='engine-2d-v1'?null:resourceInputs.importer,importer:exporter,exporter,template:{sha256:templateHash,target},engineReleaseId:fullRelease.id,generatedManifest:{path:'resource-inputs/generated/assets.js',sha256:sha(await fs.readFile(path.join(dist,'resource-inputs/generated/assets.js')))},output:{path:'engine/game.pck',bytes:(await fs.stat(path.join(dist,'engine/game.pck'))).size,sha256:sha(await fs.readFile(path.join(dist,'engine/game.pck')))},demoPack:{path:'demo-resources.pck',sha256:sha(await fs.readFile(path.join(dist,'demo-resources.pck')))}};
 await write('resource-build.json',JSON.stringify(resourceReport,null,2)+'\n');
 await fs.mkdir(path.join(dist,'assets'),{recursive:true});

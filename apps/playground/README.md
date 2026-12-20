@@ -331,7 +331,9 @@ pnpm --filter @godot-js/playground build
 pnpm --filter @godot-js/playground dev
 ```
 
-For an already prepared resource tree, `node apps/playground/scripts/build.mjs --skip-assets` reuses the imported sources. `build:frontend` refreshes an existing release's shell and demo runtime while reusing its engine. Before changing site files or delivery variants, it checks the frozen SDK and, when `runtimeCall`, `gameProbe` or `inputScript` is declared, the actual JavaScript and WASM against the build report. Input Script also requires the sealed snake and camel browser captures for those engine bytes. The declaration inputs must also match. Rebuild the complete release to consume a new SDK or engine.
+Reuse prepared assets with `node apps/playground/scripts/build.mjs --skip-assets --resource-project /path/to/export-project` or pass the original `--work-dir` with `--skip-assets`. The runtime profile must match. For `full-engine-v1`, the model importer and exporter must also use the same Godot release. Run without `--skip-assets` to regenerate incompatible assets.
+
+`build:frontend` refreshes an existing release's shell and demo runtime while reusing its engine. Before changing site files or delivery variants, it checks the frozen SDK and, when `runtimeCall`, `gameProbe` or `inputScript` is declared, the actual JavaScript and WASM against the build report. Input Script also requires the sealed snake and camel browser captures for those engine bytes. The declaration inputs must also match. Rebuild the complete release to consume a new SDK or engine.
 
 Build, dev and test commands use Worker in `dist`, `dist-2d-debug`, `dist-2d-release` and `dist-full-release`. Explicit `--out`, `PLAYGROUND_DIRECTORY` and `PLAYGROUND_TEST_DIRECTORY` override locations. Frontend refresh for Worker sites requires artifact receipt v2. Rebuild older releases with the ordinary build command. Shell-only test fixtures use `dist-shell`, and SDK conformance uses `dist-conformance`.
 

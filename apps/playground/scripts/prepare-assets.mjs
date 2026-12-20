@@ -17,6 +17,15 @@ export async function describeResourceTool(executable, expectedVersion){
   if(!isResourceToolVersion(version,expectedVersion))throw Error(`Resource tool uses Godot ${version}, expected ${expectedVersion??'4.6.1 or 4.8 stable'}`);
   return {path:binary,version,sha256:createHash("sha256").update(await fs.readFile(binary)).digest("hex")};
 }
+export async function readResourceInputs(project,runtimeProfile,godotVersion){
+  const inputs=JSON.parse(await fs.readFile(path.join(project,'generated/resource-inputs.json'),'utf8'));
+  if(inputs.runtimeProfile!==runtimeProfile)throw Error(`Prepared assets use ${inputs.runtimeProfile}, expected ${runtimeProfile}`);
+  const version=inputs.importer?.version;
+  if(runtimeProfile!=='engine-2d-v1'&&!isResourceToolVersion(version,godotVersion)){
+    throw Error(`Model importer uses Godot ${version??'unknown'}, expected ${godotVersion}. Rebuild without --skip-assets.`);
+  }
+  return inputs;
+}
 export async function prepareAssets(options={}){
   const preparerSha256=createHash('sha256').update(await fs.readFile(fileURLToPath(import.meta.url))).digest('hex');
   const runtimeProfile=options.runtimeProfile??"full-engine-v1",profile=getEngineProfile(runtimeProfile),twoD=runtimeProfile==="engine-2d-v1";

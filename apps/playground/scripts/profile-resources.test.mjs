@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {catalog} from '../src/catalog.ts';
 import {TWO_D_ASSET_IDS,profileCatalog,assertResourceManifest} from './profile-resources.mjs';
-import {prepareAssets} from './prepare-assets.mjs';
+import {prepareAssets,readResourceInputs} from './prepare-assets.mjs';
 import {verifyResourcePack} from './build-demo-runtime.mjs';
 
 test('registered 2D catalog includes all four native 2D examples and full keeps eight',()=>{
@@ -28,13 +28,23 @@ test('2D resource preparation has an explicit closed asset set and isolated outp
  const hub=await readFile(path.join(project,'asset-hub.tres'),'utf8');
  assert(!/Mesh|Shape3D|Environment/.test(hub));
  assert(!(await readdir(path.join(project,'assets/derived'))).includes('old-3d-model.res'));
- const receipt=JSON.parse(await readFile(path.join(project,'generated/resource-inputs.json'),'utf8'));
+ const receipt=await readResourceInputs(project,'engine-2d-v1','4.8.stable');
  assert.equal(receipt.runtimeProfile,'engine-2d-v1');assert.equal(receipt.demoApiVersion,1);
  assert.equal(Object.keys(receipt.inputs).length,14); // eight PNGs, three sounds, three shaders
  assert(receipt.inputs['project/shaders/hologram.gdshader']);
  assert.equal(receipt.importer,null);assert.deepEqual(receipt.models,{});
  assertResourceManifest({assets,models:{}},'engine-2d-v1');
  assert.throws(()=>assertResourceManifest({assets:{...assets,model:{uri:'res://assets/model.res',type:'Mesh'}},models:{}},'engine-2d-v1'),/asset set|3D/);
+});
+
+test('reused model assets must match the export profile and Godot release',async t=>{
+ const project=await mkdtemp(path.join(os.tmpdir(),'model-resources-'));t.after(()=>rm(project,{recursive:true,force:true}));
+ await mkdir(path.join(project,'generated'));
+ const inputs={runtimeProfile:'full-engine-v1',importer:{version:'4.6.1.stable.official'}};
+ await writeFile(path.join(project,'generated/resource-inputs.json'),JSON.stringify(inputs));
+ await assert.rejects(readResourceInputs(project,'full-engine-v1','4.8.stable'),/4\.6\.1.*expected 4\.8/);
+ await assert.rejects(readResourceInputs(project,'engine-2d-v1','4.8.stable'),/expected engine-2d-v1/);
+ assert.deepEqual(await readResourceInputs(project,'full-engine-v1','4.6.1.stable.custom_build'),inputs);
 });
 
 test('resource closure rejects missing roots and removed imported/remapped dependencies',()=>{
