@@ -13,6 +13,7 @@ import { canonical, digest, fail, options, required, writeJson,
   SCRIPT_DIAGNOSTICS_EXPORT, assertScriptDiagnosticsBuildProof, scriptDiagnosticsBuildTarget,
   assertRuntimeCallBuildProof, GAME_PROBE_EXPORTS, assertGameProbeBuildProof, assertInputScriptBuildProof,
 } from '../release/web-release-utils.mjs';
+import { checkBuildVersion, godotRelease } from '../release/godot-version.mjs';
 import { applyWebEnginePatches } from '../release/patch-web-engine.mjs';
 import { INPUT_SCRIPT_PATCH, INPUT_SCRIPT_EXPORTS } from '../release/patch-web-input-script.mjs';
 import { GAME_PROBE_PATCH } from '../release/patch-web-game-probe.mjs';
@@ -207,9 +208,11 @@ export async function buildBrowserEngine(configuration) {
   const builder = { path: 'scripts/test/build-browser-engine.mjs', sha256: digest(await readFile(fileURLToPath(import.meta.url))) };
   if (configuration['existing-template']) {
     if (!configuration.development) fail('E_BROWSER_UNCERTIFIED', '--existing-template requires --development; its source provenance cannot be reconstructed');
+    const godotVersion = configuration['godot-version'];
+    if (godotRelease(godotVersion) !== '4.8') fail('E_ENGINE_VERSION', 'Pass --godot-version for a Godot 4.8-stable template');
     const template = resolve(configuration['existing-template']);
     const report = { schemaVersion: 1, kind: 'godot-js-browser-engine-build', runtimeProfile:configuration.profile??configuration.runtimeProfile??'legacy-profiles-v1', status: 'existing-development', sourceCertified: false, builder,
-      godotVersion: configuration['godot-version'] ?? 'unknown', engineTarget: configuration.target ?? 'unknown', pckVersion: 3,
+      godotVersion, engineTarget: configuration.target ?? 'unknown', pckVersion: 3,
       source: { commit: 'unknown', snapshotHash: 'unknown', observation: 'An existing template is not bound to the current checkout.' }, godotSource: { commit: 'unknown', snapshotHash: 'unknown' },
       recipe: { command: 'unknown', args: [], observation: 'Original executed build recipe is unavailable.' },
       template: { path: template, sha256: digest(await readFile(template)), bytes: (await lstat(template)).size } };
@@ -224,6 +227,7 @@ export async function buildBrowserEngine(configuration) {
   for (const source of [sourceRoot, moduleRoot]) {
     if (source === destination || destination.startsWith(`${source}${sep}`) || source.startsWith(`${destination}${sep}`)) fail('E_BROWSER_BUILD_DIR', '--build-dir must be independent of both source trees');
   }
+  checkBuildVersion(sourceRoot, destination);
   // Copy only when first preparing a build tree. Subsequent builds resync source
   // bytes without copying object files into or out of the developer checkout.
   await mkdir(destination, { recursive: true });
@@ -289,7 +293,8 @@ export async function buildBrowserEngine(configuration) {
     if(resolvedBuildOptions.target!==target)fail('E_BROWSER_TARGET','Resolved SCons target differs from the build recipe');
     validateEngineExecution(execution.executionModel,{resolvedBuildOptions});
     const resolvedFeatures=Object.fromEntries(Object.keys(getEngineProfile(runtimeProfile).features).map(key=>[key,resolvedBuildOptions[key]]));
-    validateEngineProfile(runtimeProfile,{modules,features:resolvedFeatures,forBuild:true});
+    const builtVersion=await version(destination);
+    validateEngineProfile(runtimeProfile,{godotVersion:builtVersion.godotVersion,modules,features:resolvedFeatures,forBuild:true});
     const assets=inspectBrowserTemplate(template,{python:configuration.python??'python3'});
     // Unknown source archives remain usable locally, never certified by a flag.
     report.sourceCertified = sourceCertified;
@@ -297,7 +302,7 @@ export async function buildBrowserEngine(configuration) {
     // URL for workers. Bind that actual file, plus separate workers if emitted.
     const workerAssets=execution.wasmThreads?assets.filter(asset=>asset.path==='godot.js'||(/worker.*\.js$/.test(asset.path)&&!asset.path.includes('service.worker'))).map(asset=>({...asset,role:'pthread-runtime',...(asset.path==='godot.js'?{embedded:true}:{})})):[];
     const workerBootstrap=execution.wasmThreads?(workerAssets.some(asset=>!asset.embedded)?'separate':'embedded'):undefined;
-    Object.assign(report, await version(destination), { status: 'built', execution:{...execution,workerAssets,...(workerBootstrap?{workerBootstrap}:{})}, modules, resolvedFeatures, resolvedBuildOptions, featuresEvidence:{path:featureEvidencePath,sha256:digest(resolvedOptionsBytes)}, modulesEvidence: { path: 'modules/modules_enabled.gen.h', sha256: digest(modulesHeader) }, template: { path: template, sha256: digest(bytes), bytes: bytes.length,assets }, logSha256: digest(await readFile(`${reportFile}.log`)) });
+    Object.assign(report, builtVersion, { status: 'built', execution:{...execution,workerAssets,...(workerBootstrap?{workerBootstrap}:{})}, modules, resolvedFeatures, resolvedBuildOptions, featuresEvidence:{path:featureEvidencePath,sha256:digest(resolvedOptionsBytes)}, modulesEvidence: { path: 'modules/modules_enabled.gen.h', sha256: digest(modulesHeader) }, template: { path: template, sha256: digest(bytes), bytes: bytes.length,assets }, logSha256: digest(await readFile(`${reportFile}.log`)) });
     bindRuntimeObservation(report, template, assets, configuration.python ?? 'python3');
     if (patches.some(patch => patch.patchId === PLAYTEST_RELEASE_PATCH)) report.runtimeAbi.playtest = 1;
     if (report.runtimeAbi?.inputScript === 1)

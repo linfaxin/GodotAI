@@ -1,12 +1,10 @@
 # config.py
-import os
+import version
 
 def can_build(env, platform):
-    module_path = os.path.dirname(os.path.abspath("jsb.h"))
-    module_name = os.path.basename(module_path)
-
-    # `regex` is required for `internal/jsb_source_map_cache`
-    env.module_add_dependencies(module_name, ["regex"])
+    if (version.major, version.minor, version.patch, version.status) != (4, 8, 0, "stable"):
+        raise RuntimeError("GodotJS requires Godot 4.8-stable")
+    env.module_add_dependencies(env.current_module, ["tilemap"])
     return True
 
 def get_opts(platform):

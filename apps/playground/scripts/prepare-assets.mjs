@@ -5,16 +5,26 @@ import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
 const app=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..");
 const repo=path.resolve(app,"../..");
+import {isResourceToolVersion} from "../../../scripts/release/godot-version.mjs";
 import {getEngineProfile} from "../../../scripts/release/engine-profiles.mjs";
 import {DEMO_API_VERSION,assertResourceManifest} from "./profile-resources.mjs";
-const run=(bin,args)=>{const r=spawnSync(bin,args,{encoding:"utf8",maxBuffer:16*1024*1024});const errors=(r.stderr??'').split('\n').filter(line=>/^(?:ERROR|SCRIPT ERROR):/.test(line)&&line!=='ERROR: Godot was compiled without fontconfig, system font support is disabled.');if(r.status!==0||errors.length)throw Error(`${bin} failed (${r.status})\n${r.stdout}\n${r.stderr}`);return r.stdout;};
-export async function describeResourceTool(executable){
-  if(!executable)throw Error("Set GODOT_IMPORTER to the pinned Godot 4.6.1 importer");
+const run=(bin,args,env)=>{const r=spawnSync(bin,args,{env,encoding:"utf8",maxBuffer:16*1024*1024});const errors=(r.stderr??'').split('\n').filter(line=>/^(?:ERROR|SCRIPT ERROR):/.test(line)&&line!=='ERROR: Godot was compiled without fontconfig, system font support is disabled.');if(r.status!==0||errors.length)throw Error(`${bin} failed (${r.status})\n${r.stdout}\n${r.stderr}`);return r.stdout;};
+export async function describeResourceTool(executable, expectedVersion){
+  if(!executable)throw Error("Set GODOT_IMPORTER to the matching Godot importer");
   let file=executable;
   if(!file.includes(path.sep)){file=undefined;for(const directory of (process.env.PATH??"").split(path.delimiter)){const candidate=path.join(directory,executable);try{await fs.access(candidate,fs.constants.X_OK);file=candidate;break;}catch{}}if(!file)throw Error("Resource tool not found: "+executable);}
   const binary=await fs.realpath(file),version=run(binary,["--version"]).trim();
-  if(!/^4\.6\.1(?:\.|$)/.test(version))throw Error("Resource tools must use Godot 4.6.1: "+version);
+  if(!isResourceToolVersion(version,expectedVersion))throw Error(`Resource tool uses Godot ${version}, expected ${expectedVersion??'4.8 stable'}`);
   return {path:binary,version,sha256:createHash("sha256").update(await fs.readFile(binary)).digest("hex")};
+}
+export async function readResourceInputs(project,runtimeProfile,godotVersion){
+  const inputs=JSON.parse(await fs.readFile(path.join(project,'generated/resource-inputs.json'),'utf8'));
+  if(inputs.runtimeProfile!==runtimeProfile)throw Error(`Prepared assets use ${inputs.runtimeProfile}, expected ${runtimeProfile}`);
+  const version=inputs.importer?.version;
+  if(runtimeProfile!=='engine-2d-v1'&&!isResourceToolVersion(version,godotVersion)){
+    throw Error(`Model importer uses Godot ${version??'unknown'}, expected ${godotVersion}. Rebuild without --skip-assets.`);
+  }
+  return inputs;
 }
 export async function prepareAssets(options={}){
   const preparerSha256=createHash('sha256').update(await fs.readFile(fileURLToPath(import.meta.url))).digest('hex');
@@ -24,7 +34,7 @@ export async function prepareAssets(options={}){
   if(project===temp||project.startsWith(temp+path.sep)||temp.startsWith(project+path.sep))throw Error("Resource and conversion projects must be independent directories");
   if(temp===app||temp.startsWith(app+path.sep)||app.startsWith(temp+path.sep))throw Error('Resource conversion work directory must be outside the application source');
   const importer=options.importer??process.env.GODOT_IMPORTER;
-  const importerTool=importer?await describeResourceTool(importer):twoD?undefined:await describeResourceTool(importer);
+  const importerTool=twoD&&!importer?undefined:await describeResourceTool(importer,options.godotVersion);
   const inputs={};
   const copyInput=async(source,destination)=>{const bytes=await fs.readFile(source);inputs[path.relative(app,source).split(path.sep).join("/")]=createHash("sha256").update(bytes).digest("hex");await fs.copyFile(source,destination);};
   const sources=JSON.parse(await fs.readFile(path.join(app,"third-party/sources.json"),"utf8"));
@@ -46,10 +56,9 @@ export async function prepareAssets(options={}){
     {id:"shards",source:"destruction/cube_fragments.glb",parts:true,collision:true,strictTexture:false}];
   await fs.writeFile(path.join(temp,"models.json"),JSON.stringify(models));
   await copyInput(path.join(app,"scripts/extract-assets.gd"),path.join(temp,"extract.gd"));
-  // Reimport the full source graph, including newly added external GLB textures.
-  await fs.rm(path.join(temp,".godot"),{recursive:true,force:true});
   const godot=importerTool.path;
-  run(godot,["--headless","--editor","--path",temp,"--import"]);
+  // Avoid sharing the Linux editor documentation cache with a differently built exporter.
+  run(godot,['--headless','--path',temp,'--import'],{...process.env,XDG_CACHE_HOME:path.join(temp,'.cache')});
   console.log(run(godot,["--headless","--path",temp,"--script","res://extract.gd","--",derived]));
   for(const {id,parts} of models)if(!parts)assets[id]={uri:`res://assets/derived/${id}.res`,type:"Mesh"};
   parts=JSON.parse(await fs.readFile(path.join(derived,"models.json"),"utf8"));

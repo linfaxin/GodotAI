@@ -82,7 +82,7 @@ public:
     virtual ScriptInstance* instance_create(Object* p_this) override { return instance_construct(p_this, true); }
 
     virtual PlaceHolderScriptInstance* placeholder_instance_create(Object* p_this) override;
-    virtual bool instance_has(const Object* p_this) const override;
+    bool instance_has(const Object* p_this) const;
 
     virtual bool has_source_code() const override { return !source_.is_empty(); }
     virtual String get_source_code() const override { return source_; }
@@ -91,9 +91,7 @@ public:
     virtual Error reload(bool p_keep_state = false) override;
 
 #ifdef TOOLS_ENABLED
-#if GODOT_4_4_OR_NEWER
 	virtual StringName get_doc_class_name() const override;
-#endif
     virtual Vector<DocData::ClassDoc> get_documentation() const override;
     virtual String get_class_icon_path() const override;
     virtual PropertyInfo get_class_category() const override;
@@ -108,7 +106,8 @@ public:
     // we expect Godot calling this after loaded_?
     // is_valid() will ensure the module is loaded.
     // [INTERNAL] if it's not expected, call `_is_valid` instead.
-    virtual bool is_valid() const override { ensure_module_loaded(); return _is_valid(); }
+    bool is_valid() const { ensure_module_loaded(); return _is_valid(); }
+    bool is_script_valid() const override { return is_valid(); }
     virtual bool is_tool() const override { return is_valid() && script_class_info_.is_tool(); }
     virtual bool is_abstract() const override { return is_valid() && script_class_info_.is_abstract(); }
 
@@ -135,13 +134,7 @@ public:
     {
     }
 
-#if GODOT_4_5_OR_NEWER
     virtual const Variant get_rpc_config() const override;
-#elif GODOT_4_4_OR_NEWER
-    virtual Variant get_rpc_config() const override;
-#else
-    virtual const Variant get_rpc_config() const override;
-#endif
 
 #pragma endregion // Script Interface Implementation
 

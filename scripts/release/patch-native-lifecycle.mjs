@@ -16,7 +16,7 @@ const moduleInclude='#include "modules/modules_enabled.gen.h" // For mono.';
 const nativeInclude=`\n\n${condition}\n// ${marker}: the owner loop, never a project callback, advances exit.\n#include "modules/GodotJS/bridge/jsb_native_lifecycle.h"\n#endif`;
 const signature='bool Main::iteration() {';
 const endSignature='void Main::force_redraw() {';
-const originalIterationHash='98d4138c5b0ee1f6e86d9301eebb39ab4cfcbac85e372049b33a46e58fd08264';
+const originalIterationHash='b4250812edc6163b29b939aa8aa1781cf4a722c87120a208f87d2c0f706d6e23';
 const helper=`${condition}\n// ${marker}: retain the main loop until managed cleanup settles.\nstatic bool godotjs_native_finish_iteration(bool wants_exit) {\n\tif (wants_exit && jsb_native_lifecycle_begin_exit()) return false;\n\treturn wants_exit;\n}\n#endif\n\n`;
 const entry=`\n${condition}\n\tif (jsb_native_lifecycle_is_closing()) return jsb_native_lifecycle_step();\n#endif`;
 const exitBlock=indent=>`${condition}\n${indent}return godotjs_native_finish_iteration(exit);\n#else\n${indent}return exit;\n#endif`;
@@ -37,9 +37,9 @@ function main(source){
  code=replaceOne(code,body.code,helper+updated);
  return {code,changed:true,patchId:NATIVE_LIFECYCLE_PATCH};
 }
-const headerAnchor='\tvoid queue_delete(RequiredParam<Object> rp_object);';
+const headerAnchor='\tvoid queue_delete(RequiredParam<Object> p_object);';
 const headerAddition=`\n\n${condition}\n#define GODOTJS_NATIVE_LIFECYCLE_ABI 1\n\t// ${marker}: private owner-thread deletion checkpoint.\n\tvoid godotjs_flush_native_delete_queue();\n#endif`;
-const queueSignature='void SceneTree::queue_delete(RequiredParam<Object> rp_object) {';
+const queueSignature='void SceneTree::queue_delete(RequiredParam<Object> p_object) {';
 const flushMethod=`${condition}\n// ${marker}: no process, physics or deferred business message dispatch.\nvoid SceneTree::godotjs_flush_native_delete_queue() {\n\t_flush_delete_queue();\n}\n#endif\n\n`;
 function scene(path,source){
  if(path.endsWith('.h')){

@@ -35,15 +35,16 @@ export const FULL_WEB_MODULE_BASELINE=Object.freeze([
   "navigation_3d",
   "noise",
   "ogg",
-  "regex",
   "svg",
   "text_server_adv",
   "text_server_fb",
   "tga",
   "theora",
+  "tilemap",
   "tinyexr",
   "upnp",
   "vhacd",
+  "visual_shader",
   "vorbis",
   "webp",
   "webrtc",
@@ -114,10 +115,12 @@ export function engineBuildArgs({profile:profileId=FULL_ENGINE_PROFILE,target='t
  if(moduleMode==='explicit')for(const name of definition.modules)if(!['GodotJS','text_server_fb'].includes(name))args.push(`module_${name}_enabled=yes`);
  return [...args,`-j${Number(jobs)}`];
 }
-export function validateEngineProfile(profileId,{modules,features,classes,forBuild=false}={}){
+export function validateEngineProfile(profileId,{godotVersion,modules,features,classes,forBuild=false}={}){
  const definition=getEngineProfile(profileId);
+ if(godotVersion!==undefined&&!/^4\.8(?:$|[.-]stable(?:$|[.+-]))/.test(godotVersion))throw Error('E_ENGINE_VERSION: Expected Godot 4.8-stable, got '+godotVersion);
  if(!Array.isArray(modules)||!modules.length||new Set(modules).size!==modules.length)throw Error('E_ENGINE_MODULES: Missing or duplicate actual module list');
- const missing=definition.requiredModules.filter(name=>!modules.includes(name)),forbidden=modules.filter(name=>definition.forbiddenModules.includes(name)||!definition.allowedModules.includes(name)||(forBuild&&definition.disabledModules.includes(name)));
+ const allowed=definition.allowedModules;
+ const missing=definition.requiredModules.filter(name=>!modules.includes(name)),forbidden=modules.filter(name=>definition.forbiddenModules.includes(name)||!allowed.includes(name)||(forBuild&&definition.disabledModules.includes(name)));
  if(missing.length||forbidden.length)throw Error('E_ENGINE_MODULES: '+definition.id+' missing ['+missing.join(', ')+'] forbidden ['+forbidden.join(', ')+']');
  if(modules.some(name=>/godotai_api_probe|p0engineapiprobe/i.test(name)))throw Error('E_ENGINE_MODULES: Inspector cannot be released');
  if(features)for(const [name,expected]of Object.entries(definition.features))if(features[name]!==expected)throw Error('E_ENGINE_FEATURES: '+name+' does not match '+definition.id);

@@ -12,4 +12,4 @@ export interface EngineExecution {schemaVersion:1;executionModel:EngineExecution
 export function engineExecution(executionModel?:string):EngineExecution;
 export function validateEngineExecution(executionModel:string,observations?:{resolvedBuildOptions?:Record<string,unknown>;requireResolved?:boolean}):EngineExecution;
 export function engineBuildArgs(configuration?:{profile?:string;target?:string;jobs?:number|string;lto?:string;moduleMode?:string;executionModel?:string}):string[];
-export function validateEngineProfile(profileId:string,observations:{modules:string[];features?:Record<string,boolean>;classes?:Array<string|{nativeName?:string;name?:string}>;forBuild?:boolean}):EngineProfile;
+export function validateEngineProfile(profileId:string,observations:{godotVersion?:string;modules:string[];features?:Record<string,boolean>;classes?:Array<string|{nativeName?:string;name?:string}>;forBuild?:boolean}):EngineProfile;

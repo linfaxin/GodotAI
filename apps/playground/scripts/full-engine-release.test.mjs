@@ -24,7 +24,7 @@ function fixture({compressed=false,runtimeProfile='full-engine-v1'}={}){
  const definition=getEngineProfile(runtimeProfile),classes=(runtimeProfile==='engine-2d-v1'?['Node',...definition.requiredClasses]:['Node']).map(nativeName=>({nativeName,publicName:nativeName}));
  const wasm=Buffer.from([0,97,115,109,1,0,0,0]),javascript=Buffer.from('/* production fixture */'),audio=Buffer.from('/* audio */'),position=Buffer.from('/* position */');
  const engine={javascript:describeAsset('engine/godot.js',javascript),wasm:compressed?describeAsset('engine/godot.wasm.gz',gzipSync(wasm),{encoding:'gzip',decodedSha256:sha256(wasm),decodedBytes:wasm.length}):describeAsset('engine/godot.wasm',wasm),worklets:[describeAsset('engine/godot.audio.worklet.js',audio),describeAsset('engine/godot.audio.position.worklet.js',position)]};
- const ir={schemaVersion:1,apiVersion:'godotjs-engine-api/1',engineVersion:'4.6.1.test',bindingVersion:'godotjs-test/1',namingVersion:'godotjs-public-names/1',bindingNaming:'snake',modules:[...definition.modules],classes,builtins:[],utilities:[],globalConstants:[],singletons:[]};
+ const ir={schemaVersion:1,apiVersion:'godotjs-engine-api/1',engineVersion:'4.8.stable.test',bindingVersion:'godotjs-test/1',namingVersion:'godotjs-public-names/1',bindingNaming:'snake',modules:[...definition.modules],classes,builtins:[],utilities:[],globalConstants:[],singletons:[]};
  const irBytes=Buffer.from(JSON.stringify(ir,null,2)+'\n');
  const capture={schemaVersion:1,kind:'godotjs-production-engine-api-capture',status:'captured',naming:'snake',entry:'godot-jsb.internal.get_engine_api',engineJsSha256:sha256(javascript),engineWasmSha256:sha256(wasm),worklets:{'godot.audio.worklet.js':sha256(audio),'godot.audio.position.worklet.js':sha256(position)},irSha256:sha256(irBytes)};
  capture.bindingAudit={status:'passed',checks:Object.fromEntries(REQUIRED_BINDING_AUDIT_CHECKS.map(name=>[name,true])),details:{bindingMatrix:{counts:{classes:classes.length,methods:0,properties:0,signals:0,virtualDeclarations:0,builtins:0,builtinMethods:0,builtinExtras:0,operators:0},missing:[]}}};
@@ -183,7 +183,7 @@ test('production capture refuses IR from another engine, changed worklets, and i
 test('capture IR, declaration snapshot and full renderer declaration identities cannot drift',()=>{
  const input=fixture();
  assert.throws(()=>assembleFullEngineRelease({...input,irBytes:Buffer.from('{}')}),/E_FULL_ENGINE_IDENTITY/);
- assert.throws(()=>assembleFullEngineRelease({...input,ir:{...input.ir,engineVersion:'different'}}),/E_FULL_ENGINE_IDENTITY/);
+ assert.throws(()=>assembleFullEngineRelease({...input,ir:{...input.ir,engineVersion:'4.8.stable.different_build'}}),/E_FULL_ENGINE_IDENTITY/);
  assert.throws(()=>assembleFullEngineRelease({...input,typeSnapshot:'{}'}),/E_FULL_ENGINE_DECLARATIONS/);
  assert.throws(()=>assembleFullEngineRelease({...input,declarations:{...input.declarations,diagnostics:[{severity:'error',message:'not represented'}]}}),/E_FULL_ENGINE_DECLARATIONS/);
  const changed={...input.declarations,files:{...input.declarations.files,'/godot/index.d.ts':'incorrect native declaration'}};

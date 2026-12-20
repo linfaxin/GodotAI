@@ -79,7 +79,7 @@ test('new format rejects conflicting/missing launch and keeps established schema
 
 test('schema4 receipt claims remain unverified and edited source/output bytes stop compilation',async()=>{
  const encode=value=>new TextEncoder().encode(value),source='res://picture.png',output='res://.godot/imported/picture.ctex';
- const receipt=await createImportReceipt({resource:source,sourcePaths:[source],files:new Map([[source,encode('source')]]),outputFiles:new Map([[output,encode('converted')]]),outputPaths:[output],converter:{id:'unregistered-png',version:'1'},target:{resourceAbi:'godot/4.6',features:{}},parameters:{quality:1}});
+ const receipt=await createImportReceipt({resource:source,sourcePaths:[source],files:new Map([[source,encode('source')]]),outputFiles:new Map([[output,encode('converted')]]),outputPaths:[output],converter:{id:'unregistered-png',version:'1'},target:{resourceAbi:'godot/4.8',features:{}},parameters:{quality:1}});
  const doc={...original(),importReceipts:[receipt],files:{...original().files,'/picture.png':[...encode('source')],'/.godot/imported/picture.ctex':[...encode('converted')],'/picture.png.import':'[remap]\npath="'+output+'"\n'}};
  const view=parseProject(doc),request=projectCompileRequest(view);assert.deepEqual(request.importReceipts,[receipt]);
  const initial=await compileEngineProject({...request,files:view.files});assert(initial.diagnostics.some(item=>item.code==='W_ENGINE_IMPORT_UNVERIFIED'));

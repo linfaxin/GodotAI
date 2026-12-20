@@ -7,7 +7,7 @@ const hash=value=>createHash('sha256').update(value).digest('hex');
 const marker='GODOTJS_MANAGED_SHUTDOWN_QUEUE_V1';
 const hooks='\n#ifdef MODULE_GODOTJS_ENABLED\n#include "modules/GodotJS/bridge/jsb_native_hooks.h"\n#endif\n';
 const layouts={
- 'main/main.cpp':{start:'void Main::cleanup(bool p_force) {',end:null,sha:'25337f61a4f9eeffd8fb69ed3773a4d656a1726469a3542266e41ca7623ea301',anchor:'#include "modules/modules_enabled.gen.h"',include:hooks,
+ 'main/main.cpp':{start:'void Main::cleanup(bool p_force) {',end:null,sha:'56827fa0bd4f74fa13c650a3576f31b79b771c05c2c53d37ee68bd05b26c9238',anchor:'#include "modules/modules_enabled.gen.h"',include:hooks,
   edits:[
    ['void Main::cleanup(bool p_force) {',`void Main::cleanup(bool p_force) {
 \t// ${marker}: latch before module disposal, preserve delete-only retirement.

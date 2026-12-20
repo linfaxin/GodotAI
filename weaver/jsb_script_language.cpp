@@ -199,7 +199,7 @@ struct JavaScriptControlFlowKeywords
     }
 };
 
-bool GodotJSScriptLanguage::is_control_flow_keyword(ConstStringRefCompat p_keyword) const
+bool GodotJSScriptLanguage::is_control_flow_keyword(const String& p_keyword) const
 {
     static JavaScriptControlFlowKeywords collection;
     return collection.values.has(p_keyword);
@@ -217,7 +217,6 @@ Vector<String> GodotJSScriptLanguage::get_reserved_words() const
     };
 }
 
-#if GODOT_4_5_OR_NEWER
 Vector<String> GodotJSScriptLanguage::get_doc_comment_delimiters() const
 {
     return Vector<String> { "///" };
@@ -231,56 +230,6 @@ Vector<String> GodotJSScriptLanguage::get_comment_delimiters() const
 Vector<String> GodotJSScriptLanguage::get_string_delimiters() const
 {
     return Vector<String> { "' '", "\" \"", "` `" };
-}
-#else
-void GodotJSScriptLanguage::get_reserved_words(List<String>* p_words) const
-{
-    for (String keyword : get_reserved_words())
-    {
-        p_words->push_back(keyword);
-    }
-}
-
-void GodotJSScriptLanguage::get_doc_comment_delimiters(List<String>* p_delimiters) const
-{
-    p_delimiters->push_back("///");
-}
-
-void GodotJSScriptLanguage::get_comment_delimiters(List<String>* p_delimiters) const
-{
-    p_delimiters->push_back("//");
-    p_delimiters->push_back("/* */");
-}
-
-void GodotJSScriptLanguage::get_string_delimiters(List<String>* p_delimiters) const
-{
-    p_delimiters->push_back("' '");
-    p_delimiters->push_back("\" \"");
-    p_delimiters->push_back("` `");
-}
-#endif
-
-#if !GODOT_4_7_OR_NEWER
-Script* GodotJSScriptLanguage::create_script() const
-{
-    return memnew(GodotJSScript);
-}
-#endif
-
-bool GodotJSScriptLanguage::validate(const String& p_script, const String& p_path, List<String>* r_functions, List<ScriptError>* r_errors, List<Warning>* r_warnings, HashSet<int>* r_safe_lines) const
-{
-    if (environment_->validate_script(p_path))
-    {
-        return true;
-    }
-
-    //TODO parse error info
-    ScriptError err;
-    err.line = 0;
-    err.column = 0;
-    err.message = "NOT_IMPLEMENTED";
-    r_errors->push_back(err);
-    return false;
 }
 
 Ref<Script> GodotJSScriptLanguage::make_template(const String& p_template, const String& p_class_name, const String& p_base_class_name) const
@@ -296,7 +245,7 @@ Ref<Script> GodotJSScriptLanguage::make_template(const String& p_template, const
     return spt;
 }
 
-Vector<ScriptLanguage::ScriptTemplate> GodotJSScriptLanguage::get_built_in_templates(ConstStringNameRefCompat p_object)
+Vector<ScriptLanguage::ScriptTemplate> GodotJSScriptLanguage::get_built_in_templates(const StringName& p_object)
 {
     Vector<ScriptTemplate> templates;
 #ifdef TOOLS_ENABLED
@@ -309,8 +258,7 @@ Vector<ScriptLanguage::ScriptTemplate> GodotJSScriptLanguage::get_built_in_templ
     return templates;
 }
 
-#if GODOT_4_3_OR_NEWER
-void GodotJSScriptLanguage::reload_scripts(const Array& p_scripts, bool p_soft_reload)
+void GodotJSScriptLanguage::reload_scripts(const Array& p_scripts)
 {
     JSB_LOG(Verbose, "TODO [GodotJSScriptLanguage::reload_scripts] NOT IMPLEMENTED");
 }
@@ -319,7 +267,6 @@ void GodotJSScriptLanguage::profiling_set_save_native_calls(bool p_enable)
 {
     JSB_LOG(Verbose, "TODO [GodotJSScriptLanguage::profiling_set_save_native_calls] NOT IMPLEMENTED");
 }
-#endif
 
 void GodotJSScriptLanguage::reload_all_scripts()
 {
@@ -327,28 +274,13 @@ void GodotJSScriptLanguage::reload_all_scripts()
     JSB_LOG(Verbose, "TODO [GodotJSScriptLanguage::reload_all_scripts] temporarily ignored because it's only called from `RemoteDebugger`");
 }
 
-void GodotJSScriptLanguage::reload_tool_script(const Ref<Script>& p_script, bool p_soft_reload)
+void GodotJSScriptLanguage::reload_tool_script(const Ref<Script>& p_script)
 {
     //TODO temporarily ignored because it's only called from `ResourceSaver` (we usually write typescripts in vscode)
     JSB_LOG(Verbose, "TODO [GodotJSScriptLanguage::reload_tool_script] temporarily ignored because it's only called from `ResourceSaver` (we usually write typescripts in vscode)");
 }
 
-void GodotJSScriptLanguage::get_recognized_extensions(List<String>* p_extensions) const
-{
-#if JSB_USE_TYPESCRIPT
-    p_extensions->push_back(JSB_TYPESCRIPT_EXT);
-#endif
-    p_extensions->push_back(JSB_JAVASCRIPT_EXT);
-    p_extensions->push_back(JSB_COMMONJS_EXT);
-    p_extensions->push_back(JSB_MODULE_EXT);
-}
-
-
-#if GODOT_4_4_OR_NEWER
 String GodotJSScriptLanguage::get_global_class_name(const String &p_path, String *r_base_type, String *r_icon_path, bool *r_is_abstract, bool *r_is_tool) const
-#else
-String GodotJSScriptLanguage::get_global_class_name(const String& p_path, String* r_base_type, String* r_icon_path) const
-#endif
 {
     // GodotJSScript implementation do not really support threaded access for now.
     // So, we can not load the script module in-place because `get_global_class_name` could be called from EditorFileSystem (background) scan.
@@ -407,9 +339,7 @@ String GodotJSScriptLanguage::get_global_class_name(const String& p_path, String
         Ref<RegExMatch> match =  ts_class_name_matcher_->search(source);
         if (match.is_valid() && match->get_group_count() == 4)
         {
-#if GODOT_4_4_OR_NEWER
             if (r_is_tool) *r_is_tool = match->get_string(1).size() > 0;
-#endif
 
             const String class_name = match->get_string(2);
             if (r_base_type) *r_base_type = match->get_string(4);

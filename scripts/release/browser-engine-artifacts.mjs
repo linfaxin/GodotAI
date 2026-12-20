@@ -3,13 +3,17 @@ import {spawnSync} from 'node:child_process';
 import path from 'node:path';
 import {assertInputScriptBuildProof,assertScriptDiagnosticsBuildProof,assertInputScriptRuntimeExports,canonical,digest} from './web-release-utils.mjs';
 import {engineBuildArgs,getEngineProfile,validateEngineProfile} from './engine-profiles.mjs';
+import {godotRelease,sourceVersion} from './godot-version.mjs';
 import {isSourceCertified} from './engine-build-proof.mjs';
 
 /** The namespace covers all resolved build switches. Scheduling alone does not
  * change it; ThinLTO's link parallelism is a real recorded linker argument. */
-export function browserEnginePaths({repository,profile='full-engine-v1',target='template_debug',lto='none',moduleMode='baseline',jobs=4,executionModel='window'}){
+export function browserEnginePaths({repository,godotVersion='4.8.stable',profile='full-engine-v1',target='template_debug',lto='none',moduleMode='baseline',jobs=4,executionModel='window'}){
  const args=engineBuildArgs({profile,target,lto,moduleMode,jobs,executionModel});
- const configurationId=digest(canonical({version:1,args:args.filter(value=>!/^\-j\d+$/.test(value))}));
+ // The baseline SCons switches can be identical across incompatible source trees.
+ const version=godotRelease(godotVersion);
+ if(version!=='4.8')throw Error('E_ENGINE_VERSION: Expected Godot 4.8-stable, got '+godotVersion);
+ const configurationId=digest(canonical({version:1,godotVersion:version,args:args.filter(value=>!/^\-j\d+$/.test(value))}));
  const parts=[profile,...(executionModel==='window'?[]:[executionModel]),target,moduleMode,lto,configurationId.slice(0,16)];
  const artifactDirectory=path.resolve(repository,'work/playground',...parts);
  return {configurationId,artifactDirectory,reportPath:path.join(artifactDirectory,'engine-report.json'),templatePath:path.join(artifactDirectory,'engine-template.zip'),buildDirectory:path.resolve(repository,'../work/godotjs-web',...parts)};
@@ -74,7 +78,10 @@ export async function resolvePlaygroundEngine(configuration){
  const variant=browserEngineVariant(report);
  const selected={profile:configuration.profile??report?.runtimeProfile??'full-engine-v1',target:configuration.target??report?.engineTarget??'template_debug',lto:configuration.lto??variant.lto??'none',moduleMode:configuration.moduleMode??variant.moduleMode??'baseline',jobs:configuration.jobs??variant.jobs??4,executionModel:configuration.executionModel??variant.executionModel??'window'};
  getEngineProfile(selected.profile);
- const defaults=browserEnginePaths({...selected,repository});
+ const source=configuration.godotSource?sourceVersion(configuration.godotSource):undefined;
+ const godotVersion=configuration.godotVersion??source??report?.godotVersion??'4.8.stable';
+ if(source&&godotRelease(source)!==godotRelease(godotVersion))throw Error('E_PLAYGROUND_ENGINE_REPORT: Godot source and requested version differ');
+ const defaults=browserEnginePaths({...selected,repository,godotVersion});
  if(!reportPath&&!configuration.templatePath&&await exists(defaults.reportPath)){
   // A default namespace is itself a configuration selection. A misplaced
   // report must not silently switch it to another recipe.
@@ -82,12 +89,15 @@ export async function resolvePlaygroundEngine(configuration){
  }
  if(!reportPath&&!development)throw Error('E_PLAYGROUND_SOURCE: Missing engine build report; build the selected profile/target/module-mode/LTO first, pass --engine-report, or use --development for an uncertified local template');
  if(report&&(report.kind!=='godot-js-browser-engine-build'||!['built',...(development?['existing-development']:[])].includes(report.status)||report.runtimeProfile!==selected.profile||report.engineTarget!==selected.target))throw Error('E_PLAYGROUND_ENGINE_REPORT: profile, target or build status mismatch');
+ if(report&&godotRelease(report.godotVersion)!==godotRelease(godotVersion)){
+  throw Error(`E_PLAYGROUND_ENGINE_REPORT: Godot ${report.godotVersion??'unknown'} does not match requested ${godotVersion}`);
+ }
  if(!development&&(!report?.sourceCertified||!isSourceCertified(report)))throw Error('E_PLAYGROUND_SOURCE: A source-certified engine report is required; use --development only for an uncertified local template');
  const actual=browserEngineVariant(report);
  if(report&&(actual.executionModel??'window')!==selected.executionModel)throw Error('E_PLAYGROUND_ENGINE_REPORT: execution model differs from the requested configuration');
  for(const key of ['lto','moduleMode'])if(actual[key]!==undefined&&actual[key]!==selected[key])throw Error('E_PLAYGROUND_ENGINE_REPORT: '+key+' differs from the requested configuration');
  if(selected.lto==='thin'&&actual.jobs!==undefined&&actual.jobs!==Number(selected.jobs))throw Error('E_PLAYGROUND_ENGINE_REPORT: ThinLTO link jobs differ from the requested configuration');
- if(report?.modules)validateEngineProfile(selected.profile,{modules:report.modules,features:report.resolvedFeatures?{...report.resolvedBuildOptions,...report.resolvedFeatures}:undefined});
+ if(report?.modules)validateEngineProfile(selected.profile,{godotVersion:report.godotVersion,modules:report.modules,features:report.resolvedFeatures?{...report.resolvedBuildOptions,...report.resolvedFeatures}:undefined});
  const template=configuration.templatePath?path.resolve(configuration.templatePath):report?.template?.path?path.resolve(path.dirname(reportPath),report.template.path):defaults.templatePath;
  const templateBytes=await readFile(template),templateHash=digest(templateBytes);
  if(report&&(!report.template||report.template.sha256!==templateHash||(report.template.bytes!==undefined&&report.template.bytes!==templateBytes.length)))throw Error('E_PLAYGROUND_ENGINE_REPORT: template bytes differ from the report');

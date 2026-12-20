@@ -419,29 +419,6 @@ def generate_jsb_gen_header():
         output.write("#endif\n")
     write_file("jsb.gen.h", output)
 
-def get_godot_version_info():
-    try:
-        # it's available since godot 4.3
-        return env.version_info
-    except:
-        # fallback to the tricky way
-        import os
-        import sys
-
-        # We want /methods.py.
-        engine_path = os.path.join(os.curdir, "../..")
-
-        sys.path.insert(0, engine_path)
-        from methods import get_version_info
-
-        version_info = get_version_info("")
-        sys.path.remove(engine_path)
-        return version_info
-
-version_info = get_godot_version_info()
-def check_godot_version_newer_than(major, minor, patch):
-    return version_info["major"] > major or (version_info["major"] == major and (version_info["minor"] > minor or (version_info["minor"] == minor and version_info["patch"] >= patch)))
-
 # def add_natvis(natvis_local_path: str):
 def add_natvis(natvis_local_path):
     '''
@@ -456,17 +433,9 @@ def add_natvis(natvis_local_path):
         print(f"add natvis: {natvis_filepath}")
         mspath = natvis_filepath.replace("/", "\\")
         env.Append(LINKFLAGS=[f"/NATVIS:{mspath}"])
-        try:
-            # vs_srcs is removed since godot 4.4
-            env.vs_srcs += [natvis_filepath]
-        except:
-            pass
 
 env_jsb = env_modules.Clone()
 module_obj = []
-
-print(f"godot engine: {version_info['major']}.{version_info['minor']}")
-check("regex" in env.module_list, "Currently, the 'regex' module is required for using GodotJS. Please rebuild the engine with it enabled.")
 
 # Dependencies are installed explicitly from the module root before running SCons.
 # Build only the embedded scripts; ecosystem packages have a separate build.
@@ -607,6 +576,19 @@ if is_defined("JSB_WITH_WEB"):
     # this script is compiled from impl/web/bridge typescript source
     env.AddJSPre([ "impl/web/js/jsbb.impl.js" ])
     env.AddJSLibraries([ "impl/web/js/library_godotjs_jsbi.js" ])
+
+# The patched Web loader is shared by the browser JS and QuickJS backends.
+if jsb_platform == "web":
+    # Emscripten 6.0.2 removed pre/postMainLoop from the default API.
+    # This flag replaces the entire list, so retain the 6.0.12 defaults
+    # alongside the WebKit presentation hooks used by the patched loader.
+    incoming_api = (
+        "ENVIRONMENT,arguments,canvas,dynamicLibraries,elementPointerLock,instantiateWasm,"
+        "locateFile,monitorRunDependencies,noExitRuntime,noInitialRun,onAbort,onExit,"
+        "onRuntimeInitialized,postRun,preInit,preRun,print,printErr,setStatus,statusMessage,"
+        "stderr,stdin,stdout,thisProgram,wasm,websocket,preMainLoop,postMainLoop"
+    )
+    env.Append(LINKFLAGS=["-sINCOMING_MODULE_JS_API=" + incoming_api])
 
 if is_defined("JSB_WITH_JAVASCRIPTCORE"):
     env_jsb.add_source_files(module_obj, "impl/jsc/*.cpp")

@@ -90,7 +90,7 @@ pnpm build
 pnpm test:react
 pnpm test:browser:unit
 
-# 需要实际 Godot Git 源码和激活的 Emscripten 4.0.11。
+# 需要实际 Godot Git 源码和激活的 Emscripten 6.0.12。
 pnpm browser:engine --godot-source /path/to/godot --build-dir /independent/build --out /artifacts/engine.json --target template_debug --jobs 4
 pnpm browser:prepare --engine-report /artifacts/engine.json --out /artifacts/site
 pnpm playground:serve --site /artifacts/site

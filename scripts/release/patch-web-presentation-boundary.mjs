@@ -4,7 +4,7 @@
 import {createHash} from 'node:crypto';
 
 export const PRESENTATION_BOUNDARY_PATCH='godotjs-webkit-presentation-boundary-v1';
-export const PRESENTATION_CONFIG_SHA256='de51f251ddc7938b64b126144f16a90e587a3a430766cf2e71920296b5535398';
+export const PRESENTATION_CONFIG_SHA256='ed9a7dd5680eb72eb9c896f591446257b9ba88cee3af87e49da008968a103c1b';
 const marker='GODOTJS_WEBKIT_PRESENTATION_BOUNDARY_V1';
 const digest=source=>createHash('sha256').update(source).digest('hex');
 const count=(source,value)=>source.split(value).length-1;

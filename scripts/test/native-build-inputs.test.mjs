@@ -4,6 +4,22 @@ import {mkdtemp,mkdir,writeFile,rm,chmod,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
 import {captureNativeModuleInputs,nativeBuildSourceHash,NATIVE_PRESET_INPUTS,captureNativeDependencies,nativeDependencyManifestHash,captureNativeToolchain,nativeToolchainHash} from './native-build-inputs.mjs';
+import {checkBuildVersion} from '../release/godot-version.mjs';
+
+test('Native and Web builds reject a reused tree from a different Godot version',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'godot-build-version-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ const destination=join(root,'build');
+ const current='major = 4\nminor = 8\npatch = 0\nstatus = "stable"\n';
+ await writeFile(join(root,'version.py'),current);
+ assert.equal(checkBuildVersion(root,destination),'4.8.stable');
+ await mkdir(destination);
+ await writeFile(join(destination,'SConstruct'),'');
+ await writeFile(join(destination,'version.py'),'major = 4\nminor = 6\npatch = 1\nstatus = "stable"\n');
+ assert.throws(()=>checkBuildVersion(destination,root),/Expected Godot 4\.8-stable/);
+ assert.throws(()=>checkBuildVersion(root,destination),/contains 4\.6\.1\.stable, requested 4\.8\.stable/);
+ await writeFile(join(destination,'version.py'),current);
+ assert.equal(checkBuildVersion(root,destination),'4.8.stable');
+});
 
 test('native source identity binds included domain algorithms, generator recipes and embedded presets',async()=>{
  const root=await mkdtemp(join(tmpdir(),'native-input-closure-'));

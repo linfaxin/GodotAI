@@ -134,19 +134,21 @@ Dictionary describe_engine_api() {
         cls["exposed"] = ClassDB::is_class_exposed(name); cls["enabled"] = ClassDB::is_class_enabled(name);
         cls["constructible"] = ClassDB::can_instantiate(name); cls["abstract"] = ClassDB::is_abstract(name); cls["virtual"] = ClassDB::is_virtual(name);
         Array methods, properties, signals, constants, enums;
-        const ClassDB::ClassInfo *class_info = ClassDB::classes.getptr(name);
         HashSet<StringName> absorbed_methods;
         List<PropertyInfo> property_list; ClassDB::get_property_list(name, &property_list, true);
         for (const PropertyInfo &property : property_list) {
             Dictionary info = property_info(property);
-            const ClassDB::PropertySetGet *getset = class_info ? class_info->property_setget.getptr(property.name) : nullptr;
-            if (getset) {
-                info["getter"] = getset->getter; info["setter"] = getset->setter; info["index"] = getset->index;
+            bool bound = false;
+            const int index = ClassDB::get_property_index(name, property.name, &bound);
+            if (bound) {
+                const StringName getter = ClassDB::get_property_getter(name, property.name);
+                const StringName setter = ClassDB::get_property_setter(name, property.name);
+                info["getter"] = getter; info["setter"] = setter; info["index"] = index;
                 const bool ignored = internal::StringNames::get_singleton().is_ignored(property.name);
                 info["binding"] = ignored ? "methods" : "property";
-                if (!ignored && getset->index < 0 && JSB_EXCLUDE_GETSET_METHODS) {
-                    if (!getset->getter.is_empty()) absorbed_methods.insert(getset->getter);
-                    if (!getset->setter.is_empty()) absorbed_methods.insert(getset->setter);
+                if (!ignored && index < 0 && JSB_EXCLUDE_GETSET_METHODS) {
+                    if (!getter.is_empty()) absorbed_methods.insert(getter);
+                    if (!setter.is_empty()) absorbed_methods.insert(setter);
                 }
             } else info["binding"] = "metadata";
             properties.push_back(info);

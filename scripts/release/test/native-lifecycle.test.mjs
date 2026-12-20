@@ -6,9 +6,9 @@ import {patchNativeLifecycleFile,nativeLifecycleBuildProof,NATIVE_LIFECYCLE_PATH
 import {patchArtifactSetMount} from '../patch-artifact-set-mount.mjs';
 
 const fixtures={
- 'main/main.cpp':'godot-4.6.1-main-iteration.cpp',
- 'scene/main/scene_tree.h':'godot-4.6.1-scene-tree.h',
- 'scene/main/scene_tree.cpp':'godot-4.6.1-scene-tree.cpp',
+ 'main/main.cpp':'godot-4.8-main.cpp',
+ 'scene/main/scene_tree.h':'godot-4.8-scene-tree.h',
+ 'scene/main/scene_tree.cpp':'godot-4.8-scene-tree.cpp',
 };
 const source=path=>readFile(new URL('../../test/fixtures/'+fixtures[path],import.meta.url),'utf8');
 const hash=value=>createHash('sha256').update(value).digest('hex');
@@ -42,7 +42,7 @@ test('native deletion checkpoint is narrow, source-bound and not script exposed'
 });
 
 test('native exit and pre-settings pack mounting retain independent source edges',async()=>{
- const original=(await source('main/main.cpp')).replace('bool Main::iteration() {','\tOS::get_singleton()->_in_editor = editor;\n\tif (globals->setup(project_path, main_pack, false, editor) == OK) {\n\t}\n\nbool Main::iteration() {');
+ const original=await source('main/main.cpp');
  for(const nativeFirst of [true,false]){
   const first=nativeFirst?patchNativeLifecycleFile('main/main.cpp',original).code:patchArtifactSetMount(original).code;
   const combined=nativeFirst?patchArtifactSetMount(first).code:patchNativeLifecycleFile('main/main.cpp',first).code;

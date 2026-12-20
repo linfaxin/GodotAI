@@ -25,7 +25,7 @@
 #include "scene/gui/line_edit.h"
 #include "scene/gui/label.h"
 #include "scene/gui/rich_text_label.h"
-#include "scene/2d/tile_map_layer.h"
+
 #include "scene/2d/path_2d.h"
 
 #if !defined(_3D_DISABLED)
@@ -125,6 +125,8 @@
 #include "core/io/image.h"
 #include <atomic>
 #include <cmath>
+
+#include "modules/tilemap/tile_map_layer.h"
 
 namespace jsb
 {
@@ -1184,13 +1186,8 @@ namespace jsb
         const char* engine = "web";
 #endif
         put(p_context, descriptor, "engine", impl::Helper::new_string_ascii(isolate, engine));
-#if defined(GODOT_VERSION_MAJOR)
         const String version_hash = GODOT_VERSION_HASH;
         const String version_build = GODOT_VERSION_FULL_BUILD;
-#else
-        const String version_hash = VERSION_HASH;
-        const String version_build = VERSION_FULL_BUILD;
-#endif
         const String version = version_build + (version_hash.is_empty() ? String() : String(".") + version_hash.left(9));
         put(p_context, descriptor, "godotVersion", impl::Helper::new_string(isolate, version));
         put(p_context, descriptor, "nativeBridgeAbi", impl::Helper::new_string_ascii(isolate, "godot-react-native/1"));

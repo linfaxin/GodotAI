@@ -1,4 +1,4 @@
-import { GDictionary, Node, Resource, ResourceLoader, Vector2 } from 'godot';
+import { GDictionary, Node, print, Resource, ResourceLoader, Vector2 } from 'godot';
 import { JSWorker } from 'godot.worker';
 import {
 	buildGodotTransferList,
@@ -307,7 +307,7 @@ export default class TestWorker extends Node {
 			for (let workerSession = 1; workerSession <= 3; workerSession++) {
 				console.log(`[worker-test] session:${String(workerSession)}:start`);
 				await this.runWorkerSession(workerSession);
-				console.log(`[worker-test] session:${String(workerSession)}:done`);
+				print(`[worker-test] session:${String(workerSession)}:done`);
 			}
 		} catch (error) {
 			reportTestFailure('worker-main', error);

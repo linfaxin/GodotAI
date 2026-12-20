@@ -3,7 +3,6 @@
 
 #include "jsb_internal_pch.h"
 #include "jsb_source_map.h"
-#include "modules/regex/regex.h"
 
 namespace jsb::internal
 {

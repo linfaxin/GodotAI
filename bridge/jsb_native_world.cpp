@@ -481,11 +481,7 @@ void NativeWorld::install(Environment* environment, const v8::Local<v8::Context>
 #else
     const char* engine = "web";
 #endif
-#if defined(GODOT_VERSION_MAJOR)
     const String version_hash = GODOT_VERSION_HASH, version_build = GODOT_VERSION_FULL_BUILD;
-#else
-    const String version_hash = VERSION_HASH, version_build = VERSION_FULL_BUILD;
-#endif
     put(context, descriptor, "engine", impl::Helper::new_string_ascii(isolate, engine));
     put(context, descriptor, "godotVersion", impl::Helper::new_string(isolate, version_build + (version_hash.is_empty() ? String() : String(".") + version_hash.left(9))));
     put(context, descriptor, "nativeRuntimeAbi", v8::Int32::New(isolate, 1));

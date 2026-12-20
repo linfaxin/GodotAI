@@ -1,6 +1,6 @@
 import {patchRuntimePropertiesQuitFile,unpatchRuntimePropertiesQuitFile,RUNTIME_PROPERTIES_QUIT_PATCH} from './patch-runtime-properties-quit.mjs';
 import {INPUT_SCRIPT_PATCH} from './patch-web-input-script.mjs';
-/** Godot 4.6.1 owner-thread exit gate. Cleanup runs before Web atexit closes
+/** Godot 4.8 owner-thread exit gate. Cleanup runs before Web atexit closes
  * audio, browser services or the filesystem; it never advances business frames. */
 import {createHash} from 'node:crypto';
 
@@ -82,12 +82,13 @@ export const WEB_LIFECYCLE_MAIN_EDITS=Object.freeze([
 ]);
 
 const layouts={
- 'platform/web/web_main.cpp':{sha256:'ad80db0d9bce7e9f46ca02f756f12cf883d279655b317442e1a6f55d70ac293f',edits:WEB_LIFECYCLE_MAIN_EDITS},
- 'scene/main/scene_tree.h':{sha256:'04631893652d5b8255ecf78f006b4ea106d3acff904a068053b59047e2387fd3',edits:[
-  ['\tvoid queue_delete(RequiredParam<Object> rp_object);','\tvoid queue_delete(RequiredParam<Object> rp_object);\n\n#ifdef WEB_ENABLED\n\t// GODOTJS_WEB_LIFECYCLE_V1: native owner-thread teardown only; not script bound.\n\tvoid godotjs_flush_delete_queue();\n#endif'],
+ 'platform/web/web_main.cpp':{sha256:'517bed7b4e469d124e24e6b643f22866fb4603acb39d27243ca56cf65ba7cdc2',edits:WEB_LIFECYCLE_MAIN_EDITS.map(([before,after])=>[before,
+  before==='#include <cstdlib>'?after+'\n#include "scene/main/scene_tree.h"':after])},
+ 'scene/main/scene_tree.h':{sha256:'d59a176f9a0e7a1ef45ccae890c8544f27b6db6686507269eb4575ba01fd61a9',edits:[
+  ['\tvoid queue_delete(RequiredParam<Object> p_object);','\tvoid queue_delete(RequiredParam<Object> p_object);\n\n#ifdef WEB_ENABLED\n\t// GODOTJS_WEB_LIFECYCLE_V1: native owner-thread teardown only; not script bound.\n\tvoid godotjs_flush_delete_queue();\n#endif'],
  ]},
- 'scene/main/scene_tree.cpp':{sha256:'ff390847c015422bfdb1f4401bc393ddedb1d04f327cc320e298ba700bbd8394',edits:[
-  ['void SceneTree::queue_delete(RequiredParam<Object> rp_object) {','#ifdef WEB_ENABLED\n// GODOTJS_WEB_LIFECYCLE_V1: consume only deletions, never deferred business calls.\nvoid SceneTree::godotjs_flush_delete_queue() {\n\t_flush_delete_queue();\n}\n#endif\n\nvoid SceneTree::queue_delete(RequiredParam<Object> rp_object) {'],
+ 'scene/main/scene_tree.cpp':{sha256:'44ba9e84b53c91450b262de2075735c40a1b75aa0f34a25348e570fa3be94eba',edits:[
+  ['void SceneTree::queue_delete(RequiredParam<Object> p_object) {','#ifdef WEB_ENABLED\n// GODOTJS_WEB_LIFECYCLE_V1: consume only deletions, never deferred business calls.\nvoid SceneTree::godotjs_flush_delete_queue() {\n\t_flush_delete_queue();\n}\n#endif\n\nvoid SceneTree::queue_delete(RequiredParam<Object> p_object) {'],
  ]},
 };
 

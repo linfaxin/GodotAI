@@ -120,7 +120,7 @@ namespace jsb::tests
     {
         GodotJSScriptLanguageIniter initer;
         const auto env = GodotJSScriptLanguage::get_singleton()->get_environment();
-        RefCounted* native = memnew(RefCounted);
+        RefCounted* native = Object::cast_to<RefCounted>(ClassDB::instantiate("RefCounted"));
         const ObjectID native_id = native->get_instance_id();
         std::weak_ptr<ObjectBindingTicket> weak_ticket;
         {
@@ -179,7 +179,7 @@ namespace jsb::tests
         const auto env = GodotJSScriptLanguage::get_singleton()->get_environment();
         for (const bool via_variant : {false, true})
         {
-            RefCounted* native = memnew(RefCounted);
+            RefCounted* native = Object::cast_to<RefCounted>(ClassDB::instantiate("RefCounted"));
             const ObjectID native_id = native->get_instance_id();
             std::weak_ptr<ObjectBindingTicket> old_weak_ticket, new_weak_ticket;
             {

@@ -70,7 +70,7 @@ Framework-specific bootstrap/registry code remains in that compatibility package
 
 `resource-formats` records native API routes separately from ResourceLoader and
 executable producer support. TSCN/TRES load natively with their dependencies.
-The default browser and Node registries provide these Godot 4.6.1 producers:
+The default browser and Node registries provide these Godot 4.8 producers:
 
 | Recipe | Native output | Encoding |
 | --- | --- | --- |
@@ -82,7 +82,7 @@ Schema 4 selects recipes explicitly through `resourceImports`, for example
 `[{resource: "res://audio/tone.wav", converter: "godotjs/wav-pcm"}]`.
 `prepareBuildPlan` requires an executable `resourceConverters` registry and an
 actual `resourceTarget`. New binary recipes require
-`resourceAbi: 'godot-4.6.1-resources-v2'`; each receipt also identifies its output
+`resourceAbi: 'godot-4.8-resources-v2'`; each receipt also identifies its output
 extension, native resource type and format ABI. Generated resources and `.import`
 remaps enter the artifact overlay. Source bytes, `.uid` sidecars and original
 exports remain intact. Request, sidecar and existing import UIDs must agree.

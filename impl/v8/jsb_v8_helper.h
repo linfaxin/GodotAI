@@ -5,7 +5,8 @@
 #include "../shared/jsb_integer.h"
 #include "../../internal/jsb_settings.h"
 
-#define V8_VERSION_NEWER_THAN(major, minor, patch) GODOT_VERSION_COMPARE(V8_MAJOR_VERSION, major, GODOT_VERSION_COMPARE(V8_MINOR_VERSION, minor, GODOT_VERSION_COMPARE(V8_BUILD_VERSION, patch, false)))
+#define V8_VERSION_NEWER_THAN(major, minor, patch) \
+    (V8_MAJOR_VERSION > major || (V8_MAJOR_VERSION == major && (V8_MINOR_VERSION > minor || (V8_MINOR_VERSION == minor && V8_BUILD_VERSION > patch))))
 
 namespace jsb::impl
 {

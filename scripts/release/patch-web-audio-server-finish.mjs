@@ -1,10 +1,10 @@
-/** Godot 4.6.1 can quit before the next audio mix retires stopped playbacks.
+/** Godot 4.8 can quit before the next audio mix retires stopped playbacks.
  * Drain server-owned payloads after all drivers stop, while buses still exist.
  * SafeList callbacks must run outside every range iterator's lifetime. */
 import {createHash} from 'node:crypto';
 export const AUDIO_SERVER_FINISH_PATCH='godotjs-audio-server-finish-v1';
-export const AUDIO_SERVER_FINISH_SOURCE_SHA256='d1b2e1c2cc909035f836d7446b07190788e8f41e4a4d59218be50f9a4096fe22';
-export const AUDIO_SERVER_FINISH_PATCHED_SHA256='e3366693165b2323edb716f98eaa85290e92a3cddd1627b56dbe18f3b835075a';
+export const AUDIO_SERVER_FINISH_SOURCE_SHA256='fe8cdc3653a62c7232e12e50bec58b17ce41aa9ca6565e06c2cfd11fd54bcdea';
+export const AUDIO_SERVER_FINISH_PATCHED_SHA256='2a645898f81e5035ba8bc6d149e45e5d856c101833fb942f8578c1fa6d0e790d';
 const hash=source=>createHash('sha256').update(source).digest('hex');
 const before=`void AudioServer::finish() {
 	for (int i = 0; i < AudioDriverManager::get_driver_count(); i++) {

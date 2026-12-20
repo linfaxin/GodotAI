@@ -1,6 +1,7 @@
 // Compiled inside GodotPhysics2D only in builds with the controlled playtest hook.
 #include "modules/godot_physics_2d/godot_body_pair_2d.h"
 #include "core/io/json.h"
+#include "core/object/callable_mp.h"
 
 struct GodotPlaytestPhysics2D {
 	static constexpr int MAX_BODIES = 64;
@@ -75,7 +76,7 @@ struct GodotPlaytestPhysics2D {
 	static void load_body(GodotBody2D &r_body, const Array &p_values) {
 		const Transform2D pose = transform(p_values, 3);
 		r_body._set_transform(pose);
-		r_body._set_inv_transform(r_body.get_mode() <= PhysicsServer2D::BODY_MODE_KINEMATIC ? pose.affine_inverse() : pose.inverse());
+		r_body._set_inv_transform(r_body.get_mode() <= PS2DE::BODY_MODE_KINEMATIC ? pose.affine_inverse() : pose.inverse());
 		r_body._update_transform_dependent();
 		r_body.linear_velocity = vector(p_values, 9);
 		r_body.angular_velocity = p_values[11];
@@ -95,7 +96,7 @@ struct GodotPlaytestPhysics2D {
 	static Array save_joint(const GodotJoint2D &p_joint, int p_first, int p_second) {
 		Array values = row({ int(p_joint.get_type()), p_first, p_second });
 		switch (p_joint.get_type()) {
-			case PhysicsServer2D::JOINT_TYPE_PIN: {
+			case PS2DE::JOINT_TYPE_PIN: {
 				const auto &joint = static_cast<const GodotPinJoint2D &>(p_joint);
 				append(values, joint.anchor_A);
 				append(values, joint.anchor_B);
@@ -103,7 +104,7 @@ struct GodotPlaytestPhysics2D {
 				values.push_back(joint.initial_angle);
 				values.push_back(joint.j_acc);
 			} break;
-			case PhysicsServer2D::JOINT_TYPE_GROOVE: {
+			case PS2DE::JOINT_TYPE_GROOVE: {
 				const auto &joint = static_cast<const GodotGrooveJoint2D &>(p_joint);
 				append(values, joint.A_groove_1);
 				append(values, joint.A_groove_2);
@@ -111,7 +112,7 @@ struct GodotPlaytestPhysics2D {
 				append(values, joint.B_anchor);
 				append(values, joint.jn_acc);
 			} break;
-			case PhysicsServer2D::JOINT_TYPE_DAMPED_SPRING: {
+			case PS2DE::JOINT_TYPE_DAMPED_SPRING: {
 				const auto &joint = static_cast<const GodotDampedSpringJoint2D &>(p_joint);
 				append(values, joint.anchor_A);
 				append(values, joint.anchor_B);
@@ -124,7 +125,7 @@ struct GodotPlaytestPhysics2D {
 
 	static void load_joint(GodotJoint2D &r_joint, const Array &p_values) {
 		switch (r_joint.get_type()) {
-			case PhysicsServer2D::JOINT_TYPE_PIN: {
+			case PS2DE::JOINT_TYPE_PIN: {
 				auto &joint = static_cast<GodotPinJoint2D &>(r_joint);
 				joint.anchor_A = vector(p_values, 3);
 				joint.anchor_B = vector(p_values, 5);
@@ -132,7 +133,7 @@ struct GodotPlaytestPhysics2D {
 				joint.initial_angle = p_values[9];
 				joint.j_acc = p_values[10];
 			} break;
-			case PhysicsServer2D::JOINT_TYPE_GROOVE: {
+			case PS2DE::JOINT_TYPE_GROOVE: {
 				auto &joint = static_cast<GodotGrooveJoint2D &>(r_joint);
 				joint.A_groove_1 = vector(p_values, 3);
 				joint.A_groove_2 = vector(p_values, 5);
@@ -140,7 +141,7 @@ struct GodotPlaytestPhysics2D {
 				joint.B_anchor = vector(p_values, 9);
 				joint.jn_acc = vector(p_values, 11);
 			} break;
-			case PhysicsServer2D::JOINT_TYPE_DAMPED_SPRING: {
+			case PS2DE::JOINT_TYPE_DAMPED_SPRING: {
 				auto &joint = static_cast<GodotDampedSpringJoint2D &>(r_joint);
 				joint.anchor_A = vector(p_values, 3);
 				joint.anchor_B = vector(p_values, 5);
@@ -259,7 +260,7 @@ struct GodotPlaytestPhysics2D {
 		}
 		for (const Variant &value : p_joints) {
 			GodotJoint2D *joint = value.get_type() == Variant::RID ? p_owner.get_or_null(value) : nullptr;
-			if (!joint || r_scope.joints.has(joint) || joint->get_type() == PhysicsServer2D::JOINT_TYPE_MAX) {
+			if (!joint || r_scope.joints.has(joint) || joint->get_type() == PS2DE::JOINT_TYPE_MAX) {
 				return false;
 			}
 			for (int i = 0; i < joint->get_body_count(); ++i) {

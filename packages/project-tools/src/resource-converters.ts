@@ -264,7 +264,7 @@ function binaryTarget(context:ResourceConversionContext):void {
  if(context.target.resourceAbi!==BINARY_RESOURCE_TARGET_ABI)throw new ProjectToolError('E_RESOURCE_ABI',`Binary producers require ${BINARY_RESOURCE_TARGET_ABI}; the legacy text resource target is not compatible`);
 }
 export const binaryPcmWavConverter:ResourceConverter=builtin({id:'godotjs/wav-pcm',version:'2.0.0-rsrc6',extensions:['wav'],
- output:{extension:'res',resourceType:'AudioStreamWAV',resourceAbi:'godot-4.6.1-rsrc-v6'},parameters:noParameters,
+ output:{extension:'res',resourceType:'AudioStreamWAV',resourceAbi:'godot-4.8-rsrc-v6'},parameters:noParameters,
  preflight(context){binaryTarget(context);readPcmWav(context.files.get(context.resource)!,context.maxDecodedBytes??64*1024*1024,false);},
  convert(context){const pcm=decodePcmWav(context.files.get(context.resource)!,context.maxDecodedBytes),mapping=remap(context,'AudioStreamWAV');
   return new Map([[context.destination,pcmBinaryResource(pcm,(context.maxOutputBytes??64*1024*1024)-mapping.byteLength)],[context.resource+'.import',mapping]]);
@@ -275,7 +275,7 @@ export interface ImageDecoder {id:string;version:string;/** Host declaration, no
 function noMipmaps(input:Readonly<Record<string,unknown>>):Readonly<Record<string,unknown>> {
  if(Object.keys(input).some(key=>key!=='mipmaps')||input.mipmaps!==undefined&&input.mipmaps!==false)fail('CTEX image producers support mipmaps=false only');return {mipmaps:false};
 }
-const ctexOutput:ResourceOutputFormat=Object.freeze({extension:'ctex',resourceType:'CompressedTexture2D',resourceAbi:'godot-4.6.1-ctex-v1'});
+const ctexOutput:ResourceOutputFormat=Object.freeze({extension:'ctex',resourceType:'CompressedTexture2D',resourceAbi:'godot-4.8-ctex-v1'});
 /** Explicit recipe: unlike image-rgba, its observable native type is
  * CompressedTexture2D. Source bytes remain in the workspace and artifact. */
 export const pngCtexConverter:ResourceConverter=builtin({id:'godotjs/png-ctex',version:'1.0.0-png8',extensions:['png'],output:ctexOutput,parameters:noMipmaps,

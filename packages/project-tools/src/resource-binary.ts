@@ -113,7 +113,7 @@ export function encodeCompressedRgbaPng(image:ImageSize&{rgba:Uint8Array},maxByt
  const png=new Uint8Array(57+z.length);png.set(signature);const header=new Uint8Array(13),view=new DataView(header.buffer);view.setUint32(0,width);view.setUint32(4,height);header[8]=8;header[9]=6;
  let cursor=chunk(png,8,'IHDR',header);cursor=chunk(png,cursor,'IDAT',z);chunk(png,cursor,'IEND',new Uint8Array());return png;
 }
-/** Godot 4.6.1 CTEX v1, one PNG image, RGBA8, no mipmaps/streaming flags. */
+/** Godot 4.8 CTEX v1, one PNG image, RGBA8, no mipmaps/streaming flags. */
 export function pngCtex(bytes:Uint8Array,size:ImageSize,maxBytes=64*1024*1024):Uint8Array {
  dimensions(size.width,size.height,16*1024*1024,64*1024*1024);budget(60+bytes.length,maxBytes);
  const out=new Uint8Array(60+bytes.length),view=new DataView(out.buffer);out.set([71,83,84,50]);
@@ -131,7 +131,7 @@ export function pcmBinaryResource(pcm:{format:0|1;stereo:boolean;mixRate:number;
  const bytes=new Uint8Array(metadata+body),view=new DataView(bytes.buffer);let at=0;
  const u32=(value:number)=>{view.setUint32(at,value,true);at+=4;},u64=(value:bigint)=>{view.setBigUint64(at,value,true);at+=8;};
  const str=(value:Uint8Array)=>{u32(value.length+1);bytes.set(value,at);at+=value.length+1;};
- bytes.set([82,83,82,67],at);at+=4;u32(0);u32(0);u32(4);u32(6);u32(6);str(type);u64(0n);u32(0);u64(0xffffffffffffffffn);at+=44;
+ bytes.set([82,83,82,67],at);at+=4;u32(0);u32(0);u32(4);u32(8);u32(6);str(type);u64(0n);u32(0);u64(0xffffffffffffffffn);at+=44;
  u32(strings.length);for(const name of strings)str(text.encode(name));u32(0);u32(1);str(text.encode('local://audio'));u64(BigInt(metadata));
  str(type);u32(4);u32(0);u32(3);u32(pcm.format);u32(1);u32(2);u32(Number(pcm.stereo));u32(2);u32(3);u32(pcm.mixRate);u32(3);u32(31);u32(pcm.data.length);bytes.set(pcm.data,at);at+=Math.ceil(pcm.data.length/4)*4;bytes.set([82,83,82,67],at);return bytes;
 }

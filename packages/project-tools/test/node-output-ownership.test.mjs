@@ -19,7 +19,7 @@ async function standardLibraries(){
  await load('es2022');return libraries=files;
 }
 const document=version=>({schemaVersion:4,runtime:'engine',engineProfile:'engine-2d-v1',launch:{kind:'script',module:'/start.ts'},files:{'/start.ts':`export const version=${version};export function start(){}`, '/asset.bin':[1,2,3]}});
-async function fixture(t,{set=false,engineVersion='4.6.1'}={}){
+async function fixture(t,{set=false,engineVersion='4.8'}={}){
  const release=await nativeReleaseFixture(),types={...release.types,...await standardLibraries()};
  delete release.manifest.api.ir;
  release.manifest.engine.version=engineVersion;
@@ -43,7 +43,7 @@ const absent=async file=>{try{await stat(file);return false;}catch(error){if(err
 
 for(const scenario of [
  {name:'unknown resource target',engineVersion:'4.6.2.stable',converter:'godotjs/png-ctex',error:/No resource producer target/},
- {name:'unregistered converter',engineVersion:'4.6.1',converter:'unavailable-editor-importer',error:/no registered producer/},
+ {name:'unregistered converter',engineVersion:'4.8',converter:'unavailable-editor-importer',error:/no registered producer/},
 ])test(`typecheck returns source diagnostics independently of ${scenario.name}, while build rejects it`,async t=>{
  const f=await fixture(t,{engineVersion:scenario.engineVersion}),project=document(1);
  project.files['/pixel.png']=[1,2,3];

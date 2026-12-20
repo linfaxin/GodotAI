@@ -1,14 +1,106 @@
-/** Checked Godot 4.6.1 ordinary Worker startup, audio imports and presentation ABI. */
+/** Checked Godot 4.8 ordinary Worker startup, audio imports and presentation ABI. */
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {WORKER_XR_PATH,patchWorkerXR} from './patch-web-worker-xr.mjs';
 import {WEB_LIFECYCLE_MAIN_EDITS} from './patch-web-lifecycle.mjs';
-const XR_IMPLEMENTATION_SHA256='e34160cf7e4fb6073f530c424b2c41b1e6402be155403b223af9381fdbb57069';
+const XR_IMPLEMENTATION_SHA256='041395cda238d9b0fcc4f3942eadb6707101d4f0cd8fb201741193277a6eb57e';
 export const WORKER_RUNTIME_PATCH='godotjs-web-worker-runtime-v1';
 export const WORKER_RUNTIME_ABI=Object.freeze({protocolVersion:2,host:1,audio:1,presentation:1,lifecycle:1});
+// Exact upstream signatures, including whitespace, are patch anchors.
+// Keep each worker call beside its signature instead of rewriting parameter names.
+function sampleImport(name, parameters, body) {
+  const header = `\t${name}: function (${parameters}) {`;
+  return [header, header + `\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { ${body} }`];
+}
+
+const samples = [
+  sampleImport("godot_audio_sample_stream_is_registered", "p_id",
+    "return Number(globalThis.__godotWorkerAudio.sampleIsRegistered(GodotRuntime.parseString(p_id)));"),
+  sampleImport("godot_audio_sample_register_stream", "p_id, p_frames, p_frames_count, p_loop_mode, p_loop_begin, p_loop_end",
+    "globalThis.__godotWorkerAudio.sampleRegister(GodotRuntime.parseString(p_id), HEAPF32.subarray(p_frames >> 2, (p_frames >> 2) + p_frames_count * 2), p_frames_count, GodotRuntime.parseString(p_loop_mode), p_loop_begin, p_loop_end); return;"),
+  sampleImport("godot_audio_sample_unregister_stream", "p_id",
+    "globalThis.__godotWorkerAudio.sampleUnregister(GodotRuntime.parseString(p_id)); return;"),
+  sampleImport("godot_audio_sample_start", "p_playback, p_stream, p_bus, p_offset, p_pitch_scale, p_volume, p_paused",
+    "globalThis.__godotWorkerAudio.sampleStart(GodotRuntime.parseString(p_playback), GodotRuntime.parseString(p_stream), p_bus, p_offset, p_pitch_scale, HEAPF32.subarray(p_volume >> 2, (p_volume >> 2) + 8)); if (p_paused) globalThis.__godotWorkerAudio.samplePause(GodotRuntime.parseString(p_playback), true); return;"),
+  sampleImport("godot_audio_sample_stop", "p_id",
+    "globalThis.__godotWorkerAudio.sampleStop(GodotRuntime.parseString(p_id)); return;"),
+  sampleImport("godot_audio_sample_set_pause", "p_id, p_pause",
+    "globalThis.__godotWorkerAudio.samplePause(GodotRuntime.parseString(p_id), Boolean(p_pause)); return;"),
+  sampleImport("godot_audio_sample_is_active", "p_id",
+    "return Number(globalThis.__godotWorkerAudio.sampleIsActive(GodotRuntime.parseString(p_id)));"),
+  sampleImport("godot_audio_get_sample_playback_position", "p_id",
+    "return globalThis.__godotWorkerAudio.samplePosition(GodotRuntime.parseString(p_id));"),
+  sampleImport("godot_audio_sample_update_pitch_scale", "p_id, p_pitch_scale",
+    "globalThis.__godotWorkerAudio.samplePitch(GodotRuntime.parseString(p_id), p_pitch_scale); return;"),
+  sampleImport("godot_audio_sample_set_volumes_linear", "p_id, p_buses, p_buses_size, p_volume, p_volume_size",
+    "globalThis.__godotWorkerAudio.sampleVolumes(GodotRuntime.parseString(p_id), Array.from(HEAP32.subarray(p_buses >> 2, (p_buses >> 2) + p_buses_size)), HEAPF32.subarray(p_volume >> 2, (p_volume >> 2) + p_volume_size)); return;"),
+  sampleImport("godot_audio_sample_bus_set_count", "p_count",
+    "globalThis.__godotWorkerAudio.sampleBus('count', p_count); return;"),
+  sampleImport("godot_audio_sample_bus_remove", "p_index",
+    "globalThis.__godotWorkerAudio.sampleBus('remove', p_index); return;"),
+  sampleImport("godot_audio_sample_bus_add", "p_index",
+    "globalThis.__godotWorkerAudio.sampleBus('add', p_index); return;"),
+  sampleImport("godot_audio_sample_bus_move", "p_from, p_to",
+    "globalThis.__godotWorkerAudio.sampleBus('move', p_from, p_to); return;"),
+  sampleImport("godot_audio_sample_bus_set_send", "p_index, p_send_index",
+    "globalThis.__godotWorkerAudio.sampleBus('send', p_index, p_send_index); return;"),
+  sampleImport("godot_audio_sample_bus_set_volume_db", "p_bus, p_volume_db",
+    "globalThis.__godotWorkerAudio.sampleBus('volume', p_bus, p_volume_db); return;"),
+  sampleImport("godot_audio_sample_bus_set_solo", "p_bus, p_enable",
+    "globalThis.__godotWorkerAudio.sampleBus('solo', p_bus, Boolean(p_enable)); return;"),
+  sampleImport("godot_audio_sample_bus_set_mute", "p_bus, p_enable",
+    "globalThis.__godotWorkerAudio.sampleBus('mute', p_bus, Boolean(p_enable)); return;"),
+  sampleImport("godot_audio_sample_set_finished_callback", "p_callback",
+    "const callback = GodotRuntime.get_func(p_callback); globalThis.__godotWorkerAudio.setFinishedCallback(function (id) { const ptr = GodotRuntime.allocString(id); try { callback(ptr); } finally { GodotRuntime.free(ptr); } }); return;"),
+];
+
+const audioEdits = [
+  [
+    "\tgodot_audio_is_available: function () {",
+    "\tgodot_audio_is_available: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.available() ? 1 : 0; }"
+  ],
+  [
+    "\tgodot_audio_has_worklet: function () {",
+    "\tgodot_audio_has_worklet: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.hasWorklet() ? 1 : 0; }"
+  ],
+  [
+    "\tgodot_audio_has_script_processor: function () {",
+    "\tgodot_audio_has_script_processor: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return 0; }"
+  ],
+  [
+    "\tgodot_audio_init: function (\n\t\tp_mix_rate,\n\t\tp_latency,\n\t\tp_state_change,\n\t\tp_latency_update\n\t) {",
+    "\tgodot_audio_init: function (\n\t\tp_mix_rate,\n\t\tp_latency,\n\t\tp_state_change,\n\t\tp_latency_update\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { const audio = globalThis.__godotWorkerAudio; const result = audio.init(GodotRuntime.getHeapValue(p_mix_rate, 'i32'), p_latency, GodotRuntime.get_func(p_state_change), GodotRuntime.get_func(p_latency_update)); if (!result || !Number.isSafeInteger(result.sampleRate) || result.sampleRate <= 0 || !Number.isSafeInteger(result.channels) || result.channels < 1) throw new Error('E_WORKER_AUDIO_INIT'); GodotRuntime.setHeapValue(p_mix_rate, result.sampleRate, 'i32'); GodotOS.atexit(function (resolve, reject) { Promise.resolve(audio.close()).then(resolve, reject); }); return result.channels; }"
+  ],
+  [
+    "\tgodot_audio_resume: function () {",
+    "\tgodot_audio_resume: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.resume(); return; }"
+  ],
+  [
+    "\tgodot_audio_input_start: function () {",
+    "\tgodot_audio_input_start: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.inputStart(); }"
+  ],
+  [
+    "\tgodot_audio_input_stop: function () {",
+    "\tgodot_audio_input_stop: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.inputStop(); return; }"
+  ],
+  ...samples,
+  [
+    "\tgodot_audio_worklet_create: function (channels) {",
+    "\tgodot_audio_worklet_create: function (channels) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.streamCreate(channels); return 0; }"
+  ],
+  [
+    "\tgodot_audio_worklet_start_no_threads: function (\n\t\tp_out_buf,\n\t\tp_out_size,\n\t\tp_out_callback,\n\t\tp_in_buf,\n\t\tp_in_size,\n\t\tp_in_callback\n\t) {",
+    "\tgodot_audio_worklet_start_no_threads: function (\n\t\tp_out_buf,\n\t\tp_out_size,\n\t\tp_out_callback,\n\t\tp_in_buf,\n\t\tp_in_size,\n\t\tp_in_callback\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.streamStart({ outPtr: p_out_buf, outSamples: p_out_size, inPtr: p_in_buf, inSamples: p_in_size, outCallback: GodotRuntime.get_func(p_out_callback), inCallback: GodotRuntime.get_func(p_in_callback), heap: function () { return HEAPF32; } }); return; }"
+  ],
+  [
+    "\tgodot_audio_script_create: function (buffer_length, channel_count) {",
+    "\tgodot_audio_script_create: function (buffer_length, channel_count) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { throw new Error('E_WORKER_AUDIO_SCRIPT_PROCESSOR_UNSUPPORTED'); }"
+  ]
+];
+
 const layouts={
   "main/main.cpp": {
-    "sha256": "248f7e34fbe5aa3a65275420264af33cca7d29e0ce353120a90b9aaf23e8927c",
+    "sha256": "8ae41f727f4825757293fc992658b2b29bd515df6714b8c7816ea97be9a06857",
     "edits": [
       [
         "\nError Main::setup2(bool p_show_boot_logo) {",
@@ -27,17 +119,17 @@ const layouts={
         "void Main::cleanup(bool p_force) {\n#ifdef WEB_ENABLED\n\tgodot_web_worker_reset_draw_credit();\n\tEM_ASM({ delete Module['godotWorkerResetDrawCredit']; });\n#endif"
       ],
       [
-        "\tGodotProfileZoneGrouped(_profile_zone, \"RenderingServer::draw\");\n\tconst bool has_pending_resources_for_processing = RD::get_singleton() && RD::get_singleton()->has_pending_resources_for_processing();\n\tbool wants_present = (DisplayServer::get_singleton()->can_any_window_draw() ||\n\t\t\t\t\t\t\t\t DisplayServer::get_singleton()->has_additional_outputs()) &&\n\t\t\tRenderingServer::get_singleton()->is_render_loop_enabled();\n\n\tif (wants_present || has_pending_resources_for_processing) {\n\t\twants_present |= force_redraw_requested;\n\t\tif ((!force_redraw_requested) && OS::get_singleton()->is_in_low_processor_usage_mode()) {\n\t\t\tif (RenderingServer::get_singleton()->has_changed()) {\n\t\t\t\tRenderingServer::get_singleton()->draw(wants_present, scaled_step); // flush visual commands\n\t\t\t\tEngine::get_singleton()->increment_frames_drawn();\n\t\t\t}\n\t\t} else {\n\t\t\tRenderingServer::get_singleton()->draw(wants_present, scaled_step); // flush visual commands\n\t\t\tEngine::get_singleton()->increment_frames_drawn();\n\t\t\tforce_redraw_requested = false;\n\t\t}\n\t}\n",
-        "\tGodotProfileZoneGrouped(_profile_zone, \"RenderingServer::draw\");\n\tconst bool has_pending_resources_for_processing = RD::get_singleton() && RD::get_singleton()->has_pending_resources_for_processing();\n\tconst bool render_loop_enabled = RenderingServer::get_singleton()->is_render_loop_enabled();\n\tbool wants_present = (DisplayServer::get_singleton()->can_any_window_draw() ||\n\t\t\t\t\t\t\t\t DisplayServer::get_singleton()->has_additional_outputs()) &&\n\t\t\trender_loop_enabled;\n\n\t// Consult credit only where upstream would really draw. Low-usage/no-change\n\t// iterations and project-disabled/hidden frames must not accrue draw time.\n\tauto draw_frame = [&](bool p_present) -> bool {\n#ifdef WEB_ENABLED\n\t\tif (!godot_web_worker_draw_allowed(render_loop_enabled)) {\n\t\t\tgodot_worker_draw_step_debt += scaled_step;\n\t\t\treturn false;\n\t\t}\n\t\tconst double draw_step = scaled_step + godot_worker_draw_step_debt;\n\t\tRenderingServer::get_singleton()->draw(p_present, draw_step); // flush visual commands\n\t\tgodot_worker_draw_step_debt = 0.0;\n#else\n\t\tRenderingServer::get_singleton()->draw(p_present, scaled_step); // flush visual commands\n#endif\n\t\treturn true;\n\t};\n\tif (wants_present || has_pending_resources_for_processing) {\n\t\twants_present |= force_redraw_requested;\n\t\tif ((!force_redraw_requested) && OS::get_singleton()->is_in_low_processor_usage_mode()) {\n\t\t\tif (RenderingServer::get_singleton()->has_changed() && draw_frame(wants_present)) {\n\t\t\t\tEngine::get_singleton()->increment_frames_drawn();\n\t\t\t}\n\t\t} else if (draw_frame(wants_present)) {\n\t\t\tEngine::get_singleton()->increment_frames_drawn();\n\t\t\tforce_redraw_requested = false;\n\t\t}\n\t}\n"
+        "\tGodotProfileZoneGrouped(_profile_zone, \"RenderingServer::draw\");\n#ifdef RD_ENABLED\n\tconst bool has_pending_resources_for_processing = RD::get_singleton() && RD::get_singleton()->has_pending_resources_for_processing();\n#else\n\tconst bool has_pending_resources_for_processing = false;\n#endif // RD_ENABLED\n\tbool wants_present = (DisplayServer::get_singleton()->can_any_window_draw() ||\n\t\t\t\t\t\t\t\t DisplayServer::get_singleton()->has_additional_outputs()) &&\n\t\t\tRenderingServer::get_singleton()->is_render_loop_enabled();\n\n\tif (wants_present || has_pending_resources_for_processing) {\n\t\twants_present |= force_redraw_requested;\n\t\tif ((!force_redraw_requested) && OS::get_singleton()->is_in_low_processor_usage_mode()) {\n\t\t\tif (RenderingServer::get_singleton()->has_changed()) {\n\t\t\t\tRenderingServer::get_singleton()->draw(wants_present, scaled_step); // flush visual commands\n\t\t\t\tEngine::get_singleton()->increment_frames_drawn();\n\t\t\t}\n\t\t} else {\n\t\t\tRenderingServer::get_singleton()->draw(wants_present, scaled_step); // flush visual commands\n\t\t\tEngine::get_singleton()->increment_frames_drawn();\n\t\t\tforce_redraw_requested = false;\n\t\t}\n\t}\n",
+        "\tGodotProfileZoneGrouped(_profile_zone, \"RenderingServer::draw\");\n#ifdef RD_ENABLED\n\tconst bool has_pending_resources_for_processing = RD::get_singleton() && RD::get_singleton()->has_pending_resources_for_processing();\n#else\n\tconst bool has_pending_resources_for_processing = false;\n#endif // RD_ENABLED\n\tconst bool render_loop_enabled = RenderingServer::get_singleton()->is_render_loop_enabled();\n\tbool wants_present = (DisplayServer::get_singleton()->can_any_window_draw() ||\n\t\t\t\t\t\t\t\t DisplayServer::get_singleton()->has_additional_outputs()) &&\n\t\t\trender_loop_enabled;\n\n\t// Consult credit only where upstream would really draw. Low-usage/no-change\n\t// iterations and project-disabled/hidden frames must not accrue draw time.\n\tauto draw_frame = [&](bool p_present) -> bool {\n#ifdef WEB_ENABLED\n\t\tif (!godot_web_worker_draw_allowed(render_loop_enabled)) {\n\t\t\tgodot_worker_draw_step_debt += scaled_step;\n\t\t\treturn false;\n\t\t}\n\t\tconst double draw_step = scaled_step + godot_worker_draw_step_debt;\n\t\tRenderingServer::get_singleton()->draw(p_present, draw_step); // flush visual commands\n\t\tgodot_worker_draw_step_debt = 0.0;\n#else\n\t\tRenderingServer::get_singleton()->draw(p_present, scaled_step); // flush visual commands\n#endif\n\t\treturn true;\n\t};\n\tif (wants_present || has_pending_resources_for_processing) {\n\t\twants_present |= force_redraw_requested;\n\t\tif ((!force_redraw_requested) && OS::get_singleton()->is_in_low_processor_usage_mode()) {\n\t\t\tif (RenderingServer::get_singleton()->has_changed() && draw_frame(wants_present)) {\n\t\t\t\tEngine::get_singleton()->increment_frames_drawn();\n\t\t\t}\n\t\t} else if (draw_frame(wants_present)) {\n\t\t\tEngine::get_singleton()->increment_frames_drawn();\n\t\t\tforce_redraw_requested = false;\n\t\t}\n\t}\n"
       ]
     ]
   },
   "platform/web/web_main.cpp": {
-    "sha256": "ad80db0d9bce7e9f46ca02f756f12cf883d279655b317442e1a6f55d70ac293f",
+    "sha256": "517bed7b4e469d124e24e6b643f22866fb4603acb39d27243ca56cf65ba7cdc2",
     "edits": [
       [
         "#include <emscripten/emscripten.h>",
-        "#include <emscripten/emscripten.h>\n#include <emscripten/eventloop.h>\n#include \"servers/audio/audio_server.h\"\n#include \"servers/audio/audio_driver_dummy.h\""
+        "#include <emscripten/emscripten.h>\n#include <emscripten/eventloop.h>\n#include \"servers/audio/audio_server.h\"\n#include \"servers/audio/audio_driver_dummy.h\"\n#include \"scene/main/scene_tree.h\""
       ],
       [
         "static bool shutdown_complete = false;",
@@ -48,13 +140,13 @@ const layouts={
         "\tworker_iteration++;\n\tworker_in_iteration = true;\n\tEM_ASM({ if (Module['godotWorkerBeginIteration']) Module['godotWorkerBeginIteration']($0 >>> 0); }, worker_iteration);\n\tconst bool should_exit = os->main_loop_iterate();\n\tworker_in_iteration = false;\n\tEM_ASM({ if (Module['godotWorkerEndIteration']) Module['godotWorkerEndIteration']($0 >>> 0, $1 >>> 0); }, worker_iteration, worker_commit_serial);\n\tif (should_exit) {"
       ],
       [
-        "/// When calling main, it is assumed FS is setup and synced.\nextern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {\n\tgodot_init_profiler();\n\n\tos = new OS_Web();\n\n#ifdef TOOLS_ENABLED\n\tWebToolsEditorPlugin::initialize();\n#endif\n\n\t// We must override main when testing is enabled\n\tTEST_MAIN_OVERRIDE\n\n\tError err = Main::setup(argv[0], argc - 1, &argv[1]);\n\n\t// Proper shutdown in case of setup failure.\n\tif (err != OK) {\n\t\t// Will only exit after sync.\n\t\temscripten_set_main_loop(exit_callback, -1, false);\n\t\tgodot_js_os_finish_async(cleanup_after_sync);\n\t\tif (err == ERR_HELP) { // Returned by --help and --version, so success.\n\t\t\treturn EXIT_SUCCESS;\n\t\t}\n\t\treturn EXIT_FAILURE;\n\t}\n\n\tprint_web_header();\n\n\tmain_started = true;\n\n\t// Ease up compatibility.\n\tResourceLoader::set_abort_on_missing_resources(false);\n\n\tint ret = Main::start();\n\tos->set_exit_code(ret);\n\tos->get_main_loop()->initialize();\n#ifdef TOOLS_ENABLED\n\tif (Engine::get_singleton()->is_project_manager_hint() && FileAccess::exists(\"/tmp/preload.zip\")) {\n\t\tPackedStringArray ps;\n\t\tps.push_back(\"/tmp/preload.zip\");\n\t\tSceneTree::get_singleton()->get_root()->emit_signal(SNAME(\"files_dropped\"), ps);\n\t}\n#endif\n\temscripten_set_main_loop(main_loop_callback, -1, false);\n\t// Immediately run the first iteration.\n\t// We are inside an animation frame, we want to immediately draw on the newly setup canvas.\n\tmain_loop_callback();\n\n\treturn os->get_exit_code();\n}\n",
-        "static int start_web_runtime() {\n\tprint_web_header();\n\n\tmain_started = true;\n\n\t// Ease up compatibility.\n\tResourceLoader::set_abort_on_missing_resources(false);\n\n\tint ret = Main::start();\n\tos->set_exit_code(ret);\n\tif (ret != EXIT_SUCCESS || !os->get_main_loop()) return EXIT_FAILURE;\n\tos->get_main_loop()->initialize();\n#ifdef TOOLS_ENABLED\n\tif (Engine::get_singleton()->is_project_manager_hint() && FileAccess::exists(\"/tmp/preload.zip\")) {\n\t\tPackedStringArray ps;\n\t\tps.push_back(\"/tmp/preload.zip\");\n\t\tSceneTree::get_singleton()->get_root()->emit_signal(SNAME(\"files_dropped\"), ps);\n\t}\n#endif\n\temscripten_set_main_loop(main_loop_callback, -1, false);\n\t// Immediately run the first iteration.\n\t// We are inside an animation frame, we want to immediately draw on the newly setup canvas.\n\tEM_ASM({ if (Module['preMainLoop']) Module['preMainLoop'](); });\n\tmain_loop_callback();\n\tEM_ASM({ if (Module['postMainLoop']) Module['postMainLoop'](); });\n\n\treturn os->get_exit_code();\n}\n\nextern \"C\" EMSCRIPTEN_KEEPALIVE int godot_web_worker_resume() {\n\tif (worker_boot_phase != 1) return EXIT_FAILURE;\n\tworker_boot_phase = 2;\n\tconst String expected = godot_web_worker_audio_driver();\n\tif (expected == \"Dummy\") {\n\t\t// Explicit no-audio mode has no browser clock or native worker threads.\n\t\t// A Web auto rate of zero must not leak into the native dummy mixer.\n\t\tAudioDriverDummy::get_dummy_singleton()->set_use_threads(false);\n\t\tconst int requested_rate = godot_web_worker_audio_mix_rate();\n\t\tAudioDriverDummy::get_dummy_singleton()->set_mix_rate(requested_rate > 0 ? requested_rate : AudioDriverManager::DEFAULT_MIX_RATE);\n\t}\n\tError err = Main::setup2();\n\tint status = EXIT_FAILURE;\n\tif (err == OK) {\n\t\t// Preserve the selected native driver; failures may not silently fall back.\n\t\tif (AudioDriver::get_singleton() && String(AudioDriver::get_singleton()->get_name()) == expected) status = start_web_runtime();\n\t}\n\tworker_boot_phase = status == EXIT_SUCCESS ? 3 : -1;\n\tworker_release_boot_keepalive();\n\tEM_ASM({\n\t\tif ($0 === 0) { if (Module['godotWorkerStartResolve']) Module['godotWorkerStartResolve'](); }\n\t\telse if (Module['godotWorkerStartReject']) Module['godotWorkerStartReject'](new Error('E_WORKER_NATIVE_START: setup2, audio driver or start failed'));\n\t}, status);\n\treturn status;\n}\n\n/// When calling main, it is assumed FS is setup and synced.\nextern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {\n\tgodot_init_profiler();\n\tconst bool worker_mode = EM_ASM_INT({ return typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlobalScope ? 1 : 0; });\n\tif (worker_mode) {\n\t\tEM_ASM({\n\t\t\tconst audio = globalThis.__godotWorkerAudio;\n\t\t\tif (!audio || typeof audio.prepare !== 'function' || !audio.available()) throw new Error('E_WORKER_AUDIO_BOOTSTRAP: install the declared audio bridge before OS_Web');\n\t\t\tif (typeof Module['godotWorkerStartResolve'] !== 'function') throw new Error('E_WORKER_START_API');\n\t\t});\n\t}\n\tos = new OS_Web();\n#ifdef TOOLS_ENABLED\n\tWebToolsEditorPlugin::initialize();\n#endif\n\tTEST_MAIN_OVERRIDE\n\tError err = Main::setup(argv[0], argc - 1, &argv[1], !worker_mode);\n\tif (err != OK) {\n\t\tif (worker_mode) {\n\t\t\tEM_ASM({ if (Module['godotWorkerStartReject']) Module['godotWorkerStartReject'](new Error('E_WORKER_NATIVE_SETUP')); });\n\t\t\treturn EXIT_FAILURE;\n\t\t}\n\t\temscripten_set_main_loop(exit_callback, -1, false);\n\t\tgodot_js_os_finish_async(cleanup_after_sync);\n\t\treturn err == ERR_HELP ? EXIT_SUCCESS : EXIT_FAILURE;\n\t}\n\tif (!worker_mode) return start_web_runtime();\n\tworker_boot_phase = 1;\n\tworker_boot_keepalive = true;\n\temscripten_runtime_keepalive_push();\n\tEM_ASM({\n\t\tconst epoch = Module['godotWorkerBootEpoch'] = (Module['godotWorkerBootEpoch'] || 0) + 1;\n\t\tModule['godotWorkerBootCancelled'] = false;\n\t\tconst preferences = ({ mixRate: $0, latencyMs: $1, driver: UTF8ToString($2) });\n\t\tconst active = function () { return !Module['godotWorkerBootCancelled'] && Module['godotWorkerBootEpoch'] === epoch; };\n\t\tPromise.resolve().then(function () {\n\t\t\tif (!active()) return;\n\t\t\treturn globalThis.__godotWorkerAudio.prepare(preferences);\n\t\t}).then(function () {\n\t\t\tif (active()) Module['_godot_web_worker_resume']();\n\t\t}).catch(function (error) {\n\t\t\tif (!active()) return;\n\t\t\tModule['_godot_web_worker_cancel_start']();\n\t\t\tif (Module['godotWorkerStartReject']) Module['godotWorkerStartReject'](error);\n\t\t});\n\t}, godot_web_worker_audio_mix_rate(), godot_web_worker_audio_latency(), godot_web_worker_audio_driver());\n\treturn EXIT_SUCCESS;\n}\n"
+        "/// When calling main, it is assumed FS is setup and synced.\nextern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {\n\tgodot_init_profiler();\n\n\tos = new OS_Web();\n\n#ifdef TOOLS_ENABLED\n\tEditorNode::add_init_callback(&EditorDebuggerServerMessagePort::initialize);\n#endif\n\n\t// We must override main when testing is enabled\n\tTEST_MAIN_OVERRIDE\n\n\tError err = Main::setup(argv[0], argc - 1, &argv[1]);\n\n\t// Proper shutdown in case of setup failure.\n\tif (err != OK) {\n\t\t// Will only exit after sync.\n\t\temscripten_set_main_loop(exit_callback, -1, false);\n\t\tgodot_js_os_finish_async(cleanup_after_sync);\n\t\tif (err == ERR_HELP) { // Returned by --help and --version, so success.\n\t\t\treturn EXIT_SUCCESS;\n\t\t}\n\t\treturn EXIT_FAILURE;\n\t}\n\n\tprint_web_header();\n\n\tmain_started = true;\n\n\t// Ease up compatibility.\n\tResourceLoader::set_abort_on_missing_resources(false);\n\n\tint ret = Main::start();\n\tos->set_exit_code(ret);\n\tos->get_main_loop()->initialize();\n#ifdef TOOLS_ENABLED\n\tif (Engine::get_singleton()->is_project_manager_hint() && FileAccess::exists(\"/tmp/preload.zip\")) {\n\t\tPackedStringArray ps;\n\t\tps.push_back(\"/tmp/preload.zip\");\n\t\tSceneTree::get_singleton()->get_root()->emit_signal(SNAME(\"files_dropped\"), ps);\n\t}\n#endif\n\temscripten_set_main_loop(main_loop_callback, -1, false);\n\t// Immediately run the first iteration.\n\t// We are inside an animation frame, we want to immediately draw on the newly setup canvas.\n\tmain_loop_callback();\n\n\treturn os->get_exit_code();\n}\n",
+        "static int start_web_runtime() {\n\tprint_web_header();\n\n\tmain_started = true;\n\n\t// Ease up compatibility.\n\tResourceLoader::set_abort_on_missing_resources(false);\n\n\tint ret = Main::start();\n\tos->set_exit_code(ret);\n\tif (ret != EXIT_SUCCESS || !os->get_main_loop()) return EXIT_FAILURE;\n\tos->get_main_loop()->initialize();\n#ifdef TOOLS_ENABLED\n\tif (Engine::get_singleton()->is_project_manager_hint() && FileAccess::exists(\"/tmp/preload.zip\")) {\n\t\tPackedStringArray ps;\n\t\tps.push_back(\"/tmp/preload.zip\");\n\t\tSceneTree::get_singleton()->get_root()->emit_signal(SNAME(\"files_dropped\"), ps);\n\t}\n#endif\n\temscripten_set_main_loop(main_loop_callback, -1, false);\n\t// Immediately run the first iteration.\n\t// We are inside an animation frame, we want to immediately draw on the newly setup canvas.\n\tEM_ASM({ if (Module['preMainLoop']) Module['preMainLoop'](); });\n\tmain_loop_callback();\n\tEM_ASM({ if (Module['postMainLoop']) Module['postMainLoop'](); });\n\n\treturn os->get_exit_code();\n}\n\nextern \"C\" EMSCRIPTEN_KEEPALIVE int godot_web_worker_resume() {\n\tif (worker_boot_phase != 1) return EXIT_FAILURE;\n\tworker_boot_phase = 2;\n\tconst String expected = godot_web_worker_audio_driver();\n\tif (expected == \"Dummy\") {\n\t\t// Explicit no-audio mode has no browser clock or native worker threads.\n\t\t// A Web auto rate of zero must not leak into the native dummy mixer.\n\t\tAudioDriverDummy::get_dummy_singleton()->set_use_threads(false);\n\t\tconst int requested_rate = godot_web_worker_audio_mix_rate();\n\t\tAudioDriverDummy::get_dummy_singleton()->set_mix_rate(requested_rate > 0 ? requested_rate : AudioDriverManager::DEFAULT_MIX_RATE);\n\t}\n\tError err = Main::setup2();\n\tint status = EXIT_FAILURE;\n\tif (err == OK) {\n\t\t// Preserve the selected native driver; failures may not silently fall back.\n\t\tif (AudioDriver::get_singleton() && String(AudioDriver::get_singleton()->get_name()) == expected) status = start_web_runtime();\n\t}\n\tworker_boot_phase = status == EXIT_SUCCESS ? 3 : -1;\n\tworker_release_boot_keepalive();\n\tEM_ASM({\n\t\tif ($0 === 0) { if (Module['godotWorkerStartResolve']) Module['godotWorkerStartResolve'](); }\n\t\telse if (Module['godotWorkerStartReject']) Module['godotWorkerStartReject'](new Error('E_WORKER_NATIVE_START: setup2, audio driver or start failed'));\n\t}, status);\n\treturn status;\n}\n\n/// When calling main, it is assumed FS is setup and synced.\nextern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {\n\tgodot_init_profiler();\n\tconst bool worker_mode = EM_ASM_INT({ return typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlobalScope ? 1 : 0; });\n\tif (worker_mode) {\n\t\tEM_ASM({\n\t\t\tconst audio = globalThis.__godotWorkerAudio;\n\t\t\tif (!audio || typeof audio.prepare !== 'function' || !audio.available()) throw new Error('E_WORKER_AUDIO_BOOTSTRAP: install the declared audio bridge before OS_Web');\n\t\t\tif (typeof Module['godotWorkerStartResolve'] !== 'function') throw new Error('E_WORKER_START_API');\n\t\t});\n\t}\n\tos = new OS_Web();\n#ifdef TOOLS_ENABLED\n\tEditorNode::add_init_callback(&EditorDebuggerServerMessagePort::initialize);\n#endif\n\tTEST_MAIN_OVERRIDE\n\tError err = Main::setup(argv[0], argc - 1, &argv[1], !worker_mode);\n\tif (err != OK) {\n\t\tif (worker_mode) {\n\t\t\tEM_ASM({ if (Module['godotWorkerStartReject']) Module['godotWorkerStartReject'](new Error('E_WORKER_NATIVE_SETUP')); });\n\t\t\treturn EXIT_FAILURE;\n\t\t}\n\t\temscripten_set_main_loop(exit_callback, -1, false);\n\t\tgodot_js_os_finish_async(cleanup_after_sync);\n\t\treturn err == ERR_HELP ? EXIT_SUCCESS : EXIT_FAILURE;\n\t}\n\tif (!worker_mode) return start_web_runtime();\n\tworker_boot_phase = 1;\n\tworker_boot_keepalive = true;\n\temscripten_runtime_keepalive_push();\n\tEM_ASM({\n\t\tconst epoch = Module['godotWorkerBootEpoch'] = (Module['godotWorkerBootEpoch'] || 0) + 1;\n\t\tModule['godotWorkerBootCancelled'] = false;\n\t\tconst preferences = ({ mixRate: $0, latencyMs: $1, driver: UTF8ToString($2) });\n\t\tconst active = function () { return !Module['godotWorkerBootCancelled'] && Module['godotWorkerBootEpoch'] === epoch; };\n\t\tPromise.resolve().then(function () {\n\t\t\tif (!active()) return;\n\t\t\treturn globalThis.__godotWorkerAudio.prepare(preferences);\n\t\t}).then(function () {\n\t\t\tif (active()) Module['_godot_web_worker_resume']();\n\t\t}).catch(function (error) {\n\t\t\tif (!active()) return;\n\t\t\tModule['_godot_web_worker_cancel_start']();\n\t\t\tif (Module['godotWorkerStartReject']) Module['godotWorkerStartReject'](error);\n\t\t});\n\t}, godot_web_worker_audio_mix_rate(), godot_web_worker_audio_latency(), godot_web_worker_audio_driver());\n\treturn EXIT_SUCCESS;\n}\n"
       ]
     ]
   },
   "platform/web/display_server_web.cpp": {
-    "sha256": "2eb1fa9ee86908fcc26c88c44113ac424fd17facacd02b194ca5dfb5d74b7c16",
+    "sha256": "da9f07d94066802d44d9ec7ef13e92cb5d979db7a9336178848e1e32bf2936bc",
     "edits": [
       [
         "void DisplayServerWeb::swap_buffers() {",
@@ -67,7 +159,7 @@ const layouts={
     ]
   },
   "platform/web/js/engine/engine.js": {
-    "sha256": "50cf8848b78220bb59e5569d790d3d71d10a321dc3468a46f472967ecb7894c9",
+    "sha256": "208dc2f81b946f9a12224f48a0eb9885f0af302a408270b892e99a27c6d5dab8",
     "edits": [
       [
         "\t\t\t\t\treturn new Promise(function (resolve, reject) {\n\t\t\t\t\t\tfor (const file of preloader.preloadedFiles)",
@@ -80,128 +172,11 @@ const layouts={
     ]
   },
   "platform/web/js/libs/library_godot_audio.js": {
-    "sha256": "8ad61bdce01b1d3ce833608feafe73cd18961aa740c60b5d02d53607f9a7865b",
-    "edits": [
-      [
-        "\tgodot_audio_is_available: function () {",
-        "\tgodot_audio_is_available: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.available() ? 1 : 0; }"
-      ],
-      [
-        "\tgodot_audio_has_worklet: function () {",
-        "\tgodot_audio_has_worklet: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.hasWorklet() ? 1 : 0; }"
-      ],
-      [
-        "\tgodot_audio_has_script_processor: function () {",
-        "\tgodot_audio_has_script_processor: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return 0; }"
-      ],
-      [
-        "\tgodot_audio_init: function (\n\t\tp_mix_rate,\n\t\tp_latency,\n\t\tp_state_change,\n\t\tp_latency_update\n\t) {",
-        "\tgodot_audio_init: function (\n\t\tp_mix_rate,\n\t\tp_latency,\n\t\tp_state_change,\n\t\tp_latency_update\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { const audio = globalThis.__godotWorkerAudio; const result = audio.init(GodotRuntime.getHeapValue(p_mix_rate, 'i32'), p_latency, GodotRuntime.get_func(p_state_change), GodotRuntime.get_func(p_latency_update)); if (!result || !Number.isSafeInteger(result.sampleRate) || result.sampleRate <= 0 || !Number.isSafeInteger(result.channels) || result.channels < 1) throw new Error('E_WORKER_AUDIO_INIT'); GodotRuntime.setHeapValue(p_mix_rate, result.sampleRate, 'i32'); GodotOS.atexit(function (resolve, reject) { Promise.resolve(audio.close()).then(resolve, reject); }); return result.channels; }"
-      ],
-      [
-        "\tgodot_audio_resume: function () {",
-        "\tgodot_audio_resume: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.resume(); return; }"
-      ],
-      [
-        "\tgodot_audio_input_start: function () {",
-        "\tgodot_audio_input_start: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.inputStart(); }"
-      ],
-      [
-        "\tgodot_audio_input_stop: function () {",
-        "\tgodot_audio_input_stop: function () {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.inputStop(); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_stream_is_registered: function (streamObjectIdStrPtr) {",
-        "\tgodot_audio_sample_stream_is_registered: function (streamObjectIdStrPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return Number(globalThis.__godotWorkerAudio.sampleIsRegistered(GodotRuntime.parseString(streamObjectIdStrPtr))); }"
-      ],
-      [
-        "\tgodot_audio_sample_register_stream: function (\n\t\tstreamObjectIdStrPtr,\n\t\tframesPtr,\n\t\tframesTotal,\n\t\tloopModeStrPtr,\n\t\tloopBegin,\n\t\tloopEnd\n\t) {",
-        "\tgodot_audio_sample_register_stream: function (\n\t\tstreamObjectIdStrPtr,\n\t\tframesPtr,\n\t\tframesTotal,\n\t\tloopModeStrPtr,\n\t\tloopBegin,\n\t\tloopEnd\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleRegister(GodotRuntime.parseString(streamObjectIdStrPtr), HEAPF32.subarray(framesPtr >> 2, (framesPtr >> 2) + framesTotal * 2), framesTotal, GodotRuntime.parseString(loopModeStrPtr), loopBegin, loopEnd); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_unregister_stream: function (streamObjectIdStrPtr) {",
-        "\tgodot_audio_sample_unregister_stream: function (streamObjectIdStrPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleUnregister(GodotRuntime.parseString(streamObjectIdStrPtr)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_start: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tstreamObjectIdStrPtr,\n\t\tbusIndex,\n\t\toffset,\n\t\tpitchScale,\n\t\tvolumePtr\n\t) {",
-        "\tgodot_audio_sample_start: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tstreamObjectIdStrPtr,\n\t\tbusIndex,\n\t\toffset,\n\t\tpitchScale,\n\t\tvolumePtr\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleStart(GodotRuntime.parseString(playbackObjectIdStrPtr), GodotRuntime.parseString(streamObjectIdStrPtr), busIndex, offset, pitchScale, HEAPF32.subarray(volumePtr >> 2, (volumePtr >> 2) + 8)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_stop: function (playbackObjectIdStrPtr) {",
-        "\tgodot_audio_sample_stop: function (playbackObjectIdStrPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleStop(GodotRuntime.parseString(playbackObjectIdStrPtr)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_set_pause: function (playbackObjectIdStrPtr, pause) {",
-        "\tgodot_audio_sample_set_pause: function (playbackObjectIdStrPtr, pause) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.samplePause(GodotRuntime.parseString(playbackObjectIdStrPtr), Boolean(pause)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_is_active: function (playbackObjectIdStrPtr) {",
-        "\tgodot_audio_sample_is_active: function (playbackObjectIdStrPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return Number(globalThis.__godotWorkerAudio.sampleIsActive(GodotRuntime.parseString(playbackObjectIdStrPtr))); }"
-      ],
-      [
-        "\tgodot_audio_get_sample_playback_position: function (playbackObjectIdStrPtr) {",
-        "\tgodot_audio_get_sample_playback_position: function (playbackObjectIdStrPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { return globalThis.__godotWorkerAudio.samplePosition(GodotRuntime.parseString(playbackObjectIdStrPtr)); }"
-      ],
-      [
-        "\tgodot_audio_sample_update_pitch_scale: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tpitchScale\n\t) {",
-        "\tgodot_audio_sample_update_pitch_scale: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tpitchScale\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.samplePitch(GodotRuntime.parseString(playbackObjectIdStrPtr), pitchScale); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_set_volumes_linear: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tbusesPtr,\n\t\tbusesSize,\n\t\tvolumesPtr,\n\t\tvolumesSize\n\t) {",
-        "\tgodot_audio_sample_set_volumes_linear: function (\n\t\tplaybackObjectIdStrPtr,\n\t\tbusesPtr,\n\t\tbusesSize,\n\t\tvolumesPtr,\n\t\tvolumesSize\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleVolumes(GodotRuntime.parseString(playbackObjectIdStrPtr), Array.from(HEAP32.subarray(busesPtr >> 2, (busesPtr >> 2) + busesSize)), HEAPF32.subarray(volumesPtr >> 2, (volumesPtr >> 2) + volumesSize)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_set_count: function (count) {",
-        "\tgodot_audio_sample_bus_set_count: function (count) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('count', count); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_remove: function (index) {",
-        "\tgodot_audio_sample_bus_remove: function (index) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('remove', index); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_add: function (atPos) {",
-        "\tgodot_audio_sample_bus_add: function (atPos) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('add', atPos); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_move: function (fromPos, toPos) {",
-        "\tgodot_audio_sample_bus_move: function (fromPos, toPos) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('move', fromPos, toPos); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_set_send: function (bus, sendIndex) {",
-        "\tgodot_audio_sample_bus_set_send: function (bus, sendIndex) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('send', bus, sendIndex); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_set_volume_db: function (bus, volumeDb) {",
-        "\tgodot_audio_sample_bus_set_volume_db: function (bus, volumeDb) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('volume', bus, volumeDb); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_set_solo: function (bus, enable) {",
-        "\tgodot_audio_sample_bus_set_solo: function (bus, enable) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('solo', bus, Boolean(enable)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_bus_set_mute: function (bus, enable) {",
-        "\tgodot_audio_sample_bus_set_mute: function (bus, enable) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.sampleBus('mute', bus, Boolean(enable)); return; }"
-      ],
-      [
-        "\tgodot_audio_sample_set_finished_callback: function (callbackPtr) {",
-        "\tgodot_audio_sample_set_finished_callback: function (callbackPtr) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { const callback = GodotRuntime.get_func(callbackPtr); globalThis.__godotWorkerAudio.setFinishedCallback(function (id) { const ptr = GodotRuntime.allocString(id); try { callback(ptr); } finally { GodotRuntime.free(ptr); } }); return; }"
-      ],
-      [
-        "\tgodot_audio_worklet_create: function (channels) {",
-        "\tgodot_audio_worklet_create: function (channels) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.streamCreate(channels); return 0; }"
-      ],
-      [
-        "\tgodot_audio_worklet_start_no_threads: function (\n\t\tp_out_buf,\n\t\tp_out_size,\n\t\tp_out_callback,\n\t\tp_in_buf,\n\t\tp_in_size,\n\t\tp_in_callback\n\t) {",
-        "\tgodot_audio_worklet_start_no_threads: function (\n\t\tp_out_buf,\n\t\tp_out_size,\n\t\tp_out_callback,\n\t\tp_in_buf,\n\t\tp_in_size,\n\t\tp_in_callback\n\t) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { globalThis.__godotWorkerAudio.streamStart({ outPtr: p_out_buf, outSamples: p_out_size, inPtr: p_in_buf, inSamples: p_in_size, outCallback: GodotRuntime.get_func(p_out_callback), inCallback: GodotRuntime.get_func(p_in_callback), heap: function () { return HEAPF32; } }); return; }"
-      ],
-      [
-        "\tgodot_audio_script_create: function (buffer_length, channel_count) {",
-        "\tgodot_audio_script_create: function (buffer_length, channel_count) {\n\t\t// GODOTJS_WORKER_AUDIO_IMPORT_V1\n\t\tif (globalThis.__godotWorkerAudio) { throw new Error('E_WORKER_AUDIO_SCRIPT_PROCESSOR_UNSUPPORTED'); }"
-      ]
-    ]
+    "sha256": "d2b0e5a2451606b36c115c92e75e3dc9d398880831ff26d068f4823be38165dd",
+    "edits": audioEdits
   },
   "platform/web/audio_driver_web.cpp": {
-    "sha256": "e73d98ad82ece2e1bfb6cb6e547f41bddaf075b80e81dc834ec5b8198afed6f7",
+    "sha256": "98cda2c3b118370115ce068093676f898ba847be2c3b4d1bb55b315e9835cb01",
     "edits": [
       [
         "\tVector<AudioFrame> frames;\n\tint frames_total = mix_rate * length;",
@@ -210,16 +185,42 @@ const layouts={
     ]
   },
   "platform/web/js/libs/library_godot_input.js": {
-    "sha256": "bdf6ec2ff64820072c44de34fdf46683a1173ea037386059ce2946b02da29db3",
+    "sha256": "c44dedf40e2e693fd9fc82138ef2b0a684cb23646f8bdd5c9087ea567269aa3c",
     "edits": [
-      [
-        "\t$GodotInputDragDrop: {\n\t\tpromises: [],\n\t\tpending_files: [],\n\n\t\tadd_entry: function (entry) {\n\t\t\tif (entry.isDirectory) {\n\t\t\t\tGodotInputDragDrop.add_dir(entry);\n\t\t\t} else if (entry.isFile) {\n\t\t\t\tGodotInputDragDrop.add_file(entry);\n\t\t\t} else {\n\t\t\t\tGodotRuntime.error('Unrecognized entry...', entry);\n\t\t\t}\n\t\t},\n\n\t\tadd_dir: function (entry) {\n\t\t\tGodotInputDragDrop.promises.push(new Promise(function (resolve, reject) {\n\t\t\t\tconst reader = entry.createReader();\n\t\t\t\treader.readEntries(function (entries) {\n\t\t\t\t\tfor (let i = 0; i < entries.length; i++) {\n\t\t\t\t\t\tGodotInputDragDrop.add_entry(entries[i]);\n\t\t\t\t\t}\n\t\t\t\t\tresolve();\n\t\t\t\t});\n\t\t\t}));\n\t\t},\n\n\t\tadd_file: function (entry) {\n\t\t\tGodotInputDragDrop.promises.push(new Promise(function (resolve, reject) {\n\t\t\t\tentry.file(function (file) {\n\t\t\t\t\tconst reader = new FileReader();\n\t\t\t\t\treader.onload = function () {\n\t\t\t\t\t\tconst f = {\n\t\t\t\t\t\t\t'path': file.relativePath || file.webkitRelativePath,\n\t\t\t\t\t\t\t'name': file.name,\n\t\t\t\t\t\t\t'type': file.type,\n\t\t\t\t\t\t\t'size': file.size,\n\t\t\t\t\t\t\t'data': reader.result,\n\t\t\t\t\t\t};\n\t\t\t\t\t\tif (!f['path']) {\n\t\t\t\t\t\t\tf['path'] = f['name'];\n\t\t\t\t\t\t}\n\t\t\t\t\t\tGodotInputDragDrop.pending_files.push(f);\n\t\t\t\t\t\tresolve();\n\t\t\t\t\t};\n\t\t\t\t\treader.onerror = function () {\n\t\t\t\t\t\tGodotRuntime.print('Error reading file');\n\t\t\t\t\t\treject();\n\t\t\t\t\t};\n\t\t\t\t\treader.readAsArrayBuffer(file);\n\t\t\t\t}, function (err) {\n\t\t\t\t\tGodotRuntime.print('Error!');\n\t\t\t\t\treject();\n\t\t\t\t});\n\t\t\t}));\n\t\t},\n\n\t\tprocess: function (resolve, reject) {\n\t\t\tif (GodotInputDragDrop.promises.length === 0) {\n\t\t\t\tresolve();\n\t\t\t\treturn;\n\t\t\t}\n\t\t\tGodotInputDragDrop.promises.pop().then(function () {\n\t\t\t\tsetTimeout(function () {\n\t\t\t\t\tGodotInputDragDrop.process(resolve, reject);\n\t\t\t\t}, 0);\n\t\t\t});\n\t\t},\n\n\t\t_process_event: function (ev, callback) {\n\t\t\tev.preventDefault();\n\t\t\tif (ev.dataTransfer.items) {\n\t\t\t\t// Use DataTransferItemList interface to access the file(s)\n\t\t\t\tfor (let i = 0; i < ev.dataTransfer.items.length; i++) {\n\t\t\t\t\tconst item = ev.dataTransfer.items[i];\n\t\t\t\t\tlet entry = null;\n\t\t\t\t\tif ('getAsEntry' in item) {\n\t\t\t\t\t\tentry = item.getAsEntry();\n\t\t\t\t\t} else if ('webkitGetAsEntry' in item) {\n\t\t\t\t\t\tentry = item.webkitGetAsEntry();\n\t\t\t\t\t}\n\t\t\t\t\tif (entry) {\n\t\t\t\t\t\tGodotInputDragDrop.add_entry(entry);\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t} else {\n\t\t\t\tGodotRuntime.error('File upload not supported');\n\t\t\t}\n\t\t\tnew Promise(GodotInputDragDrop.process).then(function () {\n\t\t\t\tconst DROP = `/tmp/drop-${parseInt(Math.random() * (1 << 30), 10)}/`;\n\t\t\t\tconst drops = [];\n\t\t\t\tconst files = [];\n\t\t\t\tFS.mkdir(DROP.slice(0, -1)); // Without trailing slash\n\t\t\t\tGodotInputDragDrop.pending_files.forEach((elem) => {\n\t\t\t\t\tconst path = elem['path'];\n\t\t\t\t\tGodotFS.copy_to_fs(DROP + path, elem['data']);\n\t\t\t\t\tlet idx = path.indexOf('/');\n\t\t\t\t\tif (idx === -1) {\n\t\t\t\t\t\t// Root file\n\t\t\t\t\t\tdrops.push(DROP + path);\n\t\t\t\t\t} else {\n\t\t\t\t\t\t// Subdir\n\t\t\t\t\t\tconst sub = path.substr(0, idx);\n\t\t\t\t\t\tidx = sub.indexOf('/');\n\t\t\t\t\t\tif (idx < 0 && drops.indexOf(DROP + sub) === -1) {\n\t\t\t\t\t\t\tdrops.push(DROP + sub);\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t\tfiles.push(DROP + path);\n\t\t\t\t});\n\t\t\t\tGodotInputDragDrop.promises = [];\n\t\t\t\tGodotInputDragDrop.pending_files = [];\n\t\t\t\tcallback(drops);\n\t\t\t\tif (GodotConfig.persistent_drops) {\n\t\t\t\t\t// Delay removal at exit.\n\t\t\t\t\tGodotOS.atexit(function (resolve, reject) {\n\t\t\t\t\t\tGodotInputDragDrop.remove_drop(files, DROP);\n\t\t\t\t\t\tresolve();\n\t\t\t\t\t});\n\t\t\t\t} else {\n\t\t\t\t\tGodotInputDragDrop.remove_drop(files, DROP);\n\t\t\t\t}\n\t\t\t});\n\t\t},\n\n\t\tremove_drop: function (files, drop_path) {\n\t\t\tconst dirs = [drop_path.substr(0, drop_path.length - 1)];\n\t\t\t// Remove temporary files\n\t\t\tfiles.forEach(function (file) {\n\t\t\t\tFS.unlink(file);\n\t\t\t\tlet dir = file.replace(drop_path, '');\n\t\t\t\tlet idx = dir.lastIndexOf('/');\n\t\t\t\twhile (idx > 0) {\n\t\t\t\t\tdir = dir.substr(0, idx);\n\t\t\t\t\tif (dirs.indexOf(drop_path + dir) === -1) {\n\t\t\t\t\t\tdirs.push(drop_path + dir);\n\t\t\t\t\t}\n\t\t\t\t\tidx = dir.lastIndexOf('/');\n\t\t\t\t}\n\t\t\t});\n\t\t\t// Remove dirs.\n\t\t\tdirs.sort(function (a, b) {\n\t\t\t\tconst al = (a.match(/\\//g) || []).length;\n\t\t\t\tconst bl = (b.match(/\\//g) || []).length;\n\t\t\t\tif (al > bl) {\n\t\t\t\t\treturn -1;\n\t\t\t\t} else if (al < bl) {\n\t\t\t\t\treturn 1;\n\t\t\t\t}\n\t\t\t\treturn 0;\n\t\t\t}).forEach(function (dir) {\n\t\t\t\tFS.rmdir(dir);\n\t\t\t});\n\t\t},\n\n\t\thandler: function (callback) {\n\t\t\treturn function (ev) {\n\t\t\t\tGodotInputDragDrop._process_event(ev, callback);\n\t\t\t};\n\t\t},\n\t},",
-        "\t$GodotInputDragDrop: {\n\t\t// GODOTJS_WORKER_DROP_COMPLETION_V1: one owner until all reads settle.\n\t\tpromises: [],\n\t\tpending_files: [],\n\t\tdrop_error: null,\n\t\trunning: false,\n\t\tactive_event: null,\n\n\t\tassert_active: function () {\n\t\t\tconst event = GodotInputDragDrop.active_event;\n\t\t\tif (event && typeof event.godotDropIsActive === 'function' && !event.godotDropIsActive()) {\n\t\t\t\tconst error = new Error('E_WORKER_DROP_CANCELLED');\n\t\t\t\terror.name = 'AbortError';\n\t\t\t\tthrow error;\n\t\t\t}\n\t\t},\n\n\t\trecord_error: function (error) {\n\t\t\tif (!GodotInputDragDrop.drop_error) {\n\t\t\t\tGodotInputDragDrop.drop_error = error instanceof Error ? error : new Error(String(error || 'File drop failed'));\n\t\t\t}\n\t\t},\n\n\t\tadd_entry: function (entry) {\n\t\t\tGodotInputDragDrop.assert_active();\n\t\t\tif (entry.isDirectory) GodotInputDragDrop.add_dir(entry);\n\t\t\telse if (entry.isFile) GodotInputDragDrop.add_file(entry);\n\t\t\telse throw new Error('Unrecognized file drop entry');\n\t\t},\n\n\t\tadd_dir: function (entry) {\n\t\t\tconst pending = new Promise(function (resolve, reject) {\n\t\t\t\tconst reader = entry.createReader();\n\t\t\t\tconst read = function () {\n\t\t\t\t\ttry {\n\t\t\t\t\t\tGodotInputDragDrop.assert_active();\n\t\t\t\t\t\treader.readEntries(function (entries) {\n\t\t\t\t\t\t\ttry {\n\t\t\t\t\t\t\t\tGodotInputDragDrop.assert_active();\n\t\t\t\t\t\t\t\tif (entries.length === 0) { resolve(); return; }\n\t\t\t\t\t\t\t\tentries.forEach(GodotInputDragDrop.add_entry);\n\t\t\t\t\t\t\t\tsetTimeout(read, 0);\n\t\t\t\t\t\t\t} catch (error) { reject(error); }\n\t\t\t\t\t\t}, reject);\n\t\t\t\t\t} catch (error) { reject(error); }\n\t\t\t\t};\n\t\t\t\tread();\n\t\t\t});\n\t\t\tGodotInputDragDrop.promises.push(pending.catch(GodotInputDragDrop.record_error));\n\t\t},\n\n\t\tadd_file: function (entry) {\n\t\t\tconst pending = new Promise(function (resolve, reject) {\n\t\t\t\tentry.file(function (file) {\n\t\t\t\t\ttry {\n\t\t\t\t\t\tGodotInputDragDrop.assert_active();\n\t\t\t\t\t\tconst reader = new FileReader();\n\t\t\t\t\t\treader.onload = function () {\n\t\t\t\t\t\t\ttry {\n\t\t\t\t\t\t\t\tGodotInputDragDrop.assert_active();\n\t\t\t\t\t\t\t\tGodotInputDragDrop.pending_files.push({ path: file.relativePath || file.webkitRelativePath || file.name, name: file.name, type: file.type, size: file.size, data: reader.result });\n\t\t\t\t\t\t\t\tresolve();\n\t\t\t\t\t\t\t} catch (error) { reject(error); }\n\t\t\t\t\t\t};\n\t\t\t\t\t\treader.onerror = function () { reject(reader.error || new Error('Error reading dropped file')); };\n\t\t\t\t\t\treader.onabort = function () { reject(new Error('Dropped file read aborted')); };\n\t\t\t\t\t\treader.readAsArrayBuffer(file);\n\t\t\t\t\t} catch (error) { reject(error); }\n\t\t\t\t}, reject);\n\t\t\t});\n\t\t\tGodotInputDragDrop.promises.push(pending.catch(GodotInputDragDrop.record_error));\n\t\t},\n\n\t\tprocess: function (resolve, reject) {\n\t\t\ttry { GodotInputDragDrop.assert_active(); }\n\t\t\tcatch (error) { GodotInputDragDrop.record_error(error); }\n\t\t\tif (GodotInputDragDrop.promises.length === 0) {\n\t\t\t\tif (GodotInputDragDrop.drop_error) reject(GodotInputDragDrop.drop_error);\n\t\t\t\telse resolve();\n\t\t\t\treturn;\n\t\t\t}\n\t\t\tGodotInputDragDrop.promises.pop().then(function () {\n\t\t\t\tsetTimeout(function () { GodotInputDragDrop.process(resolve, reject); }, 0);\n\t\t\t}, function (error) {\n\t\t\t\tGodotInputDragDrop.record_error(error);\n\t\t\t\tsetTimeout(function () { GodotInputDragDrop.process(resolve, reject); }, 0);\n\t\t\t});\n\t\t},\n\n\t\t_process_event: function (ev, callback) {\n\t\t\tev.preventDefault();\n\t\t\tif (GodotInputDragDrop.running) {\n\t\t\t\tconst error = new Error('E_WORKER_DROP_BUSY');\n\t\t\t\tif (typeof ev.godotDropComplete === 'function') ev.godotDropComplete(error);\n\t\t\t\telse GodotRuntime.error(error);\n\t\t\t\treturn Promise.resolve();\n\t\t\t}\n\t\t\tGodotInputDragDrop.running = true;\n\t\t\tGodotInputDragDrop.drop_error = null;\n\t\t\tGodotInputDragDrop.active_event = ev;\n\t\t\tconst files = [];\n\t\t\tlet drop = null;\n\t\t\tlet owned = false;\n\t\t\ttry {\n\t\t\t\tif (!ev.dataTransfer || !ev.dataTransfer.items) throw new Error('File upload not supported');\n\t\t\t\tfor (const item of ev.dataTransfer.items) {\n\t\t\t\t\tconst entry = 'getAsEntry' in item ? item.getAsEntry() : 'webkitGetAsEntry' in item ? item.webkitGetAsEntry() : null;\n\t\t\t\t\tif (entry) GodotInputDragDrop.add_entry(entry);\n\t\t\t\t}\n\t\t\t} catch (error) { GodotInputDragDrop.record_error(error); }\n\t\t\treturn new Promise(GodotInputDragDrop.process).then(function () {\n\t\t\t\tGodotInputDragDrop.assert_active();\n\t\t\t\tdrop = `/tmp/drop-${parseInt(Math.random() * (1 << 30), 10)}/`;\n\t\t\t\tconst drops = [];\n\t\t\t\tFS.mkdir(drop.slice(0, -1));\n\t\t\t\towned = true;\n\t\t\t\tGodotInputDragDrop.pending_files.forEach(function (file) {\n\t\t\t\t\tGodotInputDragDrop.assert_active();\n\t\t\t\t\tconst path = file.path;\n\t\t\t\t\tfiles.push(drop + path);\n\t\t\t\t\tGodotFS.copy_to_fs(drop + path, file.data);\n\t\t\t\t\tconst slash = path.indexOf('/');\n\t\t\t\t\tconst root = drop + (slash === -1 ? path : path.slice(0, slash));\n\t\t\t\t\tif (drops.indexOf(root) === -1) drops.push(root);\n\t\t\t\t});\n\t\t\t\tGodotInputDragDrop.assert_active();\n\t\t\t\tcallback(drops);\n\t\t\t\tif (GodotConfig.persistent_drops) {\n\t\t\t\t\tconst path = drop;\n\t\t\t\t\tGodotOS.atexit(function (resolve, reject) {\n\t\t\t\t\t\ttry { GodotInputDragDrop.remove_drop(files, path); resolve(); }\n\t\t\t\t\t\tcatch (error) { reject(error); }\n\t\t\t\t\t});\n\t\t\t\t} else GodotInputDragDrop.remove_drop(files, drop);\n\t\t\t\towned = false;\n\t\t\t}).catch(function (error) {\n\t\t\t\tGodotInputDragDrop.record_error(error);\n\t\t\t\tif (owned) {\n\t\t\t\t\ttry { GodotInputDragDrop.remove_drop(files, drop); }\n\t\t\t\t\tcatch (cleanup_error) {\n\t\t\t\t\t\tconst original = GodotInputDragDrop.drop_error;\n\t\t\t\t\t\tGodotInputDragDrop.drop_error = new AggregateError([original, cleanup_error], `${original.message}; file drop cleanup failed: ${cleanup_error.message}`);\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}).finally(function () {\n\t\t\t\tconst error = GodotInputDragDrop.drop_error;\n\t\t\t\tGodotInputDragDrop.promises = [];\n\t\t\t\tGodotInputDragDrop.pending_files = [];\n\t\t\t\tGodotInputDragDrop.drop_error = null;\n\t\t\t\tGodotInputDragDrop.running = false;\n\t\t\t\tGodotInputDragDrop.active_event = null;\n\t\t\t\tif (typeof ev.godotDropComplete === 'function') ev.godotDropComplete(error || undefined);\n\t\t\t\telse if (error) GodotRuntime.error(error);\n\t\t\t});\n\t\t},\n\n\t\tremove_drop: function (files, path) {\n\t\t\tconst dirs = [path.slice(0, -1)];\n\t\t\tlet error = null;\n\t\t\tfiles.forEach(function (file) {\n\t\t\t\ttry { FS.unlink(file); } catch (failure) { if (failure.errno !== GodotFS.ENOENT && !error) error = failure; }\n\t\t\t\tlet dir = file.slice(path.length);\n\t\t\t\tlet slash = dir.lastIndexOf('/');\n\t\t\t\twhile (slash > 0) {\n\t\t\t\t\tdir = dir.slice(0, slash);\n\t\t\t\t\tif (dirs.indexOf(path + dir) === -1) dirs.push(path + dir);\n\t\t\t\t\tslash = dir.lastIndexOf('/');\n\t\t\t\t}\n\t\t\t});\n\t\t\tdirs.sort(function (a, b) { return b.split('/').length - a.split('/').length; }).forEach(function (dir) {\n\t\t\t\ttry { FS.rmdir(dir); } catch (failure) { if (failure.errno !== GodotFS.ENOENT && !error) error = failure; }\n\t\t\t});\n\t\t\tif (error) throw error;\n\t\t},\n\n\t\thandler: function (callback) {\n\t\t\treturn function (ev) { return GodotInputDragDrop._process_event(ev, callback); };\n\t\t},\n\t},\n"
-      ]
+      // The host has already collected every directory page. Pass cancellation
+      // through the reader and return credit after the native callback completes.
+      ['\t\t\t\t\t\tresolve();\n\t\t\t\t\t});\n\t\t\t\t}));\n\t\t\t};\n\t\t\tdrop.add_file',
+       '\t\t\t\t\t\tresolve();\n\t\t\t\t\t}, reject);\n\t\t\t\t}));\n\t\t\t};\n\t\t\tdrop.add_file'],
+      ['GodotInputDragDrop.process(drop).then(function () {',
+       'return GodotInputDragDrop.process(drop).then(function () {\n\t\t\t\tif (ev.godotDropIsActive && !ev.godotDropIsActive()) throw new Error("E_WORKER_DROP_RETIRED");'],
+      ['const out = [ROOT];', 'const out = [ROOT];\n\t\t\t\ttry {'],
+      ['callback(out);\n\t\t\t}).catch(function (err) {',`callback(out);
+                } catch (error) {
+                    // Native normally removes ROOT. Discard partial copies if delivery fails.
+                    if (ev.godotDropComplete) {
+                        try {
+                            for (const file of drop.files) if (FS.analyzePath(file.path).exists) FS.unlink(file.path);
+                            for (const dir of drop.dirs.reverse()) if (FS.analyzePath(dir).exists) FS.rmdir(dir);
+                            if (FS.analyzePath(ROOT).exists) FS.rmdir(ROOT);
+                        } catch (cleanup) {
+                            throw new AggregateError([error, cleanup], error.message + ': ' + cleanup.message);
+                        }
+                    }
+                    throw error;
+                }
+            }).catch(function (err) {
+                if (ev.godotDropComplete) throw err;`],
+      ['GodotInputDragDrop._process_event(ev, callback);',`if (!ev.godotDropComplete) return GodotInputDragDrop._process_event(ev, callback);
+                try {
+                    return GodotInputDragDrop._process_event(ev, callback).then(
+                        () => ev.godotDropComplete(), (error) => ev.godotDropComplete(error));
+                } catch (error) {
+                    ev.godotDropComplete(error);
+                }`],
     ]
   },
   "servers/audio/audio_server.cpp": {
-    "sha256": "d1b2e1c2cc909035f836d7446b07190788e8f41e4a4d59218be50f9a4096fe22",
+    "sha256": "fe8cdc3653a62c7232e12e50bec58b17ce41aa9ca6565e06c2cfd11fd54bcdea",
     "edits": [
       [
         "\tfor (int i = 0; i < AudioDriverManager::get_driver_count(); i++) {\n\t\tAudioDriverManager::get_driver(i)->finish();\n\t}\n\n\tfor (int i = 0; i < buses.size(); i++) {",

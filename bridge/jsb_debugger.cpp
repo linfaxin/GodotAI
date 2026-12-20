@@ -147,8 +147,10 @@ namespace jsb
             if (!_send_queue.is_empty())
             {
                 Ref<StreamPeerBuffer> buffer = _send_queue[0];
-                const int len =  buffer->get_position() - LWS_PRE;
-                const int sent = lws_write(wsi_, buffer->get_data_array().ptrw() + LWS_PRE, len, LWS_WRITE_TEXT);
+                const int len = buffer->get_position() - LWS_PRE;
+                // libwebsockets writes framing into the prefix. Godot 4.8 returns a const reference.
+                Vector<uint8_t> data = buffer->get_data_array();
+                const int sent = lws_write(wsi_, data.ptrw() + LWS_PRE, len, LWS_WRITE_TEXT);
                 if (sent != len)
                 {
                     JSB_DEBUGGER_LOG(Error, "connection write error, %d bytes in buf but only %d sent", len, sent);

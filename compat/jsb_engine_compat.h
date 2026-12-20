@@ -1,7 +1,6 @@
 #ifndef GODOTJS_ENGINE_COMPAT_H
 #define GODOTJS_ENGINE_COMPAT_H
 
-#include "jsb_engine_version_comparison.h"
 #include "../jsb.config.h"
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -26,14 +25,6 @@
 #    define jsb_ext_type_convert(Value, Type) ::VariantUtilityFunctions::type_convert(Value, Type)
 #    define jsb_ext_error_string(Error) ::VariantUtilityFunctions::error_string(Error)
 #    define jsb_ext_is_cmdline_tool() ::Main::is_cmdline_tool()
-#endif
-
-#if GODOT_4_3_OR_NEWER
-#    define ConstStringRefCompat const String&
-#    define ConstStringNameRefCompat const StringName&
-#else
-#    define ConstStringRefCompat String
-#    define ConstStringNameRefCompat StringName
 #endif
 
 #if JSB_GDEXTENSION
@@ -131,7 +122,7 @@ jsb_force_inline StringName _scs_create(const char (&literal)[N], bool p_static)
 #include "main/main.h"
 #include "main/performance.h"
 
-#include "modules/regex/regex.h"
+#include "core/string/regex.h"
 
 #include "scene/main/node.h"
 #include "scene/resources/packed_scene.h"
@@ -147,30 +138,18 @@ jsb_force_inline StringName _scs_create(const char (&literal)[N], bool p_static)
 #include "scene/gui/popup_menu.h"
 
 #ifdef TOOLS_ENABLED
-#if GODOT_4_5_OR_NEWER
 #   include "editor/file_system/editor_file_system.h"
 #   include "editor/settings/project_settings_editor.h"
 #   include "editor/settings/editor_settings.h"
 #   include "editor/doc/editor_help.h"
-#else
-#   include "editor/editor_file_system.h"
-#   include "editor/project_settings_editor.h"
-#   include "editor/editor_settings.h"
-#   include "editor/editor_help.h"
-#endif
 #   include "editor/editor_interface.h"
 #   include "editor/editor_node.h"
 #   include "editor/editor_string_names.h"
 #   include "editor/export/editor_export.h"
 #   include "editor/export/editor_export_plugin.h"
 #   include "editor/gui/editor_toaster.h"
-#   if GODOT_4_3_OR_NEWER
 #       include "editor/plugins/editor_plugin.h"
 #       include "editor/themes/editor_scale.h"
-#   else
-#       include "editor/editor_plugin.h"
-#       include "editor/editor_scale.h"
-#   endif
 #endif
 
 namespace jsb::compat
@@ -180,22 +159,5 @@ namespace jsb::compat
 }
 
 #endif // JSB_GDEXTENSION
-
-#include "jsb_engine_version_comparison.h"
-
-namespace jsb
-{
-    struct ButtonCompat
-    {
-        static void set_icon(Button* self, const Ref<Texture2D>& p_icon)
-        {
-#if GODOT_4_4_OR_NEWER || (JSB_GDEXTENSION && GODOT_4_3_OR_NEWER)
-            self->set_button_icon(p_icon);
-#else
-            self->set_icon(p_icon);
-#endif
-        }
-    };
-}
 
 #endif

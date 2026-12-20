@@ -123,7 +123,7 @@ Dictionary GodotJSEditorHelper::_build_node_type_descriptor(jsb::JSEnvironment& 
     }
 
     ScriptInstance* script_instance = p_node->get_script_instance();
-    GodotJSScript* script = script_instance != nullptr ? Object::cast_to<GodotJSScript>(*script_instance->get_script()) : nullptr;
+    GodotJSScript* script = script_instance != nullptr ? Object::cast_to<GodotJSScript>(Ref<Script>(script_instance->get_script()).ptr()) : nullptr;
 
     if (script != nullptr)
     {
@@ -159,7 +159,7 @@ Dictionary GodotJSEditorHelper::_build_node_type_descriptor(jsb::JSEnvironment& 
 
             if (animation_mixer)
             {
-                List<StringName> library_names;
+                LocalVector<StringName> library_names;
                 animation_mixer->get_animation_library_list(&library_names);
 
                 Dictionary animation_libraries_object_literal;
@@ -173,7 +173,7 @@ Dictionary GodotJSEditorHelper::_build_node_type_descriptor(jsb::JSEnvironment& 
 
                     Array animation_names_union_array;
 
-                    List<StringName> animation_names;
+                    LocalVector<StringName> animation_names;
                     library->get_animation_list(&animation_names);
 
                     for (const StringName& animation_name : animation_names)
@@ -336,11 +336,14 @@ Dictionary GodotJSEditorHelper::get_resource_type_descriptor(const String& p_pat
         descriptor[jsb_string_name(name)] = "PackedScene";
         descriptor[jsb_string_name(arguments)] = generic_arguments;
 
+        // This temporary root never enters the SceneTree. Retire it and its children
+        // after the current codegen callbacks, as in get_scene_nodes().
+        instantiated_scene->queue_free();
         return descriptor;
     }
 
     ScriptInstance* script_instance = resource->get_script_instance();
-    GodotJSScript* script = script_instance != nullptr ? Object::cast_to<GodotJSScript>(*script_instance->get_script()) : nullptr;
+    GodotJSScript* script = script_instance != nullptr ? Object::cast_to<GodotJSScript>(Ref<Script>(script_instance->get_script()).ptr()) : nullptr;
 
     if (script != nullptr)
     {
@@ -363,7 +366,7 @@ Dictionary GodotJSEditorHelper::get_resource_type_descriptor(const String& p_pat
     }
     else
     {
-        String class_name = script->is_valid()
+        String class_name = script->is_script_valid()
             ? static_cast<String>(script->get_global_name())
             : ResourceLoader::get_resource_script_class(p_path);
 

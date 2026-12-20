@@ -37,7 +37,7 @@ public:
 
 #pragma region ScriptIntance Implementation
     virtual Object* get_owner() override { return owner_; }
-    virtual Ref<Script> get_script() const override { return script_; }
+    GodotJSScript* get_script() const override { return script_.ptr(); }
     virtual ScriptLanguage* get_language() override { return script_->get_language(); }
 #pragma endregion
 
@@ -148,11 +148,7 @@ private:
     jsb::NativeObjectID object_id_;
     uint64_t runtime_instance_token_ = 0;
 
-#if GODOT_4_6_OR_NEWER
     HashMap<Variant, Variant> property_cache_;
-#else
-    HashMap<Variant, Variant, VariantHasher, StringLikeVariantComparator> property_cache_;
-#endif
 
 private:
     jsb::ScriptClassInfoPtr get_script_class() const;

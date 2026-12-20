@@ -1,3 +1,6 @@
+import { print } from "godot";
+import { impl } from "godot-jsb";
+
 export const TEST_COMPLETION_SENTINEL = "GODOTJS_TEST_PROJECT_COMPLETED";
 export const TEST_FAILURE_SENTINEL_PREFIX = "GODOTJS_TEST_PROJECT_FAILED:";
 
@@ -6,7 +9,10 @@ let activeAsyncTests = 0;
 
 function formatError(error: unknown): string {
 	if (error instanceof Error) {
-		return error.stack ?? error.message;
+		// QuickJS can return stack frames without the exception message.
+		const stack = error.stack;
+		if (!stack) return error.message;
+		return stack.includes(error.message) ? stack : `${error.message}\n${stack}`;
 	}
 	if (typeof error === "string") {
 		return error;
@@ -55,5 +61,6 @@ export function reportTestCompleted(): void {
 	if (firstFailureContext !== null) {
 		return;
 	}
-	console.log(TEST_COMPLETION_SENTINEL);
+	// GodotJS filters console.log in native release builds.
+	print(`${TEST_COMPLETION_SENTINEL} impl=${impl}`);
 }

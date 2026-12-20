@@ -1,4 +1,4 @@
-/** Non-script-bound Godot 4.6.1 exit-intent observation for property access. */
+/** Non-script-bound Godot 4.8 exit-intent observation for property access. */
 export const RUNTIME_PROPERTIES_QUIT_PATCH = 'godotjs-runtime-properties-quit-v1';
 export const RUNTIME_PROPERTIES_QUIT_PATHS = Object.freeze(['scene/main/scene_tree.h']);
 const anchor = '\tvoid quit(int p_exit_code = EXIT_SUCCESS);';

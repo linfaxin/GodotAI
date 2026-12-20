@@ -9,7 +9,7 @@ import {runInNewContext} from 'node:vm';
 import {patchWorkerRuntimeFile,workerRuntimeBuildProof,WORKER_RUNTIME_PATHS} from '../../release/patch-web-worker-runtime.mjs';
 import {patchAudioLifecycle} from '../../release/patch-web-audio-lifecycle.mjs';
 
-const fixture=async name=>readFile(new URL(`./fixtures/godot-4.6.1-${name}`,import.meta.url),'utf8');
+const fixture=async name=>readFile(new URL(`../../test/fixtures/godot-4.8-${name}`,import.meta.url),'utf8');
 const enginePath='platform/web/js/engine/engine.js';
 const engineSource=patchWorkerRuntimeFile(enginePath,await fixture('engine.js')).code;
 const audioPath='platform/web/js/libs/library_godot_audio.js';

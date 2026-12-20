@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {patchPresentationBoundary,PRESENTATION_CONFIG_SHA256,PRESENTATION_BOUNDARY_PATCH} from '../../../scripts/release/patch-web-presentation-boundary.mjs';
 
-const original=await readFile(new URL('../../../scripts/jsb.react-browser/test/fixtures/godot-4.6.1-config.js',import.meta.url),'utf8');
+const original=await readFile(new URL('../../../scripts/test/fixtures/godot-4.8-config.js',import.meta.url),'utf8');
 const patched=patchPresentationBoundary(original).code;
 const safari='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 const chrome='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';

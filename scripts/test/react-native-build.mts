@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkBuildVersion } from "../release/godot-version.mjs";
 import { prepareNativeEngine } from "./prepare-native-engine.mjs";
 import {captureNativeModuleInputs,nativeBuildSourceHash,captureNativeDependencies,nativeDependencyManifestHash,captureNativeToolchain,nativeToolchainHash} from "./native-build-inputs.mjs";
 
@@ -30,6 +31,7 @@ if (sourceRoot === destination || destination === moduleRoot || moduleRoot.start
     throw new Error("The build output must be an independent directory, not the source workspace");
 }
 if (!existsSync(join(sourceRoot, "SConstruct"))) throw new Error("Godot source has no SConstruct");
+const originalGodotVersion = checkBuildVersion(sourceRoot, destination);
 mkdirSync(destination, { recursive: true });
 if (!existsSync(join(destination, "SConstruct"))) {
     cpSync(sourceRoot, destination, { recursive: true, preserveTimestamps: true, dereference: false });
@@ -72,9 +74,6 @@ function sourceFiles(directory: string): string[] {
 }
 function scopedFontconfig() {
     const version = readFileSync(join(destination, "version.py"), "utf8");
-    for (const [field, expected] of [["major", "4"], ["minor", "6"], ["patch", "1"]]) {
-        if (!new RegExp(`^${field}\\s*=\\s*${expected}\\s*$`, "m").test(version)) throw new Error("The scoped fontconfig recipe is certified only for Godot 4.6.1");
-    }
     const macroUsers: string[] = [], headerIncluders: string[] = [];
     for (const file of sourceFiles(destination).filter(file => /\.(?:cpp|c|cc|cxx|h|hpp|hxx|inc)$/.test(file))) {
         const content = readFileSync(file, "utf8"), path = relative(destination, file).replaceAll("\\", "/");
@@ -102,12 +101,12 @@ function scopedFontconfig() {
             return previous;
         }
         if (current.includes(marker) || current.includes("godotjs_scoped_fontconfig")) throw new Error(`Unowned Godot recipe modification: ${change.path}`);
-        if (current.split(change.find).length - 1 !== change.count) throw new Error(`Godot 4.6.1 build recipe changed: ${change.path}`);
+        if (current.split(change.find).length - 1 !== change.count) throw new Error(`Godot ${originalGodotVersion} build recipe changed: ${change.path}`);
         const after = current.replaceAll(change.find, change.replace);
         return { ...change, before: current, after, originalSha256: digest(current), patchedSha256: digest(after) };
     });
     for (const patch of patches) writeFileSync(join(destination, patch.path), patch.after);
-    const result = { kind: "godotjs-scoped-fontconfig-v1", originalGodotVersion: "4.6.1.stable", versionFileSha256: digest(version), macroUsers, headerIncluders, patches };
+    const result = { kind: "godotjs-scoped-fontconfig-v1", originalGodotVersion, versionFileSha256: digest(version), macroUsers, headerIncluders, patches };
     writeFileSync(statePath, JSON.stringify(result, null, 2) + "\n");
     return result;
 }
@@ -133,7 +132,8 @@ const flags = [
     "platform=linuxbsd", "target=editor", "arch=x86_64", "optimize=none", "debug_symbols=no", "lto=none", "tests=yes",
     `use_llvm=${useLlvm?"yes":"no"}`,"linker=default",`CC=${cc}`,`CXX=${cxx}`,`LINK=${link}`,"c_compiler_launcher=","cpp_compiler_launcher=",
     "skip_js_runtime=yes", "modules_enabled_by_default=no", "module_GodotJS_enabled=yes", "module_gdscript_enabled=yes",
-    "module_regex_enabled=yes", "module_freetype_enabled=yes", "module_text_server_fb_enabled=yes", "module_svg_enabled=yes",
+    "module_tilemap_enabled=yes", "module_jpg_enabled=yes", "module_zip_enabled=yes",
+    "module_freetype_enabled=yes", "module_text_server_fb_enabled=yes", "module_svg_enabled=yes",
     "module_multiplayer_enabled=yes", "module_enet_enabled=yes", "module_godot_physics_2d_enabled=yes", "module_godot_physics_3d_enabled=yes",
     "vulkan=no", "opengl3=no", "x11=no", "wayland=no", "alsa=no", "pulseaudio=no", "dbus=no", "speechd=no", "udev=no", "sdl=no", "accesskit=no", "fontconfig=yes", "use_sowrap=yes", "use_static_cpp=yes",
     `use_quickjs_ng=${engine === "qjs" ? "yes" : "no"}`,

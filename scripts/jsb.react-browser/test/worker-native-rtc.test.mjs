@@ -7,7 +7,7 @@ import {patchWorkerRuntimeFile,WORKER_RUNTIME_PATHS} from '../../release/patch-w
 import {createWorkerBrowserClient,createWorkerBrowserHost} from '../dist/worker-browser.js';
 
 const path='modules/webrtc/library_godot_webrtc.js';
-const original=await readFile(new URL('./fixtures/godot-4.6.1-webrtc.js',import.meta.url),'utf8');
+const original=await readFile(new URL('../../test/fixtures/godot-4.8-webrtc.js',import.meta.url),'utf8');
 const source=patchWorkerRuntimeFile(path,original).code;
 function fixture({worker=true,script=source,Peer}={}){
  const entries=new Map(),log=[],errors=[],created=[];let serial=0;
@@ -23,7 +23,7 @@ function fixture({worker=true,script=source,Peer}={}){
  const create=()=>library.godot_js_rtc_pc_create('{}',1,()=>{},()=>{},()=>{},()=>{},()=>{});
  return{scope,library,entries,log,errors,created,create};
 }
-test('RTC patch pins official 4.6.1 bytes, is idempotent and rejects partial edits',()=>{
+test('RTC patch pins official 4.8 bytes, is idempotent and rejects partial edits',()=>{
  assert.equal(createHash('sha256').update(original).digest('hex'),'c9321eb9398917f689f6a07b5265ca3b8b392e5080b81a6edd89d6084c948a6e');
  assert.equal(WORKER_RUNTIME_PATHS.length,10);assert(WORKER_RUNTIME_PATHS.includes(path));assert.equal(patchWorkerRuntimeFile(path,source).changed,false);
  for(const value of [original+'\n// drift',source.replace('conn.close();\n\t\t\t\t}','// omitted close\n\t\t\t\t}')])assert.throws(()=>patchWorkerRuntimeFile(path,value),/E_WORKER_RUNTIME_PATCH_UNSUPPORTED/);

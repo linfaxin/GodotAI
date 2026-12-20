@@ -2,7 +2,7 @@
 
 需要验证完整 pthread Worker 时，可先运行 Chromium 原生压力测试，再运行正式 Worker 产品验收。完整 Chromium 样本各运行 100 次重复会话。Firefox 使用同一份封印候选执行完整产品用例和两次额外音频循环。结果以报告中的浏览器版本和操作系统为准。Playwright 1.57.0 对应 Chromium 143、Firefox 144 和 Linux WebKit 26。
 
-构建使用 `.node-version` 的 Node、`package.json` 的 pnpm 10.11.0、Emscripten 4.0.11、SCons 4.10.0、Python 3.12 和 Godot 源码提交 `14d19694e0c88a3f9e82d899a0400f27a24c176e`。Emscripten 的 JS 构建宿主也绑定到选定 Node。上游 Godot checkout 会先移出模块仓库，再执行源快照和构建；不会把嵌套上游源码作为 GodotJS 输入复制。
+构建使用 `.node-version` 的 Node、`package.json` 的 pnpm 10.11.0、Emscripten 6.0.12、SCons 4.10.0、Python 3.12 和 Godot 源码提交 `6b1d9928daae3867beddb1110a99468b4b09cf34`。Emscripten 的 JS 构建宿主也绑定到选定 Node。上游 Godot checkout 会先移出模块仓库，再执行源快照和构建；不会把嵌套上游源码作为 GodotJS 输入复制。
 
 ## 图形与音频环境
 
@@ -23,7 +23,7 @@ Firefox 使用 `Xvfb` 的 `1280x960x24` 屏幕、`BROWSER_HEADLESS=0` 和 Mesa �
 
 ## 正式产品与作者源码验收
 
-准备产品候选时使用经固定 SHA-256 验证的官方 Godot 4.6.1 资源导入和导出工具。实际运行的 JS/WASM 来自当前构建报告。生产引擎的 snake/camel API 由真实浏览器采集，SDK、宿主 JS、SRI、engineId、extensionId 和站点 payload 在构建中一起封印。
+准备产品候选时使用经固定 SHA-256 验证的官方 Godot 4.8 资源导入和导出工具。实际运行的 JS/WASM 来自当前构建报告。生产引擎的 snake/camel API 由真实浏览器采集，SDK、宿主 JS、SRI、engineId、extensionId 和站点 payload 在构建中一起封印。
 
 `browser-worker-product-suite.mjs` 逐项调用以下真实验收脚本，并检查每份报告的 candidateId。`current-context.json` 还固定 descriptorHash、siteHash、releaseId 和验收 runId；站点字节漂移会直接失败。
 
@@ -70,7 +70,7 @@ Chromium 把两处 `firefox` 参数改为 `chromium`，并先安装相应的 Pla
 准备并验证正式产品路径：
 
 ```sh
-export GODOT=/tools/Godot_v4.6.1-stable_linux.x86_64
+export GODOT=/tools/Godot_v4.8-stable_linux.x86_64
 export GODOT_IMPORTER="$GODOT"
 node apps/playground/scripts/browser-prepare-worker-products.mjs \
   --engine-report /artifacts/worker-engine-report.json \

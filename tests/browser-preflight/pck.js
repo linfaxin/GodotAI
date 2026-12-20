@@ -1,4 +1,4 @@
-// Unencrypted Godot PCK v3. Layout follows core/io/pck_packer.cpp in Godot 4.6.1.
+// Unencrypted Godot PCK v3.
 // Only already-compiled UTF-8 project files are supported by this initial probe.
 function packProject(files) {
   const encoder = new TextEncoder();
@@ -15,7 +15,7 @@ function packProject(files) {
   const directoryOffset = cursor;
   const size = cursor + 4 + entries.reduce((size, entry) => size + 40 + align(entry.path.length, 4), 0);
   const pack = new ArrayBuffer(size), bytes = new Uint8Array(pack), view = new DataView(pack);
-  [0x43504447, 3, 4, 6, 1, 2].forEach((value, index) => view.setUint32(index * 4, value, true));
+  [0x43504447, 3, 4, 8, 0, 2].forEach((value, index) => view.setUint32(index * 4, value, true));
   view.setBigUint64(24, 112n, true);
   view.setBigUint64(32, BigInt(directoryOffset), true);
   view.setUint32(cursor, entries.length, true); cursor += 4;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readPckIndex} from '@godot-js/engine/pck-index';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -75,18 +76,9 @@ async function stop(documentId,{dummy=false}={}){
 }
 async function choose(id){await page.locator('#project-switcher').click();await page.locator(`[data-demo="${id}"]`).click();}
 function packedFiles(input){
- const bytes=Buffer.from(input),view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
- assert.equal(view.getUint32(0,true),0x43504447);assert.equal(view.getUint32(4,true),3);
- const base=Number(view.getBigUint64(24,true));let cursor=Number(view.getBigUint64(32,true));
- const count=view.getUint32(cursor,true);cursor+=4;const files={};
- for(let i=0;i<count;i++){
-  const length=view.getUint32(cursor,true);cursor+=4;
-  const name=bytes.subarray(cursor,cursor+length).toString('utf8').replace(/\0+$/,'');cursor+=length;
-  const offset=base+Number(view.getBigUint64(cursor,true));cursor+=8;
-  const size=Number(view.getBigUint64(cursor,true));cursor+=28;
-  assert(offset+size<=bytes.length);files['res://'+name]=bytes.subarray(offset,offset+size);
- }
- return files;
+ const bytes=Buffer.from(input),index=readPckIndex(bytes);
+ assert.equal(index.formatVersion,3);
+ return Object.fromEntries(index.entries.map(entry=>[entry.path,bytes.subarray(entry.offset,entry.offset+entry.bytes)]));
 }
 const nativeProject={schemaVersion:3,engineProfile:runtimeProfile,runtime:'godot',demoId:'native',entry:'/src/Main.ts',selected:'/src/Main.ts',mode:'production',controls:{},files:{
  '/project.godot':'config_version=5\n[application]\nconfig/name="Full engine browser acceptance"\nrun/main_scene="uid://d1t"\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n',
@@ -255,7 +247,10 @@ try{
    const camelValid=await request('check',camel),camelCompiled=await request('compile',camel);
    const camelInvalid=await request('check',{...camel,'/src/Main.ts':camel['/src/Main.ts']+'\nnode.add_child(new Node2D());\nnode.position="wrong type";'});
    const snakeLast=await request('check',{...files,'/project.godot':files['/project.godot']+'\n[GodotJS]\nruntime/core/camel_case_bindings_enabled=true\nruntime/core/camel_case_bindings_enabled=false\n'});
-   return {checked,built:{...built,pack:built.pack?Array.from(built.pack):undefined},camelValid,camelCompiled:{...camelCompiled,packBytes:camelCompiled.pack?.byteLength,pack:undefined},camelInvalid,snakeLast};
+   const bootstrap=({pack,artifactSet})=>pack??artifactSet?.packs.get(artifactSet.manifest.bootstrap.sha256);
+   return {checked,camelValid,camelInvalid,snakeLast,
+    built:{diagnostics:built.diagnostics,code:built.code,manifest:built.manifest,pack:Array.from(bootstrap(built)??[])},
+    camelCompiled:{diagnostics:camelCompiled.diagnostics,packBytes:bootstrap(camelCompiled)?.byteLength}};
   }finally{worker.terminate();}
  },nativeProject.files);
  for(const [name,result]of Object.entries(compiled))if(name!=='camelInvalid')assert.deepEqual(result.diagnostics?.filter(d=>d.category==='error'),[],`${name}: ${JSON.stringify(result)}`);

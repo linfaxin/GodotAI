@@ -33,7 +33,8 @@ test('custom producers never acquire built-in facts from their name or execute c
 });
 
 test('resource target comes from a supported actual engine version and identity', () => {
-  assert.equal(resourceTargetForEngine('4.6.1.stable.custom_build', 'e'.repeat(64)).status, 'available');
-  for (const version of ['4.6.10', '4.6.3', 'unknown', undefined]) assert.equal(resourceTargetForEngine(version, 'e'.repeat(64)).status, 'unknown');
-  assert.equal(resourceTargetForEngine('4.6.1', undefined).status, 'unknown');
+  assert.equal(resourceTargetForEngine('4.6.1.stable.custom_build', 'e'.repeat(64)).status, 'unknown');
+  assert.deepEqual(resourceTargetForEngine('4.8.stable.custom_build', target.features.engineId), {status:'available', target});
+  for (const version of ['4.8.1', '4.8.beta', '4.80', '4.6.10', '4.6.3', 'unknown', undefined]) assert.equal(resourceTargetForEngine(version, 'e'.repeat(64)).status, 'unknown');
+  assert.equal(resourceTargetForEngine('4.8', undefined).status, 'unknown');
 });

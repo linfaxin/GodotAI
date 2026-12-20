@@ -16,5 +16,10 @@ test('PCK reader rejects unsupported headers and allocations from untrusted coun
  v.setUint32(0,0x43504447,true);v.setUint32(4,3,true);v.setUint32(20,2,true);v.setBigUint64(24,104n,true);v.setBigUint64(32,108n,true);
  v.setUint32(108,0xffffffff,true);assert.throws(()=>readPckIndex(bytes),/count/);
  v.setUint32(108,0,true);assert.equal(readPckIndex(bytes).entries.length,0);
- v.setUint32(20,3,true);assert.throws(()=>readPckIndex(bytes),/ordinary/);
+ assert.equal(readPckIndex(bytes).formatVersion,3);
+ v.setUint32(4,4,true);v.setUint32(8,4,true);v.setUint32(12,8,true);
+ const index=readPckIndex(bytes);
+ assert.equal(index.formatVersion,4);assert.deepEqual(index.engineVersion,[4,8,0]);
+ for(const flags of [3,6]){v.setUint32(20,flags,true);assert.throws(()=>readPckIndex(bytes),/ordinary/);}
+ v.setUint32(20,2,true);v.setUint32(4,5,true);assert.throws(()=>readPckIndex(bytes),/ordinary/);
 });

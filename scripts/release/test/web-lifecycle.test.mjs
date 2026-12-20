@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import {patchWebLifecycleFile,webLifecycleBuildProof,WEB_LIFECYCLE_PATHS,WEB_LIFECYCLE_PATCH} from '../patch-web-lifecycle.mjs';
 import {patchWorkerRuntimeFile} from '../patch-web-worker-runtime.mjs';
 
-const fixture=path=>new URL(path==='platform/web/web_main.cpp'?'../../jsb.react-browser/test/fixtures/godot-4.6.1-web-main.cpp':'../../test/fixtures/godot-4.6.1-'+path.split('/').at(-1).replace('_','-'),import.meta.url);
+const fixture=path=>new URL(path==='platform/web/web_main.cpp'?'../../test/fixtures/godot-4.8-web-main.cpp':'../../test/fixtures/godot-4.8-'+path.split('/').at(-1).replace('_','-'),import.meta.url);
 const source=path=>readFile(fixture(path),'utf8');
 const hash=value=>createHash('sha256').update(value).digest('hex');
 

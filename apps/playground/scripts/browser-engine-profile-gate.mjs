@@ -237,7 +237,7 @@ export async function runEngineProfileGate({engineJs,engineWasm,engineReport,pro
      const capturedName=path.basename(engineJs).replace(/\.js$/,name.slice('godot'.length));
      assert.equal(captured.worklets[capturedName],assets[name].sha256,'Captured worklet differs from preflight: '+name);
     }
-    validateEngineProfile(profile,{modules:ir.modules,classes:ir.classes});
+    validateEngineProfile(profile,{godotVersion:ir.engineVersion,modules:ir.modules,classes:ir.classes});
     api[naming]={status:'passed',irSha256:captured.irSha256,bindingAudit:captured.bindingAudit.status,classes:captured.classInventory.classes,modules:ir.modules};
    }catch(error){api[naming]={status:'failed',error:errorText(error)};}
   }

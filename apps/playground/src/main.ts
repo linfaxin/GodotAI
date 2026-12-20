@@ -493,7 +493,6 @@ function select(demo:Demo,run=true,persist=true){
  debugRecorder.setContext({projectId:demo.id,editorRevision:revision});
  for(const tab of document.querySelectorAll<HTMLElement>('[data-demo]')){const active=tab.dataset.demo===demo.id;tab.classList.toggle('active',active);tab.setAttribute('aria-checked',String(active));}
  $<HTMLSelectElement>('profile').replaceChildren(new Option(getEngineProfile(siteEngineProfile).label,siteEngineProfile));
- $('release-info').textContent='Godot 4.6.1 · '+getEngineProfile(siteEngineProfile).label;
  $('runtime-meta').textContent=demo.name;document.title=`${demo.name} · GodotAI Playground`;if(persist)void save();
  $('check').toggleAttribute('disabled',!sessionReleaseContext||current.engineProfile!==siteEngineProfile);
  if(current.engineProfile===siteEngineProfile)return prepareRuntime(run);
@@ -744,11 +743,13 @@ async function prepareRuntime(run:boolean){
 }
 async function start(){
  const site=await loadSiteConfiguration();siteEngineProfile=site.runtimeProfile;shellOnly=site.shellOnly;
+ let engineLabel=getEngineProfile(siteEngineProfile).label;
  try{
   if(shellOnly)debugRecorder.setContext({release:{status:'unsupported',reason:'仅编辑器测试模式'},preview:{status:'unsupported',reason:'仅编辑器测试模式'}});
   else{
    const context=await loadReleaseContext();if(context.engineProfile!==siteEngineProfile)throw Error('E_SITE_ENGINE_PROFILE');
    const manifest=await loadEngineRelease();
+   if(manifest.engine.version)engineLabel=manifest.engine.version+' · '+engineLabel;
    $('playtest-jolt-template').hidden=!manifest.build?.engineRecipe?.patches?.some(patch=>patch.patchId==='godotjs-playtest-jolt-v1');
    methodExampleAvailable=manifest.api.authoring?.runtimeMethod===true&&manifest.runtimeAbi?.runtimeCall===1 &&
     new URL(location.href).searchParams.get('presentationBackend')!=='bitmap';
@@ -760,10 +761,11 @@ async function start(){
   debugRecorder.setContext({release:failure,preview:failure});
   status('引擎发布加载失败','error');log(String(error),'error',true);
  }
+ $('release-info').textContent='Godot '+engineLabel;
  await initializeProjectStorage(siteEngineProfile);
  const response=await fetch('catalog.json');if(!response.ok)throw Error('无法加载示例目录');demos=[...(['godot','react'] as const).map(runtime=>{const project=defaultProject(runtime,siteEngineProfile);return {id:project.demoId,name:runtime==='godot'?'Godot 原生项目':'React + Godot',subtitle:runtime==='godot'?'NATIVE ENGINE / TYPESCRIPT':'NATIVE ENGINE / REACT',file:project.selected.split('/').at(-1)!,hint:runtime==='godot'?'直接编写 Godot 脚本、场景与资源，使用'+getEngineProfile(siteEngineProfile).label+' API。':'使用 React 声明场景树，节点、资源和方法来自'+getEngineProfile(siteEngineProfile).label+'。',source:project.files[project.selected] as string,runtime,controls:[]};}),...(await response.json()).map((demo:Demo)=>({...demo,runtime:'react' as const}))];$('project-count').textContent=`${demos.length} 个示例`;
  for(const demo of demos)appendDemoButton(demo);
- for(const [name,version] of Object.entries({godot:'4.6.1 · '+getEngineProfile(siteEngineProfile).label,react:'19.3.1','@godot-js/react':'0.1.0','@playground/api':'内置'})){const item=document.createElement('div');item.className='dependency-item';const label=document.createElement('span');label.textContent=name;const code=document.createElement('code');code.textContent=version;item.append(label,code);$('dependencies').append(item);}
+ for(const [name,version] of Object.entries({godot:engineLabel,react:'19.3.1','@godot-js/react':'0.1.0','@playground/api':'内置'})){const item=document.createElement('div');item.className='dependency-item';const label=document.createElement('span');label.textContent=name;const code=document.createElement('code');code.textContent=version;item.append(label,code);$('dependencies').append(item);}
  const restored=await restore(),shared=await importShared();
  select(demos.find(d=>d.id===(shared??new URL(location.href).searchParams.get('project')??restored))??demos[0],false,!shared);
  if(shared)await save(()=>{const url=new URL(location.href);url.hash='';history.replaceState(history.state,'',url.href);});

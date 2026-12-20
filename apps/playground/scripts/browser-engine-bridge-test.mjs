@@ -38,7 +38,8 @@ try{
   try{
    const source=specifiers.map((name,index)=>`import * as S${index} from '${name}'; void S${index};`).join('\n')+'\nexport default function App(){return null;}';
    const result=await new Promise((resolve,reject)=>{const id=++serial,timer=setTimeout(()=>reject(Error('SDK subpath check timed out')),120000);worker.onerror=e=>{clearTimeout(timer);reject(Error(e.message));};worker.onmessage=e=>{if(e.data.id===id){clearTimeout(timer);resolve(e.data);}};worker.postMessage({id,kind:'compile',runtime:'react',entry:'/src/App.tsx',files:{'/src/App.tsx':source},engineProfile:window.__playgroundWorkbench.inspect().engineProfile,releaseContext:window.__playgroundWorkbench.inspect().releaseContext});});
-   return {diagnostics:result.diagnostics,packBytes:result.pack?.byteLength};
+   const set=result.artifactSet,pack=result.pack??set?.packs.get(set.manifest.bootstrap.sha256);
+   return {diagnostics:result.diagnostics,packBytes:pack?.byteLength};
   }finally{worker.terminate();}
  },specifiers);
  assert.deepEqual(typeChecks.diagnostics.filter(item=>item.category==='error'),[]);assert(typeChecks.packBytes>0);

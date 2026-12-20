@@ -66,8 +66,8 @@ namespace jsb::internal
 
     struct FPropertyInfo2
     {
-        MethodBind* getter_func;
-        MethodBind* setter_func;
+        const MethodBind* getter_func;
+        const MethodBind* setter_func;
 
         // extra parameter at the first position for getter/setter (getter2/setter2)
         int index;

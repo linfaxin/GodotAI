@@ -13,7 +13,7 @@ import {createNodeResourceExecutionCache} from '../dist/node/resource-cache.js';
 import {createSourceSnapshot,createBuildPlan} from '../dist/build-plan.js';
 import {compileBuildPlan} from '../dist/compiler.js';
 
-const target={resourceAbi:BINARY_RESOURCE_TARGET_ABI,features:{engine:'native-4.6.1-fixture'}};
+const target={resourceAbi:BINARY_RESOURCE_TARGET_ABI,features:{engine:'native-4.8-fixture'}};
 const text=value=>new TextEncoder().encode(value),read=value=>new TextDecoder().decode(value);
 const pixels=Uint8Array.of(255,0,0,255,0,255,0,128,0,0,255,255,64,128,192,255);
 const png=()=>encodeRgbaPng({width:2,height:2,rgba:pixels});
@@ -30,7 +30,7 @@ const output=(result,extension)=>result.receipts[0].outputs.find(item=>item.path
 test('explicit binary format/ABI and source UID survive deterministic PNG CTEX production',async()=>{
  const original=png(),source=new Map([['res://pixel.png',original],['res://pixel.png.import',text('[remap]\nuid="uid://bb"\n')]]),registry=createBrowserResourceConverters();
  const first=await registry.run([imageRequest],source,target),record=output(first,'ctex'),bytes=first.files.get(record.path);
- assert.deepEqual(first.receipts[0].converter.output,{extension:'ctex',resourceType:'CompressedTexture2D',resourceAbi:'godot-4.6.1-ctex-v1'});
+ assert.deepEqual(first.receipts[0].converter.output,{extension:'ctex',resourceType:'CompressedTexture2D',resourceAbi:'godot-4.8-ctex-v1'});
  assert.equal(read(bytes.subarray(0,4)),'GST2');assert.deepEqual(bytes.subarray(60),original);assert.match(read(first.files.get('res://pixel.png.import')),/CompressedTexture2D/);assert.match(read(first.files.get('res://pixel.png.import')),/uid="uid:\/\/bb"/);
  assert.deepEqual(source.get('res://pixel.png'),original);assert.equal(first.telemetry.executed,1);
  const cached=await registry.run([imageRequest],source,target);assert.deepEqual([...cached.files],[...first.files]);assert.deepEqual([...cached.reasons],[...first.reasons]);assert.deepEqual(cached.receipts,first.receipts);assert.equal(cached.telemetry.cacheHits,1);
@@ -79,7 +79,7 @@ test('default JPEG producer uses the pinned software codec and compresses a 2K f
 
 test('binary PCM retains AudioStreamWAV metadata and cache hits still enforce decoded budgets',async()=>{
  const source=new Map([['res://tone.wav',wav()]]),registry=createBrowserResourceConverters(),result=await registry.run([waveRequest],source,target),bytes=result.files.get(output(result,'res').path);
- assert.equal(read(bytes.subarray(0,4)),'RSRC');assert.equal(read(bytes.subarray(-4)),'RSRC');assert.deepEqual(result.receipts[0].converter.output,{extension:'res',resourceType:'AudioStreamWAV',resourceAbi:'godot-4.6.1-rsrc-v6'});
+ assert.equal(read(bytes.subarray(0,4)),'RSRC');assert.equal(read(bytes.subarray(-4)),'RSRC');assert.deepEqual(result.receipts[0].converter.output,{extension:'res',resourceType:'AudioStreamWAV',resourceAbi:'godot-4.8-rsrc-v6'});
  assert.match(result.receipts[0].converter.version,/rsrc6/);assert.deepEqual(source.get('res://tone.wav'),wav());
  await assert.rejects(registry.run([waveRequest],source,target,[],{maxDecodedBytes:2}),/decoded byte budget/);
 });

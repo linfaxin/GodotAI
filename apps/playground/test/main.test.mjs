@@ -17,7 +17,7 @@ before(async()=>{
     api.onResolve({filter:/\/release\.js$/},()=>({path:'release',namespace:'controlled'}));
     api.onLoad({filter:/.*/,namespace:'controlled'},args=>({contents:args.path==='runner'
       ?`export class PreviewRunner { subscribe(){return()=>{}} async stop(){return undefined} async dispose(){await this.stop()} async run(artifact){if(globalThis.previewFailure)throw Error(globalThis.previewFailure);(globalThis.previewStarts??=[]).push({generation:artifact.generation,buildKey:artifact.buildKey});return{state:'running'}} }`
-      :`export async function loadRuntimeRelease(){return{release:{id:'a'.repeat(64),certified:false,engine:{godotVersion:'4.6.1',engineTarget:'test-host'},profiles:Object.fromEntries((globalThis.runtimeProfiles??['core-ui-v1','ui-media-v1','behavior-physics-v1','game-2d-v1']).map(id=>[id,{id}])),files:[{kind:'engine-js',path:'godot.js',sha256:'a'.repeat(64)},{kind:'engine-wasm',path:'godot.wasm',sha256:'b'.repeat(64)}]}}}`}));
+      :`export async function loadRuntimeRelease(){return{release:{id:'a'.repeat(64),certified:false,engine:{godotVersion:'4.8',engineTarget:'test-host'},profiles:Object.fromEntries((globalThis.runtimeProfiles??['core-ui-v1','ui-media-v1','behavior-physics-v1','game-2d-v1']).map(id=>[id,{id}])),files:[{kind:'engine-js',path:'godot.js',sha256:'a'.repeat(64)},{kind:'engine-wasm',path:'godot.wasm',sha256:'b'.repeat(64)}]}}}`}));
   }}]});
   const html=(await readFile(resolve(app,'index.html'),'utf8')).replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'').replace('./main.css','./main-review.css')+'<script type="module" src="/main-review.js"></script>';
   const outputs=new Map(bundle.outputFiles.map(file=>['/'+file.path.split('/').at(-1),file.contents]));

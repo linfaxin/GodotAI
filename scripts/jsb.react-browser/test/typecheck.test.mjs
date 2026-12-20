@@ -176,7 +176,7 @@ async function compilerFixture() {
     releaseFiles.set(path, bytes); releaseEntries.push({ path, sha256: await sha256(bytes), kind: 'sdk', sdkMode });
   }
   const release = { schemaVersion: 1, id: 'a'.repeat(64), version: 'test', certified: false,
-    engine: { godotVersion: '4.6.1', engine: 'web', engineTarget: 'template_debug', threads: false },
+    engine: { godotVersion: '4.8', engine: 'web', engineTarget: 'template_debug', threads: false },
     runtimeAbi: RUNTIME_ABI, nativeBridgeAbi: NATIVE_BRIDGE_ABI, react: REACT_VERSIONS,
     profiles: Object.fromEntries(['core-ui-v1', 'ui-media-v1', 'behavior-physics-v1', 'game-2d-v1'].map(id => [id, profileReference(id)])),
     files: releaseEntries, specifiers: {}, dependencies: {}, sdkPackageRoot: '/node_modules/@godot-js/react', typesRoot: '/node_modules/@types', libRoot: '/typescript/lib' };

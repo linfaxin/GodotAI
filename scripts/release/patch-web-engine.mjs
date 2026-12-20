@@ -9,7 +9,6 @@ import {patchAudioLifecycle} from './patch-web-audio-lifecycle.mjs';
 import {patchOptionalPwa} from './patch-web-optional-pwa.mjs';
 import {patchThreadlessGroups} from './patch-web-threadless-groups.mjs';
 import {patchPresentationBoundary} from './patch-web-presentation-boundary.mjs';
-import {patchProxyEntry} from './patch-web-proxy-entry.mjs';
 import {patchShaderUtf8} from './patch-web-shader-utf8.mjs';
 import {patchAudioServerFinish} from './patch-web-audio-server-finish.mjs';
 import {patchWorkerRuntimeFile,WORKER_RUNTIME_PATHS} from './patch-web-worker-runtime.mjs';
@@ -19,7 +18,6 @@ import {patchArtifactSetMount,unpatchArtifactSetMount} from './patch-artifact-se
 import {NATIVE_OBSERVER_PATHS,patchNativeObserverFile} from './patch-native-observer.mjs';
 import {HOST_RESOURCE_PATHS,patchHostResourceFile,unpatchHostResourceFile} from './patch-web-resource-owner.mjs';
 import {MANAGED_SHUTDOWN_PATHS,patchManagedShutdownQueue,unpatchManagedShutdownQueue} from './patch-managed-shutdown-queue.mjs';
-import {AUDIO_WORKLET_FINISH_PATH,patchAudioWorkletFinish,unpatchAudioWorkletFinish} from './patch-web-audio-worklet-finish.mjs';
 
 import {GAME_PROBE_PATHS,GAME_PROBE_PATCH,GAME_PROBE_REMOVAL_PATCH,patchGameProbe,unpatchGameProbe} from './patch-web-game-probe.mjs';
 import {INPUT_SCRIPT_PATHS,INPUT_SCRIPT_PATCH,INPUT_SCRIPT_REMOVAL_PATCH,patchInputScript,unpatchInputScript} from './patch-web-input-script.mjs';
@@ -61,7 +59,7 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
   if(code!==before)await add(path,code,INPUT_SCRIPT_REMOVAL_PATCH,inputScriptImplementation,before);
  }
  for(const [script,patchIds] of [
-  ['impl/web/patches/patch-web-renderer.py',{'drivers/gles3/shaders/scene.glsl':'godotjs-gles3-alpha-hash-v1','drivers/gles3/storage/texture_storage.cpp':'godotjs-gles3-small-canvas-backbuffer-v1'}],
+  ['impl/web/patches/patch-web-renderer.py',{'drivers/gles3/shaders/scene.glsl':'godotjs-gles3-alpha-hash-v1'}],
   ['impl/web/patches/patch-native-tooltips.py',{'scene/main/viewport.cpp':'godotjs-private-tooltip-v1'}],
  ]) {
   const {stdout}=await execute(python,[resolve(repo,script),resolve(root),'--json'],{maxBuffer:16*1024*1024});
@@ -73,7 +71,6 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
   }
  }
  for(const [path,apply,implementation]of [
-  ['platform/web/detect.py',patchProxyEntry,'scripts/release/patch-web-proxy-entry.mjs'],
   ['platform/web/js/patches/patch_em_gl.js',patchShaderUtf8,'scripts/release/patch-web-shader-utf8.mjs'],
   ['platform/web/js/libs/library_godot_os.js',patchOptionalPwa,'scripts/release/patch-web-optional-pwa.mjs'],
   ['platform/web/js/libs/library_godot_audio.js',patchAudioLifecycle,'scripts/release/patch-web-audio-lifecycle.mjs'],
@@ -92,7 +89,6 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
   const before=planned.findLast(item=>item.record.path===path)?.code??await readFile(resolve(root,path),'utf8');
   const earlier=unpatchGameProbe(path,before);
   let normalized=unpatchManagedShutdownQueue(path,unpatchHostResourceFile(path,path==='main/main.cpp'?unpatchArtifactSetMount(earlier):earlier));
-  if(path===AUDIO_WORKLET_FINISH_PATH)normalized=unpatchAudioWorkletFinish(normalized);
   const result=patchWorkerRuntimeFile(path,normalized);
   if(result.code===normalized)result.code=before;
   await add(path,result.code,result.patchId,'scripts/release/patch-web-worker-runtime.mjs',before);
@@ -122,11 +118,6 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
   const before=planned.findLast(item=>item.record.path===path)?.code??await readFile(resolve(root,path),'utf8');
   const result=patchManagedShutdownQueue(path,before);
   await add(path,result.code,result.patchId,'scripts/release/patch-managed-shutdown-queue.mjs',before);
- }
- {
-  const path=AUDIO_WORKLET_FINISH_PATH,before=planned.findLast(item=>item.record.path===path)?.code??await readFile(resolve(root,path),'utf8');
-  const result=patchAudioWorkletFinish(before);
-  await add(path,result.code,result.patchId,'scripts/release/patch-web-audio-worklet-finish.mjs',before);
  }
  for(const path of RUNTIME_PROPERTIES_QUIT_PATHS){
   const before=planned.findLast(item=>item.record.path===path)?.code??await readFile(resolve(root,path),'utf8');
@@ -166,6 +157,10 @@ export async function applyWebEnginePatches(root,{python='python3',executionMode
  return planned.map(({record})=>record);
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
- if(!process.argv[2])throw Error('Usage: node patch-web-engine.mjs <godot-source> [--experimental-playtest-physics]');
- console.log(JSON.stringify(await applyWebEnginePatches(resolve(process.argv[2]),{experimentalPhysics:process.argv.includes('--experimental-playtest-physics')})));
+ if(!process.argv[2])throw Error('Usage: node patch-web-engine.mjs <godot-source> [--threads | --experimental-playtest-physics]');
+ // GameProbe and InputScript entry points are compiled only for threadless Web.
+ console.log(JSON.stringify(await applyWebEnginePatches(resolve(process.argv[2]),{
+  gameProbe:!process.argv.includes('--threads'),
+  experimentalPhysics:process.argv.includes('--experimental-playtest-physics'),
+ })));
 }

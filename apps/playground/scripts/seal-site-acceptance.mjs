@@ -4,6 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {canonical,digest,sitePayloads,siteCandidateId} from './site-evidence.mjs';
+import {isResourceToolVersion} from '../../../scripts/release/godot-version.mjs';
 import {isEngineProfile} from '../../../scripts/release/engine-profiles.mjs';
 import {assertInputScriptReleaseCaptures} from '../../../scripts/release/web-release-utils.mjs';
 import {assessStoppedAudio} from './feature-audio-evidence.mjs';
@@ -96,8 +97,8 @@ export async function sealSiteAcceptance(directory,reports,{verify=false,begin=f
   const item=resources[name];
   if(!item||typeof item.path!=='string'||item.path.startsWith('/')||item.path.split('/').some(part=>part==='..'||part==='.'||!part)||item.path.includes('\\')||payloads[item.path]?.sha256!==item.sha256||(item.bytes!==undefined&&payloads[item.path]?.bytes!==item.bytes))throw Error('E_SITE_RESOURCE_PAYLOAD: '+name);
  }
- for(const name of ['exporter',...(resources.importer?['importer']:[])]){
-  const tool=resources[name];if(!tool||typeof tool.path!=='string'||typeof tool.version!=='string'||!/^4\.6\.1(?:\.|$)/.test(tool.version)||typeof tool.sha256!=='string'||!/^[a-f0-9]{64}$/.test(tool.sha256))throw Error('E_SITE_RESOURCE_TOOL: '+name);
+ for(const name of ['exporter',...(resources.importer?['importer']:[]),...(resources.conversionImporter?['conversionImporter']:[])]){
+  const tool=resources[name];if(!tool||typeof tool.path!=='string'||!isResourceToolVersion(tool.version,release.engine?.version)||typeof tool.sha256!=='string'||!/^[a-f0-9]{64}$/.test(tool.sha256))throw Error('E_SITE_RESOURCE_TOOL: '+name);
  }
 
  for(const [name,asset]of Object.entries(release.payloads))if(payloads[name]?.sha256!==asset.sha256||payloads[name]?.bytes!==asset.bytes)throw Error('E_SITE_PAYLOAD: '+name);

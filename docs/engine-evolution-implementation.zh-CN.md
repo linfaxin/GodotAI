@@ -30,7 +30,7 @@ SCons 默认 `enable_legacy_react=no`。直接 engine renderer 使用通用 clai
 
 ## 原生观察、退役与安全点
 
-锁定 Godot 4.6.1 的 Node mutation hook 发布结构变更；ObjectDB removal hook 在释放锁后发布真实身份退役。hook 只写原生事实，不调用 JS。renderer 在匹配 observer ABI 的构建上按脏记录审计；稳定空闲树不再逐帧遍历全部记录和子节点。首次验证、观察队列 overflow、缺少 observer 能力或祖先关系不确定时仍执行完整审计。
+锁定 Godot 4.8 的 Node mutation hook 发布结构变更；ObjectDB removal hook 在释放锁后发布真实身份退役。hook 只写原生事实，不调用 JS。renderer 在匹配 observer ABI 的构建上按脏记录审计；稳定空闲树不再逐帧遍历全部记录和子节点。首次验证、观察队列 overflow、缺少 observer 能力或祖先关系不确定时仍执行完整审计。
 
 释放批次包含完整节点描述、子关系和最上层删除 frontier。owner checkpoint 先验证整个批次及观察修订，成功后才将 claim 转为 retiring 并提交 frontier 删除；无效批次不会部分改 claim 或部分入删除队列。后代由原生级联销毁，ObjectDB tombstone 确认每个身份的最终退役。
 
@@ -120,12 +120,12 @@ Node 准备与编译入口同步捕获配置、launch 数据、取消信号及�
 
 | 输入/recipe | 当前输出 | 原生类型 |
 | --- | --- | --- |
-| PNG `godotjs/png-ctex` | Godot 4.6.1 CTEX v1，保留校验后的压缩 PNG | `CompressedTexture2D` |
+| PNG `godotjs/png-ctex` | Godot 4.8 CTEX v1，保留校验后的压缩 PNG | `CompressedTexture2D` |
 | JPEG `godotjs/jpeg-ctex` | 共享软件解码、固定 PNG deflate，再写 CTEX v1 | `CompressedTexture2D` |
 | PCM WAV `godotjs/wav-pcm` | Godot binary resource v6 | `AudioStreamWAV` |
 | 显式 legacy `godotjs/image-rgba` | Base64 TRES | `ImageTexture` |
 
-新目标资源 ABI 为 `godot-4.6.1-resources-v2`。PNG 支持范围、CRC/deflate 和解码预算在 producer 中校验；JPEG 默认使用锁定的 `jpeg-js 0.4.4` 与 `fflate 0.8.2` 参数，Node/浏览器共享像素与输出身份，不依赖 canvas 的默认解码差异。JPEG SOF 预算先于解码，codec 分配和像素数均有上限。PCM 保留采样格式、声道、采样率及有符号数据转换。
+新目标资源 ABI 为 `godot-4.8-resources-v2`。PNG 支持范围、CRC/deflate 和解码预算在 producer 中校验；JPEG 默认使用锁定的 `jpeg-js 0.4.4` 与 `fflate 0.8.2` 参数，Node/浏览器共享像素与输出身份，不依赖 canvas 的默认解码差异。JPEG SOF 预算先于解码，codec 分配和像素数均有上限。PCM 保留采样格式、声道、采样率及有符号数据转换。
 
 CTEX 已进入生产 converter，不再只是原型。`CompressedTexture2D` 与旧 `ImageTexture` 是可观察类型变化，收据包含 producer 版本及输出 extension/type/resource ABI；显式 legacy Base64 路径保留原类型语义。原始源字节、UID、remap 继续保留，旧转换输出若被保留也计入产物预算。
 
@@ -153,7 +153,7 @@ restore 在提交前保留规范化后的完整项目快照，返回结果不依
 
 ## 本地构建与验证
 
-准备 Godot 4.6.1 的原生构建时，在 Godot 源码根目录使用 Node.js 24。
+准备 Godot 4.8 的原生构建时，在 Godot 源码根目录使用 Node.js 24。
 
 ```sh
 node modules/GodotJS/scripts/test/prepare-native-engine.mjs --godot-source . --out native-integration.json
@@ -167,7 +167,7 @@ node modules/GodotJS/scripts/test/prepare-native-engine.mjs --godot-source . --o
 
 `build-browser-engine.mjs` 按 execution model 应用完整 Web 补丁链。Dedicated 产品与显式 pthread Worker 产品分别消费匹配的 build report。headless 资源导出 editor 不用于认证 native lifecycle ABI 1。
 
-使用匹配的 4.6.1 Linux QJS/V8 原生引擎运行以下探针。JavaScriptCore 运行普通 runtime 测试。命令从 GodotJS 模块根目录执行。
+使用匹配的 4.8 Linux QJS/V8 原生引擎运行以下探针。JavaScriptCore 运行普通 runtime 测试。命令从 GodotJS 模块根目录执行。
 
 ```sh
 pnpm build

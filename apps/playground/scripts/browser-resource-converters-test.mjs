@@ -40,7 +40,7 @@ function assertBuild(build,original){
  const imports=receiptImports(build);assert(Array.isArray(imports),'The actual build must expose its completed converter receipts');
  const files=new Map(build.files.map(file=>[file.path,file]));
  for(const receipt of imports){
-  assert.equal(receipt.target.resourceAbi,'godot-4.6.1-resources-v2');assert.equal(receipt.target.features.engineId,release.engineId);
+  assert.equal(receipt.target.resourceAbi,'godot-4.8-resources-v2');assert.equal(receipt.target.features.engineId,release.engineId);
   for(const source of receipt.sources){const value=original.files['/'+source.path.slice(6)];assert.notEqual(value,undefined);assert.equal(source.sha256,hash(typeof value==='string'?Buffer.from(value):Uint8Array.from(value)));}
   for(const output of receipt.outputs)assert.equal(files.get(output.path)?.sha256,output.sha256,'Converter output must belong to the actual verified artifact union');
  }
@@ -147,7 +147,7 @@ export function start({mount,host}:{mount:Node;host?:any}){
  else assert(build.packBytes>22000000&&build.packBytes<64*1024*1024,'The explicit legacy recipe must retain its 22 MB Base64 ImageTexture semantics');
  assertBuild(build,original);assert.equal(receiptImports(build).length,1);const receipt=receiptImports(build)[0];
  assert.equal(receipt.resource,'res://assets/large.png');assert.equal(receipt.uid,'uid://bd');assert.equal(receipt.converter.id,converter);
- if(binary){assert.equal(receipt.converter.output.resourceType,'CompressedTexture2D');assert.equal(receipt.converter.output.extension,'ctex');assert.equal(receipt.target.resourceAbi,'godot-4.6.1-resources-v2');}
+ if(binary){assert.equal(receipt.converter.output.resourceType,'CompressedTexture2D');assert.equal(receipt.converter.output.extension,'ctex');assert.equal(receipt.target.resourceAbi,'godot-4.8-resources-v2');}
  else assert.match(receipt.converter.version,/base64\/browser-createImageBitmap-rgba\//);assert.equal(receipt.target.features.engineId,release.engineId);
  assert.equal(receipt.sources.find(item=>item.path===receipt.resource)?.sha256,sourceSha256);assert(receipt.outputs.some(item=>item.path.endsWith(binary?'.ctex':'.tres')));
  for(const output of receipt.outputs)assert.match(output.sha256,/^[a-f0-9]{64}$/);

@@ -19,7 +19,7 @@
 `compileAssets(snapshot, { generation, signal?, decodeImage?, budgets? })` 返回 `files`、`resources`、`sourceOrigins` 和 `sourceHashes`。
 
 - PNG/JPEG 在浏览器中通过 `createImageBitmap` 和 `OffscreenCanvas` 解码成 RGBA8，生成封闭的 `ImageTexture` `.tres`。原始图片不交给 Godot import pipeline。
-- `Image.data` 使用 Godot 4.6.1 的实际持久化格式：`width`、`height`、`format: "RGBA8"`、`mipmaps: false`、`data: PackedByteArray(...)`。
+- `Image.data` 使用 Godot 4.8 的实际持久化格式：`width`、`height`、`format: "RGBA8"`、`mipmaps: false`、`data: PackedByteArray(...)`。
 - 严格 `.tres` 子集支持 `Resource`、`CanvasItemMaterial`、`CircleShape2D`、`RectangleShape2D`、`CapsuleShape2D`。依赖递归冻结到 generation 路径；脚本、未知属性/构造器/section、场景和 local-to-scene 语义被拒绝。
 - 输入/输出字节、图片尺寸、资源数量与深度均有预算。PNG IHDR/JPEG SOF 尺寸在解码分配前检查，解码结果再次验证。
 

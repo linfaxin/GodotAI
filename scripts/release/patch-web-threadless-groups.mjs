@@ -1,4 +1,4 @@
-/** Godot 4.6.1 single-thread workers execute group tasks synchronously.
+/** Godot 4.8 single-thread workers execute group tasks synchronously.
  * The upstream wait method only retires groups with THREADS_ENABLED. */
 export const THREADLESS_GROUP_PATCH = 'godotjs-threadless-group-reclaim-v1';
 export const THREADLESS_GROUP_WAIT_ORIGINAL = String.raw`void WorkerThreadPool::wait_for_group_task_completion(GroupID p_group) {

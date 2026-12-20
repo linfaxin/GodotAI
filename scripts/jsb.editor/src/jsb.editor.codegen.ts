@@ -358,14 +358,14 @@ const TypeMutations: Record<string, TypeMutation> = {
                 "func",
                 "Callable<(a: GArrayElement<T>, b: GArrayElement<T>) => boolean>",
             ),
-            all: mutate_parameter_type("method", "Callable<(value: GArrayElement<T>) => boolean>"),
-            any: mutate_parameter_type("method", "Callable<(value: GArrayElement<T>) => boolean>"),
+            all: mutate_parameter_type("callable", "Callable<(value: GArrayElement<T>) => boolean>"),
+            any: mutate_parameter_type("callable", "Callable<(value: GArrayElement<T>) => boolean>"),
             filter: chain_mutators(
-                mutate_parameter_type("method", "Callable<(value: GArrayElement<T>) => boolean>"),
+                mutate_parameter_type("callable", "Callable<(value: GArrayElement<T>) => boolean>"),
                 mutate_return_type("GArray<GArrayElement<T>>"),
             ),
             map: chain_mutators(
-                mutate_parameter_type("method", "Callable<(value: GArrayElement<T>) => U>"),
+                mutate_parameter_type("callable", "Callable<(value: GArrayElement<T>) => U>"),
                 mutate_return_type("GArray<U>"),
                 mutate_template("U extends GAny"),
             ),
@@ -792,8 +792,8 @@ class CodegenTasks {
             if (godot.DisplayServer.get_name() !== "headless") {
                 toast(`${this._name} failed!`);
             }
-
             progress.finish();
+            throw e;
         }
     }
 }
@@ -3255,8 +3255,12 @@ export class TypeDB {
                 ) {
                     // Handle MAKE_RESOURCE_TYPE_HINT
                     const class_name_components = info.hint_string.split(":");
-                    const class_name = class_name_components[class_name_components.length - 1];
-                    return `${null_prefix}${variant_type_name}<${this.make_classname(class_name, true)}>`;
+                    // Godot 4.8 also uses comma-separated resource hints for array elements (Shortcut.events).
+                    const element_type = class_name_components[class_name_components.length - 1]
+                        .split(",")
+                        .map(name => this.make_classname(name.trim(), true))
+                        .join(" | ");
+                    return `${null_prefix}${variant_type_name}<${element_type}>`;
                 }
 
                 // PROPERTY_HINT_DICTIONARY_TYPE won't be present prior to 4.4

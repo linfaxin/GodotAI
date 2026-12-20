@@ -1,3 +1,4 @@
+#include "core/core_bind.h"
 #ifndef GODOTJS_TESTS_JSB_ANY_RUNTIME_H
 #define GODOTJS_TESTS_JSB_ANY_RUNTIME_H
 
@@ -504,7 +505,8 @@ console.assert(!gd.is_instance_valid(inst));
 
     TEST_CASE("[jsb] RefCounted objects")
     {
-        WeakRef* weak_ref = memnew(WeakRef);
+        Ref<CoreBind::WeakRef> weak_ref;
+        weak_ref.instantiate();
         {
             GodotJSScriptLanguageIniter initer;
 
@@ -535,7 +537,6 @@ file = undefined;
         }
         // There is no strong reference anymore, therefore the FileAccess object should have been deleted by JS GC.
         CHECK(weak_ref->get_ref().is_null());
-        memdelete(weak_ref);
     }
 }
 

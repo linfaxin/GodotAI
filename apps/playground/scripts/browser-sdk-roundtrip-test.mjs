@@ -35,7 +35,7 @@ function assertConversion(build, source, engineId) {
   assert.equal(receipt.resource, resourcePath);
   assert.equal(receipt.converter.id, 'godotjs/png-ctex');
   assert.equal(receipt.converter.output.resourceType, 'CompressedTexture2D');
-  assert.equal(receipt.target.resourceAbi, 'godot-4.6.1-resources-v2');
+  assert.equal(receipt.target.resourceAbi, 'godot-4.8-resources-v2');
   assert.equal(receipt.target.features.engineId, engineId);
   assert.equal(receipt.sources.find(input => input.path === resourcePath)?.sha256, sha256(Buffer.from(source)));
   const original = build.outputOverlay.find(entry => entry.path === resourcePath);

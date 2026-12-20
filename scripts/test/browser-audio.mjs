@@ -1,5 +1,5 @@
-/** Real WebAudio startup/teardown regression probe, including the unpatched
- * baseline. Audio output is not audible-certified in headless Chromium.
+/** Real WebAudio startup/teardown regression probe for the source-patched engine.
+ * Audio output is not audible-certified in headless Chromium.
  * The production preview's Dummy default is intentionally unchanged. */
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -10,7 +10,7 @@ import { resolve, dirname, extname, sep } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { patchOptionalPwa } from '../release/patch-web-optional-pwa.mjs';
-import { patchAudioLifecycle } from '../release/patch-web-audio-lifecycle.mjs';
+import { checkAudioGlue } from '../release/patch-web-audio-lifecycle.mjs';
 import { browserDriver } from './browser-launch.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -26,9 +26,8 @@ const report = { status: 'running', testedAt: new Date().toISOString(), checks, 
 let server, browser, browserServer;
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 try {
-  const baseline = patchOptionalPwa(await readFile(resolve(fixtureSite, 'assets/godot.js'), 'utf8'));
-  const patched = patchAudioLifecycle(baseline.code);
-  await writeFile(resolve(temp, 'baseline.js'), baseline.code);
+  const pwa = patchOptionalPwa(await readFile(resolve(fixtureSite, 'assets/godot.js'), 'utf8'));
+  const patched = checkAudioGlue(pwa.code);
   await writeFile(resolve(temp, 'patched.js'), patched.code);
   await build({ entryPoints: [resolve(repo, 'scripts/test/fixtures/audio-preview.ts')], bundle: true, platform: 'browser', format: 'esm', target: 'es2022', outfile: resolve(temp, 'audio.js') });
   await writeFile(resolve(temp, 'audio.html'), `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'unsafe-inline'; worker-src 'self'; object-src 'none'; base-uri 'none'"><style>button{position:fixed;top:0;z-index:2}#start{left:0}#stop{left:240px}</style><button id="start" disabled>Start audio with gesture</button><button id="stop">Stop</button><canvas id="canvas" width="640" height="360"></canvas><script type="module" src="/audio.js"></script>`);
@@ -40,9 +39,9 @@ try {
     try {
       if (req.method !== 'GET') { res.writeHead(405).end(); return; }
       let file = routes[path];
-      if (/^\/(baseline|patched|broken)\/godot\.js$/.test(path)) file = resolve(temp, path.startsWith('/baseline/') ? 'baseline.js' : 'patched.js');
-      if (/^\/(baseline|patched|broken)\/godot\.wasm$/.test(path)) file = resolve(fixtureSite, 'assets/godot.wasm');
-      if (/^\/(baseline|patched|broken)\/godot\.audio\.(position\.)?worklet\.js$/.test(path)) {
+      if (/^\/(patched|broken)\/godot\.js$/.test(path)) file = resolve(temp, 'patched.js');
+      if (/^\/(patched|broken)\/godot\.wasm$/.test(path)) file = resolve(fixtureSite, 'assets/godot.wasm');
+      if (/^\/(patched|broken)\/godot\.audio\.(position\.)?worklet\.js$/.test(path)) {
         // Force the worklet continuation to run after immediate native teardown.
         await new Promise(resolve => setTimeout(resolve, 400));
         if (path === '/broken/godot.audio.worklet.js') { res.writeHead(404).end(); return; }
@@ -60,11 +59,11 @@ try {
   const editorOrigin = `http://127.0.0.1:${port}`, previewOrigin = `http://localhost:${port}`;
   const wasmHash = hash(await readFile(resolve(fixtureSite, 'assets/godot.wasm')));
   const release = prefix => ({ releaseId: `audio-${prefix}`, profile: 'audio-lifecycle-probe', releaseCertified: false,
-    engineJs: { url: `${previewOrigin}/${prefix}/godot.js`, sha256: hash(prefix === 'baseline' ? baseline.code : patched.code) },
+    engineJs: { url: `${previewOrigin}/${prefix}/godot.js`, sha256: hash(patched.code) },
     engineWasm: { url: `${previewOrigin}/${prefix}/godot.wasm`, sha256: wasmHash }, allowedOrigins: [previewOrigin] });
-  report.engineBytes = { baselineJs: hash(baseline.code), patchedJs: hash(patched.code), wasm: wasmHash,
+  report.engineBytes = { patchedJs: hash(patched.code), wasm: wasmHash,
     worklet: hash(await readFile(resolve(fixtureSite, 'assets/godot.audio.worklet.js'))), positionWorklet: hash(await readFile(resolve(fixtureSite, 'assets/godot.audio.position.worklet.js'))) };
-  report.jsGluePatches = [baseline.patchId, patched.patchId];
+  report.jsGluePatches = [pwa.patchId, patched.patchId];
   await writeFile(resolve(temp, 'main.js'), `
     window.fixtureReady=false;window.compiled=undefined;
     window.compile=()=>new Promise((resolve,reject)=>{const worker=new Worker('/compiler.js?local=1');worker.onmessage=({data})=>{worker.terminate();data.ok?resolve(data.result):reject(Error(data.error))};worker.onerror=e=>reject(Error(e.message));worker.postMessage({id:1,source:"import * as React from 'react';import {Label} from '@godot-js/react';export default function App(){return <Label text='Audio driver probe'/>}"})});
@@ -77,49 +76,40 @@ try {
   browser = await driver.type.connect(browserServer.wsEndpoint()); report.browser = browser.version(); report.browserFamily = driver.name;
   const page = await browser.newPage();
   await page.goto(editorOrigin); await page.waitForFunction(() => window.fixtureReady);
-  async function runCase(prefix, mode, expected, iteration = 0) {
+  async function runCase(prefix, mode, iteration = 0) {
     await page.evaluate(({ release, mode }) => window.prepare(release, mode), { release: release(prefix), mode });
     const child = await (await page.$('iframe')).contentFrame();
     await child.waitForFunction(() => window.audioProbe?.snapshot().ready, null, { timeout: 30_000 });
     await child.locator('#start').click();
     try {
-    if (expected === 'baseline-race') {
-      await child.waitForFunction(() => window.audioProbe.snapshot().invalidContextAttempts > 0, null, { timeout: 5000 });
-    } else if (mode === 'normal') {
+    if (mode === 'normal') {
       if (prefix === 'broken') await child.waitForFunction(() => window.audioProbe.snapshot().errors.length > 0, null, { timeout: 5000 });
       else await child.waitForFunction(() => {const s=window.audioProbe.snapshot();return s.nodesCreated>0&&s.contextStates.every(state=>state==='running')}, null, { timeout: 5000 });
       await child.locator('#stop').click();
     }
-    if (expected !== 'baseline-race') await child.waitForFunction(() => window.audioProbe.snapshot().exits.length > 0 && window.audioProbe.snapshot().contextStates.every(state => state === 'closed'), null, { timeout: 10_000 });
+    await child.waitForFunction(() => window.audioProbe.snapshot().exits.length > 0 && window.audioProbe.snapshot().contextStates.every(state => state === 'closed'), null, { timeout: 10_000 });
     } catch (error) { cases.push({ prefix, mode, iteration, failedWait: String(error), ...await child.evaluate(() => window.audioProbe.snapshot()) }); throw error; }
     const snapshot = await child.evaluate(() => window.audioProbe.snapshot());
     cases.push({ prefix, mode, iteration, ...snapshot });
     assert.equal(snapshot.userActivationAtClick, true, 'AudioContext startup must be entered through a genuine user gesture');
     assert.equal(snapshot.contextsCreated, 1);
-    if (expected === 'baseline-race') {
-      assert.ok(snapshot.invalidContextAttempts > 0);
-      assert.ok(snapshot.errors.some(error => /AudioWorkletNode|BaseAudioContext/.test(error)));
-      checks.push({ name: 'unpatched-startup-failure-race-reproduced', status: 'passed' });
-    } else {
-      assert.equal(snapshot.invalidContextAttempts, 0);
-      assert.equal(snapshot.closeCalls, 1);
-      assert.deepEqual(snapshot.contextStates, ['closed']);
-      assert.equal(snapshot.exits[0], mode === 'boot-failure' ? 1 : 0);
-      if (prefix === 'broken') assert.ok(snapshot.errors.length > 0, 'Unexpected worklet load failures must remain observable');
-      else assert.deepEqual(snapshot.errors, []);
-      if (mode === 'normal' && prefix !== 'broken') { assert.ok(snapshot.nodesCreated > 0); assert.equal(snapshot.nodesDisconnected, snapshot.nodesCreated); assert.equal(snapshot.portsClosed, snapshot.nodesCreated); }
-    }
+    assert.equal(snapshot.invalidContextAttempts, 0);
+    assert.equal(snapshot.closeCalls, 1);
+    assert.deepEqual(snapshot.contextStates, ['closed']);
+    assert.equal(snapshot.exits[0], mode === 'boot-failure' ? 1 : 0);
+    if (prefix === 'broken') assert.ok(snapshot.errors.length > 0, 'Unexpected worklet load failures must remain observable');
+    else assert.deepEqual(snapshot.errors, []);
+    if (mode === 'normal' && prefix !== 'broken') { assert.ok(snapshot.nodesCreated > 0); assert.equal(snapshot.nodesDisconnected, snapshot.nodesCreated); assert.equal(snapshot.portsClosed, snapshot.nodesCreated); }
   }
-  await runCase('baseline', 'boot-failure', 'baseline-race');
-  await runCase('patched', 'normal', 'clean');
+  await runCase('patched', 'normal');
   checks.push({ name: 'user-gesture-webaudio-context-worklet-and-clean-exit', status: 'passed' });
-  await runCase('patched', 'boot-failure', 'clean');
+  await runCase('patched', 'boot-failure');
   checks.push({ name: 'immediate-boot-failure-no-late-worklet-construction', status: 'passed' });
-  await runCase('patched', 'immediate-stop', 'clean');
+  await runCase('patched', 'immediate-stop');
   checks.push({ name: 'immediate-stop-during-addmodule-closes-context', status: 'passed' });
-  for (let i = 0; i < 5; i++) await runCase('patched', i % 2 ? 'immediate-stop' : 'normal', 'clean', i + 1);
+  for (let i = 0; i < 5; i++) await runCase('patched', i % 2 ? 'immediate-stop' : 'normal', i + 1);
   checks.push({ name: 'fresh-frame-repeat-audio-lifecycle', status: 'passed', runs: 5 });
-  await runCase('broken', 'normal', 'observable-error');
+  await runCase('broken', 'normal');
   checks.push({ name: 'genuine-worklet-load-failure-remains-observable', status: 'passed' });
   report.status = 'passed';
 } catch (error) { report.status = 'failed'; report.error = String(error); process.exitCode = 1; }

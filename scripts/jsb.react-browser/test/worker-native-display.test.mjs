@@ -5,9 +5,9 @@ import {createHash} from 'node:crypto';
 import vm from 'node:vm';
 import {createWorkerDom} from '../dist/worker-dom.js';
 
-// Unmodified Godot 4.6.1-stable, commit 14d19694e0c88a3f9e82d899a0400f27a24c176e.
-const upstream=await readFile(new URL('./fixtures/godot-4.6.1-display.js',import.meta.url),'utf8');
-assert.equal(createHash('sha256').update(upstream).digest('hex'),'0671fb02f58a32efdaddf6b2817bd23b9d3692f6156a4cb7c3117a957025d6b7');
+// Unmodified Godot 4.8-stable, commit 6b1d9928daae3867beddb1110a99468b4b09cf34.
+const upstream=await readFile(new URL('../../test/fixtures/godot-4.8-display.js',import.meta.url),'utf8');
+assert.equal(createHash('sha256').update(upstream).digest('hex'),'aa16efa5058eb20828a5a3c45f5952a11320c5050f83d1ed0548cd527e61163d');
 const geometry={width:100,height:50,dpr:1,epoch:0};
 class Canvas extends EventTarget {}
 function setup(t){

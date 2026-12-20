@@ -83,7 +83,7 @@ async function browserDecoderProbe(png,executable){
 }
 
 function pngCtex(png){
- // Bounded Godot 4.6.1 CTEX v1, PNG-only, RGBA8, no mipmaps. The inner image
+ // Bounded Godot 4.8 CTEX v1, PNG-only, RGBA8, no mipmaps. The inner image
  // payload includes Image's native four-byte "PNG " prefix before PNG bytes.
  const ctex=new Uint8Array(60+png.byteLength),view=new DataView(ctex.buffer);ctex.set(encode('GST2'));
  for(const [offset,value]of [[4,1],[8,dimension],[12,dimension],[16,0],[20,0],[24,0],[28,0],[32,0],[36,1],[44,0],[48,5],[52,png.byteLength+4]])view.setUint32(offset,value,true);
@@ -93,7 +93,7 @@ function pngCtex(png){
 async function nativeCtexProbe(png,engine,directory){
  const version=spawnSync(engine,['--version'],{encoding:'utf8',timeout:10000});
  if(version.error)throw Error('Cannot run GodotJS host '+engine+': '+version.error.message);
- const engineVersion=version.stdout.trim();assert.equal(version.status,0,version.stderr);assert.match(engineVersion,/^4\.6\.1\./,'The bounded CTEX prototype targets Godot 4.6.1');
+ const engineVersion=version.stdout.trim();assert.equal(version.status,0,version.stderr);assert.match(engineVersion,/^4\.8\.stable\./,'The bounded CTEX prototype targets Godot 4.8 stable');
  const engineHash=createHash('sha256');for await(const bytes of createReadStream(engine))engineHash.update(bytes);
  const {createSourceSnapshot,createBuildPlan,packBuildPlan}=await import('@godot-js/project-tools/build-plan');
  const ctex=pngCtex(png),files={
@@ -115,7 +115,7 @@ export function start(ctx:any){
   ...(result.error?{error:String(result.error)}:{}),engineVersion,engineSha256:engineHash.digest('hex'),exitCode:result.status,
   pngBytes:png.byteLength,ctexBytes:ctex.byteLength,packBytes:artifact.pack.byteLength,ctexSha256:hash(ctex),packSha256:hash(artifact.pack),
   sourcePngInPack:false,observableType:'CompressedTexture2D',imageTextureEquivalent:false,
-  scope:'GodotJS 4.6.1 native headless ResourceLoader original-path remap/type/dimensions/cache; no production converter, editor reimport/export or Web/GPU rendering'};
+  scope:'GodotJS native headless ResourceLoader original-path remap/type/dimensions/cache; no production converter, editor reimport/export or Web/GPU rendering'};
 }
 
 export async function runResourceFormatProbe({mode='all',out,godot,chromium}={}){
@@ -149,7 +149,7 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
  try{
   const args=options(process.argv.slice(2),['--help']);
   for(const key of Object.keys(args))if(!['mode','out','godot','chromium','help'].includes(key))throw Error('Unknown option --'+key);
-  if(args.help)console.log('node scripts/test/resource-format-probe.mjs [--mode all|browser|ctex|binary] [--out work/resource-format-probe] [--godot /path/to/godotjs-4.6.1] [--chromium /path/to/chromium]\nRequires built project-tools and installed Playground esbuild/Playwright dependencies. Binary mode checks production producers and reopened persistent cache; real Web/GPU rendering is a separate product test.');
+  if(args.help)console.log('node scripts/test/resource-format-probe.mjs [--mode all|browser|ctex|binary] [--out work/resource-format-probe] [--godot /path/to/godotjs-4.8] [--chromium /path/to/chromium]\nRequires built project-tools and installed Playground esbuild/Playwright dependencies. Binary mode checks production producers and reopened persistent cache; real Web/GPU rendering is a separate product test.');
   else console.log(JSON.stringify(await runResourceFormatProbe(args),null,2));
  }catch(error){console.error(error?.stack??error);process.exitCode=1;}
 }

@@ -48,7 +48,7 @@ iframe 加载和握手各有 deadline。之后依次为 downloading、preloading
 
 ## 同字节加载与显式 gzip
 
-`VerifiedRelease` 指定 engineJs、engineWasm 的 URL 与 SHA-256。同源私有静态文件使用 `credentials: same-origin` 保留当前 origin 的登录态；跨 origin CDN 请求不会携带本站 cookie。JS 校验后以同一份 Blob 字节执行。Godot 4.6.1 公开 `Engine.load()` 的唯一精确 WASM 请求由内存 Response 满足，项目代码开始前立即恢复 fetch，不再下载第二份 WASM。不兼容的公开 loader 会拒绝加载。
+`VerifiedRelease` 指定 engineJs、engineWasm 的 URL 与 SHA-256。同源私有静态文件使用 `credentials: same-origin` 保留当前 origin 的登录态；跨 origin CDN 请求不会携带本站 cookie。JS 校验后以同一份 Blob 字节执行。Godot 4.8 公开 `Engine.load()` 的唯一精确 WASM 请求由内存 Response 满足，项目代码开始前立即恢复 fetch，不再下载第二份 WASM。不兼容的公开 loader 会拒绝加载。
 
 支持原始 `.wasm` 和显式静态 `.wasm.gz`：
 
@@ -71,7 +71,7 @@ engineWasm: {
 
 生产入口默认 `Dummy`。独立 `AudioWorklet` 探针通过真实用户手势检查 context/node/port 的创建、boot failure、立即 Stop、多轮 fresh iframe 和退出清理；同时重现原始 Godot 竞态，确认真正的 worklet 加载错误仍可观察。该结果不等于 headless 可听输出或完整 sample playback 认证。正式启用音频还需明确 profile、worklet 制品完整性与部署权限策略。
 
-Godot 4.6.1 的可选 PWA 查询与音频异步退出修复由 [`scripts/release`](../release) 的独立补丁脚本跟踪，在 release 计算摘要之前应用，并记录 patch ID。
+Godot 4.8 的音频退出补丁在 Emscripten 编译前应用。使用已有模板做开发验证时，模板必须包含该补丁。可选 PWA 查询补丁仍可在打包阶段应用。
 
 真实探针：
 
