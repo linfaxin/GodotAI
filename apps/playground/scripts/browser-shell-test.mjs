@@ -26,7 +26,11 @@ try{
 self.onmessage=({data})=>self.postMessage({id:data.id,code:'',diagnostics:[],result:data.kind==='completion'?[]:null,testMode:'shell'});`}));
  await page.goto(`http://127.0.0.1:${port}/?project=react`,{waitUntil:'networkidle'});await running();await assertHidden();
  await page.evaluate(()=>{const url=new URL(location.href);url.searchParams.delete('project');history.replaceState(null,'',url.pathname+url.search+url.hash);});
- assert.equal(await page.locator('#profile').inputValue(),profile.id);assert.equal(await page.locator('#profile option').textContent(),profile.label);assert.match(await page.locator('#release-info').textContent(),new RegExp(profile.label));
+ assert.equal(await page.locator('#profile').inputValue(),profile.id);assert.equal(await page.locator('#profile option').textContent(),profile.label);
+ const version=shellOnly?undefined:JSON.parse(await fs.readFile(path.join(directory,'engine-release.json'),'utf8')).engine.version;
+ const engineLabel=version?version+' · '+profile.label:profile.label;
+ assert.equal(await page.locator('#release-info').textContent(),'Godot '+engineLabel);
+ assert.equal(await page.locator('#dependencies .dependency-item').filter({hasText:/^godot/}).locator('code').textContent(),engineLabel);
  const demoIds=await page.locator('[data-demo]').evaluateAll(nodes=>nodes.map(node=>node.dataset.demo));assert.deepEqual(new Set(demoIds),new Set(['native','react',...profile.demoIds]));
  await page.locator('#file-search').fill('package.json');assert.equal(await page.locator('#files .file').count(),0);assert.equal(await page.locator('#no-files').isVisible(),true);await page.locator('#file-search').fill('');
  const original=(await project()).files;

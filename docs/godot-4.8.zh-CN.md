@@ -162,7 +162,12 @@ node scripts/test/web-worker-transfer-probe.mjs --report "$WORK/proxy.json" \
 | Playground 资源包 | 官方 4.8 编辑器导出的普通 PCK v4 通过索引和内容校验，提取 36 项资源。SDK 仍写入 v3，读取支持 v3 和 v4 |
 | 二进制资源探针 | 浏览器 Worker 与 Node 的输出一致，Native 与单线程 Web 均成功加载同一份 PCK |
 | `pnpm test:browser:unit` | 693 项通过，无跳过，包含真实 pthread 释放及 WebGL 双目 XR |
-| `proxy-pthread` | 宿主收到匹配的引擎开始、结束事件，退出码为 0。压力测试完成 100 轮、12,800 次带脚本对象传输 |
+| `proxy-pthread` | Chromium 集成测试 3 项通过。宿主收到匹配的引擎开始、结束事件，退出码为 0。压力测试完成 100 轮、12,800 次带脚本对象传输 |
+
+在测试项目副本中，把 V8 和浏览器 JS 分别传给 `host-qjs` 和 `web-qjs`，
+两项均报告后端不匹配。Playground 的页脚与依赖列表均显示发布清单中的 `4.8.stable`。
+本机无头 Chromium 在默认页面合成设置下等待场景就绪超时。仅对测试进程添加
+`--disable-gpu-compositing` 并保留 WebGL 后，真实站点的 `browser-shell-test.mjs` 通过。
 
 在测试项目副本中禁用 Worker 后，尽管项目仍发出完成信号，
 `host-qjs` 和 `web-browser` 均报告缺少三轮 Worker 完成标记并判定失败。

@@ -7,7 +7,7 @@ export type {ReleaseContext} from './release-context';
 export interface ReleaseAsset {path:string;sha256:string;bytes:number;encoding?:'gzip';decodedSha256?:string;decodedBytes?:number;maxDecodedBytes?:number}
 export interface EngineRelease {
  schemaVersion:2;runtimeAbi?:VerifiedRelease['runtimeAbi'];runtimeProfile:string;id:string;candidateId?:string;engineId?:string;extensionId?:string;artifactReceiptVersion?:2;
- engine:{javascript:ReleaseAsset;wasm:ReleaseAsset;host?:ReleaseAsset;worklets?:ReleaseAsset[];execution?:ExecutionContract;workerAssets?:Array<ReleaseAsset&{role?:string}>};
+ engine:{version?:string;javascript:ReleaseAsset;wasm:ReleaseAsset;host?:ReleaseAsset;worklets?:ReleaseAsset[];execution?:ExecutionContract;workerAssets?:Array<ReleaseAsset&{role?:string}>};
  execution?:ExecutionContract;
  build?:{engineRecipe?:{patches?:{patchId:string}[]}};
  api:{ir:ReleaseAsset;typeSnapshot:ReleaseAsset;authoring?:{version:1;runtimeMethod:boolean};declarations?:unknown;hash?:string;bindingVersion?:string;namingProfiles?:Partial<Record<'snake'|'camel',{typeSnapshot:ReleaseAsset}>>};
