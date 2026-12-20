@@ -183,7 +183,7 @@ test('production capture refuses IR from another engine, changed worklets, and i
 test('capture IR, declaration snapshot and full renderer declaration identities cannot drift',()=>{
  const input=fixture();
  assert.throws(()=>assembleFullEngineRelease({...input,irBytes:Buffer.from('{}')}),/E_FULL_ENGINE_IDENTITY/);
- assert.throws(()=>assembleFullEngineRelease({...input,ir:{...input.ir,engineVersion:'different'}}),/E_FULL_ENGINE_IDENTITY/);
+ assert.throws(()=>assembleFullEngineRelease({...input,ir:{...input.ir,engineVersion:'4.8.stable.different_build'}}),/E_FULL_ENGINE_IDENTITY/);
  assert.throws(()=>assembleFullEngineRelease({...input,typeSnapshot:'{}'}),/E_FULL_ENGINE_DECLARATIONS/);
  assert.throws(()=>assembleFullEngineRelease({...input,declarations:{...input.declarations,diagnostics:[{severity:'error',message:'not represented'}]}}),/E_FULL_ENGINE_DECLARATIONS/);
  const changed={...input.declarations,files:{...input.declarations.files,'/godot/index.d.ts':'incorrect native declaration'}};
