@@ -156,11 +156,15 @@ C14 稳态丢弃 1408 帧与 C15 稳态丢弃 256 帧的原始失败记录均保
 
 Native v6 在 `AudioDriverWeb::register_sample` 的实际 C++ 路径先检查停止取消，取消时在 playback 创建、解码与 buffer 分配之前返回。真实 Native 回归先播放并测得 sample 非零输出，再撤销 Worker bridge 并启动另一条 sample；第二次调用未进入 preflight/register，随后 Native exit 0、Host 清理完成。Workbench 的原故障流程亦重新执行通过。该回归证明停止时不会再以 `AudioHost must be prepared` 失败，不代表只调用本地 revoke 就能静音 Host，也不将该诊断中的欠载计数当成音质通过证据。
 
-## Audio ABI 1 的 sample 计时边界
+## Audio ABI 1 的 sample 播放与路由
 
-sample 的公开 position 保留既有 Web 后端语义：`playback offset + 已渲染 output frames / sampleRate`。它是 output-frame 计时，**不是 pitch-scaled source playhead**；pitch 变化不会把公开计数转换为源音频时间，循环也不会将该计数回绕。观察值来自实际 position Worklet 的帧数，不能用 Host 的 `performance.now()` 或 `AudioContext.currentTime` 伪造精确位置。暂停/恢复和 pitch 命令通过 voice epoch、command sequence 与 Worklet generation ACK 排除迟到报告。
+Godot 4.8 将循环起止点换算为混音采样率下的帧数。首次播放从指定 offset 开始，后续按 `loopBegin` 和 `loopEnd` 循环，结束帧为零时使用音频末尾。与 Godot Web 一致，所有非 `disabled` 模式都使用 Web Audio 的循环播放。
 
-恢复声音所用的内部 cursor 与公开 position 分离：它按实际 pitch 累计并在有效的 playback offset 到 buffer duration 区间内回绕；非法或空的 loop 区间采用 WebAudio 的整 buffer 有效区间。此规则保留上游 ended/restart 从 playback offset 重播的声音行为，不新增使用 sample loopBegin/loopEnd 的语义。全局音频 reset 需要新 Worker；同一 run 的 context resume、input stop/start 不冒充 audio epoch 切换，sample stop/start 则分配新的 voice epoch。
+Host 在同一音频时间设置音源的 `playbackRate` 和 position Worklet 的 `scale`。Worklet 按每个渲染块的 `k-rate` 参数累计源音频帧。Host 用同一份计数计算循环回绕、公开播放位置和暂停后的恢复位置。暂停时断开音源，恢复时等待 Worklet 确认最新命令，再从确认的位置播放。voice epoch 和命令序号用于排除迟到的进度报告。
+
+每次更新音量都传入完整的总线列表。列表中的总线发生变化时，Host 清理旧连接并重新连接输出，保留 position Worklet。删除总线时，Host 断开通往它的采样和总线发送连接，直到收到新的路由指令。每条总线独立读取 8 个增益值，按 Godot 4.8 Web 的声道顺序映射到 6 个输出。
+
+全局音频重置需要新 Worker。同一 run 内恢复 AudioContext 或重新启动输入时沿用当前 audio epoch，停止后重新播放 sample 时分配新的 voice epoch。
 
 ## 性能与内存
 

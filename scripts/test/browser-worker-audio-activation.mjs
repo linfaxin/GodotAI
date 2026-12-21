@@ -9,7 +9,7 @@ import { resolve, join } from 'node:path';
 
 const require = createRequire(new URL('../../apps/playground/package.json', import.meta.url));
 const { chromium } = require('playwright');
-const modules = new URL('../jsb.react-browser/dist/', import.meta.url);
+const modules = new URL('../../packages/engine/dist/browser/dedicated/', import.meta.url);
 const output = resolve(process.env.WORKER_AUDIO_ACTIVATION_REPORT_DIR ?? new URL('../../work/worker-validation/audio-activation/', import.meta.url).pathname);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 await mkdir(output, { recursive: true });
@@ -24,12 +24,12 @@ self.onmessage = async ({data}) => {
   self.bridge=bridge;
   const descriptor=await bridge.prepare({mixRate:48000,latencyMs:50,driver:'AudioWorklet'});
   const initialized=bridge.init(48000,50,()=>{},()=>{});
-  const outSamples=256*8*initialized.channels;
-  const heap=new Float32Array(outSamples);let phase=0;
+  const outSamples=descriptor.pcm.nativeRingSamples;
+  const heap=new Float32Array(outSamples*2);let phase=0;
   function fill(position,samples){for(let index=position;index<position+samples;index+=initialized.channels){const value=.25*Math.sin(phase++*Math.PI*2*440/initialized.sampleRate);for(let channel=0;channel<initialized.channels;channel++)heap[index+channel]=value;}}
   fill(0,outSamples);
   bridge.streamCreate(initialized.channels);
-  bridge.streamStart({outPtr:0,outSamples,inPtr:0,inSamples:0,heap:()=>heap,outCallback:fill,inCallback:()=>{}});
+  bridge.streamStart({outPtr:0,outSamples,inPtr:outSamples*4,inSamples:outSamples,heap:()=>heap,outCallback:fill,inCallback:()=>{}});
   const sampleFrames=4800,planar=new Float32Array(sampleFrames*2);
   for(let frame=0;frame<sampleFrames;frame++){const value=.05*Math.sin(frame*Math.PI*2*220/initialized.sampleRate);planar[frame]=value;planar[frame+sampleFrames]=value;}
   bridge.sampleRegister('activation-sample',planar,sampleFrames,'forward',0,sampleFrames);
