@@ -304,6 +304,18 @@ test('removing a muted bus disconnects its samples and sends until explicitly re
   assert.equal(f.host.buses[1].gate.connections.length, 1);
 });
 
+test('reloading a layout with a deleted send target routes the remaining bus to Master', async t => {
+  const f = integration(); await ready(f); t.after(() => f.host.close());
+  f.bridge.sampleBus('count', 3);
+  f.bridge.sampleBus('send', 2, 1);
+  f.bridge.sampleBus('remove', 1);
+  f.bridge.sampleBus('send', 1, -1); await turn();
+  assert.equal(f.bridge.snapshot().stopped, false);
+  const [master, remaining] = f.host.buses;
+  assert.equal(remaining.gate.connections.length, 1);
+  assert.equal(remaining.gate.connections[0].node, master.input);
+});
+
 test('AudioStreamPlayer2D can report a missing bus after removal and resume on Master', async t => {
   const f = integration(); await ready(f); t.after(() => f.host.close());
   const volume = new Float32Array(8).fill(1);

@@ -428,7 +428,9 @@ export class WorkerAudioHost {
         switch (data.busOperation) {
           case 'send': {
             if (index === 0) break;
-            const send = this.buses[value]; if (!send || send === bus) throw new Error('Invalid sample bus send');
+            // Godot Web falls back to Master when a saved send target no longer exists.
+            const send = this.buses[value === -1 ? 0 : value];
+            if (!send || send === bus) throw new Error('Invalid sample bus send');
             for (let next: HostBus | null = send; next; next = next.send) if (next === bus) throw new Error('Cyclic sample bus send');
             bus.send = send; bus.gate.disconnect(); bus.gate.connect(send.input); break;
           }
