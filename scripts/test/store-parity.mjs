@@ -13,7 +13,7 @@ import { requireFullResults, storeBrowserPlan, validateStorePayloads, validateSt
 import { resolveBrowserExecutable } from './browser-launch.mjs';
 
 import { verifyStoreRecords, verifyPlayerRecords } from './store-parity-records.mjs';
-import { aggregateStoreResults, archiveHashes, checkDevice, machineEvidence, playerEvidence,
+import { aggregateStoreResults, archiveHashes, checkBrowserReport, checkDevice, machineEvidence, playerEvidence,
   readStoreSuite, storeSources, suiteEvidence } from './store-parity-evidence.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -245,11 +245,7 @@ async function main() {
         } else if (name === 'player-pointer') {
           await browser(name, script, ...args, '--archive', path.join(out, 'pointer', 'pointer.godotrecord'));
         } else await browser(name, script, ...args);
-        if (name === 'live-store') {
-          const live = await readJson(path.join(out, name, 'result.json'));
-          assert.equal(live.status, 'passed');
-          assert.equal(live.candidateId, release.candidateId);
-        }
+        if (name === 'live-store') checkBrowserReport(name, await readJson(path.join(out, name, 'result.json')), result);
       } catch (error) {
         failures.push(error.message);
       }

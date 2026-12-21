@@ -162,6 +162,65 @@ test('Warm seeks and drag budgets are recomputed from every raw presentation and
   assert.equal(stalled.releases[1].missedCadence,1);
 });
 
+function liveReport(candidateId, acceptanceBatchId) {
+  const sessions = ['counter','jump','native','native-2','react','react-2'].map(runId=>({
+    runId,workerState:'native-exited',exit:{runId,reason:'clean-exit',engineOutcome:{kind:'native-exit',code:0}},
+  }));
+  return {test:'playtest-live',status:'passed',candidateId,acceptanceBatchId,sessions,cases:{
+    counter:{runtime:'counter',runId:'counter',checkpoints:{target:1,exitReason:'clean-exit'}},
+    jump:{runtime:'jump',runId:'jump',checkpoints:{exitReason:'clean-exit'}},
+    native:{runtime:'native',runId:'native',checkpoints:{exitReason:'clean-exit',replacement:{runId:'native-2',exitReason:'clean-exit'}}},
+    react:{runtime:'react',runId:'react',checkpoints:{exitReason:'clean-exit',replacement:{runId:'react-2',exitReason:'clean-exit'}}},
+  }};
+}
+
+test('Live release evidence requires all four scenarios with the default counter target',()=>{
+  const result = {release:{candidateId:'a'},batchId:'batch'};
+  const report = liveReport('a','batch');
+  const {counter,native,react} = report.cases;
+  const check = value => checkBrowserReport('live-store',value,result);
+  check(report);
+  assert.throws(()=>check({...report,test:'playtest-live-counter'}));
+  for (const cases of [undefined,{native,react},{counter},{...report.cases,jump:null}])
+    assert.throws(()=>check({...report,cases}));
+  counter.checkpoints.target = 0;
+  assert.throws(()=>check(report));
+});
+
+test('Live release evidence requires clean exits for all previews and both restarts',()=>{
+  const result = {release:{candidateId:'a'},batchId:'batch'};
+  const report = liveReport('a','batch');
+  const check = () => checkBrowserReport('live-store',report,result);
+  const {native,react} = report.cases;
+  const previews = Object.values(report.cases).map(proof=>proof.checkpoints);
+  for (const run of [...previews,native.checkpoints.replacement,react.checkpoints.replacement]) {
+    run.exitReason = 'crashed';
+    assert.throws(check);
+    run.exitReason = 'clean-exit';
+  }
+  delete native.checkpoints.replacement;
+  assert.throws(check);
+});
+
+test('Live summaries must match six distinct Worker exits by run ID',()=>{
+  const result = {release:{candidateId:'a'},batchId:'batch'};
+  const report = liveReport('a','batch');
+  const check = () => checkBrowserReport('live-store',report,result);
+  const restart = report.cases.react.checkpoints.replacement;
+  const session = report.sessions.pop();
+  assert.throws(check);
+  report.sessions.unshift(session);
+  check();
+  restart.runId = report.cases.react.runId;
+  assert.throws(check);
+  restart.runId = session.runId;
+  session.exit.reason = 'forced-worker-termination';
+  assert.throws(check);
+  session.exit.reason = 'clean-exit';
+  session.exit.engineOutcome = {kind:'terminate-issued'};
+  assert.throws(check);
+});
+
 test('Aggregator recomputes benchmark details and rejects cross-candidate receipts',()=>{
   const raw = measurement();
   const release={candidateId:'a'};
@@ -329,7 +388,7 @@ test('Aggregate consumes ten suites and independent player reports, rejecting ch
               durations:takeoverDurations(firstWrite),originalBytes:(prefix+'/'+name).length,branchedBytes:6});
           }
         } else if (name==='live-store') {
-          await put(target+'result.json',{status:'passed',candidateId,acceptanceBatchId:prefix});
+          await put(target+'result.json',liveReport(candidateId,prefix));
         } else {
           const result=report(release,name);
           for (const file of extraEvidenceFiles(name)) await put(target+file,'sample');
