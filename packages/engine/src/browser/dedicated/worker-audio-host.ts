@@ -370,11 +370,13 @@ export class WorkerAudioHost {
   private volumes(voice: HostVoice, indices: number[], volumes: number[]): void {
     if (volumes.length !== indices.length * 8) throw new Error('Native sample volume array must contain eight values per bus');
     // Each update describes the complete set of outputs. Keep the position worklet connected.
-    if (voice.edges.length !== indices.length || indices.some(index => !voice.edges.some(edge => edge.bus === this.buses[index]))) {
+    if (voice.edges.some(edge => !indices.some(index => this.buses[index] === edge.bus))) {
       for (const edge of voice.edges) this.clearEdge(voice, edge);
       voice.edges.length = 0;
     }
     indices.forEach((index, offset) => {
+      // Godot reports -1 for a removed bus. Its eight gains still occupy their original slot.
+      if (index === -1) return;
       const bus = this.buses[index]; if (!bus) throw new Error('Sample volume references an invalid bus');
       let edge = voice.edges.find((entry) => entry.bus === bus);
       if (!edge) {

@@ -304,6 +304,24 @@ test('removing a muted bus disconnects its samples and sends until explicitly re
   assert.equal(f.host.buses[1].gate.connections.length, 1);
 });
 
+test('AudioStreamPlayer2D can report a missing bus after removal and resume on Master', async t => {
+  const f = integration(); await ready(f); t.after(() => f.host.close());
+  const volume = new Float32Array(8).fill(1);
+  f.bridge.sampleBus('count', 2);
+  f.bridge.sampleRegister('s', new Float32Array(8), 4, 'forward', 0, 4);
+  f.bridge.sampleStart('v', 's', 1, 0, 1, volume); await turn();
+  const source = f.context.sources[0];
+  f.bridge.sampleBus('remove', 1);
+  f.bridge.sampleVolumes('v', [-1], volume); await turn();
+  assert.equal(f.bridge.snapshot().stopped, false);
+  assert.deepEqual(source.connections.map(({node}) => node.name), ['godot-worker-position']);
+
+  f.bridge.sampleVolumes('v', [0], volume); await turn();
+  const master = source.connections.find(({node}) => node.name !== 'godot-worker-position').node;
+  f.bridge.sampleVolumes('v', [-1, 0], new Float32Array(16).fill(.25, 8)); await turn();
+  assert.deepEqual(master.connections.map(({node}) => node.gain.value), Array(6).fill(.25));
+});
+
 test('a failed sample graph construction releases every admitted voice and rejects the run',async()=>{
   const errors=[];const f=integration({onError:error=>errors.push(error)});await ready(f);f.bridge.sampleRegister('s',new Float32Array(8),4,'disabled',0,0);f.bridge.sampleStart('v','s',99,0,1,new Float32Array(8));await turn();
   assert(errors.some(error=>/invalid bus/.test(error.message)));assert.equal(f.host.snapshot().voices,0);assert.equal(f.host.snapshot().voiceBytes,0);await f.host.close();assert.equal(f.host.snapshot().liveNodes,0);
