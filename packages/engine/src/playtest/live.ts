@@ -6,9 +6,16 @@ export const MAX_LIVE_STORE_STEPS = 120;
 export const MAX_LIVE_STORE_TIMEOUT_MS = 30_000;
 export const MAX_PENDING_INPUTS = 48;
 const MAX_CONDITION_BYTES = 4096;
-export const PLAYTEST_CONDITION_FIELDS: readonly string[] = Object.freeze(['path', 'equals']);
-export type PlaytestCondition = { path: string; equals: PlaytestValue };
+export const PLAYTEST_CONDITION_FIELDS: readonly string[] = Object.freeze(['path', 'equals', 'not']);
+export type PlaytestCondition = { path: string; equals: PlaytestValue; not?: true };
 
+export type PlaytestPointer = {
+  device: 'mouse' | 'touch';
+  id: number;
+  phase: 'down' | 'move' | 'up' | 'cancel';
+  x: number;
+  y: number;
+};
 export type LiveStoreHistoryCursor = { pruneEpoch: number; index: number };
 export type LiveStoreHistoryEntry = { index:number; reason:string; timestamp:number; tickedTimeMs:number;
   found:boolean; value?:PlaytestValue; operationsAvailable:boolean };
@@ -20,13 +27,13 @@ export type LiveStoreCommand =
   | { kind: 'operation'; owner: number; operationId: number }
   | { kind: 'pause' | 'resume'; owner: number; operationId: number }
   | { kind: 'step'; owner: number; operationId: number; steps: number; inputOnly?: true; inputTimeMs?: number;
-      input?: { action: string; pressed: boolean }[]; until?: PlaytestCondition };
+      input?: { action: string; pressed: boolean }[]; pointers?: PlaytestPointer[]; until?: PlaytestCondition };
 export type LiveStoreInput<Command extends LiveStoreCommand = LiveStoreCommand> =
   Command & { runId: string; timeoutMs?: number };
 export type LiveStoreErrorCode = 'invalid_input' | 'unsupported' | 'not_ready' | 'run_ended' | 'not_found' |
   'owner_changed' | 'busy' | 'timeout' | 'cancelled' | 'too_large' | 'operation_conflict' | 'operation_expired' | 'invalid_cursor';
 export type LiveStoreError = { ok: false; error: { code: LiveStoreErrorCode } };
-export type LiveStoreCapabilities = { interpreted: true; pause: boolean; physics: boolean; inputOnly: boolean };
+export type LiveStoreCapabilities = { interpreted: true; pause: boolean; physics: boolean; inputOnly: boolean; pointers: boolean };
 export type LiveStoreSnapshot = {
   kind: 'snapshot'; owner: number; step: number; simulationStep: number; storeRevision: number; inputTimeMs?: number;
   path: string; found: boolean; value?: PlaytestValue; capabilities: LiveStoreCapabilities; paused?: true;
@@ -99,6 +106,7 @@ export function liveStoreJSON(value: unknown, budget = MAX_LIVE_STORE_BYTES, ini
 export function validPlaytestCondition(value: unknown): value is PlaytestCondition {
   // The channel counts from the packet root to advance.until.equals or command.until.equals.
   return isRecord(value) && only(value, PLAYTEST_CONDITION_FIELDS) && liveStorePath(value.path)
+    && (!Object.hasOwn(value, 'not') || value.not === true)
     && Object.hasOwn(value, 'equals') && liveStoreJSON(value.equals, MAX_CONDITION_BYTES, 3) !== undefined;
 }
 
@@ -113,6 +121,16 @@ export function validPlaytestInput(value: unknown): value is { action: string; p
   return playtestList(value, MAX_PENDING_INPUTS) && value.every(edge => isRecord(edge)
     && only(edge, ['action', 'pressed']) && typeof edge.action === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(edge.action)
     && typeof edge.pressed === 'boolean');
+}
+
+export function validPlaytestPointer(value: unknown, logicalTouch = false): value is PlaytestPointer {
+  if (!isRecord(value)) return false;
+  const { device, id, phase, x, y } = value;
+  return Object.keys(value).length === 5 && (device === 'mouse' || device === 'touch')
+    && typeof id === 'number' && Number.isSafeInteger(id)
+    && (device === 'touch' ? logicalTouch === true || id >= 0 && id <= 65535 : id === 0)
+    && (phase === 'down' || phase === 'move' || phase === 'up' || phase === 'cancel')
+    && typeof x === 'number' && x >= 0 && x <= 1 && typeof y === 'number' && y >= 0 && y <= 1;
 }
 
 export function readLiveStoreCommand(raw: unknown): LiveStoreCommand | undefined {
@@ -138,14 +156,17 @@ export function readLiveStoreCommand(raw: unknown): LiveStoreCommand | undefined
     return {kind, owner, operationId};
   }
   if (kind !== 'step') return;
-  const {steps,inputOnly,inputTimeMs,input,until} = raw;
-  if (!only(raw, ['kind', 'owner', 'operationId', 'steps', 'inputOnly', 'inputTimeMs', 'input', 'until'])
+  const {steps,inputOnly,inputTimeMs,input,pointers,until} = raw;
+  if (!only(raw, ['kind', 'owner', 'operationId', 'steps', 'inputOnly', 'inputTimeMs', 'input', 'pointers', 'until'])
     || !liveStoreSequence(steps) || steps > MAX_LIVE_STORE_STEPS || inputOnly !== undefined && (inputOnly !== true || steps !== 1)
     || inputTimeMs !== undefined && (steps !== 1 || !unsigned(inputTimeMs))
     || input !== undefined && !validPlaytestInput(input)
+    // The controller checks contract-specific touch IDs and the complete gesture.
+    || pointers !== undefined && (!playtestList(pointers, 24) || pointers.length > 0 && steps !== 1
+      || !pointers.every((pointer): pointer is PlaytestPointer => validPlaytestPointer(pointer, true)))
     || until !== undefined && !validPlaytestCondition(until)) return;
   return {kind, owner, operationId, steps, ...(inputOnly && {inputOnly}), ...(inputTimeMs !== undefined && {inputTimeMs}),
-    ...(input !== undefined && {input}), ...(until !== undefined && {until})};
+    ...(input !== undefined && {input}), ...(pointers?.length && {pointers}), ...(until !== undefined && {until})};
 }
 
 type LiveStoreWireSnapshot = Omit<LiveStoreSnapshot, 'value'> & { json?: string };
@@ -199,13 +220,14 @@ export function readLiveStoreReply(command: LiveStoreCommand, raw: unknown, owne
       !unsigned(history.index) || !liveStoreSequence(history.length) || history.index >= history.length ||
       !unsigned(history.pruneEpoch) || inputTimeMs !== undefined && !unsigned(inputTimeMs) ||
       !isRecord(capabilities) || capabilities.interpreted !== true || typeof capabilities.pause !== 'boolean' ||
-      typeof capabilities.physics !== 'boolean' || typeof capabilities.inputOnly !== 'boolean') return;
+      typeof capabilities.physics !== 'boolean' || typeof capabilities.inputOnly !== 'boolean' ||
+      typeof capabilities.pointers !== 'boolean') return;
     const data = readLiveValue(found,json);
     if (!data) return;
     return {ok: true, result: {kind:'snapshot', owner, step:result.step, simulationStep:result.simulationStep,
       storeRevision:result.storeRevision, path, history:{index:history.index,length:history.length,pruneEpoch:history.pruneEpoch},
       capabilities:{interpreted:true, pause:capabilities.pause,
-        physics:capabilities.physics, inputOnly:capabilities.inputOnly}, ...(paused && {paused}),
+        physics:capabilities.physics, inputOnly:capabilities.inputOnly, pointers:capabilities.pointers}, ...(paused && {paused}),
       ...(inputTimeMs !== undefined && {inputTimeMs}), ...data}};
   }
   const {operationId,from,through,paused,status,reason} = result;

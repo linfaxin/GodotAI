@@ -226,48 +226,56 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
   }
 }
 
-const usage = `node scripts/playtest-archive.mjs inspect FILE [--dry-run]
-node scripts/playtest-archive.mjs frames|observations|materialize FILE [path or destination] [first] [last]
-node scripts/playtest-archive.mjs frame list FILE [--timeline ID] [--from N] [--to N] [--from-frame-id ID] [--to-frame-id ID] [--limit N] [--dry-run]
-node scripts/playtest-archive.mjs frame query FILE (--step N | --frame-id ID) [--timeline ID] [--field JSON_POINTER] [--dry-run]
-node scripts/playtest-archive.mjs frame hit FILE --point X,Y [--step N | --frame-id ID] [--timeline ID] [--godot EXECUTABLE] [--timeout MS] [--dry-run]
-node scripts/playtest-archive.mjs frame evidence FILE (--step N | --frame-id ID) [--timeline ID] [--dry-run]
-node scripts/playtest-archive.mjs frame screenshot FILE [--step N | --frame-id ID] --out FRAME.png [--timeline ID] [--godot EXECUTABLE] [--offline] [--cache NEW_FILE.godotrecord]
-node scripts/playtest-archive.mjs migrate FILE --out NEW_FILE
-node scripts/playtest-archive.mjs frame history FILE (--step N | --frame-id ID) [--timeline ID] [--dry-run]
-node scripts/playtest-archive.mjs frame history-page FILE [--timeline ID] [--from N] [--to N] [--direction forward|backward] [--limit N] [--cursor JSON] [--revision ID] [--dry-run]
-node scripts/playtest-archive.mjs frame storage FILE (--step N | --frame-id ID) --scope SCOPE [--key KEY] [--timeline ID] [--dry-run]
-node scripts/playtest-archive.mjs frame history-dump FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--dry-run]
-node scripts/playtest-archive.mjs frame diff FILE [--compat] [--revision ID] (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
-node scripts/playtest-archive.mjs frame plan FILE --plan-file TASKS.json [--compat] [--revision ID] [--dry-run]
+const usage = `GodotAI Playtest · Node.js 24+
+Browser recording requires a matching playtest-enabled Worker Direct site and Playwright Chromium.
+The packaged examples use Full/debug.
+See @godot-js/playtest/README.md and examples/{counter,jump,pointer}.json in the installed package.
+Use declared actions and capabilities (pointers, inputFrames, scopedStorage, variableDelta).
+Only inline test steps accept {click: "id"} with project uiTargets/uiHit. Ordinary step takes an input script.
+Use Store paths (/count) with frame query and until, full frame paths (/store/count) with test checks.
+
+godotai-playtest inspect FILE [--dry-run]
+godotai-playtest frames|observations|materialize FILE [path or destination] [first] [last]
+godotai-playtest frame list FILE [--timeline ID] [--from N] [--to N] [--from-frame-id ID] [--to-frame-id ID] [--limit N] [--dry-run]
+godotai-playtest frame query FILE (--step N | --frame-id ID) [--timeline ID] [--field JSON_POINTER] [--dry-run]
+godotai-playtest frame hit FILE --point X,Y [--step N | --frame-id ID] [--timeline ID] [--godot EXECUTABLE] [--timeout MS] [--dry-run]
+godotai-playtest frame evidence FILE (--step N | --frame-id ID) [--timeline ID] [--dry-run]
+godotai-playtest frame screenshot FILE [--step N | --frame-id ID] --out FRAME.png [--timeline ID] [--godot EXECUTABLE] [--offline] [--cache NEW_FILE.godotrecord]
+godotai-playtest migrate FILE --out NEW_FILE
+godotai-playtest frame history FILE (--step N | --frame-id ID) [--timeline ID] [--dry-run]
+godotai-playtest frame history-page FILE [--timeline ID] [--from N] [--to N] [--direction forward|backward] [--limit N] [--cursor JSON] [--revision ID] [--dry-run]
+godotai-playtest frame storage FILE (--step N | --frame-id ID) --scope SCOPE [--key KEY] [--timeline ID] [--dry-run]
+godotai-playtest frame history-dump FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--dry-run]
+godotai-playtest frame diff FILE [--compat] [--revision ID] (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) [--timeline ID] [--from-timeline PATH] [--field JSON_POINTER] [--dry-run]
+godotai-playtest frame plan FILE --plan-file TASKS.json [--compat] [--revision ID] [--dry-run]
   Plan ops: query, diff, history, evidence, events. Named Web tasks: hit, hit-render.
   hit-render requires point {x,y} normalized in [0,1) and render {tree,props?}. Optional field "" reads the live Store root.
-node scripts/playtest-archive.mjs feedback add FILE (--step N | --frame-id ID) --text TEXT [--feedback-id ID] [--timeline ID] [--dry-run]
-node scripts/playtest-archive.mjs feedback update FILE (--step N | --frame-id ID) --feedback-id ID --text TEXT [--timeline ID] [--dry-run]
-node scripts/playtest-archive.mjs feedback list FILE (--step N | --frame-id ID) [--timeline ID] [--before-id N] [--dry-run]
-node scripts/playtest-archive.mjs branches FILE
-node scripts/playtest-archive.mjs branches FILE create --name ID_OR_LABEL [--compat] [--revision ID] [--timeline ID] [--step N|last | --frame-id ID] [--out NEW_FILE.godotrecord | --dry-run]
-node scripts/playtest-archive.mjs branches FILE checkout --timeline ID --out NEW_FILE.godotrecord
-node scripts/playtest-archive.mjs branches FILE delete --timeline ID [--out NEW_FILE.godotrecord]
-node scripts/playtest-archive.mjs branches FILE truncate --timeline ID --step N [--out NEW_FILE.godotrecord]
-node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline ID] [--dry-run] [--replay-prefix] [--timeout MS] [--godot EXECUTABLE]
-node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--godot EXECUTABLE] [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json]
-node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
-node scripts/playtest-archive.mjs step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix] [--check-render [--render-props PROPS.json]]
+godotai-playtest feedback add FILE (--step N | --frame-id ID) --text TEXT [--feedback-id ID] [--timeline ID] [--dry-run]
+godotai-playtest feedback update FILE (--step N | --frame-id ID) --feedback-id ID --text TEXT [--timeline ID] [--dry-run]
+godotai-playtest feedback list FILE (--step N | --frame-id ID) [--timeline ID] [--before-id N] [--dry-run]
+godotai-playtest branches FILE
+godotai-playtest branches FILE create --name ID_OR_LABEL [--compat] [--revision ID] [--timeline ID] [--step N|last | --frame-id ID] [--out NEW_FILE.godotrecord | --dry-run]
+godotai-playtest branches FILE checkout --timeline ID --out NEW_FILE.godotrecord
+godotai-playtest branches FILE delete --timeline ID [--out NEW_FILE.godotrecord]
+godotai-playtest branches FILE truncate --timeline ID --step N [--out NEW_FILE.godotrecord]
+godotai-playtest extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline ID] [--dry-run] [--replay-prefix] [--timeout MS] [--godot EXECUTABLE]
+godotai-playtest record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--godot EXECUTABLE] [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json]
+godotai-playtest branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
+godotai-playtest step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix] [--check-render [--render-props PROPS.json]]
   --input-handoff script continues held actions and pointers from a nonzero frame for manual branch or step scripts.
   --check-render compares the first draw of the final fixed Web step with a fresh restore of the same checkpoint.
   PROPS.json overrides compatible contract probes with up to 16 {path,property} entries (visible, position or rotation).
   A mismatch or unavailable check exits nonzero. Inspect renderCheck.status before retrying. Committed inputs stay committed.
-node scripts/playtest-archive.mjs dry-run adopt|discard FILE.godotrecord
-node scripts/playtest-archive.mjs recover FILE.godotrecord --out NEW_FILE.godotrecord
-node scripts/playtest-archive.mjs verify FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
-node scripts/playtest-archive.mjs verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair] [--feedback-id ID] [--step TARGET]
-node scripts/playtest-archive.mjs bundle-player FILE --out NEW_DIR --preview-base URL [--site TRUSTED_DIRECTORY] [--include-runtime] [--online-feedback | --initial-only]
+godotai-playtest dry-run adopt|discard FILE.godotrecord
+godotai-playtest recover FILE.godotrecord --out NEW_FILE.godotrecord
+godotai-playtest verify FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
+godotai-playtest verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair] [--feedback-id ID] [--step TARGET]
+godotai-playtest bundle-player FILE --out NEW_DIR --preview-base URL [--site TRUSTED_DIRECTORY] [--include-runtime] [--online-feedback | --initial-only]
     --initial-only includes project source, initial storage and runtime. No historical input or feedback.
-node scripts/playtest-archive.mjs serve-player (--player DIR --preview DIR | --project PROJECT.json) --inbox DIR --origin URL [--editor-origin URL] [--host HOST] [--port PORT]
-node scripts/playtest-archive.mjs bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline ID] [--before 180] [--after 120] [--include-runtime] [--dry-run]
-node scripts/playtest-archive.mjs test TESTS.json --site DIRECTORY --out NEW_DIR
-node scripts/playtest-archive.mjs suite SUITE.json --site DIRECTORY --out NEW_DIR`;
+godotai-playtest serve-player (--player DIR --preview DIR | --project PROJECT.json) --inbox DIR --origin URL [--editor-origin URL] [--host HOST] [--port PORT]
+godotai-playtest bundle-replay FILE.godotrecord --out NEW_DIR (--step N | --frame-id ID | --feedback-id ID) --preview-base URL [--timeline ID] [--before 180] [--after 120] [--include-runtime] [--dry-run]
+godotai-playtest test TESTS.json|TESTS.mjs --site DIRECTORY --out NEW_DIR
+godotai-playtest suite SUITE.json --site DIRECTORY --out NEW_DIR`;
 
 function integerOption(values, key) {
   const value = values[key];

@@ -125,7 +125,7 @@ test('manual capture pauses at the first matching settled step and records logic
 
 test('Live and manual batches settle on the first matching or missing frame, including the last allowed tick', () => {
   const press = [{action:'increment',pressed:true}];
-  for (const live of [false,true]) for (const [path,equals,input,steps,status] of [
+  for (const live of [false,true]) for (const [path,equals,input,steps,status,not] of [
     ['/created',1,press,1,'matched'],
     ['/removed',true,press,1,'path_missing'],
     ['/absent',null,press,1,'path_missing'],
@@ -133,6 +133,9 @@ test('Live and manual batches settle on the first matching or missing frame, inc
     ['/removed',false,[],2,'path_missing'],
     ['/time',2,[],2,'matched'],
     ['/time',120,[],120,'matched'],
+    ['/count',0,press,1,'matched',true],
+    ['/count',1,press,120,'condition_not_met',true],
+    ['/removed',true,[],2,'path_missing',true],
   ]) {
     const store = new ControlledPlaytestStore('test', {count:0,time:0,removed:true});
     const events = [];
@@ -152,7 +155,7 @@ test('Live and manual batches settle on the first matching or missing frame, inc
     const clock = step => ({physicsFrame:step,iteration:step,rendersBeforeStep:step});
     controller.ready({pause:false});
     controller.postStep(clock(0));
-    const advance = {steps:120,input,until:{path,equals}};
+    const advance = {steps:120,input,until:{path,equals,...(not && {not})}};
     if (live) {
       controller.command({channel:LIVE_STORE_CHANNEL,request:1,command:{kind:'pause',owner:1,operationId:1}});
       controller.command({channel:LIVE_STORE_CHANNEL,request:2,command:{kind:'step',owner:1,operationId:2,...advance}});
@@ -201,7 +204,7 @@ test('manual input-only validation runs before queuing the first edge', () => {
   for (const invalid of [{input},{pointers},{input,pointers}])
     assert.equal(send({...invalid,until:{path:'/count',equals:0}}).reason,'input-frame-unavailable');
   for (const invalid of [{events:input},{input:Array(1)},{pointers:Array(1)},{storage:Array(1)},
-    {until:{field:'/count',equals:0}},{until:{path:'/count',equals:0,not:true}}])
+    {until:{field:'/count',equals:0}},{until:{path:'/count',equals:0,not:false}},{until:{path:'/count',equals:0,not:'true'}}])
     assert.equal(send(invalid).reason,'invalid-capture-step');
   assert.equal(events.some(e => e.kind==='frame'),false);
   assert.equal(store.hasPendingEffects,false);

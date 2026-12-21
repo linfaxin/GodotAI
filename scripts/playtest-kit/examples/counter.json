@@ -1,0 +1,10 @@
+{
+  "steps": [
+    {
+      "steps": 3,
+      "input": [{ "action": "increment", "pressed": true }],
+      "until": { "path": "/count", "equals": 0, "not": true }
+    },
+    { "steps": 1, "input": [{ "action": "increment", "pressed": false }] }
+  ]
+}

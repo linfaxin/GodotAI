@@ -47,8 +47,9 @@ try {
       '@sqlite.org/sqlite-wasm': playground.dependencies['@sqlite.org/sqlite-wasm'] },
   };
   await writeFile(path.join(directory, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
-  await writeFile(path.join(directory, 'README.md'),
-    '# GodotAI Playtest\n\nRun `godotai-playtest help`. The test command accepts a version 1 project test manifest and a matching Full/debug browser release.\n');
+  await mkdir(path.join(directory, 'examples'));
+  for (const name of ['README.md', 'examples/counter.json', 'examples/jump.json', 'examples/pointer.json'])
+    await copyFile(new URL('./playtest-kit/' + name, import.meta.url), path.join(directory, name));
   await copyFile(new URL('../LICENSE', import.meta.url), path.join(directory, 'LICENSE'));
 } catch (error) {
   await rm(directory, { recursive: true, force: true });

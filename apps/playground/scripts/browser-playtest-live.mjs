@@ -180,19 +180,53 @@ export async function stopAndWait(call, runId, checkpoint) {
 
 // Feed the same steps to an isolated Live preview and both CLI backends.
 export function counterConditionSteps(expected) {
+  const changed = { path: '/count', equals: 0, not: true };
   return [
     { steps: 3, until: { path: '/count', equals: 0 } },
     { steps: 1, inputOnly: true, input: [{ action: 'increment', pressed: true }, { action: 'increment', pressed: false }],
-      until: { path: '/count', equals: expected } },
-    { steps: 3, until: { path: '/count', equals: 1 } },
+      until: expected === 1 ? changed : { path: '/count', equals: expected } },
+    { steps: 3, until: changed },
   ];
 }
 
+// Compare the exact Live inputs with a separate manual recording. The ordinary
+// preview must never start an archive Worker.
+async function comparePointerRecording(site, output, checkpoints) {
+  const { recordPlaytest } = await import('../../../scripts/playtest-run.mjs');
+  const { readPlaytestArchive } = await import('../../../scripts/playtest-archive.mjs');
+  const out = path.join(output, 'pointer.godotrecord');
+  const actions = checkpoints.operations.slice(1);
+  const steps = actions.map(({ action: { kind, ...step } }) => step);
+  const recorded = await recordPlaytest(path.join(site, 'playtest/pointer-template.json'),
+    { site, out, script: { kind: 'manual', steps } });
+  assert.equal(recorded.ok, true, JSON.stringify(recorded));
+  assert.equal(recorded.committedThrough, steps.length);
+  const { archive, close } = await readPlaytestArchive(out, { stateOnly: true });
+  try {
+    for (const [index, record] of actions.entries()) {
+      const { frame, frameId } = archive.frameTarget('original', index + 1);
+      assert(frameId);
+      assert.deepEqual(frame.store, record.values);
+      assert.equal(frame.storage.slot, record.values.count);
+      assert.deepEqual(frame.pointers, []);
+      assert.deepEqual(frame.effects.filter(e => e.name === 'playtest-pointer').map(e => e.value), record.action.pointers);
+      record.manual = { frameId, store: frame.store, slot: frame.storage.slot };
+    }
+  } finally { close(); }
+}
+
+const liveProjects = {
+  counter: { template: 'native-template', source: '/src/Counter.ts', paths: ['/count'] },
+  pointer: { template: 'pointer-template', source: '/src/SavePointer.ts', paths: ['/count', '/x', '/y'] },
+  jump: { template: 'store-template', source: '/src/Player.ts', paths: ['/player', '/jumps', '/jumpHeld', '/score'] },
+};
+
 async function runOriginal(page, call, site, runtime, checkpoints, target, full, miss) {
   const counter = runtime === 'counter';
-  const template = path.join(site, 'playtest', counter ? 'native-template.json' : 'store-template.json');
+  const pointer = runtime === 'pointer';
+  const { template: name, source, paths } = liveProjects[runtime];
+  const template = path.join(site, 'playtest', name + '.json');
   const { files } = JSON.parse(await readFile(template, 'utf8'));
-  const source = counter ? '/src/Counter.ts' : '/src/Player.ts';
   assert(files['/src/start.ts'] && files[source], 'Incomplete playtest template');
   const current = async () => unwrap(await call('get_project_context'));
   const previous = (await current()).projectId;
@@ -206,9 +240,8 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full,
   const run = await waitForRun(call, importedId);
   const { runId, projectId, revision, attemptId, runConfigurationHash } = run;
   checkpoints.launch = { runId, projectId, revision, attemptId };
-  const primary = counter ? '/count' : '/player';
   let owner;
-  const read = (path = primary) => call('read_live_store', { runId, path, ...(owner !== undefined && { owner }) });
+  const read = (path = paths[0]) => call('read_live_store', { runId, path, ...(owner !== undefined && { owner }) });
   await poll(async () => {
     const reply = await read();
     if (!reply.ok && ['not_ready', 'busy'].includes(reply.error.code)) return false;
@@ -216,7 +249,10 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full,
     owner ??= snapshot.owner;
     assert.equal(snapshot.owner, owner);
     assert(snapshot.found);
-    return snapshot.capabilities.pause && (counter ? snapshot.capabilities.inputOnly : snapshot.capabilities.physics);
+    if (!snapshot.capabilities.pause) return false;
+    assert.equal(snapshot.capabilities.pointers, pointer);
+    if (pointer) assert.equal(snapshot.capabilities.inputOnly, false);
+    return counter ? snapshot.capabilities.inputOnly : snapshot.capabilities.physics;
   }, Boolean, 'Live controls unavailable');
   checkpoints.owner = owner;
   const operations = checkpoints.operations = [];
@@ -245,7 +281,7 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full,
     }
     const values = record.values = {};
     let primarySnapshot;
-    for (const path of counter ? [primary] : [primary, '/jumps', '/jumpHeld', '/score']) {
+    for (const path of paths) {
       const snapshot = unwrap(await read(path));
       assert(snapshot.paused && snapshot.found);
       assert.equal(snapshot.owner, owner);
@@ -286,6 +322,23 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full,
         assert.equal(snapshot.count, target);
       }
     }
+  } else if (pointer) {
+    assert.equal(paused.count, 0);
+    const touch = (id, phase, x) => ({ device: 'touch', id, phase, x, y: 0.5 });
+    const tap = { kind: 'step', steps: 1, pointers: [touch(1, 'down', 0.75), touch(1, 'up', 0.75)] };
+    const key = { runId, owner, operationId: 2 };
+    rejected(await call('control_live_playtest', { ...tap, ...key, pointers: tap.pointers.slice(0, 1) }), 'invalid_input');
+    assert.deepEqual(await perform(tap), { count: 1, x: 0.75, y: 0.5 });
+    const retry = unwrap(await call('control_live_playtest', { ...tap, ...key }));
+    assert.deepEqual(retry, last);
+    const after = unwrap(await read());
+    assert.equal(after.step, retry.through);
+    assert.equal(after.value, 1);
+    checkpoints.retry = retry;
+    const mixed = await perform({ kind: 'step', steps: 1,
+      input: [{ action: 'inspect', pressed: true }, { action: 'inspect', pressed: false }],
+      pointers: [touch(1, 'down', 0.25), touch(2, 'down', 0.75), touch(1, 'cancel', 0.25), touch(2, 'up', 0.625)] });
+    assert.deepEqual(mixed, { count: 2, x: 0.625, y: 0.5 });
   } else {
     const step = (steps, input) => perform({ kind: 'step', steps, ...(input && { input }) });
     assert(paused.player.grounded && paused.jumps === 0 && paused.jumpHeld === false && paused.score === 0);
@@ -312,8 +365,8 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full,
 }
 
 async function runCase(browser, editor, preview, runtime, { site, output, counterTarget, full, miss = false }) {
-  const original = runtime === 'counter' || runtime === 'jump';
-  // Live checks state and keyboard input. Keep the layout while reducing software raster work.
+  const original = Object.hasOwn(liveProjects, runtime);
+  // Live checks state and input. Keep the layout while reducing software raster work.
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 0.5 });
   // A separate storage context alone cannot isolate physical gamepads.
   if (original) {
@@ -385,7 +438,7 @@ async function runCase(browser, editor, preview, runtime, { site, output, counte
     assert.equal(initial.kind, 'snapshot');
     assert.equal(initial.value, 0, 'Live read must use the gameplay Store while the Reader presents 99');
     assert.equal(initial.found, true);
-    assert.deepEqual(initial.capabilities, { interpreted: true, pause: true, physics: true, inputOnly: true });
+    assert.deepEqual(initial.capabilities, { interpreted: true, pause: true, physics: true, inputOnly: true, pointers: false });
     const escaped = unwrap(await read({ owner, path: '/field~1name~0' }));
     assert.equal(escaped.found, true);
     assert.equal(escaped.value, null);
@@ -536,10 +589,10 @@ async function runCase(browser, editor, preview, runtime, { site, output, counte
   }
 }
 
-// Only JavaScript callers can select one scenario. The CLI always runs all four.
+// Only JavaScript callers can select one scenario. The CLI always runs all five.
 export async function runLiveCases({ site = defaultTestDirectory(), output, counterTarget = 1, scenario }) {
   const full = scenario === undefined;
-  assert(full || scenario === 'counter' || scenario === 'jump', 'Expected counter or jump');
+  assert(full || Object.hasOwn(liveProjects, scenario), 'Expected counter, jump or pointer');
   if (full) assert.equal(counterTarget, 1, 'counterTarget must be 1 for full live runs');
   else assert(Number.isSafeInteger(counterTarget) && counterTarget >= 0 && counterTarget <= 3, 'Expected a target from 0 to 3');
   const test = full ? 'playtest-live' : 'playtest-live-' + scenario;
@@ -554,8 +607,9 @@ export async function runLiveCases({ site = defaultTestDirectory(), output, coun
     try {
       await Promise.all(servers.map(server => new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))));
       browser = await launchBrowser({ browser: 'chromium', args: ['--no-sandbox', '--disable-dev-shm-usage'] });
-      for (const runtime of full ? ['counter', 'jump', 'native', 'react'] : [scenario]) {
+      for (const runtime of full ? ['counter', 'jump', 'pointer', 'native', 'react'] : [scenario]) {
         cases[runtime] = await runCase(browser, editor, preview, runtime, { site, output, counterTarget, full });
+        if (runtime === 'pointer') await comparePointerRecording(site, output, cases.pointer.checkpoints);
         if (full && runtime === 'counter') {
           cases.counter.miss = await runCase(browser, editor, preview, runtime, { site, output, counterTarget, full, miss: true });
           assert.notEqual(cases.counter.runId, cases.counter.miss.runId);

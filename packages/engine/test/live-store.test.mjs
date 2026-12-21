@@ -5,7 +5,7 @@ import {createRuntimeBinding} from '../dist/runtime-host.js';
 import {ControlledPlaytestStore, PlaytestController, playtestCondition, playtestStepHasAction, validPlaytestStep} from '../dist/playtest/game.js';
 import {LIVE_STORE_CHANNEL, readLiveStoreReply} from '../dist/playtest/live.js';
 
-function fixture({initial = {count:0}, purpose, pointers, actions = ['count']} = {}) {
+function fixture({initial = {count:0}, purpose, pointers, actions = ['count'], inputFrames = true, version = 1} = {}) {
   const store = new ControlledPlaytestStore('live-store', initial);
   const queue = [], replies = [], projectEvents = [];
   let now = 0, request = 0, physicsFrame = 0, paused = false;
@@ -20,7 +20,7 @@ function fixture({initial = {count:0}, purpose, pointers, actions = ['count']} =
     onPlaytestClosed: owner => worker.withdraw(owner),
   });
   binding.beginNativeEpoch('one');
-  let channel;
+  let channel, failResume = false;
   const delivered = [], heldActions = [], inputTimes = [];
   const count = (_step,input,held,inputTimeMs) => {
     heldActions.push([...held]);
@@ -29,10 +29,15 @@ function fixture({initial = {count:0}, purpose, pointers, actions = ['count']} =
     store.update(state => { state.count += input.filter(edge => edge.pressed).length; });
   };
   const game = new PlaytestController({
-    contract:{version:1,stateVersion:'live-store',tickRate:60,actions,assertions:{valid:'invariant'},inputFrames:true,...(pointers && {pointers:true})},
-    store, staged:{}, pause:value=>{paused=value;}, observe:()=>({native:{},assertions:{valid:true}}),
+    contract:{version,stateVersion:'live-store',tickRate:60,actions,assertions:{valid:'invariant'},
+      ...(version === 2 && {archiveProtocol:9,storeHistoryMode:'dense',historyRequirement:'diagnostic'}),
+      ...(inputFrames && {inputFrames:true}),...(pointers && {pointers:true})},
+    store, staged:{}, pause:value=>{
+      if (!value && failResume) { failResume = false; throw Error('Cannot resume'); }
+      paused=value;
+    }, observe:()=>({native:{},assertions:{valid:true}}),
     advance:(step,input,held,_delta,inputTimeMs)=>count(step,input,held,inputTimeMs),
-    applyInput:count, publish:value=>channel.emit(value),
+    ...(inputFrames && {applyInput:count}), publish:value=>channel.emit(value),
   });
   const entry = binding.openEntry();
   function rebind(after) {
@@ -63,6 +68,7 @@ function fixture({initial = {count:0}, purpose, pointers, actions = ['count']} =
   }
   function clock() { return {physicsFrame:physicsFrame++,iteration:0,rendersBeforeStep:0}; }
   return {store,game,rebind,command,resultOf,pump,projectEvents,delivered,heldActions,inputTimes,
+    failNextResume: () => { failResume = true; },
     qualify: () => game.postStep(clock()),
     tick: () => { if (!paused) game.advance(1/60); game.postStep(clock()); },
     expire: () => { now += 1000; },
@@ -76,7 +82,7 @@ test('private live Store reads committed gameplay at startup, keep null and miss
   const read = path => host.command({kind:'read',path});
   const initial = read('/count').result;
   assert.deepEqual(initial, {kind:'snapshot',owner:1,path:'/count',found:true,value:0,step:0,simulationStep:0,
-    storeRevision:0,inputTimeMs:0,history:{index:0,length:1,pruneEpoch:0},capabilities:{interpreted:true,pause:false,physics:false,inputOnly:false}});
+    storeRevision:0,inputTimeMs:0,history:{index:0,length:1,pruneEpoch:0},capabilities:{interpreted:true,pause:false,physics:false,inputOnly:false,pointers:false}});
   host.store.viewSnapshot({count:99,nil:null,unrelated:''});
   assert.equal(host.store.reader.getSnapshot().count,99);
   assert.deepEqual(read('/count').result,initial);
@@ -155,6 +161,27 @@ test('a new conditional input is delivered once even if its predicate is already
   assert.equal(host.store.value.count,3);
 });
 
+test('a negated Live wait stops after one increment, distinguishes retries and leaves the physics clock alone', () => {
+  const host = fixture({actions:['increment']});
+  host.qualify();
+  const {owner} = host.command({kind:'read',path:'/count'}).result;
+  const op = (kind,operationId,fields) => host.command({kind,owner,operationId,...fields});
+  assert.equal(op('pause',1).result.status,'paused');
+  const zero = {path:'/count',equals:0};
+  const until = {...zero,not:true};
+  const tap = {steps:1,inputOnly:true,input:[{action:'increment',pressed:true},{action:'increment',pressed:false}]};
+  assert.equal(op('step',2,{...tap,until:{...zero,not:false}}).error.code,'invalid_input');
+  assert.equal(host.store.value.count,0);
+  const first = op('step',2,{...tap,until}).result;
+  assert.deepEqual(first,{kind:'operation',owner,operationId:2,from:0,through:1,simulationStep:0,paused:true,status:'matched'});
+  assert.deepEqual(op('step',2,{...tap,until}).result,first);
+  assert.equal(op('step',2,{...tap,until:zero}).error.code,'operation_conflict');
+  assert.deepEqual(op('operation',2).result,first);
+  assert.deepEqual(op('step',3,{steps:3,until}).result,{...first,operationId:3,from:1});
+  assert.equal(host.store.value.count,1);
+  assert.deepEqual(host.heldActions,[[]]);
+});
+
 test('Live and manual steps use the same bounded Store predicate and preserve literal null', () => {
   const target = 'é'.repeat(2047);
   const store = {count:0, exact:target, large:target + 'x', nested:{'/~':[null]}, object:{a:1,b:[2]}};
@@ -165,21 +192,29 @@ test('Live and manual steps use the same bounded Store predicate and preserve li
   let operationId = 1;
   const step = args => host.command({kind:'step',owner,operationId:++operationId,steps:1,...args});
   for (const args of [{until:{field:'/exact',equals:target}}, {until:{path:'/exact',equals:store.large}},
-    {until:{path:'/bad~',equals:1}}, {until:{path:'/exact',equals:target,not:true}}, {input:Array(1)}, {events:[]}]) {
+    {until:{path:'/bad~',equals:1}}, {until:{path:'/exact',equals:target,not:false}},
+    {until:{path:'/exact',equals:target,not:'true'}}, {input:Array(1)}, {events:[]}]) {
     assert.equal(validPlaytestStep({steps:1,...args}),false);
     assert.equal(step(args).error.code,'invalid_input');
   }
-  for (const [path,equals,expected] of [['/exact',target,'matched'],['/nested/~1~0/0',null,'matched'],
-    ['/object',{b:[2],a:1},'matched'],['/nested/~1~0/1',null,'missing'],['/large',target,'wait']]) {
-    const until = {path,equals};
+  let through = 0;
+  for (const [path,equals,expected,not] of [['/exact',target,'matched'],['/nested/~1~0/0',null,'matched'],
+    ['/object',{b:[2],a:1},'matched'],['/nested/~1~0/1',null,'missing'],['/large',target,'wait'],
+    ['/exact',target,'wait',true],['/nested/~1~0/0',null,'wait',true],['/nested/~1~0/0',0,'matched',true],
+    ['/object',{b:[2],a:1},'wait',true],['/nested/~1~0/1',null,'missing',true],['/large',target,'wait',true]]) {
+    const until = {path,equals,...(not && {not})};
     assert.equal(validPlaytestStep({steps:1,until}),true);
     assert.equal(playtestCondition(store,until),expected);
     const result = step({until}).result;
     assert.equal(result.status,{matched:'matched',missing:'path_missing',wait:'pending'}[expected]);
-    assert.equal(result.through,0);
+    assert.equal(result.through,through);
+    if (expected === 'wait') {
+      host.tick();
+      const settled = host.command({kind:'operation',owner,operationId}).result;
+      assert.equal(settled.status,'condition_not_met');
+      assert.equal(settled.through,++through);
+    }
   }
-  host.tick();
-  assert.equal(host.command({kind:'operation',owner,operationId}).result.status,'condition_not_met');
   assert.equal(playtestStepHasAction({steps:1,input:[],pointers:[],storage:[],deltaMs:16}),false);
   for (const item of [{inputTimeMs:0},{inputOnly:true},{pointers:[{}]},{input:[{}]},{storage:[{}]}])
     assert.equal(playtestStepHasAction({steps:1,...item}),true);
@@ -388,4 +423,131 @@ test('archive capture purpose cannot issue ordinary control commands', () => {
   const owner = host.command({kind:'read',path:'/count'}).result.owner;
   assert.equal(host.command({kind:'pause',owner,operationId:1}).error.code,'unsupported');
   assert.equal(host.paused,false);
+});
+
+const touch = (id,phase,x=.75) => ({device:'touch',id,phase,x,y:.5});
+const tap = [touch(1,'down'),touch(1,'up')];
+function pausedPointers(options, beforePause) {
+  const host = fixture({pointers:true,...options});
+  host.qualify();
+  const {owner,capabilities} = host.command({kind:'read'}).result;
+  beforePause?.(host);
+  assert.equal(host.command({kind:'pause',owner,operationId:1}).result.status,'paused');
+  const step = (operationId,fields) => host.command({kind:'step',owner,operationId,steps:1,...fields});
+  return {...host,owner,capabilities,step};
+}
+
+test('Live taps work on physics-only projects and settle once across retries', () => {
+  const host = pausedPointers({inputFrames:false});
+  assert.equal(host.capabilities.pointers,true);
+  assert.equal(host.capabilities.inputOnly,false);
+  const action = {pointers:tap,until:{path:'/count',equals:0}};
+  assert.equal(host.step(2,{...action,inputOnly:true}).error.code,'not_ready');
+  assert.equal(host.step(2,action).result.status,'pending');
+  assert.equal(host.step(2,action).result.status,'pending');
+  assert.equal(host.step(2,{pointers:tap}).error.code,'operation_conflict');
+  host.tick();
+  const receipt = host.step(2,action).result;
+  assert.equal(receipt.status,'matched');
+  assert.equal(receipt.through,1);
+  assert.equal(receipt.simulationStep,1);
+  assert.deepEqual(host.delivered.map(frame=>frame.pointers),[tap]);
+  assert.deepEqual(host.store.activePointers(),[]);
+  assert.equal(host.game.pointer(tap[1]),false);
+  const wait = {steps:3,until:action.until};
+  assert.equal(host.step(3,{...wait,pointers:[]}).result.through,1);
+  assert.equal(host.step(3,wait).result.status,'matched');
+
+  const unsupported = pausedPointers({pointers:false});
+  assert.equal(unsupported.capabilities.pointers,false);
+  assert.equal(unsupported.step(2,action).error.code,'unsupported');
+  assert.equal(unsupported.step(2,{pointers:[],...wait}).result.status,'matched');
+});
+
+test('a cancelled Live tap cannot leak into the next step or discard a physical release', () => {
+  for (const failure of ['rebind','resume']) {
+    const host = pausedPointers({actions:['hold','count']},before => {
+      before.game.input('hold',true);
+      before.tick();
+    });
+    if (failure === 'resume') host.failNextResume();
+    const action = {pointers:tap,input:[{action:'count',pressed:true}]};
+    assert.equal(host.step(2,action).result.status,failure === 'resume' ? 'failed' : 'pending');
+    host.game.input('hold',false);
+    if (failure === 'rebind') host.rebind(true);
+    const {owner} = host.command({kind:'read'}).result;
+    assert.equal(host.store.hasPendingPointer,false);
+    assert.equal(host.command({kind:'step',owner,operationId:3,steps:1}).result.status,'pending');
+    host.tick();
+    assert.deepEqual(host.delivered.at(-1),{input:[{action:'hold',pressed:false}],pointers:[],effects:[]});
+  }
+});
+
+test('Live input frames deliver mixed gestures and keys in order, respecting the touch ID contract', () => {
+  const input = [{action:'count',pressed:true},{action:'count',pressed:false}];
+  for (const version of [1,2]) {
+    const host = pausedPointers({version});
+    const id = version === 2 ? -7 : 1;
+    const pointers = [touch(id,'down'),touch(2,'down'),touch(2,'move',.2),touch(id,'cancel'),touch(2,'up',.2)];
+    const action = {pointers,input,inputOnly:true,until:{path:'/count',equals:1}};
+    const receipt = host.step(2,action).result;
+    assert.equal(receipt.status,'matched');
+    assert.equal(receipt.through,1);
+    assert.equal(receipt.simulationStep,0);
+    assert.deepEqual(host.step(2,action).result,receipt);
+    assert.equal(host.step(2,{...action,pointers:tap}).error.code,'operation_conflict');
+    assert.deepEqual(host.delivered,[{input,pointers,effects:[]}]);
+    assert.deepEqual(host.store.activePointers(),[]);
+    assert.equal(host.store.hasPendingPointer,false);
+  }
+});
+
+test('Live gesture preflight rejects incomplete, malformed and oversized batches without queuing any input', () => {
+  const host = pausedPointers();
+  const input = [{action:'count',pressed:true}];
+  const many = Array.from({length:9},(_,id)=>touch(id,'down'));
+  for (const fields of [
+    {pointers:[tap[0]]}, {pointers:[tap[1]]}, {pointers:[...tap,touch(2,'move')]},
+    {pointers:[touch(-7,'down'),touch(-7,'up')]}, {pointers:[touch(1,'down',1.01),tap[1]]},
+    {pointers:[{...tap[0],extra:true},tap[1]]}, {pointers:Array(2)}, {pointers:tap,steps:2},
+    {pointers:[...many,...many.map(p=>touch(p.id,'up'))]}, {pointers:Array(13).fill(tap).flat()},
+    {pointers:tap,input:[{action:'unsupported',pressed:true}]},
+  ]) {
+    assert.equal(host.step(2,{input,...fields}).error.code,'invalid_input');
+    assert.equal(host.store.hasPendingPointer,false);
+  }
+  assert.equal(host.step(2,{inputOnly:true}).result.status,'advanced');
+  assert.deepEqual(host.delivered,[{input:[],pointers:[],effects:[]}]);
+  assert.equal(host.step(3,{pointers:Array(12).fill(tap).flat(),inputOnly:true}).result.status,'advanced');
+  assert.equal(host.delivered.at(-1).pointers.length,24);
+
+  const full = pausedPointers({},before => {
+    for (let i=0;i<63;i++) assert(before.game.inputEffect('effect'+i,i));
+  });
+  assert.equal(full.step(2,{pointers:tap,input}).error.code,'invalid_input');
+  assert.equal(full.store.hasPendingPointer,false);
+  assert.equal(full.step(2,{}).result.status,'pending');
+  full.tick();
+  assert.deepEqual(full.delivered,[{input:[],pointers:[],effects:[]}]);
+});
+
+test('Live gesture injection never borrows physical presses or releases, including focus cancellation', () => {
+  const mouse = {device:'mouse',id:0,phase:'down',x:.5,y:.5};
+  for (const settled of [true,false]) {
+    const host = pausedPointers({},before => {
+      assert(before.game.pointer(mouse));
+      if (settled) before.tick();
+    });
+    const click = {pointers:[mouse,{...mouse,phase:'up'}]};
+    assert.equal(host.step(2,click).error.code,'busy');
+    assert.equal(host.step(2,{pointers:tap}).error.code,'busy');
+    if (settled) host.game.releaseInput('native-focus');
+    else assert(host.game.pointer(click.pointers[1]));
+    assert.equal(host.step(2,click).error.code,'busy');
+    assert.equal(host.step(2,{inputOnly:true}).result.status,'advanced');
+    assert.deepEqual(host.delivered.flatMap(frame=>frame.pointers),[mouse,{...mouse,phase:settled?'cancel':'up'}]);
+    assert.equal(host.step(3,{...click,inputOnly:true}).result.status,'advanced');
+    assert.deepEqual(host.delivered.at(-1).pointers,click.pointers);
+    assert.deepEqual(host.store.activePointers(),[]);
+  }
 });

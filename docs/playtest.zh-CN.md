@@ -221,11 +221,25 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 `read_live_store_history({runId, owner, path?, cursor?, limit?}, signal?)` 分页读取当前 Store 的保留历史。首次调用可省略游标，后续传入上一页的 `next`。默认最多返回八条，每页最多十六条。每条记录给出提交信息、所选字段和原始操作是否可用。快照中的 `history.index` 是当前选择的位置，和用于下一页的 `next.index` 各自独立。历史裁剪、恢复或分支截断后，旧的 `pruneEpoch` 返回 `invalid_cursor`，可重新从当前保留窗口读取。
 
-`capabilities.pause` 为真时，可在普通预览调用 `control_live_playtest({runId, owner, operationId, kind:'pause'}, signal?)`。在同一代次中按递增的正整数分配操作 ID。暂停后，`kind:'step'` 接受 `steps`、可选的 `input` 及 `until:{path,equals}`。默认推进物理步。项目支持独立输入帧时，`inputOnly:true` 和 `steps:1` 只交付输入，不推进物理时钟。只有纯等待在条件已满足或路径缺失时保持原步号。如果同一步提供了输入、独立输入帧或显式时钟，先交付一次再检查条件。`kind:'resume'` 恢复正常运行。脚本按住的动作由脚本释放。实体按键的松开和预览失焦只释放当前由实体输入按住的动作。
+`capabilities.pause` 为真时，可在普通预览调用 `control_live_playtest({runId, owner, operationId, kind:'pause'}, signal?)`。在同一代次中按递增的正整数分配操作 ID。暂停后，`kind:'step'` 接受 `steps`、可选的 `input`、`pointers` 及 `until:{path,equals,not?:true}`。默认推进物理步。项目支持独立输入帧时，`inputOnly:true` 和 `steps:1` 只交付输入，不推进物理时钟。只有纯等待在条件已满足或路径缺失时保持原步号。如果同一步提供了输入、独立输入帧或显式时钟，先交付一次再检查条件。`kind:'resume'` 恢复正常运行。脚本按住的动作由脚本释放。实体按键的松开和预览失焦只释放当前由实体输入按住的动作。
+
+暂停后，若 `read_live_store` 返回的 `capabilities.pointers` 为真，可用一次物理步交付完整手势。下例使用当前运行的 `runId`、`owner` 和新的 `operationId`，在 SavePointer 空存档的右半区轻触一次。结算后读取 `/count`，应从 0 变为 1。
+
+```js
+await window.godotPlayground.control_live_playtest({
+  runId, owner, operationId, kind: 'step', steps: 1,
+  pointers: [
+    { device: 'touch', id: 1, phase: 'down', x: 0.75, y: 0.5 },
+    { device: 'touch', id: 1, phase: 'up',   x: 0.75, y: 0.5 }
+  ]
+})
+```
+
+非空 `pointers` 要求 `steps:1`。可混用按键和多个触点，每批最多 24 个指针事件、同时最多 8 个活动触点。每个触点在本步按下，可移动，最后松开或取消。空数组等同省略，空 `inputOnly` 仍可消费排队的实体释放。项目未声明指针能力会返回 `unsupported`，已有活动或排队的指针会返回 `busy`，手势不完整会返回 `invalid_input`。跨步拖动用手动录制。游戏收到指针后，若还需核实 GUI 接收者，见下文的稳定控件 ID 测试。
 
 支持独立输入帧的项目可通过 `read_live_store` 读取已提交的 `inputTimeMs`。手动步进默认沿用这个时间。设置 `steps:1` 时可显式传入一个大于等于当前值的整数 `inputTimeMs`，用于控制长按等依赖输入时间的行为。
 
-物理步进可先返回 `pending`。用 `get_live_playtest_operation({runId, owner, operationId}, signal?)` 读取实际结算位置。单步输入队列满时，随后到达的实体松键保留到下一步。重复同一 ID 和请求返回已有回执，变更请求内容返回 `operation_conflict`。取消等待时，已接收的输入可能仍会结算，可用同一 ID 确认。旧运行或旧绑定的 ID 不能用于新预览。
+物理步进可先返回 `pending`。用 `get_live_playtest_operation({runId, owner, operationId}, signal?)` 读取实际结算位置。单步输入队列满时，随后到达的实体松键保留到下一步。重复同一 ID 和请求返回已有回执，变更请求内容返回 `operation_conflict`。取消等待时，已接收的输入可能仍会结算，可用同一 ID 确认。若在首步执行前切换绑定或恢复运行失败，未执行的脚本点击和按键会随原操作丢弃，已排队的实体松键仍保留。旧运行或旧绑定的 ID 不能用于新预览。
 
 Full/debug 在 `control_live_playtest` 确认暂停后可用 `probe_stable_live_store({runId, storePath, tree?, props?, geometryHit?})` 取得绘制前后权威 Store 未变化的联合观察。回执中 `presentation: 'unconfirmed'` 表示当前画面投影的 Store 版本尚未得到确认。`geometryHit: {x, y, targets, pick}` 在同一次绘制中测试最多 16 个所列根视口 Control 的几何范围，坐标归一化到视口，`pick: 'top'` 按 `targets` 的顺序选首个匹配。任意脚本命中规则与实际输入接收者用各自的试玩证据核对。
 
@@ -233,9 +247,9 @@ Full/debug 在 `control_live_playtest` 确认暂停后可用 `probe_stable_live_
 
 `compare_playtest_render_evidence({archiveId, timeline, frameId, runId})` 用隔离 Worker 重演同一帧，并与当前停帧的节点路径、类型、同级顺序及已声明的属性对照。传入 `source: 'first-parked'` 时，双方都在目标停帧的第一次绘制取样，任一侧缺少首帧证据时返回 `not_ready`。回执的 `treeDepth` 给出场景树的比较深度，根节点深度为 0。确认差异时返回 `mismatch`，并给出差异路径和种类。场景树采样截断后，双方已采到的属性仍可用于确认差异。视口不同或采样不足以判定一致时返回 `unavailable`。两次采样的运行 ID 可用于核对。
 
-### 用独立预览验证计数和跳跃
+### 用独立预览验证计数、跳跃和指针
 
-Agent 可在 [Live 浏览器脚本](../apps/playground/scripts/browser-playtest-live.mjs) 里调用 `runLiveCases`。使用 Node 24、Chromium 和与当前代码匹配的 Full/debug Worker Direct 站点。将 `SITE` 指向含 `playtest/native-template.json`、`playtest/store-template.json` 的站点。引擎需要 `godotjs-web-playtest-v1` 主循环补丁。请在 GodotAI 仓库根目录执行。
+Agent 可在 [Live 浏览器脚本](../apps/playground/scripts/browser-playtest-live.mjs) 里调用 `runLiveCases`。使用 Node 24、Chromium 和与当前代码匹配的 Full/debug Worker Direct 站点。将 `SITE` 指向含 `playtest/native-template.json`、`playtest/store-template.json`、`playtest/pointer-template.json` 的站点。引擎需要 `godotjs-web-playtest-v1` 主循环补丁。请在 GodotAI 仓库根目录执行。
 
 ```bash
 mkdir -p work
@@ -248,22 +262,23 @@ console.log(report.cases.counter.checkpoints.operations.map(op => op.values.coun
 JS
 ```
 
-传入 `scenario: 'counter'` 只运行计数，目标是 0–3 的整数，默认 1。改用 `scenario: 'jump'` 可单独验证跳跃，无需传目标。检查返回报告及输出目录的 `counter.json` 或 `jump.json`。两者都不会主动丢弃回执。
+传入 `scenario: 'counter'` 只运行计数，目标是 0–3 的整数，默认 1。也可用 `scenario: 'jump'` 验证跳跃，或用 `scenario: 'pointer'` 验证指针，无需传目标。检查返回报告及输出目录中对应的 `counter.json`、`jump.json` 或 `pointer.json`。单例运行不会主动丢弃回执。
 
-在同一终端执行四例回归。命令行和省略 `scenario` 的 JavaScript 调用都固定计数目标为 1，传入其他目标会在启动浏览器前报错。仅此回归会模拟丢失首次增量回执，验证按原操作号查询能恢复结果。
+在同一终端执行五例回归。命令行和省略 `scenario` 的 JavaScript 调用都固定计数目标为 1，传入其他目标会在启动浏览器前报错。仅此回归会模拟丢失首次增量回执，验证按原操作号查询能恢复结果。
 
 ```bash
 node apps/playground/scripts/browser-playtest-live.mjs --site "$SITE" --out "$OUT/live"
 ```
 
-检查进程成功退出和 `$OUT/live/result.json`。保留原有 `native`、`react` 注入用例。新增的 `counter`、`jump` 直接导入原版模板。每例使用独立上下文，测试时不要向页面发送额外输入。选局时同时核对工程、版本和构建尝试。切换工程期间，活动运行可能还属于旧工程。
+检查进程成功退出和 `$OUT/live/result.json`。保留原有 `native`、`react` 注入用例。`counter`、`jump`、`pointer` 直接导入原版模板。每例使用独立上下文，测试时不要向页面发送额外输入。选局时同时核对工程、版本和构建尝试。切换工程期间，活动运行可能还属于旧工程。
 
 - `counter` 从 0 开始，每次按下并松开逻辑动作 `increment`，核实计数恰好加 1、物理步不变后决定是否继续。目标 0 无需加分。最后验证条件已满足和路径缺失都不推进时钟。
 - `jump` 在实际暂停点按住向右并跳跃，先松开跳跃，再松开向右。核对 `jumpHeld` 在暂停、起跳和松开时依次为 `false`、`true`、`false`。检查第 12、13、14 个物理步的分数依次为 0、6、6，松开后横坐标保持不变。
+- `pointer` 先拒绝半次手势，再按相同操作号重复完整轻触，确认只生效一次。随后混合按键、双指取消和松开。另用相同输入手动录制 `pointer.godotrecord`，逐步比对 Store、存档与指针事件。
 
 Live 脚本由 Chromium 自行选择 WebAssembly 编译策略和图形后端。为减少软件绘制开销，测试保留 1280 × 900 的页面布局，将设备像素比设为 0.5。此设置只用于 Live 的状态和输入验证。
 
-四例都要等到对应运行以 `clean-exit` 退出。`native` 和 `react` 还会重启预览，核实计数归零、旧操作不可查，按一次空格确认新运行的计数变为 1，再检查正常退出。重启后的记录位于 `checkpoints.replacement`。
+五例都要等到对应运行以 `clean-exit` 退出。`native` 和 `react` 还会重启预览，核实计数归零、旧操作不可查，按一次空格确认新运行的计数变为 1，再检查正常退出。重启后的记录位于 `checkpoints.replacement`。
 
 `checkpoints.exitReason` 记录退出原因，`stopElapsedMs` 记录从请求停止到收到结果的耗时。停止失败时，`stopFailure` 保留运行 ID 和已收到的退出回执。若宿主因停止消息发送失败或等待 Worker 退出超时而强制终止，`stopFailure.exit.report.detail` 会说明原因。
 
@@ -479,7 +494,7 @@ node scripts/playtest-archive.mjs verify grounded.godotrecord
 
 把输入脚本存为 `input.json`。Web 在加载游戏前通过 Playwright 检查整份脚本的键名。键名无效时退出 2，报告对应的 `/actions/下标/key`，不创建归档。脚本通过 Chromium 发出真实按键，`holdSteps` 和 `waitSteps` 分别规定派发按下和释放后等待的最少结算步数。归档保存引擎实际消费的步号，后续验证按该归档重放。
 
-用 `steps` 向受控 Store 投递项目声明的逻辑动作。每项 1–120 步，按以下规则等待。Live、Web 手动录制和 Native 使用相同的 `until: {path, equals}`。路径是相对 Store 的 JSON Pointer，最长 512 字符，空串表示根。目标值可为 `null`、数组或对象，JSON 编码不超过 4096 字节。以 `equals` 的值为第 0 层，子值最多嵌套 13 层。存在但超出比较预算的实值视为不等。
+用 `steps` 向受控 Store 投递项目声明的逻辑动作。每项 1–120 步，按以下规则等待。Live、Web 手动录制和 Native 使用相同的 `until: {path, equals, not?: true}`。路径是相对 Store 的 JSON Pointer，最长 512 字符，空串表示根。目标值可为 `null`、数组或对象，JSON 编码不超过 4096 字节。以 `equals` 的值为第 0 层，子值最多嵌套 13 层。省略 `not` 时等待相等，传入 `not:true` 时等待不相等。其他取值（含 `false`）无效。路径缺失仍报错，显式 `null` 可以比较，观察值超过比较预算时两种条件都不会命中。`checks` 仍只支持原有写法。
 
 - 纯等待先读取当前位置。已满足时跳过该项，路径缺失时立即停止，不产生帧。未命中则逐帧检查。若需要至少推进一帧，先加一个不带条件的步骤。
 - 非空 `input`、`pointers`、`storage`，显式 `inputTimeMs`（含 0）或 `inputOnly:true` 表示有动作。动作仅在第一帧交付，首帧计入预算。后续帧可延续按住状态。首次命中或路径消失时停止等待。仅指定 `deltaMs` 不强制推进。
@@ -494,13 +509,13 @@ node scripts/playtest-archive.mjs verify grounded.godotrecord
     {"steps":1,"inputOnly":true,"input":[
       {"action":"increment","pressed":true},
       {"action":"increment","pressed":false}
-    ],"until":{"path":"/count","equals":1}},
-    {"steps":3,"until":{"path":"/count","equals":1}}
+    ],"until":{"path":"/count","equals":0,"not":true}},
+    {"steps":3,"until":{"path":"/count","equals":0,"not":true}}
   ]
 }
 ```
 
-将第二项的目标值改为 0 可复现条件失败。此时动作仍执行一次，计数仍为 1，第三项不执行。检查退出码和回执才能区分两组。条件路径缺失时会附加 `diagnostics.code: "path_missing"`、从 0 开始的项下标 `index` 和路径 `path`。
+删除第二项中 `until` 的 `not` 字段可复现条件失败。此时动作仍执行一次，计数仍为 1，第三项不执行。检查退出码和回执才能区分两组。条件路径缺失时会附加 `diagnostics.code: "path_missing"`、从 0 开始的项下标 `index` 和路径 `path`。
 
 脚本根只写 `steps` 或 `actions` 其中之一。额外字段、无效列表或超限条件会在执行前以 `CLI_BAD_ARGS` 退出 2，`diagnostics.path` 定位输入项。使用 `--dry-run` 选择旁档。输入帧和存档写入 API 同样拒绝传错的顶层字段，存档内容中的业务字段名不受此限制。
 
@@ -545,6 +560,8 @@ node scripts/playtest-archive.mjs step branched.godotrecord --timeline another-r
 
 录制先写入私有副本。提交时在同一 SQLite 事务内核对路径、HEAD 和所读内容。历史步续写还会核对待替换的批注和其他分支的引用，再截断并追加。并发操作改变了所读的版本时，过期的命令返回 `E_PLAYTEST_HEAD_CHANGED`。写入回执包含 `previousHead` 和新的 `committedThrough`，指定历史起点时还报告 `from` 和被替换的旧帧数 `replacedSteps`。档案在替换起点记录 `head-replace`，包括旧 HEAD、新末步和输入捕获身份。
 
+普通 `step` 有新增帧就返回 `committedFrameId` 和 `committedRevision`，无需开启渲染检查。`frameId` 仍指指定的起点。若条件未满足或输入后路径缺失，即使退出码为 1，也可能已经写入。先按回执的 `timeline` 和 `committedFrameId` 用 `frame query` 核查实际末帧，避免重复派发。`--dry-run` 的新身份属于有效旁档，主档保持不变。
+
 整份脚本都是在起点已满足的等待，或第一次需要推进之前即发现字段缺失时，不接管输入、不改变线头、历史或反馈。`step` 命中返回成功，缺失退出 1，均报告 `from`、`previousHead`、`replacedSteps: 0`，没有新提交位置。要求交付文件的 `record` 和 `branch` 不生成空文件，纯命中也会以 `no-new-frames` 退出 1。字段缺失优先报条件失败。
 
 已有新帧时，`record`、`branch` 和 `step` 的 `until` 用尽预算或字段缺失，命令先确认已结算帧完整写入，再以退出码 `1` 返回 `ok: false`、`reason: state-condition-not-met` 和实际 `committedThrough`。分支副本可打开并核验，`step` 从历史位置续录时会用这段新前缀替换独占后缀。归档将终止原因写入时间线状态和末帧的 `recording-result`。提交前取消、运行故障或归档冲突会放弃本次续录。发布后回执丢失时只读重开目标，核对修订、帧和实际输入，不要重复发送动作。
@@ -580,7 +597,7 @@ node scripts/playtest-archive.mjs dry-run discard branched.godotrecord
 node scripts/playtest-archive.mjs step run.godotrecord --input input.json --check-render --render-props props.json
 ```
 
-追加或替换后看 `committedFrameId` 与 `committedRevision` 确定实际提交位置。原 `frameId` 仍指步进起点。检查 `renderCheck.status` 区分一致（`match`）、有差异（`mismatch`）、证据不足（`unavailable`）和没有新增帧（`skipped`）。使用 `until`、无法直装目标、错过首绘、节点树截断或无法核对采样位置和旋转所依赖的父级缩放时，检查无法证明一致。检查父级缩放只沿采样节点的祖先向上查找，`visible` 不依赖缩放。比较仅覆盖采样属性，不保证像素一致。
+检查 `renderCheck.status` 区分一致（`match`）、有差异（`mismatch`）、证据不足（`unavailable`）和没有新增帧（`skipped`）。使用 `until`、无法直装目标、错过首绘、节点树截断或无法核对采样位置和旋转所依赖的父级缩放时，检查无法证明一致。检查父级缩放只沿采样节点的祖先向上查找，`visible` 不依赖缩放。比较仅覆盖采样属性，不保证像素一致。
 
 显式检查返回 `mismatch` 或 `unavailable` 时命令退出码为 1。已提交的输入仍然有效，先查回执，避免重复输入。省略 `--check-render` 不做额外采样。
 
@@ -780,7 +797,7 @@ node scripts/build-playtest-kit.mjs --out /tmp/godotai-playtest-kit
 npm pack /tmp/godotai-playtest-kit --pack-destination /tmp
 ```
 
-在消费项目中安装打包后的文件，再从项目目录运行测试。
+在消费项目中安装打包后的文件，再从项目目录运行测试。安装目录下的 [README](../scripts/playtest-kit/README.md) 和 `examples/` 提供计数、跳跃和指针三个可运行示例，包括故意等不到目标后按帧 ID 查询和重演的步骤。
 
 ```sh
 pnpm add -D /tmp/godot-js-playtest-0.1.0.tgz
@@ -877,6 +894,12 @@ export default {
 ```
 
 游戏在 `observe()` 的 `native.uiTargets` 中发布可见控件的稳定 ID 和归一化视口坐标，例如 `{'counter.plus': {x: 0.25, y: 0.5}}`。将录制的指针事件交给 Godot GUI 分发后，在 `native.uiHit` 返回实际接收点击的控件 ID。点击默认要求命中指定 ID，可用 `expectHit` 明确期待的接收者。控件被遮挡时保留实际接收者。控件隐藏或缺失时，测试停在当前已提交帧。动作、结果与失败反馈可以通过同一帧 ID 查阅。真实 Godot 控件的接线可参考 `test:browser:playtest-ui`。
+
+稳定 ID 点击仅用于 `test` 的内联步骤。普通 `step` 使用逻辑输入或指针坐标。归档的 `test-ui-click` 观察绑定结果帧，`beforeFrameId` 指向定位时的帧，`hitSource: "project"` 表示接收信息由项目提供。
+
+- `position:null` 表示未找到目标，没有发送点击。此时省略 `actual`。
+- 已发送时，缺少 `actual` 表示项目没有上报有效的 `native.uiHit`。`actual:null` 表示项目明确报告无接收者。字符串表示项目上报的控件 ID，可对照 `expected` 排查遮挡。
+- `passed` 只表示 ID 匹配。要发现上次 ID 残留或同次点击触发两个控件，可在相应步用 `checks` 分别核对项目提供的接收次数和 `/store/count`。例如连续两次点击后检查接收次数依次为 1、2。用例结果以 `test.ok` 为准。检查失败不会补点。
 
 ### 用 2D 发布模板验收
 

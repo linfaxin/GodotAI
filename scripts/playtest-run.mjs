@@ -14,7 +14,8 @@ import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
 import { resolveBrowserExecutable } from './test/browser-launch.mjs';
-import { playtestArgumentError, playtestClickTarget, readPlaytestActions, readPlaytestInputJSON, validatePreparedInput } from './playtest-action-script.mjs';
+import { playtestArgumentError, playtestClickTarget, readPlaytestActions, readPlaytestInputJSON, validatePreparedInput,
+  validPlaytestLocator } from './playtest-action-script.mjs';
 import { stepSceneQuery, verifiedScene } from './playtest-render.mjs';
 import {
   assertNoPlaytestSwap, assertPlaytestDryRunSnapshot, dryRunOutput, hasPlaytestSwap, markPlaytestDryRun, playtestSwapPath, readPlaytestDryRun,
@@ -212,9 +213,10 @@ export async function runRecordingScript(page, script, tickRate, signal, archive
       signal.throwIfAborted();
       if (step.click !== undefined) {
         const before = await committed();
-        const position = playtestClickTarget(archive.frameTarget('original', before).frame, step.click);
+        const source = archive.frameTarget('original', before);
+        const position = playtestClickTarget(source.frame, step.click);
         const expected = step.expectHit ?? step.click;
-        let through = before, actual = null;
+        let through = before, frameId = source.frameId, actual;
         if (position) {
           const pointer = { device: 'mouse', id: 0, ...position };
           const outcome = await advance({ steps: 1, pointers: [
@@ -222,17 +224,22 @@ export async function runRecordingScript(page, script, tickRate, signal, archive
           ] });
           if (!outcome) return { reason: 'capture-ended' };
           through = await committed();
-          const hit = archive.frameTarget('original', through).frame.native.uiHit;
-          if (typeof hit === 'string') actual = hit;
+          const target = archive.frameTarget('original', through);
+          frameId = target.frameId;
+          const { native } = target.frame;
+          const hit = native.uiHit;
+          // Only an explicit null reports no receiver. IDs use the same syntax as expectHit.
+          if (Object.hasOwn(native, 'uiHit') && (hit === null || validPlaytestLocator(hit))) actual = hit;
         }
-        const { frameId } = archive.frameTarget('original', through);
         const passed = !!position && actual === expected;
-        archive.addObservation('original', through, 'test-ui-click', { locator: step.click, position: position ?? null,
-          expected, actual, passed }, frameId);
+        archive.addObservation('original', through, 'test-ui-click', { locator: step.click, beforeFrameId: source.frameId,
+          position: position ?? null, hitSource: 'project', expected, ...(actual !== undefined && { actual }), passed }, frameId);
         if (!passed) {
-          if (through > 0) archive.addFeedback('original', through, position
-            ? 'Click on ' + step.click + ' hit ' + (actual ?? 'no control') + ', expected ' + expected
-            : 'No visible control for ' + step.click, frameId);
+          const message = !position ? 'No valid target for ' + step.click + '. No click was sent.'
+            : actual === undefined ? 'Project did not report a valid native.uiHit for ' + step.click
+            : actual === null ? 'Project reported no receiver for ' + step.click
+            : 'Project reported ' + actual + ' for ' + step.click + ', expected ' + expected;
+          if (through > 0) archive.addFeedback('original', through, message, frameId);
           return { reason: position ? 'ui-hit-mismatch' : 'ui-target-unavailable' };
         }
         continue;
@@ -700,10 +707,9 @@ export async function stepPlaytest(source, { timeline: requestedTimeline, from, 
         const append = async live => {
           if (live.resolveTimeline(requestedTimeline) !== timeline) throw new PlaytestHeadChangedError('Active playtest branch changed');
           if (live.schemaVersion !== sourceVersion) throw new PlaytestHeadChangedError('Playtest archive format changed');
-          await live.appendAtHead(head, baseSha256 ?? sourceTimelineSha256, committedThrough,
+          const { committedFrameId, committedRevision } = await live.appendAtHead(head, baseSha256 ?? sourceTimelineSha256, committedThrough,
             (first, last) => archive.frames(timeline, first, last), { run, captureId, restoredFrom }, check, start, frameId, window, capture.reason);
-          return { schemaVersion: live.schemaVersion,
-            ...(render && { committedFrameId: live.frameTarget(timeline, committedThrough).frameId, committedRevision: live.revision }),
+          return { schemaVersion: live.schemaVersion, committedFrameId, committedRevision,
             timelineSha256: window > 0 ? await live.timelineDigest(timeline, committedThrough) : capture.timelineSha256 };
         };
         const committed = await withPlaytestTargetLock(main, async () => {

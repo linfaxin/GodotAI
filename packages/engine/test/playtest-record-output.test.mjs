@@ -761,6 +761,12 @@ test('branch copy publication keeps the source and discards failed private write
   await assert.rejects(publishPlaytestCopy(source, destination, append), { code: 'EEXIST' });
 });
 
+function assertHeadReceipt(archive, timeline, through, receipt) {
+  const { frameId } = archive.frameTarget(timeline, through);
+  assert.ok(frameId && archive.revision);
+  assert.deepEqual(receipt, { through, committedFrameId: frameId, committedRevision: archive.revision });
+}
+
 test('HEAD append rolls back every batch on late failure and refuses a changed prefix at the same step', async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-head-write-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -784,6 +790,16 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
   const origin = { run: data.header.recordingRun, captureId: 1 };
   const read = (first, last) => Array.from({ length: last - first + 1 }, (_, index) => branchFrame(first + index));
 
+  await withPlaytestArchiveCopy(filename, path.join(directory, 'missing-id'), async (archive, db) => {
+    // Lose the new frame ID after all frame writes, before the commit can be acknowledged.
+    db.exec(`CREATE TEMP TRIGGER lose_id AFTER INSERT ON archive_revision BEGIN
+      DELETE FROM frame_ids WHERE path='branch' AND step=3; END`);
+    await assert.rejects(archive.appendAtHead(head, prefixSha256, 3, read, origin), { code: 'invalid_archive' });
+    assert.equal(archive.revision, head.source.revision);
+    assert.deepEqual(archive.paths().find(item => item.id === head.id), branch);
+    assert.deepEqual(archive.observations(head.id), []);
+  });
+
   await assert.rejects(writePlaytestArchive(filename, archive => archive.appendAtHead(branch, prefixSha256, 3, read, origin)),
     { code: 'E_PLAYTEST_HEAD_CHANGED' });
   await assert.rejects(writePlaytestArchive(filename, archive => archive.appendAtHead(head, prefixSha256, 35, (first, last) => {
@@ -806,7 +822,9 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
 
   await writePlaytestArchive(filename, async archive => {
     prefixSha256 = await archive.timelineDigest(head.id, head.through);
-    assert.deepEqual(await archive.appendAtHead(head, prefixSha256, 4, read, origin), { through: 4 });
+    const appended = await archive.appendAtHead(head, prefixSha256, 4, read, origin);
+    assertHeadReceipt(archive, head.id, 4, appended);
+    assert.notEqual(appended.committedRevision, head.source.revision);
     await assert.rejects(archive.appendAtHead(head, prefixSha256, 4, read, origin), { code: 'E_PLAYTEST_HEAD_CHANGED' });
     assert.equal(archive.observations(head.id)[0].kind, 'head-append');
     assert.deepEqual(archive.frames('original', 1, 1), [data.frame]);
@@ -814,7 +832,9 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
     const nextHead = atHead(archive, archive.paths().find(item => item.id === 'branch'));
     assert.equal(nextHead.state, 'complete');
     const nextDigest = await archive.timelineDigest(nextHead.id, nextHead.through);
-    await archive.appendAtHead(nextHead, nextDigest, 6, read, origin, undefined, nextHead.through, undefined, 0, 'state-condition-not-met');
+    const partial = await archive.appendAtHead(nextHead, nextDigest, 6, read, origin, undefined, nextHead.through, undefined, 0, 'state-condition-not-met');
+    assertHeadReceipt(archive, nextHead.id, 6, partial);
+    assert.notEqual(partial.committedRevision, appended.committedRevision);
     assert.equal(archive.paths().find(item => item.id === 'branch').state, 'state-condition-not-met');
     const result = archive.observations(nextHead.id, 0, 6).find(note => note.kind === 'recording-result');
     assert.deepEqual(result.data, { ok: false, reason: 'state-condition-not-met', committedThrough: 6, acceptedThrough: 6, firstMissing: 7 });
@@ -859,7 +879,10 @@ for (const version of [1, 2]) test('contract ' + version + ' pins implicit HEAD 
   await writePlaytestArchive(filename, archive => archive.addObservation('original', 1, 'feedback', { text: 'changed' }));
   await assert.rejects(commit(next), { code: 'E_PLAYTEST_HEAD_CHANGED' });
   await assert.rejects(commit(historical), { code: 'E_PLAYTEST_HEAD_CHANGED' });
-  assert.deepEqual(await commit(await prepare('fresh')), { through: 4 });
+  const receipt = await commit(await prepare('fresh'));
+  const reopened = await readPlaytestArchive(filename);
+  try { assertHeadReceipt(reopened.archive, 'original', 4, receipt); }
+  finally { reopened.close(); }
 });
 
 test('historical continuation replaces only an exclusive suffix and rolls back frames and observations together', async t => {
@@ -915,10 +938,11 @@ test('historical continuation replaces only an exclusive suffix and rolls back f
   const pendingAppend = await prepare('original', undefined, frameId);
   assert.equal(pendingAppend.start, oldHead);
   const samePrefix = await prepare('original', from);
-  await commit(identical, samePrefix, oldHead, (first, last) => original.slice(first - 1, last));
+  const sameFrames = await commit(identical, samePrefix, oldHead, (first, last) => original.slice(first - 1, last));
   const rewritten = await readPlaytestArchive(identical);
   try {
-    assert.notEqual(rewritten.archive.frameTarget('original', oldHead).frameId, frameId);
+    assertHeadReceipt(rewritten.archive, 'original', oldHead, sameFrames);
+    assert.notEqual(sameFrames.committedFrameId, frameId);
     assert.equal(await rewritten.archive.timelineDigest('original', oldHead), digest);
   } finally { rewritten.close(); }
   const beforeStaleAppend = await readFile(identical);
@@ -927,11 +951,12 @@ test('historical continuation replaces only an exclusive suffix and rolls back f
   assert.deepEqual(await readFile(identical), beforeStaleAppend);
 
   const refreshed = await prepare('original', from);
-  assert.deepEqual(await commit(filename, refreshed, oldHead), { through: oldHead });
+  const receipt = await commit(filename, refreshed, oldHead);
   await assert.rejects(commit(filename, refreshed, oldHead), { code: 'E_PLAYTEST_HEAD_CHANGED' });
   const reopened = await readPlaytestArchive(filename);
   try {
     const { archive } = reopened;
+    assertHeadReceipt(archive, 'original', oldHead, receipt);
     assert.equal(archive.exportedPlayhead(), undefined);
     assert.deepEqual(archive.frames('original', 1, oldHead), [...original.slice(0, from), ...read(from + 1, oldHead)]);
     assert.deepEqual(archive.frames('keeper', from, from + 1), [frame(from), frame(from + 1, 2)]);

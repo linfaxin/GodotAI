@@ -72,7 +72,13 @@ for (const [error, ...args] of [
   await assert.rejects(stat(swap), { code: 'ENOENT' });
 }
 const first = check('step', main, '--dry-run', '--expect-head', '2', '--input', input);
+assert.equal(first.committedFrameId, frameIdAt(main, 4, '--dry-run'));
+assert.equal(first.committedRevision, check('inspect', main, '--dry-run').revision);
+assert.notEqual(first.committedRevision, originalRevision);
 const second = check('step', main, '--dry-run', '--expect-head', '4', '--input', input);
+assert.equal(second.committedFrameId, frameIdAt(main, 6, '--dry-run'));
+assert.equal(second.committedRevision, check('inspect', main, '--dry-run').revision);
+assert.notEqual(second.committedRevision, first.committedRevision);
 assert.equal(first.swapCreated, true);
 assert.equal(second.swapCreated, false);
 assert.equal(first.committedThrough, 4);
@@ -97,7 +103,8 @@ await writeFile(interrupted, JSON.stringify({ steps: [{ ...press, until: { path:
 const failedTrial = predicateMiss(3, 'step', firstMiss, '--dry-run', '--input', interrupted);
 assert.equal(failedTrial.swapCreated, true);
 assert.deepEqual(failedTrial.diagnostics, { code: 'path_missing', index: 0, path: '/missing' });
-assert.equal(check('frame', 'query', firstMiss, '--dry-run', '--step', '3', '--field', '/count').value, 2);
+assert.equal(failedTrial.committedRevision, check('inspect', firstMiss, '--dry-run').revision);
+assert.equal(check('frame', 'query', firstMiss, '--dry-run', '--step', '3', '--frame-id', failedTrial.committedFrameId, '--field', '/count').value, 2);
 assert.equal(check('verify', firstMiss, '--dry-run').sourceTimelineSha256, failedTrial.timelineSha256);
 assert.equal(check('inspect', firstMiss).revision, originalRevision);
 
@@ -158,6 +165,8 @@ const notes = check('observations', historicalSwap, 'original');
 assert.deepEqual(notes.map(note => [note.kind, note.step]), [['feedback', 2], ['head-replace', 2]]);
 assert.equal(notes[0].data.text, 'retained feedback');
 const newHeadId = frameIdAt(historical, 4, '--dry-run');
+assert.equal(replaced.committedFrameId, newHeadId);
+assert.equal(replaced.committedRevision, check('inspect', historical, '--dry-run').revision);
 assert.notEqual(newHeadId, retiredId);
 const trialVerification = check('verify', historical, '--dry-run', '--step', '4', '--frame-id', newHeadId);
 assert.equal(trialVerification.frameId, newHeadId);

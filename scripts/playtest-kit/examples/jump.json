@@ -1,0 +1,6 @@
+{
+  "steps": [
+    { "steps": 4, "input": [{ "action": "jump", "pressed": true }] },
+    { "steps": 1, "input": [{ "action": "jump", "pressed": false }] }
+  ]
+}
