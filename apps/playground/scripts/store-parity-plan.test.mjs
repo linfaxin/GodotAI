@@ -163,29 +163,44 @@ test('Warm seeks and drag budgets are recomputed from every raw presentation and
 });
 
 function liveReport(candidateId, acceptanceBatchId) {
-  const sessions = ['counter','counter-miss','jump','native','native-2','react','react-2'].map(runId=>({
+  const sessions = ['counter','counter-miss','jump','pointer','native','native-2','react','react-2'].map(runId=>({
     runId,workerState:'native-exited',exit:{runId,reason:'clean-exit',engineOutcome:{kind:'native-exit',code:0}},
   }));
   return {test:'playtest-live',status:'passed',candidateId,acceptanceBatchId,sessions,cases:{
     counter:{runtime:'counter',runId:'counter',checkpoints:{target:1,exitReason:'clean-exit'},
       miss:{runtime:'counter',runId:'counter-miss',checkpoints:{exitReason:'clean-exit'}}},
     jump:{runtime:'jump',runId:'jump',checkpoints:{exitReason:'clean-exit'}},
+    pointer:{runtime:'pointer',runId:'pointer',checkpoints:{exitReason:'clean-exit',
+      retry:{status:'advanced',through:1},operations:[0,1,2].map(count=>({
+        values:{count},receipt:{status:count?'advanced':'paused',through:count},
+        ...(count && {manual:{frameId:'f'+count,store:{count},slot:count}}),
+      }))}},
     native:{runtime:'native',runId:'native',checkpoints:{exitReason:'clean-exit',replacement:{runId:'native-2',exitReason:'clean-exit'}}},
     react:{runtime:'react',runId:'react',checkpoints:{exitReason:'clean-exit',replacement:{runId:'react-2',exitReason:'clean-exit'}}},
   }};
 }
 
-test('Live release evidence requires all four scenarios with the default counter target',()=>{
+test('Live release evidence requires all five scenarios with the default counter target',()=>{
   const result = {release:{candidateId:'a'},batchId:'batch'};
   const report = liveReport('a','batch');
   const {counter,native,react} = report.cases;
   const check = value => checkBrowserReport('live-store',value,result);
   check(report);
   assert.throws(()=>check({...report,test:'playtest-live-counter'}));
-  for (const cases of [undefined,{native,react},{counter},{...report.cases,jump:null}])
+  for (const cases of [undefined,{native,react},{counter},{...report.cases,jump:null},{...report.cases,pointer:null}])
     assert.throws(()=>check({...report,cases}));
   counter.checkpoints.target = 0;
   assert.throws(()=>check(report));
+});
+
+test('Live pointer results must match manual frames and the first retry must be idempotent',()=>{
+  const result = {release:{candidateId:'a'},batchId:'batch'};
+  for (const change of [c=>c.retry.through++, c=>c.operations[1].manual.slot++,
+    c=>c.operations[2].manual.store.count--, c=>delete c.operations[2].manual.frameId]) {
+    const report = liveReport('a','batch');
+    change(report.cases.pointer.checkpoints);
+    assert.throws(()=>checkBrowserReport('live-store',report,result));
+  }
 });
 
 test('Live release evidence requires clean exits for all previews and both restarts',()=>{
@@ -220,7 +235,7 @@ test('Live counter miss requires its own clean Worker exit',()=>{
   assert.throws(check);
 });
 
-test('Live summaries must match seven distinct Worker exits by run ID',()=>{
+test('Live summaries must match eight distinct Worker exits by run ID',()=>{
   const result = {release:{candidateId:'a'},batchId:'batch'};
   const report = liveReport('a','batch');
   const check = () => checkBrowserReport('live-store',report,result);
@@ -397,6 +412,7 @@ test('Aggregate consumes ten suites and independent player reports, rejecting ch
       run.checks=await Promise.all(expectedCheckNames(lane,run.plan).map(name=>invocation(prefix,run,name)));
       for (const {name} of run.plan) {
         const target=prefix+'/'+name+'/';
+        for (const file of extraEvidenceFiles(name)) await put(target+file,'sample');
         if (renderers.includes(name)||['store-history','checkpoint-seek'].includes(name)) {
           await put(target+(name==='checkpoint-seek'?'source':name)+'.godotrecord',prefix+'/'+name);
           if (renderers.includes(name)) {
@@ -409,7 +425,6 @@ test('Aggregate consumes ten suites and independent player reports, rejecting ch
           await put(target+'result.json',liveReport(candidateId,prefix));
         } else {
           const result=report(release,name);
-          for (const file of extraEvidenceFiles(name)) await put(target+file,'sample');
           if (name.startsWith('view-')) {
             await put(target+'reference.godotrecord','archive');
             if (suite==='performance') {
@@ -433,6 +448,24 @@ test('Aggregate consumes ten suites and independent player reports, rejecting ch
         await put(prefix+'/project-tests/result.json',{ok:true,tests:renderers.map(name=>({name,ok:true,capture:{ok:true},
           replay:{ok:true,source:release,original:{externalOrigins:[]}},checks:[{field:'/store/count',actual:0,ok:true},
             {field:'/store/count',actual:1,ok:true},{field:'/assertions/counted',actual:true,ok:true}]}))});
+        for (const name of ['counter','jump','pointer']) await put(prefix+'/examples/'+name+'.godotrecord','example');
+        await put(prefix+'/examples/miss.json',{steps:[{steps:2,until:{path:'/count',equals:99}}]});
+        const example=(end,field,values)=>({
+          capture:{ok:true,releaseId:release.releaseId,committedThrough:end},
+          replay:{ok:true,through:end,source:release,original:{externalOrigins:[]}},
+          queries:values.map(([step,value,frameId])=>({ok:true,found:true,timeline:'original',step,field,value,frameId})),
+        });
+        const counter=example(6,'/count',[[4,2],[6,2,'f6']]);
+        counter.capture.committedThrough=2;
+        counter.step={ok:true,committedThrough:4,committedFrameId:'f4',committedRevision:'r1'};
+        counter.miss={ok:false,reason:'state-condition-not-met',committedThrough:6,committedFrameId:'f6',committedRevision:'r2'};
+        const examples={counter,jump:example(5,'/jumpHeld',[[4,true],[5,false]]),
+          pointer:example(4,'/count',[[3,0],[4,1]])};
+        counter.queries[1].frameId='f4';
+        await put(prefix+'/examples/result.json',examples);
+        await assert.rejects(suiteEvidence(dir,run),/Failed wait query/);
+        counter.queries[1].frameId='f6';
+        await put(prefix+'/examples/result.json',examples);
       }
       run.artifacts=await suiteEvidence(dir,run);
       await put(prefix+'/result.json',run);

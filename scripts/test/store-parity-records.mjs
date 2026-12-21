@@ -44,6 +44,22 @@ export async function verifyStoreRecords(dir, result) {
     return;
   }
   if (lane === '2d' || !['release','performance'].includes(suite)) return;
+  if (lane === 'packed') {
+    const examples = await read(path.join(dir, 'examples/result.json'));
+    for (const name of ['counter', 'jump', 'pointer']) {
+      const report = examples[name];
+      await inspectStoreRecord(path.join(dir, 'examples', name + '.godotrecord'), release, 'native', (archive, through) => {
+        assert.equal(through, report.replay.through);
+        assert.equal(archive.frameTarget('original', report.capture.committedThrough).frameId, report.capture.frameId);
+        for (const query of report.queries)
+          assert.deepEqual(archive.queryFrame('original', query.step, query.field, query.frameId), query);
+        if (name === 'counter') {
+          assert.equal(archive.frameTarget('original', 4).frameId, report.step.committedFrameId);
+          assert.equal(archive.revision, report.miss.committedRevision);
+        }
+      });
+    }
+  }
   for (const name of renderers) {
     const open = (file, check) => inspectStoreRecord(path.join(dir, file), release, name, check);
     if (lane === 'packed') {

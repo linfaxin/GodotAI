@@ -134,6 +134,9 @@ async function checkPackedConsumer({ site, out, fullResults, result, run }) {
       assert.deepEqual(test.replay.original.externalOrigins, []);
     }
     await checkArchiveMismatch({ archive: path.join(fullResults, 'react', 'react.godotrecord'), cli, consumer, isolated, run });
+    const examples = 'packed-playtest-examples.mjs';
+    await copyFile(path.join(root, 'apps/playground/scripts', examples), path.join(consumer, examples));
+    await run('packed-examples', node, [examples, site, path.join(out, 'examples')], isolated);
     assert.deepEqual(archiveHashes(await readStoreSuite(fullResults, 'full', 'release')), result.archives);
     await copyFile(path.join(consumer, 'package-lock.json'), path.join(out, 'consumer-package-lock.json'));
     return { name: manifest.name, version: manifest.version, tarball: packed.filename, sha256: digest(await readFile(tarball)) };

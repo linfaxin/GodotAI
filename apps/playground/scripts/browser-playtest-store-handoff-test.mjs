@@ -110,11 +110,14 @@ async function inspect(file, timeline, n, dryRun = false) {
 
 const held = { steps: 3, until: { path: '/count', equals: 0 } };
 const released = { steps: 3, until: { path: '/count', equals: 1 } };
+const changed = { steps: 3, until: { path: '/count', equals: 0, not: true } };
+// One release changes the count. The same condition as a pure wait must then cost zero frames.
+const release = { ...step('up'), until: changed.until };
 for (const n of counts) {
   const directory = await mkdtemp(path.join(output, n + '-'));
   const source = await scenario(directory, n);
-  const continuous = await save(directory, 'continuous', { steps: [step('down'), held, step('up')] });
-  const handoff = await save(directory, 'handoff', { steps: [held, step('up'), released] });
+  const continuous = await save(directory, 'continuous', { steps: [step('down'), held, release, changed] });
+  const handoff = await save(directory, 'handoff', { steps: [held, release, changed, released] });
   for (const runtime of runtimes) {
     const reader = runtimes.find(other => other !== runtime) ?? runtime;
     const recorded = path.join(directory, runtime + '.godotrecord');
@@ -135,7 +138,7 @@ for (const n of counts) {
       assert.equal(verified.sourceTimelineSha256, branch.timelineSha256);
     }
     if (n === 64) {
-      const wait = await save(directory, 'held', { steps: [held, held] });
+      const wait = await save(directory, 'held', { steps: [held, { steps: 3, until: { ...released.until, not: true } }] });
       const idle = run(runtime, 'step', recorded, '--dry-run', '--frame-id', baseline.pressId, '--expect-head', '2',
         '--input-handoff', 'script', '--input', wait);
       assert.deepEqual([idle.from, idle.previousHead, idle.replacedSteps, idle.swapCreated], [1, 2, 0, false]);

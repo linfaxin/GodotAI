@@ -8,9 +8,9 @@ import { applyStoreBatch, applyStoreRecipe, createGameStoreScope, createStorePub
 import { CAPTURE_FRAME_BYTES, CaptureEventReceiver, frameChecksum, splitCaptureFrame } from './capture-frame-parts.js';
 import { freezePlaytestData, playtestBytes, playtestJSON, type PlaytestObject, type PlaytestValue } from './playtest-data.js';
 import { LIVE_STORE_CHANNEL, MAX_LIVE_STORE_BYTES, MAX_PENDING_INPUTS, liveStoreError, liveStoreJSON, liveStorePredicateJSON, liveStoreSequence, readLiveStoreCommand,
-  playtestList, validPlaytestCondition, validPlaytestInput, type PlaytestCondition,
+  playtestList, validPlaytestCondition, validPlaytestInput, validPlaytestPointer, type PlaytestCondition, type PlaytestPointer,
   type LiveStoreCapabilities, type LiveStoreCommand, type LiveStoreHistoryWireEntry, type LiveStoreOperation, type LiveStoreWireResult } from './live.js';
-export { PLAYTEST_CONDITION_FIELDS, validPlaytestCondition, type PlaytestCondition } from './live.js';
+export { PLAYTEST_CONDITION_FIELDS, validPlaytestCondition, validPlaytestPointer, type PlaytestCondition, type PlaytestPointer } from './live.js';
 import { decodePlaytestStore, encodePlaytestStore } from './archive-store-codec.js';
 import { CHECKPOINT_HISTORY_CHUNK_CHARS, CheckpointHistory, firstRetainedHistoryIndex, fixedHistoryCutoffStep, MAX_CHECKPOINT_HISTORY_BYTES,
   MAX_DENSE_STORE_COMMITS_PER_STEP, MAX_DENSE_STORE_HISTORY_BYTES, MAX_DETAILED_STORE_COMMITS_PER_STEP, MAX_STORE_COMMITS_PER_STEP,
@@ -49,25 +49,8 @@ export interface PlaytestEntry {
   };
 }
 export type PlaytestInput = { action: string; pressed: boolean; cause?: 'focus-lost' | 'takeover' };
-export type PlaytestPointer = {
-  device: 'mouse' | 'touch';
-  id: number;
-  phase: 'down' | 'move' | 'up' | 'cancel';
-  x: number;
-  y: number;
-};
 const pointerEffect = 'playtest-pointer';
 const storageEffect = 'playtest-storage-kv';
-
-export function validPlaytestPointer(value: unknown, logicalTouch = false): value is PlaytestPointer {
-  if (!isObject(value)) return false;
-  const { device, id, phase, x, y } = value;
-  return Object.keys(value).length === 5 && (device === 'mouse' || device === 'touch')
-    && typeof id === 'number' && Number.isSafeInteger(id)
-    && (device === 'touch' ? logicalTouch === true || id >= 0 && id <= 65535 : id === 0)
-    && (phase === 'down' || phase === 'move' || phase === 'up' || phase === 'cancel')
-    && typeof x === 'number' && x >= 0 && x <= 1 && typeof y === 'number' && y >= 0 && y <= 1;
-}
 
 function pointerIdentity(pointer: PlaytestPointer) { return pointer.device + ':' + pointer.id; }
 
@@ -151,13 +134,17 @@ export function playtestStepHasAction(advance: PlaytestStepRequest): boolean {
 
 // Own the validated target once per batch. The observed subtree can be much larger.
 function prepareCondition(until: PlaytestCondition) {
-  return { path: until.path, expected: playtestJSON(until.equals) };
+  return { path: until.path, expected: playtestJSON(until.equals), not: until.not === true };
 }
 
 function checkCondition(store: PlaytestObject, condition: ReturnType<typeof prepareCondition>): 'matched' | 'missing' | 'wait' {
   const value = selectStoreValue<PlaytestValue>(store, condition.path);
   if (value === undefined) return 'missing';
-  return liveStorePredicateJSON(value) === condition.expected ? 'matched' : 'wait';
+  const actual = liveStorePredicateJSON(value);
+  // A value outside the comparison budget proves neither equality nor inequality.
+  if (actual === undefined) return 'wait';
+  const matched = condition.not ? actual !== condition.expected : actual === condition.expected;
+  return matched ? 'matched' : 'wait';
 }
 
 export function playtestCondition(store: PlaytestObject, until: PlaytestCondition) {
@@ -1433,6 +1420,7 @@ type LiveOperation = {
   kind: 'pause' | 'resume' | 'step';
   inputTimeMs?: number;
   until?: ReturnType<typeof prepareCondition>;
+  firstInput?: { at: number; keys: PlaytestInput[]; pointers: boolean };
 };
 
 type PendingStep = {
@@ -1733,6 +1721,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private liveCapabilities(): LiveStoreCapabilities {
     const qualified = !!this.game.staged && this.configured && (this.mode === 'idle' || this.mode === 'live');
     return { interpreted: true, pause: qualified, physics: qualified,
+      pointers: qualified && this.game.contract.pointers === true,
       inputOnly: qualified && this.game.contract.inputFrames === true && !!this.game.applyInput };
   }
 
@@ -1789,12 +1778,15 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     const intent = playtestJSON(until ? { ...mutation, until } : mutation);
     if (previous) return previous.intent === intent ? {ok:true,result:previous.receipt} : liveStoreError('operation_conflict');
     if (operationId <= this.liveOperationHead) return liveStoreError('operation_expired');
-    if (!this.liveCapabilities().pause) return liveStoreError('unsupported');
+    const capabilities = this.liveCapabilities();
+    if (!capabilities.pause) return liveStoreError('unsupported');
     if (this.activeLiveOperation || this.settling || this.pendingStep && mutation.kind !== 'pause') return liveStoreError('busy');
 
     let precheck;
     if (mutation.kind === 'step') {
-      if (!this.livePaused || mutation.inputOnly && !this.liveCapabilities().inputOnly)
+      const { pointers } = mutation;
+      if (pointers?.length && !capabilities.pointers) return liveStoreError('unsupported');
+      if (!this.livePaused || mutation.inputOnly && !capabilities.inputOnly)
         return liveStoreError('not_ready');
       if (mutation.input?.some(edge => !this.game.contract.actions.includes(edge.action)) ||
         mutation.inputTimeMs !== undefined && (!this.game.contract.inputFrames || mutation.inputTimeMs < this.inputTimeMs) ||
@@ -1802,8 +1794,17 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         this.step > Number.MAX_SAFE_INTEGER - mutation.steps)
         return liveStoreError('invalid_input');
       if (until && !playtestStepHasAction(mutation)) precheck = checkCondition(this.game.store.value as PlaytestObject, until);
-      if ((!precheck || precheck === 'wait') && !mutation.inputOnly && this.game.store.nextTickEffectCount + this.inputEffects.size > 64)
+      const store = this.game.store;
+      if ((!precheck || precheck === 'wait') && !mutation.inputOnly
+        && store.nextTickEffectCount + this.inputEffects.size + (pointers?.length ?? 0) > 64)
         return liveStoreError('invalid_input');
+      if (pointers?.length) {
+        // Never finish a human gesture or leave a scripted one for a physical release.
+        if (store.hasPendingPointer || store.activePointers()?.length) return liveStoreError('busy');
+        const logicalTouch = this.game.contract.version === 2;
+        if (applyPointers([], pointers, logicalTouch)?.length !== 0 || !store.queuePointers(pointers, false, logicalTouch))
+          return liveStoreError('invalid_input');
+      }
     }
     const operation: LiveOperation = { intent, kind:mutation.kind, target: this.pendingStep?.step ?? this.settled, receipt: {kind:'operation',owner,operationId,
       from:this.settled,through:this.settled,simulationStep:this.game.store.step,paused:this.livePaused,status:'pending'} };
@@ -1822,7 +1823,8 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       else {
         operation.target = this.settled + mutation.steps;
         operation.inputTimeMs = mutation.inputTimeMs ?? this.inputTimeMs;
-        this.queueScriptedInput(mutation.input ?? []);
+        if (mutation.input?.length || mutation.pointers?.length)
+          operation.firstInput = { at: this.inputs.length, keys: mutation.input ?? [], pointers: !!mutation.pointers?.length };
         if (mutation.inputOnly) this.consumeInputFrame(this.lastClock!);
         else {
           try {
@@ -1838,6 +1840,10 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   private completeLive(status: LiveStoreOperation['status'], reason?: LiveStoreOperation['reason']) {
     const operation = this.activeLiveOperation;
     if (!operation) return;
+    // Before the first step, the only queued pointers belong to this closed gesture.
+    // No physical press was active at admission and paused previews reject new presses.
+    if (operation.firstInput?.pointers) this.game.store.releasePointers(true);
+    operation.firstInput = undefined;
     this.activeLiveOperation = undefined;
     this.livePaused = status !== 'resumed';
     operation.receipt = { ...operation.receipt, status, through:this.settled, simulationStep:this.game.store.step,
@@ -2777,7 +2783,16 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
   }
 
   private prepareInput(simulationStep: number, source?: PlaytestFrame): PendingStep {
-    const inputLimit = this.activeLiveOperation?.kind === 'step' ? MAX_PENDING_INPUTS : this.inputs.length;
+    const live = this.activeLiveOperation;
+    if (live?.firstInput) {
+      const { at, keys } = live.firstInput;
+      live.firstInput = undefined;
+      // Take ownership only when the step starts. Later physical releases stay behind the script.
+      const releases = this.inputs.splice(at);
+      this.queueScriptedInput(keys);
+      for (const edge of releases) if (!keys.some(key => key.action === edge.action)) this.inputs.push(edge);
+    }
+    const inputLimit = live?.kind === 'step' ? MAX_PENDING_INPUTS : this.inputs.length;
     const input = source ? source.input.slice() : this.inputs.slice(0, inputLimit);
     const consumedInput = source ? 0 : input.length;
     if (this.transfer) input.unshift(...this.takeoverReleases());

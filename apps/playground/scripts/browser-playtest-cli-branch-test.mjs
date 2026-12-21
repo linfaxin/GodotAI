@@ -164,6 +164,7 @@ const firstStep = check(...stepArgs(5));
 const secondStep = check(...stepArgs(7));
 assert.equal(firstStep.committedThrough, 7);
 assert.equal(secondStep.committedThrough, 9);
+assert.notEqual(firstStep.committedRevision, secondStep.committedRevision);
 assert.equal(firstStep.sourceTimelineSha256, branch.timelineSha256);
 assert.equal(secondStep.sourceTimelineSha256, firstStep.timelineSha256);
 
@@ -175,6 +176,8 @@ const losers = race.filter(result => result.status === 'rejected');
 assert.equal(winners.length, 1, JSON.stringify(race));
 assert.equal(losers.length, 1);
 assert.match(losers[0].reason.stderr, /E_PLAYTEST_HEAD_CHANGED/);
+assert.equal(losers[0].reason.stdout, '');
+assert.doesNotMatch(losers[0].reason.stderr, /committedFrameId|committedRevision/);
 const winner = JSON.parse(winners[0].value.stdout);
 assert.equal(winner.previousHead, 9);
 assert.equal(winner.committedThrough, 11);
@@ -192,6 +195,11 @@ assert.equal(headVerification.sourceTimelineSha256, stepMiss.timelineSha256);
 assert.equal(check('verify', stepped, '--timeline', 'original').sourceTimelineSha256, originalVerification.sourceTimelineSha256);
 const appended = await readPlaytestArchive(stepped);
 try {
+  for (const receipt of [firstStep, secondStep, winner, stepMiss]) {
+    assert.equal(receipt.timeline, 'manual');
+    assert.equal(receipt.committedFrameId, appended.archive.frameTarget('manual', receipt.committedThrough).frameId);
+  }
+  assert.equal(stepMiss.committedRevision, appended.archive.revision);
   assert.deepEqual(appended.archive.paths().map(path => [path.id, path.through, path.state]),
     [['manual', 14, 'state-condition-not-met'], ['original', 4, 'complete']]);
   assert.deepEqual(appended.archive.frames('manual', 6, 14).map(frame => frame.store.count), [3, 3, 4, 4, 5, 5, 5, 5, 5]);
@@ -289,7 +297,13 @@ for (const backend of godot ? ['web', 'native'] : ['web']) {
       const timeline = operation === 'branch' ? 'count' : 'original';
       const { archive, close } = await readPlaytestArchive(out, { stateOnly: true });
       try {
-        const { frame } = archive.frameTarget(timeline, start + 1);
+        const { frame, frameId } = archive.frameTarget(timeline, start + 1);
+        if (operation === 'step') {
+          assert.equal(receipt.committedFrameId, frameId);
+          assert.notEqual(receipt.committedFrameId, seedBefore.frames[start]);
+          assert.equal(receipt.committedRevision, archive.revision);
+          assert.notEqual(receipt.committedRevision, seedBefore.revision);
+        }
         assert.equal(frame.kind, 'input-only');
         assert.equal(frame.simulationStep, start);
         assert.equal(frame.store.count, 1);
@@ -334,7 +348,11 @@ for (const backend of godot ? ['web', 'native'] : ['web']) {
   const trial = path.join(output, 'zero-trial-' + backend + '.godotrecord');
   await copyFile(seed, trial);
   const trialWait = await script('zero-trial-' + backend, [{ steps: 3, until: { path: '/count', equals: 0 } }]);
-  const zeroTrial = () => check('step', trial, '--dry-run', '--from', '1', '--input', trialWait, ...flags);
+  const zeroTrial = () => {
+    const receipt = check('step', trial, '--dry-run', '--from', '1', '--input', trialWait, ...flags);
+    assert(!Object.hasOwn(receipt, 'committedFrameId') && !Object.hasOwn(receipt, 'committedRevision'));
+    return receipt;
+  };
   const first = zeroTrial();
   assert.equal(first.swapCreated, false);
   assert.equal(first.effectivePath, undefined);

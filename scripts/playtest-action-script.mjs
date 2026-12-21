@@ -28,7 +28,7 @@ export function checkInputFields(value, fields, path) {
   }
 }
 
-const locator = value => typeof value === 'string' && /^[a-zA-Z][a-zA-Z0-9_.-]{0,79}$/.test(value);
+export const validPlaytestLocator = value => typeof value === 'string' && /^[a-zA-Z][a-zA-Z0-9_.-]{0,79}$/.test(value);
 
 export function parsePlaytestActions(script, { ui = false, path = '' } = {}) {
   checkInputFields(script, ['steps', 'actions'], path);
@@ -55,7 +55,7 @@ export function parsePlaytestActions(script, { ui = false, path = '' } = {}) {
       actions.push({ key, holdSteps, waitSteps });
     } else if (ui && item && Object.hasOwn(item, 'click')) {
       checkInputFields(item, ['click', 'expectHit'], at);
-      if (!locator(item.click) || item.expectHit !== undefined && !locator(item.expectHit))
+      if (!validPlaytestLocator(item.click) || item.expectHit !== undefined && !validPlaytestLocator(item.expectHit))
         throw playtestArgumentError('Invalid playtest click locator', at);
       total++;
     } else {

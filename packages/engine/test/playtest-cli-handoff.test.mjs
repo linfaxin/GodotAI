@@ -265,10 +265,11 @@ test('native delta alone permits a zero-step wait, while explicit input times re
 });
 
 test('native counts a single input-only action before testing its condition, ignoring fabricated match flags', async () => {
-  for (const success of [false, true]) {
+  const notEqual = equals => ({ steps: 3, until: { path: '/count', equals, not: true } });
+  for (const [wait, success] of [[waitFor(0), false], [waitFor(1), true], [notEqual(0), true], [notEqual(1), false]]) {
     let deliveries = 0;
     const input = [{ ...release, pressed: true }, release];
-    const advances = [waitFor(0), { ...waitFor(success ? 1 : 0, 1), inputOnly: true, input }, waitFor(1)];
+    const advances = [waitFor(0), { ...wait, steps: 1, inputOnly: true, input }, wait];
     const { result, commands, captured } = await native({ advances }, [], event =>
       event.command === 'capture-step' ? { ...event, matched: !success } : event, store => ({
       contract: { ...contract, inputFrames: true },

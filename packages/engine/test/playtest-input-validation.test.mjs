@@ -69,9 +69,12 @@ test('the script condition uses path and a 4096-byte JSON budget, without restri
   const target = { path: '/count', equals: 'é'.repeat(2047) };
   assert.equal(wait(target).steps[0].until.equals, target.equals);
   assert.throws(() => wait({ ...target, equals: target.equals + 'x' }), { code: 'CLI_BAD_ARGS' });
-  assert.throws(() => wait({ ...target, not: true }), bad('/steps/0/until/not'));
+  assert.deepEqual(wait({ ...target, not: true }).steps[0].until, { ...target, not: true });
+  assert.throws(() => wait({ ...target, not: true, equals: target.equals + 'x' }), bad('/steps/0'));
+  for (const not of [false, 'true', 1, null, undefined]) assert.throws(() => wait({ ...target, not }), bad('/steps/0'));
+  assert.throws(() => wait({ ...target, not: true, extra: true }), bad('/steps/0/until/extra'));
   assert.throws(() => wait({ field: '/count', equals: 1 }), bad('/steps/0/until/field'));
-  assert.equal(wait({ path: '', equals: { events: [], dryRun: true } }).kind, 'manual');
+  assert.equal(wait({ path: '', equals: { events: [], dryRun: true, not: false } }).kind, 'manual');
 });
 
 test('manual and Live conditions fit the project channel before any step runs', () => {

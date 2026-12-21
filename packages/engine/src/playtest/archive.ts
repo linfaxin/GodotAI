@@ -3181,9 +3181,13 @@ export class PlaytestArchive {
       if (retention) this.pruneWindow(id, retention);
       check();
       const updatedAt = writeArchiveUpdatedAt(this.db);
+      const committedFrameId = this.idAt(id, through);
+      const committedRevision = this.revision;
+      if (!committedFrameId || !committedRevision)
+        throw new PlaytestArchiveError('invalid_archive', 'Missing continuation result identity');
       this.db.exec('COMMIT');
       this.committedTime = updatedAt;
-      return { through };
+      return { through, committedFrameId, committedRevision };
     } catch (error) {
       try { this.db.exec('ROLLBACK'); } catch { /* SQLite may already have rolled back an I/O failure. */ }
       this.version = version;

@@ -18,7 +18,7 @@ const templates = ['native', 'react'];
 const negative = 'reject-mismatched-archive';
 const packedChecks = ['sdk-pack-consumers', 'build-playtest-kit', 'pack-playtest-kit', 'install-playtest-kit',
   ...templates.flatMap(renderer => ['inspect', 'replay', 'materialize'].map(name => name + '-' + renderer)),
-  'rebuild-installed-projects', 'query-original-archive', 'query-mismatched-archive', negative];
+  'rebuild-installed-projects', 'query-original-archive', 'query-mismatched-archive', negative, 'packed-examples'];
 
 export function machineEvidence(device) {
   return { platform:process.platform, arch:process.arch, node:process.version,
@@ -144,7 +144,7 @@ export function checkBrowserReport(name, report, result) {
     assert.equal(report.status, 'passed');
     assert.equal(report.candidateId, release.candidateId);
     assert.equal(report.acceptanceBatchId, result.batchId);
-    assert.deepEqual(Object.keys(report.cases ?? {}).sort(), ['counter', 'jump', 'native', 'react']);
+    assert.deepEqual(Object.keys(report.cases ?? {}).sort(), ['counter', 'jump', 'native', 'pointer', 'react']);
     assert(Array.isArray(report.sessions), 'Missing Live Worker sessions');
     const sessions = new Map(report.sessions.map(session => [session.runId, session]));
     assert.equal(sessions.size, report.sessions.length, 'Duplicate Live Worker session');
@@ -167,6 +167,19 @@ export function checkBrowserReport(name, report, result) {
       }
     }
     assert.equal(report.cases.counter.checkpoints?.target, 1);
+    const { operations, retry } = report.cases.pointer.checkpoints;
+    assert.equal(operations.length, 3);
+    assert.equal(operations[0].values.count, 0);
+    assert.deepEqual(retry, operations[1].receipt);
+    for (const i of [1, 2]) {
+      const { receipt, manual, values } = operations[i];
+      assert.equal(receipt.status, 'advanced');
+      assert.equal(receipt.through, operations[i - 1].receipt.through + 1);
+      assert.equal(values.count, i);
+      assert(manual.frameId);
+      assert.equal(manual.slot, i);
+      assert.deepEqual(manual.store, values);
+    }
     const miss = report.cases.counter.miss;
     assert.equal(miss?.runtime, 'counter', 'Missing Live counter miss scenario');
     checkExit('counter miss', miss.runId, miss.checkpoints);
@@ -201,6 +214,7 @@ const archiveCases = { native:'native.godotrecord', react:'react.godotrecord',
   'store-history':'store-history.godotrecord', 'checkpoint-seek':'source.godotrecord' };
 
 export function extraEvidenceFiles(name) {
+  if (name === 'live-store') return ['pointer.godotrecord'];
   if (name === 'archive-version') return ['historical.godotrecord'];
   if (name === 'store-jump') return ['store.godotrecord', 'branched.godotrecord'];
   if (name === 'moving-platform') return ['workbench-branch.godotrecord', 'refusing-clip.godotrecord'];
@@ -318,6 +332,32 @@ export async function suiteEvidence(dir, result) {
       assert.deepEqual(test.checks.map(check => [check.field, check.actual, check.ok]),
         [['/store/count',0,true],['/store/count',1,true],['/assertions/counted',true,true]]);
     }
+    const examples = await json(await add('examples/result.json'));
+    assert.deepEqual(await json(await add('examples/miss.json')), { steps: [{ steps: 2, until: { path: '/count', equals: 99 } }] });
+    for (const [name, end, queries] of [
+      ['counter', 6, [[4, '/count', 2], [6, '/count', 2]]],
+      ['jump', 5, [[4, '/jumpHeld', true], [5, '/jumpHeld', false]]],
+      ['pointer', 4, [[3, '/count', 0], [4, '/count', 1]]],
+    ]) {
+      await add('examples/' + name + '.godotrecord');
+      const report = examples[name];
+      assert(report.capture.ok && report.replay.ok);
+      assert.equal(report.capture.releaseId, result.release.releaseId);
+      assert.equal(report.replay.source.releaseId, result.release.releaseId);
+      assert.deepEqual(report.replay.original.externalOrigins, []);
+      assert.equal(report.capture.committedThrough, name === 'counter' ? 2 : end);
+      assert.equal(report.replay.through, end);
+      assert(report.queries.every(query => query.ok && query.found && query.timeline === 'original'));
+      assert.deepEqual(report.queries.map(({ step, field, value }) => [step, field, value]), queries);
+    }
+    const { step, miss, queries } = examples.counter;
+    assert(step.ok && step.committedThrough === 4 && step.committedFrameId && step.committedRevision);
+    assert.equal(miss.ok, false);
+    assert.equal(miss.reason, 'state-condition-not-met');
+    assert.equal(miss.committedThrough, 6);
+    assert(miss.committedFrameId && miss.committedRevision);
+    assert.notEqual(miss.committedRevision, step.committedRevision);
+    assert.equal(queries[1].frameId, miss.committedFrameId, 'Failed wait query must use the committed frame ID');
   }
   return artifacts;
 }
