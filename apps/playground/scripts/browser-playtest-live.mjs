@@ -178,7 +178,17 @@ export async function stopAndWait(call, runId, checkpoint) {
   }
 }
 
-async function runOriginal(page, call, site, runtime, checkpoints, target, full) {
+// Feed the same steps to an isolated Live preview and both CLI backends.
+export function counterConditionSteps(expected) {
+  return [
+    { steps: 3, until: { path: '/count', equals: 0 } },
+    { steps: 1, inputOnly: true, input: [{ action: 'increment', pressed: true }, { action: 'increment', pressed: false }],
+      until: { path: '/count', equals: expected } },
+    { steps: 3, until: { path: '/count', equals: 1 } },
+  ];
+}
+
+async function runOriginal(page, call, site, runtime, checkpoints, target, full, miss) {
   const counter = runtime === 'counter';
   const template = path.join(site, 'playtest', counter ? 'native-template.json' : 'store-template.json');
   const { files } = JSON.parse(await readFile(template, 'utf8'));
@@ -211,7 +221,7 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full)
   checkpoints.owner = owner;
   const operations = checkpoints.operations = [];
   let last;
-  async function perform(action, expected = 'advanced', loseReply = false) {
+  async function perform(action, expected = 'advanced', loseReply = false, steps = action.steps) {
     await assertCurrentRun(call, run);
     const key = { runId, owner, operationId: operations.length + 1 };
     const record = { key, action, expected, snapshotVerified: false };
@@ -229,7 +239,6 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full)
     assert(receipt.paused);
     if (loseReply) assert(record.queried);
     if (last) {
-      const steps = action.until ? 0 : action.steps;
       assert.equal(receipt.from, last.through);
       assert.equal(receipt.through, last.through + steps);
       assert.equal(receipt.simulationStep, last.simulationStep + (action.inputOnly ? 0 : steps));
@@ -255,17 +264,27 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full)
     checkpoints.target = target;
     let { count } = paused;
     assert.equal(count, 0);
-    while (count < target) {
-      const next = await perform({
-        kind: 'step', steps: 1, inputOnly: true,
-        input: [{ action: 'increment', pressed: true }, { action: 'increment', pressed: false }],
-      }, 'advanced', full && count === 0);
-      assert.equal(next.count, count + 1, 'One increment must add exactly one');
-      count = next.count;
-    }
-    for (const [path, expected] of [['/count', 'matched'], ['/cnt', 'path_missing']]) {
-      const snapshot = await perform({ kind: 'step', steps: 3, until: { path, equals: target } }, expected);
-      assert.equal(snapshot.count, target);
+    if (full) {
+      for (const [index, action] of counterConditionSteps(miss ? 0 : 1).entries()) {
+        const expected = index === 1 && miss ? 'condition_not_met' : 'matched';
+        const snapshot = await perform({ kind: 'step', ...action }, expected, index === 1, Number(index === 1));
+        assert.equal(snapshot.count, Number(index > 0));
+        if (last.status !== 'matched') break;
+      }
+      assert.equal(operations.length - 1, miss ? 2 : 3); // exclude pause
+    } else {
+      while (count < target) {
+        const next = await perform({
+          kind: 'step', steps: 1, inputOnly: true,
+          input: [{ action: 'increment', pressed: true }, { action: 'increment', pressed: false }],
+        });
+        assert.equal(next.count, count + 1, 'One increment must add exactly one');
+        count = next.count;
+      }
+      for (const [path, expected] of [['/count', 'matched'], ['/cnt', 'path_missing']]) {
+        const snapshot = await perform({ kind: 'step', steps: 3, until: { path, equals: target } }, expected, false, 0);
+        assert.equal(snapshot.count, target);
+      }
     }
   } else {
     const step = (steps, input) => perform({ kind: 'step', steps, ...(input && { input }) });
@@ -292,7 +311,7 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full)
   return { runId, runConfigurationHash };
 }
 
-async function runCase(browser, editor, preview, runtime, { site, output, counterTarget, full }) {
+async function runCase(browser, editor, preview, runtime, { site, output, counterTarget, full, miss = false }) {
   const original = runtime === 'counter' || runtime === 'jump';
   // Live checks state and keyboard input. Keep the layout while reducing software raster work.
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 0.5 });
@@ -324,7 +343,7 @@ async function runCase(browser, editor, preview, runtime, { site, output, counte
       { waitUntil: 'domcontentloaded', timeout: 90_000 });
     await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available', null, { timeout: 75_000 });
     if (original) {
-      const proof = await runOriginal(page, call, site, runtime, checkpoints, counterTarget, full);
+      const proof = await runOriginal(page, call, site, runtime, checkpoints, counterTarget, full, miss);
       assert.deepEqual(errors, []);
       assert.deepEqual(archiveWorkers, []);
       return { runtime, ...proof, checkpoints, archiveWorkers, errors };
@@ -537,10 +556,14 @@ export async function runLiveCases({ site = defaultTestDirectory(), output, coun
       browser = await launchBrowser({ browser: 'chromium', args: ['--no-sandbox', '--disable-dev-shm-usage'] });
       for (const runtime of full ? ['counter', 'jump', 'native', 'react'] : [scenario]) {
         cases[runtime] = await runCase(browser, editor, preview, runtime, { site, output, counterTarget, full });
+        if (full && runtime === 'counter') {
+          cases.counter.miss = await runCase(browser, editor, preview, runtime, { site, output, counterTarget, full, miss: true });
+          assert.notEqual(cases.counter.runId, cases.counter.miss.runId);
+        }
         console.error('Live preview passed:', runtime);
       }
       report = await withAcceptanceContext({ test, status: 'passed', cases }, { directory: site, browser });
-      for (const proof of Object.values(cases)) {
+      for (const proof of Object.values(cases).concat(full ? [cases.counter.miss] : [])) {
         const actual = report.sessions.find(session => session.runId === proof.runId);
         assert.equal(actual?.runConfigurationHash, proof.runConfigurationHash);
         assert.equal(actual.runConfiguration.playtestPurpose, undefined, 'Live controls must execute in an ordinary preview');

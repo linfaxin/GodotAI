@@ -5,7 +5,8 @@ import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
 import type { PlaytestHeader, PlaytestSiteDocument } from '@godot-js/engine/playtest/archive';
 import type { PlaytestFrame, PlaytestState, PlaytestStepRequest } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
-import { PlaytestCandidateComparison, PlaytestCommandRejected, PlaytestSession, requiresCommitComparison, type PlaytestCandidateMode, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
+import { playtestCondition, playtestStepHasAction } from '@godot-js/engine/playtest/game';
+import { playtestStepOutcome, PlaytestCandidateComparison, PlaytestCommandRejected, PlaytestSession, requiresCommitComparison, type PlaytestCandidateMode, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
 import { prepareArchivedPlaytest, prepareBrowserArtifact } from '@godot-js/project-tools/browser';
 import { readPlaytestBaseline } from './playtest-preview-context';
 
@@ -21,7 +22,7 @@ let runner: WorkerPreviewRunner | undefined;
 let session: PlaytestSession;
 let recorder: PlaytestRecording | undefined;
 let manualStep: { captureId: number; step?: number; takeoverRequest?: number;
-  last?: Pick<PlaytestFrame, 'step' | 'clock'>; draw?: ReturnType<typeof firstScene> } | undefined;
+  last?: PlaytestFrame; draw?: ReturnType<typeof firstScene> } | undefined;
 let write: { contractVersion: PlaytestHeader['contract']['version']; compareCommits: boolean; inputHandoff?: 'script' } | undefined;
 
 type SceneQuery = Pick<GameProbeInput, 'props' | 'tree'>;
@@ -151,7 +152,7 @@ const playtestCLI = {
       if (event.kind === 'frame' && event.frame && captureId !== undefined && event.captureId === captureId) {
         capture.frame(event.frame);
         if (manualStep?.captureId === captureId && recorder === capture)
-          manualStep.last = { step: event.frame.step, clock: event.frame.clock };
+          manualStep.last = event.frame;
       }
       if (event.kind === 'run-exited' || event.kind === 'capture-ended' && event.captureId === captureId)
         void capture.end(event.reason ?? event.kind);
@@ -164,8 +165,6 @@ const playtestCLI = {
       if (branch && (write.compareCommits || inputHandoff) && (receipt.step !== branch.cut || receipt.positionId !== 0))
         throw Error('takeover-position-unconfirmed');
       if (inputHandoff && !receipt.request) throw Error('input-handoff-unconfirmed');
-      if (branch && manual && receipt.manual !== true)
-        throw Error('This archived build supports keyboard actions for branch recording. Use an actions script.');
       if (receipt.command !== command || !receipt.captureId || receipt.captureId !== captureId || manual && receipt.manual !== true || branch && manual && receipt.step !== branch.cut)
         throw Error('Recording did not receive the requested input capture identity');
       if (manual) manualStep = { captureId: receipt.captureId,
@@ -177,15 +176,24 @@ const playtestCLI = {
   },
 
   async stepRecording(advance: PlaytestStepRequest, first?: FirstScene) {
-    const capture = recorder;
-    if (!capture || capture.stopping) return;
-    const script = manualStep?.takeoverRequest ? { takeoverRequest: manualStep.takeoverRequest, fromStep: manualStep.step! } : undefined;
+    const capture = recorder, position = manualStep;
+    if (!capture || capture.stopping || !position) return;
+    // The host checked all leading waits before takeover. After a real advance,
+    // check the subscribed frame, even while its archive write is pending.
+    if (position.last && advance.until && !playtestStepHasAction(advance)) {
+      const state = playtestCondition(position.last.store, advance.until);
+      if (state !== 'wait') return state === 'matched' ? 'complete' : 'missing';
+    }
+    const from = capture.receivedThrough;
+    const script = position.takeoverRequest ? { takeoverRequest: position.takeoverRequest, fromStep: from } : undefined;
     // Both requests go through the same control port. Do not await the probe here.
-    if (manualStep) manualStep.draw = first && !advance.until
-      ? firstScene(first, capture.receivedThrough + advance.steps).catch(() => undefined) : undefined;
+    position.draw = first && !advance.until
+      ? firstScene(first, from + advance.steps).catch(() => undefined) : undefined;
     const receipt = await session.captureStep(advance, script);
-    if (manualStep && recorder === capture) manualStep.step = receipt.step;
-    if (!capture.stopping) return receipt;
+    if (capture.stopping || recorder !== capture || manualStep !== position) return;
+    const outcome = playtestStepOutcome(advance, from, receipt.step, position.last);
+    position.step = receipt.step;
+    return outcome;
   },
 
   async recordingScene() {
@@ -223,7 +231,7 @@ const playtestCLI = {
     try {
       const takeoverRequest = manualStep?.takeoverRequest;
       const receipt = await session.send('end-recording', takeoverRequest ? { takeoverRequest } : {});
-      if (receipt.command !== 'end-recording' || receipt.step !== capture.receivedThrough
+      if (receipt.command !== 'end-recording' || receipt.reason !== undefined || receipt.step !== capture.receivedThrough
         || manualStep && receipt.captureId !== undefined && receipt.captureId !== manualStep.captureId)
         return capture.end('recording-unconfirmed');
       return { ...await capture.end(), observedThrough: receipt.step };

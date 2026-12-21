@@ -167,6 +167,9 @@ export function checkBrowserReport(name, report, result) {
       }
     }
     assert.equal(report.cases.counter.checkpoints?.target, 1);
+    const miss = report.cases.counter.miss;
+    assert.equal(miss?.runtime, 'counter', 'Missing Live counter miss scenario');
+    checkExit('counter miss', miss.runId, miss.checkpoints);
   }
   if (name === '2d-playtest') {
     assert.equal(report.independent.source.releaseId, release.releaseId);

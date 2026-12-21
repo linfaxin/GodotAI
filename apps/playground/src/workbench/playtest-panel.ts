@@ -2691,10 +2691,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       };
       if (!await canCommit()) return superseded();
       let replaced: PlaytestSessionEvent | undefined;
+      let supersededBeforeCommit = false;
       try {
         replaced = await replayArchiveFrame(storage, source, item, anchor, previousOwner, signal, selection, {
           onRestore, compareCommits: previousOwner.comparingCommits, sourceEnd, inPlace: { from: previous.step, beforeCommit: async () => {
-            if (!await canCommit()) throw Error('定位目标已改变');
+            if (!await canCommit()) {
+              supersededBeforeCommit = true;
+              throw Error('定位目标已改变');
+            }
           } },
         });
       } catch (error) {
@@ -2706,6 +2710,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
             frameIdControl.value = '';
             syncStepRange();
           }
+          // The old position is drawn again. Let the scrub batch try its newer target.
+          if (supersededBeforeCommit && !signal.aborted) return superseded();
           if (source.header.contract.version === 2 || strictProject || operationError(error.cause) !== 'checkpoint-failed') throw error;
         } else if (error instanceof PlaytestCommandRejected && error.message !== 'checkpoint-unavailable') {
           if (source.header.contract.version !== 2 || error.message !== 'checkpoint-history-insufficient') throw error;

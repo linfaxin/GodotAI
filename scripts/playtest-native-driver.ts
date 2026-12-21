@@ -1,8 +1,10 @@
 import { createRuntimeBinding, type ProjectData } from '../packages/engine/src/runtime-host.js';
-import { PLAYTEST_GROUP, playtestDifferences, playtestJSON, type PlaytestFrame, type PlaytestStepRequest } from '../packages/engine/src/playtest/game.js';
+import { MAX_PLAYTEST_STEPS, PLAYTEST_GROUP, playtestCondition, playtestDifferences, playtestJSON, playtestStepHasAction,
+  validPlaytestState, type PlaytestFrame, type PlaytestStepRequest } from '../packages/engine/src/playtest/game.js';
 import { CaptureEventReceiver } from '../packages/engine/src/playtest/capture-frame-parts.js';
 import { readPlaytestFrameHit } from '../packages/engine/src/playtest/frame-hit.js';
-import { checkPlaytestWrite, PlaytestCommandRejected, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '../packages/engine/src/playtest/session.js';
+import { checkPlaytestAdvances, checkPlaytestWrite, playtestMissingField, playtestStepOutcome, precheckPlaytestSteps,
+  PlaytestCommandRejected, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '../packages/engine/src/playtest/session.js';
 
 const G = require('godot');
 const native = require('godot-jsb').internal.native_runtime;
@@ -105,9 +107,20 @@ export default class NativePlaytestDriver extends G.Node {
       if (playtestJSON(declaration.initial?.storage ?? null) !== playtestJSON(storage))
         throw Error('Native initial storage differs after seeding');
     }
-    if (!declaration.controlled || declaration.step !== 0 || !declaration.initial || !declaration.contract || config.initial
+    if (!declaration.controlled || declaration.step !== 0 || !declaration.contract || !validPlaytestState(declaration.initial, declaration.contract) || config.initial
       && (playtestJSON(declaration.initial) !== playtestJSON(config.initial) || playtestJSON(declaration.contract) !== playtestJSON(config.contract)))
       throw Error('Archive baseline or contract differs on the native runtime');
+
+    const advances: PlaytestStepRequest[] | undefined = config.advances;
+    if (advances) {
+      checkPlaytestAdvances(advances, declaration.contract);
+      if (!advances.length || advances.some(step => 'click' in step)) throw Error('Native recording requires a controlled steps script');
+      if (config.inputHandoff && !config.target) throw Error('Native input handoff requires a nonzero frame');
+      if (config.rolling && !declaration.rollingCapture) throw Error('rolling-capture-unavailable');
+      const limit = config.rolling ? Number.MAX_SAFE_INTEGER : MAX_PLAYTEST_STEPS;
+      if (advances.reduce((total, advance) => total + advance.steps, 0) > limit - config.target)
+        throw Error('Script exceeds the remaining playtest step budget');
+    }
 
     const terminal = new Promise<PlaytestSessionEvent>(resolve => {
       session.subscribe(event => {
@@ -122,7 +135,7 @@ export default class NativePlaytestDriver extends G.Node {
     } else if (checkpoint) {
       try {
         event = await session.restoreState(checkpoint, config.target, readFrames, { history: config.history, expectedFrameId: config.expectedFrameId, compareCommits });
-        if (event.command !== 'restore-checkpoint') throw Error('Native checkpoint receipt is missing');
+        if (event.command !== 'restore-checkpoint' || event.reason !== undefined) throw Error('Native checkpoint receipt is missing');
         checkpointReadback = event.step;
       } catch (error) {
         // Only an explicit refusal before installation permits another replay origin.
@@ -137,7 +150,7 @@ export default class NativePlaytestDriver extends G.Node {
       event = await terminal;
     }
     if (config.target !== 0 && checkpoint?.step !== config.target) {
-      if (event?.kind !== 'parked' || event.step !== config.target || !event.frame) {
+      if (event?.kind !== 'parked' || event.step !== config.target || !event.frame || event.frame.step !== config.target) {
         this.finish({ ok: false, event, checkpointReadback,
           reason: event?.reason ?? 'Native replay did not reach the requested frame' });
         return;
@@ -145,8 +158,14 @@ export default class NativePlaytestDriver extends G.Node {
       const differences = playtestDifferences(config.expected, event.frame);
       if (differences.length) { this.finish({ ok: false, event, checkpointReadback, differences, reason: 'Native replay differs' }); return; }
     }
-    if (config.advances) {
-      const capture = await this.capture(session, config.advances, compareCommits);
+    if (advances) {
+      // A direct restore acknowledges the checkpoint readback without echoing the frame.
+      const start = config.target === 0 ? declaration.initial : checkpoint && checkpoint.step === config.target ? checkpoint : event!.frame!;
+      const { index, missing } = precheckPlaytestSteps(advances, start.store);
+      const capture = missing || index === advances.length
+        ? { empty: true, captureReason: missing ? 'state-condition-not-met' : 'complete',
+          ...(missing && { diagnostics: playtestMissingField(index, advances[index].until!.path) }) }
+        : await this.capture(session, advances, index, compareCommits);
       this.finish({ ok: true, event, restoredFrom: checkpoint?.step, checkpointReadback, ...capture,
         contract: declaration.contract, initial: declaration.initial, storeHistoryDurationMs: declaration.storeHistoryDurationMs,
         displayDriver: G.DisplayServer.get_name() });
@@ -180,13 +199,18 @@ export default class NativePlaytestDriver extends G.Node {
       displayDriver: G.DisplayServer.get_name() });
   }
 
-  private async capture(session: PlaytestSession, advances: PlaytestStepRequest[], compareCommits: boolean) {
+  private async capture(session: PlaytestSession, advances: PlaytestStepRequest[], first: number, compareCommits: boolean) {
     const output = G.FileAccess.open(config.capturedFrames, G.FileAccess.ModeFlags.WRITE);
     if (!output) throw Error('Could not create the native capture transcript');
     let through = config.target;
+    let last: PlaytestFrame | undefined;
+    let diagnostics: ReturnType<typeof playtestMissingField> | undefined;
     let captureReason: 'complete' | 'state-condition-not-met' = 'complete';
     let failure: string | undefined;
     let ended: PlaytestSessionEvent | undefined;
+    const checkCapture = () => {
+      if (failure || ended) throw Error(failure ?? ended?.reason ?? 'Native capture ended unexpectedly');
+    };
     const unsubscribe = session.subscribe(event => {
       if (event.kind === 'capture-ended') ended = event;
       if (event.kind !== 'frame' || !event.frame) return;
@@ -195,6 +219,7 @@ export default class NativePlaytestDriver extends G.Node {
         output.store_line(JSON.stringify(event.frame));
         if (output.get_error() !== 0) throw Error('Native capture write failed');
         through = event.frame.step;
+        last = event.frame;
       } catch (error) { failure = String(error); }
     });
     try {
@@ -202,25 +227,40 @@ export default class NativePlaytestDriver extends G.Node {
       const capture = await session.send(command, { manual: true, rolling: config.rolling === true,
         ...(compareCommits && { compareCommits }), ...(config.target && { step: config.target, positionId: 0 }),
         ...(config.inputHandoff && { inputHandoff: config.inputHandoff }) });
-      if (capture.command !== command || capture.manual !== true || config.target && (capture.step !== config.target
+      checkCapture();
+      if (through !== config.target || capture.reason !== undefined
+        || capture.command !== command || capture.manual !== true || config.target && (capture.step !== config.target
         || (compareCommits || config.inputHandoff) && capture.positionId !== 0)
         || config.inputHandoff && (!Number.isSafeInteger(capture.request) || capture.request! < 1))
         throw Error('Native runtime did not confirm the recording boundary');
       const takeoverRequest = config.inputHandoff ? capture.request : undefined;
       let fromStep = config.target;
-      for (const advance of advances) {
+      for (let index = first; index < advances.length; index++) {
+        const advance = advances[index];
+        if (last && advance.until && !playtestStepHasAction(advance)) {
+          const state = playtestCondition(last.store, advance.until);
+          if (state === 'matched') continue;
+          if (state === 'missing') {
+            diagnostics = playtestMissingField(index, advance.until.path);
+            captureReason = 'state-condition-not-met';
+            break;
+          }
+        }
         const receipt = await session.captureStep(advance, takeoverRequest === undefined ? undefined : { takeoverRequest, fromStep });
-        if (failure || ended || receipt.step !== through || receipt.step <= fromStep)
-          throw Error(failure ?? ended?.reason ?? 'Native capture did not settle at the acknowledged frame');
+        checkCapture();
+        const outcome = playtestStepOutcome(advance, fromStep, receipt.step, last);
         fromStep = receipt.step;
-        if (advance.until && !receipt.matched) {
+        if (outcome !== 'complete') {
+          if (outcome === 'missing') diagnostics = playtestMissingField(index, advance.until!.path);
           captureReason = 'state-condition-not-met';
           break;
         }
       }
       const stop = await session.send('end-recording', takeoverRequest === undefined ? {} : { takeoverRequest });
-      if (stop.command !== 'end-recording' || stop.step !== through || through === config.target) throw Error('Native capture did not record a complete suffix');
-      return { capturedThrough: through, captureReason };
+      checkCapture();
+      if (stop.command !== 'end-recording' || stop.reason !== undefined || stop.step !== through
+        || through !== fromStep || through === config.target) throw Error('Native capture did not record a complete suffix');
+      return { capturedThrough: through, captureReason, ...(diagnostics && { diagnostics }) };
     } catch (error) {
       // Only a fresh recording can publish a partial transcript. Failed continuations keep their old tail.
       if (!config.initial && !failure && through > 0 && ended?.reason === 'frame-capacity' && ended.through === through

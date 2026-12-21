@@ -48,8 +48,7 @@ const invalid = path.join(directory, 'invalid.json');
 const steps = [true, false].map(pressed => ({ steps: 1, input: [{ action: 'increment', pressed }] }));
 await writeFile(input, JSON.stringify({ steps }));
 await writeFile(replacement, JSON.stringify({ steps: [...steps, ...steps] }));
-assert.equal(check('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', original,
-  '--store-delta').committedThrough, 2);
+assert.equal(check('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', original).committedThrough, 2);
 assert.equal(check('branch', original, '--step', '2', '--name', 'candidate', '--input', input, '--out', main).committedThrough, 4);
 const retiredId = frameIdAt(main, 4, '--timeline', 'candidate');
 reject('E_PLAYTEST_SWAP_MISSING', 'extract', main, '--dry-run', '--from', '0', '--to', '0', '--out', invalid);

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -24,17 +24,7 @@ const counts = values.commits ? [Number(values.commits)] : [64, 129, 256];
 assert(counts.every(n => [64, 129, 256].includes(n)), 'Use --commits 64|129|256');
 const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
 const project = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
-// The release supplies the runtime. Exercise this checkout's controller and Store,
-// even when the release's prepacked starter predates the new contract.
-for (const name of Object.keys(project.files)) {
-  if (!name.startsWith('/src/') || !name.endsWith('.ts')) continue;
-  const file = path.basename(name);
-  if (file === 'Counter.ts') continue;
-  const source = file === 'start.ts' || file === 'mount-counter.ts'
-    ? '../playtest-starter/' + (file === 'start.ts' ? 'start-native.ts' : file)
-    : '../../../packages/engine/src/playtest/' + (file === 'Playtest.ts' ? 'game.ts' : file);
-  project.files[name] = await readFile(new URL(source, import.meta.url), 'utf8');
-}
+// Keep the controller embedded in the candidate. Only the game and its scenario change.
 project.files['/src/Counter.ts'] = await readFile(new URL('./fixtures/playtest-store-handoff.ts', import.meta.url), 'utf8');
 await mkdir(output, { recursive: true });
 
@@ -118,11 +108,13 @@ async function inspect(file, timeline, n, dryRun = false) {
   } finally { close(); }
 }
 
+const held = { steps: 3, until: { path: '/count', equals: 0 } };
+const released = { steps: 3, until: { path: '/count', equals: 1 } };
 for (const n of counts) {
   const directory = await mkdtemp(path.join(output, n + '-'));
   const source = await scenario(directory, n);
-  const continuous = await save(directory, 'continuous', { steps: [step('down'), step('up')] });
-  const handoff = await save(directory, 'handoff', { steps: [step('up')] });
+  const continuous = await save(directory, 'continuous', { steps: [step('down'), held, step('up')] });
+  const handoff = await save(directory, 'handoff', { steps: [held, step('up'), released] });
   for (const runtime of runtimes) {
     const reader = runtimes.find(other => other !== runtime) ?? runtime;
     const recorded = path.join(directory, runtime + '.godotrecord');
@@ -143,6 +135,13 @@ for (const n of counts) {
       assert.equal(verified.sourceTimelineSha256, branch.timelineSha256);
     }
     if (n === 64) {
+      const wait = await save(directory, 'held', { steps: [held, held] });
+      const idle = run(runtime, 'step', recorded, '--dry-run', '--frame-id', baseline.pressId, '--expect-head', '2',
+        '--input-handoff', 'script', '--input', wait);
+      assert.deepEqual([idle.from, idle.previousHead, idle.replacedSteps, idle.swapCreated], [1, 2, 0, false]);
+      for (const key of ['committedThrough', 'acceptedThrough', 'captureId', 'recoveryEvidence']) assert(!Object.hasOwn(idle, key));
+      await assert.rejects(stat(recorded + '.swp'), { code: 'ENOENT' });
+      assert.deepEqual(await inspect(recorded, 'original', n), baseline);
       const trial = run(runtime, 'step', recorded, '--dry-run', '--frame-id', baseline.pressId, '--expect-head', '2',
         '--input-handoff', 'script', '--input', handoff);
       assert.equal(trial.restoredFrom, 1);
@@ -239,8 +238,8 @@ async function verifyGame(runtime, file, child, heads) {
 if (counts.includes(129)) {
   const directory = await mkdtemp(path.join(output, 'handoff-'));
   const equal = await save(directory, 'equal', { steps: [step('down'), step('up')] });
-  const continuous = await save(directory, 'continuous', { steps: [step('down'), step('up'), sameStep('down', 'up')] });
-  const handoff = await save(directory, 'handoff', { steps: [step('up')] });
+  const continuous = await save(directory, 'continuous', { steps: [step('down'), held, step('up'), sameStep('down', 'up')] });
+  const handoff = await save(directory, 'handoff', { steps: [held, step('up'), released] });
   const old = await scenario(directory, 129, { replaceEqual: true });
   for (const runtime of runtimes) {
     const file = path.join(directory, runtime + '-equal-v1.godotrecord');

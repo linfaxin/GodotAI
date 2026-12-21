@@ -34,7 +34,7 @@ await writeFile(input, JSON.stringify({ steps: [
   jump(true), { steps: leaveAt - 3 }, jump(false), jump(true), jump(false), { steps: last - leaveAt - 1 },
 ] }));
 const recording = check('record', path.join(site, 'playtest/platform-template.json'), '--site', site,
-  '--input', input, '--out', original, '--store-delta');
+  '--input', input, '--out', original);
 assert.equal(recording.schemaVersion, 7);
 assert.equal(recording.committedThrough, last);
 const { archive, close } = await readPlaytestArchive(original, { stateOnly: true });
@@ -172,8 +172,7 @@ template.files[source] = template.files[source].replace(refusal,
 const refusingProject = path.join(directory, 'refusing-project.json');
 await writeFile(refusingProject, JSON.stringify(template));
 const refusingArchive = path.join(directory, 'refusing.godotrecord');
-assert.equal(check('record', refusingProject, '--site', site, '--input', input, '--out', refusingArchive,
-  '--store-delta').committedThrough, last);
+assert.equal(check('record', refusingProject, '--site', site, '--input', input, '--out', refusingArchive).committedThrough, last);
 const refusedThrough = turnAt + 8;
 const qualification = run('verify', refusingArchive, '--step', String(refusedThrough), '--restore-from', String(turnAt));
 assert.equal(qualification.status, 1, qualification.error?.message ?? qualification.stderr);

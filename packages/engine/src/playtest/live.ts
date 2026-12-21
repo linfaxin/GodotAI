@@ -1,9 +1,13 @@
-import { playtestBytes, playtestJSON, type PlaytestValue } from './playtest-data.js';
+import { MAX_PLAYTEST_DATA_DEPTH, playtestBytes, playtestJSON, type PlaytestValue } from './playtest-data.js';
 
 export const LIVE_STORE_CHANNEL = 'godotai.live-store/1';
 export const MAX_LIVE_STORE_BYTES = 32 * 1024;
 export const MAX_LIVE_STORE_STEPS = 120;
 export const MAX_LIVE_STORE_TIMEOUT_MS = 30_000;
+export const MAX_PENDING_INPUTS = 48;
+const MAX_CONDITION_BYTES = 4096;
+export const PLAYTEST_CONDITION_FIELDS: readonly string[] = Object.freeze(['path', 'equals']);
+export type PlaytestCondition = { path: string; equals: PlaytestValue };
 
 export type LiveStoreHistoryCursor = { pruneEpoch: number; index: number };
 export type LiveStoreHistoryEntry = { index:number; reason:string; timestamp:number; tickedTimeMs:number;
@@ -16,7 +20,7 @@ export type LiveStoreCommand =
   | { kind: 'operation'; owner: number; operationId: number }
   | { kind: 'pause' | 'resume'; owner: number; operationId: number }
   | { kind: 'step'; owner: number; operationId: number; steps: number; inputOnly?: true; inputTimeMs?: number;
-      input?: { action: string; pressed: boolean }[]; until?: { path: string; equals: PlaytestValue } };
+      input?: { action: string; pressed: boolean }[]; until?: PlaytestCondition };
 export type LiveStoreInput<Command extends LiveStoreCommand = LiveStoreCommand> =
   Command & { runId: string; timeoutMs?: number };
 export type LiveStoreErrorCode = 'invalid_input' | 'unsupported' | 'not_ready' | 'run_ended' | 'not_found' |
@@ -52,7 +56,7 @@ export const liveStorePath = (path: unknown): path is string => typeof path === 
   && (path === '' || (path.startsWith('/') && !/~(?![01])/.test(path)));
 
 /** Bound the traversal before copying or stringifying unrelated Store data. */
-export function liveStoreJSON(value: unknown, budget = MAX_LIVE_STORE_BYTES): string | undefined {
+export function liveStoreJSON(value: unknown, budget = MAX_LIVE_STORE_BYTES, initialDepth = 0): string | undefined {
   const parts: string[] = [];
   let bytes = 0, nodes = 0;
   function append(part: string) {
@@ -65,7 +69,7 @@ export function liveStoreJSON(value: unknown, budget = MAX_LIVE_STORE_BYTES): st
     append(JSON.stringify(value));
   }
   function visit(value: unknown, depth: number): void {
-    if (++nodes > 4096 || depth > 16) throw Error('Live Store result exceeds its data budget');
+    if (++nodes > 4096 || depth > MAX_PLAYTEST_DATA_DEPTH) throw Error('Live Store result exceeds its data budget');
     if (typeof value === 'string') { quote(value); return; }
     if (value === null || typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value)) {
       append(String(value)); return;
@@ -88,8 +92,27 @@ export function liveStoreJSON(value: unknown, budget = MAX_LIVE_STORE_BYTES): st
     }
     throw Error('Invalid live Store value');
   }
-  try { visit(value, 0); return parts.join(''); }
+  try { visit(value, initialDepth); return parts.join(''); }
   catch { return undefined; }
+}
+
+export function validPlaytestCondition(value: unknown): value is PlaytestCondition {
+  // The channel counts from the packet root to advance.until.equals or command.until.equals.
+  return isRecord(value) && only(value, PLAYTEST_CONDITION_FIELDS) && liveStorePath(value.path)
+    && Object.hasOwn(value, 'equals') && liveStoreJSON(value.equals, MAX_CONDITION_BYTES, 3) !== undefined;
+}
+
+// Array.every alone skips holes in programmatically supplied batches.
+export function playtestList(value: unknown, limit: number): value is unknown[] {
+  if (!Array.isArray(value) || value.length > limit) return false;
+  for (let i = 0; i < value.length; i++) if (!Object.hasOwn(value, i)) return false;
+  return true;
+}
+
+export function validPlaytestInput(value: unknown): value is { action: string; pressed: boolean }[] {
+  return playtestList(value, MAX_PENDING_INPUTS) && value.every(edge => isRecord(edge)
+    && only(edge, ['action', 'pressed']) && typeof edge.action === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(edge.action)
+    && typeof edge.pressed === 'boolean');
 }
 
 export function readLiveStoreCommand(raw: unknown): LiveStoreCommand | undefined {
@@ -119,13 +142,10 @@ export function readLiveStoreCommand(raw: unknown): LiveStoreCommand | undefined
   if (!only(raw, ['kind', 'owner', 'operationId', 'steps', 'inputOnly', 'inputTimeMs', 'input', 'until'])
     || !liveStoreSequence(steps) || steps > MAX_LIVE_STORE_STEPS || inputOnly !== undefined && (inputOnly !== true || steps !== 1)
     || inputTimeMs !== undefined && (steps !== 1 || !unsigned(inputTimeMs))
-    || input !== undefined && (!Array.isArray(input) || input.length > 48 || !input.every(edge => isRecord(edge)
-      && only(edge, ['action', 'pressed']) && typeof edge.action === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(edge.action)
-      && typeof edge.pressed === 'boolean'))
-    || until !== undefined && (!isRecord(until) || !only(until, ['path', 'equals']) || !liveStorePath(until.path)
-      || !Object.hasOwn(until, 'equals') || liveStoreJSON(until.equals, 4096) === undefined)) return;
+    || input !== undefined && !validPlaytestInput(input)
+    || until !== undefined && !validPlaytestCondition(until)) return;
   return {kind, owner, operationId, steps, ...(inputOnly && {inputOnly}), ...(inputTimeMs !== undefined && {inputTimeMs}),
-    ...(input !== undefined && {input}), ...(until !== undefined && {until:until as {path:string;equals:PlaytestValue}})};
+    ...(input !== undefined && {input}), ...(until !== undefined && {until})};
 }
 
 type LiveStoreWireSnapshot = Omit<LiveStoreSnapshot, 'value'> & { json?: string };
@@ -197,6 +217,6 @@ export function readLiveStoreReply(command: LiveStoreCommand, raw: unknown, owne
 }
 
 export function liveStorePredicateJSON(value: unknown): string | undefined {
-  const json = liveStoreJSON(value, 4096);
+  const json = liveStoreJSON(value, MAX_CONDITION_BYTES);
   return json === undefined ? undefined : playtestJSON(JSON.parse(json));
 }

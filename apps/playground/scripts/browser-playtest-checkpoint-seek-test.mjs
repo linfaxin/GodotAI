@@ -214,7 +214,12 @@ async function checkPanel(page, address) {
   assert.deepEqual(mixed.results.map(row => row.outcome), ['verified', 'suffix-verified']);
   assert.equal(mixed.results[1].restoredFrom, 11);
   console.log('Panel reused its checkpoint run through resume and kept host scrubs independent');
-  return seek(12);
+  const selected = await seek(12);
+  const { parked } = unwrap(await call(page, 'get_playtest_replay_state', address));
+  // In-place parking has a position ID as well as a frame and run. It must survive takeover.
+  assert(Number.isSafeInteger(parked.positionId) && parked.positionId > 0);
+  assert.deepEqual(parked, { ...selected.parked, positionId: parked.positionId });
+  return { ...selected, parked };
 }
 
 async function checkTakeover(page, address, takeover, fromHost) {
@@ -295,7 +300,8 @@ async function checkInitialFork(page, address) {
   await waitForView(0);
   const aborted = await archiveState();
   assert.equal(aborted.capture, undefined);
-  assert.deepEqual(aborted.paths, before.paths);
+  // This full archive starts at zero. A refreshed summary also supplies the visible start.
+  assert.deepEqual(aborted.paths, before.paths.map(route => ({ visibleStart: 0, ...route })));
   assert.equal(await control('view-position').getAttribute('data-frame-id'), initialId);
   console.log('Returned to the same initial frame after cancelling before input');
 
@@ -478,7 +484,7 @@ try {
       const target = await slider.inputValue();
       assert(Number(target) > 30 && Number(target) < 60);
       assert(await stepInput.isEnabled());
-      assert.equal(await page.locator('#playtest-status').textContent(), '已恢复第 30 步');
+      assert.equal(await page.locator('#playtest-status').textContent(), '已恢复第 30 步 · 仅核对帧末');
       assert.equal(await stepInput.inputValue(), target);
       assert.equal(await slider.inputValue(), target);
       await page.mouse.up();

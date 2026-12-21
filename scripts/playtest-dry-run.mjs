@@ -46,7 +46,7 @@ export async function resolvePlaytestWriteTarget(filename, dryRun) {
   const main = directSwap ? canonicalPlaytestPath(resolved.slice(0, -4)) : resolved;
   if (directSwap && playtestSwapPath(main) !== resolved)
     throw trialError('E_PLAYTEST_SWAP_INVALID', 'Dry-run archive is not next to the canonical main archive: ' + resolved);
-  return { main, trialRequested: dryRun || directSwap };
+  return { main, trialRequested: dryRun || directSwap, directSwap };
 }
 
 export function hasPlaytestSwap(filename) {

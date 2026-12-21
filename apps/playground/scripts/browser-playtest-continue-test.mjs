@@ -23,8 +23,7 @@ const previousHead = 150;
 const jump = { steps: 1, input: [{ action: 'jump', pressed: true }] };
 await writeFile(input, JSON.stringify({ steps: [jump, { steps: 75 }, { steps: previousHead - 76 }] }));
 await writeFile(branchInput, JSON.stringify({ steps: [jump, { steps: 7 }] }));
-assert.equal(command('record', path.join(site, 'playtest/platform-template.json'), '--site', site, '--input', input, '--out', original,
-  '--store-delta').committedThrough, previousHead);
+assert.equal(command('record', path.join(site, 'playtest/platform-template.json'), '--site', site, '--input', input, '--out', original).committedThrough, previousHead);
 const db = new DatabaseSync(original);
 try {
   const note = db.prepare("INSERT INTO observations(path,step,kind,json) VALUES ('original',?,'feedback',?)");
@@ -488,7 +487,7 @@ try {
   const rollingInput = path.join(out, 'rolling-input.json');
   await writeFile(rollingInput, JSON.stringify({ steps: Array.from({ length: 5 }, () => ({ steps: 104 })) }));
   assert.equal(command('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', rollingInput,
-    '--out', rolling, '--store-delta').committedThrough, 520);
+    '--out', rolling).committedThrough, 520);
   await writeFile(rollingInput, JSON.stringify({ steps: [{ steps: 104 }] }));
   const rolled = command('step', rolling, '--input', rollingInput, '--retain-seconds', '10');
   const rollingFirst = await read(rolling, archive => archive.visibleStartFor('original'));

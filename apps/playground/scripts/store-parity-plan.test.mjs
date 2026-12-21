@@ -163,11 +163,12 @@ test('Warm seeks and drag budgets are recomputed from every raw presentation and
 });
 
 function liveReport(candidateId, acceptanceBatchId) {
-  const sessions = ['counter','jump','native','native-2','react','react-2'].map(runId=>({
+  const sessions = ['counter','counter-miss','jump','native','native-2','react','react-2'].map(runId=>({
     runId,workerState:'native-exited',exit:{runId,reason:'clean-exit',engineOutcome:{kind:'native-exit',code:0}},
   }));
   return {test:'playtest-live',status:'passed',candidateId,acceptanceBatchId,sessions,cases:{
-    counter:{runtime:'counter',runId:'counter',checkpoints:{target:1,exitReason:'clean-exit'}},
+    counter:{runtime:'counter',runId:'counter',checkpoints:{target:1,exitReason:'clean-exit'},
+      miss:{runtime:'counter',runId:'counter-miss',checkpoints:{exitReason:'clean-exit'}}},
     jump:{runtime:'jump',runId:'jump',checkpoints:{exitReason:'clean-exit'}},
     native:{runtime:'native',runId:'native',checkpoints:{exitReason:'clean-exit',replacement:{runId:'native-2',exitReason:'clean-exit'}}},
     react:{runtime:'react',runId:'react',checkpoints:{exitReason:'clean-exit',replacement:{runId:'react-2',exitReason:'clean-exit'}}},
@@ -202,7 +203,24 @@ test('Live release evidence requires clean exits for all previews and both resta
   assert.throws(check);
 });
 
-test('Live summaries must match six distinct Worker exits by run ID',()=>{
+test('Live counter miss requires its own clean Worker exit',()=>{
+  const result = {release:{candidateId:'a'},batchId:'batch'};
+  const report = liveReport('a','batch');
+  const check = () => checkBrowserReport('live-store',report,result);
+  const {counter} = report.cases;
+  const session = report.sessions.find(item=>item.runId===counter.miss.runId);
+  check();
+  session.exit.reason = 'forced-worker-termination';
+  assert.throws(check);
+  report.sessions = report.sessions.filter(item=>item!==session);
+  assert.throws(check);
+  counter.miss.runId = counter.runId;
+  assert.throws(check);
+  delete counter.miss;
+  assert.throws(check);
+});
+
+test('Live summaries must match seven distinct Worker exits by run ID',()=>{
   const result = {release:{candidateId:'a'},batchId:'batch'};
   const report = liveReport('a','batch');
   const check = () => checkBrowserReport('live-store',report,result);

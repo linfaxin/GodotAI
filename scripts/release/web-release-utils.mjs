@@ -317,7 +317,20 @@ function readInputScriptBindings(glue) {
     ? returnedValue(ts.skipParentheses(godot.expression).body) : godot;
   const factoryStatements = beforeExit(factory?.body);
   const argument = factory?.parameters?.[0]?.name;
-  const start = initializer(factoryStatements, 'wasmExports');
+  // Emscripten 6 emits a separate declaration and assignment in the factory.
+  const starts = [];
+  let declared = false;
+  for (const statement of factoryStatements) {
+    if (ts.isVariableStatement(statement)) {
+      for (const item of statement.declarationList.declarations) {
+        if (!identifier(item.name, 'wasmExports')) continue;
+        declared = true;
+        if (item.initializer) starts.push(item.initializer);
+      }
+    } else if (ts.isExpressionStatement(statement) && assignment(statement.expression)
+      && identifier(statement.expression.left, 'wasmExports')) starts.push(statement.expression.right);
+  }
+  const start = declared && starts.length === 1 && starts[0];
   const createWasm = functionBody(factory?.body, 'createWasm');
   const instantiateResult = returnedValue(createWasm);
   const receiveResult = returnedValue(functionBody(createWasm, 'receiveInstantiationResult'));
@@ -337,12 +350,20 @@ function readInputScriptBindings(glue) {
   const directBindings = new Set();
   for (const statement of bindingScope.statements) {
     if (ts.isEmptyStatement(statement)) continue;
-    if (!ts.isExpressionStatement(statement) || !assignment(statement.expression)) break;
+    if (!ts.isExpressionStatement(statement)) break;
+    const expression = statement.expression;
+    if (call(expression, 'assert', 2)) {
+      const [test, message] = expression.arguments;
+      if (ts.isBinaryExpression(test) && ts.isTypeOfExpression(test.left)
+        && property(test.left.expression, 'wasmExports') && test.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken
+        && ts.isStringLiteral(test.right) && test.right.text === 'undefined' && ts.isStringLiteral(message)) continue;
+    }
+    if (!assignment(expression)) break;
     directBindings.add(statement);
   }
   const initializationStatements = new Set(factoryStatements);
   const hasEarlyAccessHelper = Boolean(functionBody(factory?.body, 'makeInvalidEarlyAccess'));
-  const hasExportWrapper = Boolean(functionBody(factory?.body, 'createExportWrapper'));
+  const wrapperArity = functionBody(factory?.body, 'createExportWrapper')?.parent.parameters.length;
   const bindings = new Map();
   const writes = new Set();
   const placeholders = new Set();
@@ -360,15 +381,21 @@ function readInputScriptBindings(glue) {
       } else {
         if (writes.has(symbol)) fail('E_INPUT_SCRIPT_EXPORT', 'Multiple JavaScript assignments for ' + symbol);
         writes.add(symbol);
-        if (directBindings.has(parent) && ts.isExpressionStatement(parent) && parent.expression === node &&
-            assignment(value) && identifier(value.left, symbol)) {
-          const target = value.right;
+        // Both sides of the chained assignment must bind the same symbol.
+        const moduleFirst = assignment(value) && identifier(value.left, symbol);
+        const localFirst = assignment(parent) && parent.right === node && identifier(parent.left, symbol);
+        const statement = localFirst ? parent.parent : parent;
+        if ((moduleFirst || localFirst) && directBindings.has(statement) && statement.expression === (localFirst ? parent : node)) {
+          const target = localFirst ? value : value.right;
           let name = property(target, 'wasmExports');
-          if (hasExportWrapper && call(target, 'createExportWrapper', 2) && ts.isStringLiteral(target.arguments[0])) {
-            const count = target.arguments[1];
+          if ((wrapperArity === 2 || wrapperArity === 3) && call(target, 'createExportWrapper', wrapperArity)
+              && ts.isStringLiteral(target.arguments[0])) {
+            name = target.arguments[0].text;
+            if (wrapperArity === 3 && property(target.arguments[1], 'wasmExports') !== name)
+              fail('E_INPUT_SCRIPT_EXPORT', 'Incorrect JavaScript wrapper target for ' + symbol);
+            const count = target.arguments.at(-1);
             if (!ts.isNumericLiteral(count) || Number(count.text) !== INPUT_SCRIPT_SIGNATURES.get(symbol)[0])
               fail('E_INPUT_SCRIPT_EXPORT', 'Incorrect JavaScript wrapper arity for ' + symbol);
-            name = target.arguments[0].text;
           }
           if (name !== undefined) bindings.set(symbol, name);
         }

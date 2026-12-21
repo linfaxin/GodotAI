@@ -67,17 +67,21 @@ try {
     .replace('this.present(center);', "this.present(center);\n    this.control = this.addControl('counter.plus');\n    // OVERLAY")
     .replace('_input(event: InputEvent) {', '_input(event: InputEvent) {\n    if (this.dispatching) return;');
   for (const [name, overlay] of [['hit', ''], ['covered', "this.addControl('overlay');"], ['hidden', 'this.control.hide();'],
-    ['pass', "this.addControl('overlay').mouse_filter = Control.MouseFilter.MOUSE_FILTER_IGNORE;"]]) {
+    ['pass', "this.addControl('overlay').mouse_filter = Control.MouseFilter.MOUSE_FILTER_IGNORE;"], ['no-effect', '']]) {
     project.files[file] = template.replace('// OVERLAY', overlay);
+    if (name === 'no-effect') {
+      project.files[file] = project.files[file].replace('saved + (event.x >= 0.5 ? 1 : 2)', 'saved');
+      assert.notEqual(project.files[file], template.replace('// OVERLAY', overlay));
+    }
     await writeFile(path.join(scratch, name + '.json'), JSON.stringify(project));
   }
   const suite = path.join(scratch, 'suite.mjs');
   await writeFile(suite, `const click = { click: 'counter.plus' };
 export default {
   version: 1,
-  tests: ['hit', 'covered', 'hidden', 'pass'].map(name => ({
+  tests: ['hit', 'covered', 'hidden', 'pass', 'no-effect'].map(name => ({
     name, project: name + '.json', steps: [{ steps: 1 }, click],
-    ...(name === 'hit' && { checks: [{ at: 'last', field: '/count', equals: 2 }] }),
+    ...(['hit', 'no-effect'].includes(name) && { checks: [{ at: 'last', field: '/store/count', equals: 2 }] }),
   })),
 };
 `);
@@ -90,9 +94,12 @@ export default {
   const report = JSON.parse(await readFile(path.join(artifacts, 'result.json'), 'utf8'));
   const results = [];
   for (const [index, [reason, step, actual]] of [['complete', 2, 'counter.plus'], ['ui-hit-mismatch', 2, 'overlay'],
-    ['ui-target-unavailable', 1, null], ['complete', 2, 'counter.plus']].entries()) {
+    ['ui-target-unavailable', 1, null], ['complete', 2, 'counter.plus'], ['complete', 2, 'counter.plus']].entries()) {
     const test = report.tests[index];
+    const noEffect = test.name === 'no-effect';
+    assert.equal(test.ok, reason === 'complete' && !noEffect, JSON.stringify(test));
     assert.equal(test.capture?.reason, reason, JSON.stringify(test));
+    assert.equal(test.capture.committedThrough, step);
     assert.equal(test.replay?.ok, true, JSON.stringify(test.replay));
     const { archive, close } = await readPlaytestArchive(test.archive, { stateOnly: true });
     try {
@@ -101,11 +108,18 @@ export default {
       const annotation = items.find(item => item.kind === 'test-ui-click');
       assert.equal(annotation?.data.actual, actual, JSON.stringify(annotation));
       assert.equal(annotation.data.passed, reason === 'complete');
-      if (reason !== 'complete') assert.equal(archive.feedbackAt('original', step, null, frame.frameId).items[0]?.frameId, frame.frameId);
+      if (test.name === 'hit' || noEffect) {
+        const [check] = test.checks;
+        assert.equal(check.frameId, frame.frameId);
+        assert.equal(check.actual, noEffect ? 0 : 2);
+        assert.equal(check.ok, !noEffect);
+        if (noEffect) assert.equal(check.feedback?.status, 'attached');
+      }
+      if (!test.ok) assert.equal(archive.feedbackAt('original', step, null, frame.frameId).items[0]?.frameId, frame.frameId);
       // Last-hit identity alone cannot detect delivery to both overlapping controls.
       const { hits } = frame.frame.native;
       assert.deepEqual(hits, { plus: Number(actual === 'counter.plus'), overlay: Number(actual === 'overlay') });
-      results.push({ name: test.name, reason, step, frameId: frame.frameId, ...annotation.data, hits, independentlyVerified: true });
+      results.push({ name: test.name, reason, step, frameId: frame.frameId, ...annotation.data, hits, checks: test.checks, ok: test.ok, independentlyVerified: true });
     } finally { close(); }
   }
   await writeFile(path.join(out, 'result.json'), JSON.stringify({ results }, null, 2) + '\n');

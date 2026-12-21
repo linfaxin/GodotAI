@@ -5,6 +5,9 @@ import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { PlaytestArchive } from '@godot-js/engine/playtest/archive';
+import { publishPlaytestArchive } from '../../../scripts/playtest-record-output.mjs';
+import { counterConditionSteps } from './browser-playtest-live.mjs';
 import { playtestDifferences } from '../../../packages/engine/dist/playtest/game.js';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { defaultTestDirectory } from './browser-harness.mjs';
@@ -41,6 +44,14 @@ const script = async (filename, steps) => {
 const digest = async filename => createHash('sha256').update(await readFile(filename)).digest('hex');
 const action = pressed => ({ action: 'increment', pressed });
 
+const badKeys = path.join(output, 'bad-keys.json');
+const badRecording = path.join(output, 'bad-keys.godotrecord');
+await writeFile(badKeys, JSON.stringify({ actions: [{ key: 'Space', holdSteps: 2 }, { key: 'Spcae', holdSteps: 2 }] }));
+const invalid = run('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', badKeys, '--out', badRecording);
+assert.equal(invalid.status, 2, invalid.stderr);
+assert.equal(JSON.parse(invalid.stderr).diagnostics.path, '/actions/1/key');
+await assert.rejects(stat(badRecording), { code: 'ENOENT' });
+
 const input = await script('record-input', [
   { steps: 2, input: [action(true)] },
   { steps: 1, input: [action(false)] },
@@ -54,7 +65,7 @@ const sourceDigest = await digest(source);
 
 const branchInput = await script('branch-input', [
   { steps: 1 },
-  { steps: 3, input: [action(true)], until: { field: '/count', equals: 2 } },
+  { steps: 3, input: [action(true)], until: { path: '/count', equals: 2 } },
   { steps: 1, input: [action(false)] },
 ]);
 const named = path.join(output, 'named.godotrecord');
@@ -123,7 +134,7 @@ assert.equal(nested.sourceTimelineSha256, branch.timelineSha256);
 assert.equal(check('verify', nestedFile, '--timeline', 'nested').sourceTimelineSha256, nested.timelineSha256);
 
 const unmet = await script('unmet-input', [
-  { steps: 1 }, { steps: 2, until: { field: '/count', equals: 99 } }, { steps: 1, input: [action(true)] },
+  { steps: 1 }, { steps: 2, until: { path: '/count', equals: 99 } }, { steps: 1, input: [action(true)] },
 ]);
 const partialBranch = path.join(output, 'partial-branch.godotrecord');
 const branchMiss = predicateMiss(5, 'branch', source, '--step', '2', '--name', 'unmet', '--input', unmet, '--out', partialBranch);
@@ -195,7 +206,19 @@ const empty = path.join(output, 'empty.godotrecord');
 const invalidInput = await script('invalid-action', [{ steps: 1, input: [{ action: 'unknown-action', pressed: true }] }]);
 const emptyRecording = run('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', invalidInput, '--out', empty);
 assert.equal(emptyRecording.status, 1, emptyRecording.error?.message ?? emptyRecording.stderr);
-assert.equal(JSON.parse(emptyRecording.stdout).committedThrough, 0);
+assert.match(emptyRecording.stderr, /undeclared playtest action/);
+await assert.rejects(stat(empty), { code: 'ENOENT' });
+// Create the valid empty archive independently of the rejected recording.
+const baseline = await readPlaytestArchive(source);
+try {
+  await publishPlaytestArchive(empty, async database => {
+    const archive = PlaytestArchive.create(database, baseline.archive.header);
+    archive.setProject(baseline.archive.project());
+    await baseline.archive.validatePortable({ onAsset: asset => archive.addAsset(asset) });
+    archive.finish('original', 'complete');
+    await archive.validatePortable();
+  });
+} finally { baseline.close(); }
 const initialEvidence = run('frame', 'evidence', empty, '--step', '0');
 assert.equal(initialEvidence.status, 0, initialEvidence.error?.message ?? initialEvidence.stderr);
 const { frameId: initialId } = JSON.parse(initialEvidence.stdout);
@@ -226,6 +249,104 @@ if (godot) {
   const native = path.join(output, 'large-native.godotrecord');
   check('record', largeProject, '--site', site, '--input', largeInput, '--out', native, '--godot', godot);
   assert.equal(check('verify', native).through, 1);
+}
+
+// The untouched Counter template is shared with the Live test. Keep one idle frame before the branch.
+const counter = path.join(site, 'playtest/native-template.json');
+const seed = path.join(output, 'counter-seed.godotrecord');
+check('record', counter, '--site', site, '--input', await script('idle', [{ steps: 3 }]),
+  '--out', seed, '--feedback', 'preserve frame 3');
+async function seedIdentity(filename) {
+  const { archive, close } = await readPlaytestArchive(filename, { stateOnly: true });
+  try {
+    assert.equal(archive.paths()[0].through, 3);
+    const frames = [1, 2, 3].map(step => archive.frameTarget('original', step).frameId);
+    const notes = archive.feedbackAt('original', 3, null, frames[2]).items;
+    assert.equal(notes[0].text, 'preserve frame 3');
+    return { revision: archive.revision, frames, notes };
+  } finally { close(); }
+}
+const seedBefore = await seedIdentity(seed);
+const counterCases = [];
+for (const backend of godot ? ['web', 'native'] : ['web']) {
+  const flags = backend === 'native' ? ['--godot', godot] : [];
+  const replay = backend === 'web' && godot ? ['--godot', godot] : [];
+  for (const expected of [0, 1]) {
+    const name = 'counter-' + backend + '-' + expected;
+    const steps = counterConditionSteps(expected);
+    const file = await script(name, steps);
+    for (const operation of ['record', 'branch', 'step']) {
+      const out = path.join(output, name + '-' + operation + '.godotrecord');
+      const start = operation === 'record' ? 0 : 1;
+      const args = operation === 'record' ? ['record', counter, '--site', site, '--out', out]
+        : operation === 'branch' ? ['branch', seed, '--step', '1', '--name', 'count', '--out', out]
+        : ['step', out, '--from', '1', '--expect-head', '3'];
+      if (operation === 'step') await copyFile(seed, out);
+      args.push('--input', file, ...flags);
+      const receipt = expected ? check(...args) : predicateMiss(start + 1, ...args);
+      assert.equal(receipt.committedThrough, start + 1);
+      assert.equal(receipt.execution?.backend === 'native', backend === 'native');
+      const timeline = operation === 'branch' ? 'count' : 'original';
+      const { archive, close } = await readPlaytestArchive(out, { stateOnly: true });
+      try {
+        const { frame } = archive.frameTarget(timeline, start + 1);
+        assert.equal(frame.kind, 'input-only');
+        assert.equal(frame.simulationStep, start);
+        assert.equal(frame.store.count, 1);
+        assert.deepEqual(frame.input, steps[1].input);
+        assert.deepEqual(frame.held, []);
+        assert.equal(archive.paths().find(line => line.id === timeline).through, start + 1);
+      } finally { close(); }
+      const verified = check('verify', out, '--timeline', timeline, ...replay);
+      assert.equal(verified.through, start + 1);
+      counterCases.push({ operation, backend, expected, reason: receipt.reason, through: verified.through, out });
+    }
+  }
+
+  for (const missing of [false, true]) {
+    const wait = await script('zero-' + backend + '-' + missing, [
+      { steps: 3, until: { path: '/count', equals: 0 } },
+      { steps: 3, until: { path: missing ? '/absent' : '/count', equals: 0 } },
+    ]);
+    for (const operation of ['record', 'branch', 'step']) {
+      const out = path.join(output, 'empty-' + operation + '.godotrecord');
+      const args = operation === 'record' ? ['record', counter, '--site', site, '--out', out]
+        : operation === 'branch' ? ['branch', seed, '--step', '1', '--out', out] : ['step', seed, '--from', '1'];
+      const success = operation === 'step' && !missing;
+      const result = run(...args, '--input', wait, ...flags);
+      assert.equal(result.status, success ? 0 : 1, result.error?.message ?? result.stderr);
+      const receipt = JSON.parse(result.stdout);
+      assert.equal(receipt.ok, success);
+      assert.equal(receipt.reason, missing ? 'state-condition-not-met' : success ? 'complete' : 'no-new-frames');
+      if (missing) assert.deepEqual(receipt.diagnostics, { code: 'path_missing', path: '/absent', index: 1 });
+      for (const key of ['acceptedThrough', 'committedThrough', 'committedFrameId', 'committedRevision', 'captureId'])
+        assert(!Object.hasOwn(receipt, key), key);
+      if (operation === 'step') {
+        assert.deepEqual([receipt.from, receipt.previousHead, receipt.replacedSteps], [1, 3, 0]);
+        if (backend === 'web') {
+          const rendered = run(...args, '--input', wait, '--check-render');
+          assert.equal(rendered.status, result.status, rendered.stderr);
+          assert.equal(JSON.parse(rendered.stdout).renderCheck.status, 'skipped');
+        }
+      } else await assert.rejects(stat(out), { code: 'ENOENT' });
+    }
+  }
+  const trial = path.join(output, 'zero-trial-' + backend + '.godotrecord');
+  await copyFile(seed, trial);
+  const trialWait = await script('zero-trial-' + backend, [{ steps: 3, until: { path: '/count', equals: 0 } }]);
+  const zeroTrial = () => check('step', trial, '--dry-run', '--from', '1', '--input', trialWait, ...flags);
+  const first = zeroTrial();
+  assert.equal(first.swapCreated, false);
+  assert.equal(first.effectivePath, undefined);
+  await assert.rejects(stat(trial + '.swp'), { code: 'ENOENT' });
+  check('feedback', 'add', trial, '--dry-run', '--step', '1', '--text', 'keep this trial');
+  const previous = await seedIdentity(trial + '.swp');
+  const existing = zeroTrial();
+  assert.equal(existing.swapCreated, false);
+  assert.equal(existing.effectivePath, trial + '.swp');
+  assert.deepEqual(await seedIdentity(trial + '.swp'), previous);
+  assert.deepEqual(await seedIdentity(trial), seedBefore);
+  assert.deepEqual(await seedIdentity(seed), seedBefore);
 }
 
 // Handoff in midair, one tick before the reward. No input on that tick must keep right held.
@@ -292,7 +413,7 @@ if (godot) {
   }
 }
 
-const report = { source, branched, nestedFile, originalVerifiedThrough: originalVerification.through,
+const report = { counterCases, source, branched, nestedFile, originalVerifiedThrough: originalVerification.through,
   branchVerifiedThrough: branchVerification.through, cut: branch.cut, nestedCut: nested.cut,
   nestedVerifiedThrough: nested.committedThrough, sourceUnchanged: true, failedBranchUnpublished: true,
   partialBranch: { filename: partialBranch, through: branchMiss.committedThrough, reason: branchMiss.reason },

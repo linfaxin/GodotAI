@@ -1167,3 +1167,24 @@ test('only pending extends the settlement window and repeated replies cannot res
   assert.equal((await settleLiveOperation(call, record)).status, 'advanced');
   assert.deepEqual(deadlines, [5000, 5000, 8000, 12000, 15000]);
 });
+
+test('playtest writes reject unknown request keys without filtering stored business data', async () => {
+  const calls = [];
+  const {api} = createPlaygroundApi(createDebugRecorder(), {
+    playtestArchive: () => ({
+      async captureInputFrame(_, advance) { calls.push(advance); return {step: 1}; },
+      async writeStorage(_, changes) { calls.push(changes); return {step: 2}; },
+    }),
+  });
+  const identity = {archiveId: 'archive', runId: 'run', captureId: 1};
+  const changes = [{op: 'set', scope: 'player', key: 'level', value: {events: [], dryRun: true}}];
+  const frame = {...identity, inputTimeMs: 15};
+  for (const request of [{...frame, events: []}, {...frame, input: Array(1)}, {...frame, pointers: Array(1)}])
+    assert.equal((await api.capture_playtest_input_frame(request)).error?.code, 'invalid_input');
+  for (const request of [{...identity, changes, dryRun: true}, {...identity, changes: Array(1)}])
+    assert.equal((await api.write_playtest_storage(request)).error?.code, 'invalid_input');
+  assert.deepEqual(calls, []);
+  unwrap(await api.capture_playtest_input_frame({...frame, storage: changes}));
+  unwrap(await api.write_playtest_storage({...identity, changes}));
+  assert.deepEqual(calls, [{steps: 1, inputOnly: true, inputTimeMs: 15, storage: changes}, changes]);
+});

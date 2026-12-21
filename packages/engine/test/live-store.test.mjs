@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createWorkerPlaytest} from '../dist/browser/dedicated/worker-playtest.js';
 import {createRuntimeBinding} from '../dist/runtime-host.js';
-import {ControlledPlaytestStore, PlaytestController} from '../dist/playtest/game.js';
+import {ControlledPlaytestStore, PlaytestController, playtestCondition, playtestStepHasAction, validPlaytestStep} from '../dist/playtest/game.js';
 import {LIVE_STORE_CHANNEL, readLiveStoreReply} from '../dist/playtest/live.js';
 
 function fixture({initial = {count:0}, purpose, pointers, actions = ['count']} = {}) {
@@ -99,8 +99,8 @@ test('normal input and physical stepping work without a recorded frame size depe
   assert.deepEqual(op('operation',2).result,first);
   assert.deepEqual(op('step',2,inputOnly).result,first);
   assert.equal(op('step',2,{...inputOnly,until:{path:'/count',equals:9}}).error.code,'operation_conflict');
-  assert.equal(op('step',3,inputOnly).result.through,1);
-  assert.equal(op('step',4,{...inputOnly,until:{path:'/missing',equals:null}}).result.status,'path_missing');
+  assert.equal(op('step',3,{steps:3,until:inputOnly.until}).result.through,1);
+  assert.equal(op('step',4,{steps:3,until:{path:'/missing',equals:null}}).result.status,'path_missing');
   assert.equal(host.store.storeHistory.getHistoryLength(),2);
   const physical = op('step',5,{steps:2,input:[{action:'count',pressed:true}],until:{path:'/count',equals:2}}).result;
   assert.equal(physical.status,'pending');
@@ -119,6 +119,70 @@ test('normal input and physical stepping work without a recorded frame size depe
   const last = host.command({kind:'history',owner,path:'/count',cursor:page.next}).result;
   assert.deepEqual(last.entries.map(entry=>entry.value),[2]);
   assert.equal(host.command({kind:'history',owner,cursor:{pruneEpoch:99,index:0}}).error.code,'invalid_cursor');
+});
+
+test('a new conditional input is delivered once even if its predicate is already true or missing', () => {
+  const host = fixture();
+  host.qualify();
+  const {owner} = host.command({kind:'read',path:'/count'}).result;
+  const op = (kind,operationId,fields) => host.command({kind,owner,operationId,...fields}).result;
+  assert.equal(op('pause',1).status,'paused');
+  const tap = {steps:1,inputOnly:true,input:[{action:'count',pressed:true},{action:'count',pressed:false}]};
+  const zero = {path:'/count',equals:0};
+  assert.equal(op('step',2,{steps:3,until:zero}).through,0);
+  const first = op('step',3,{...tap,until:zero});
+  assert.deepEqual(first,{kind:'operation',owner,operationId:3,from:0,through:1,simulationStep:0,
+    paused:true,status:'condition_not_met'});
+  assert.deepEqual(op('step',3,{...tap,until:zero}),first);
+  assert.deepEqual(op('operation',3),first);
+  assert.equal(host.store.value.count,1);
+  const missing = {path:'/missing',equals:null};
+  assert.equal(op('step',4,{steps:3,until:missing}).through,1);
+  const second = op('step',5,{...tap,until:missing});
+  assert.equal(second.status,'path_missing');
+  assert.equal(second.through,2);
+  assert.equal(host.store.value.count,2);
+  assert.deepEqual(host.heldActions,[[],[]]);
+  const same = {path:'/count',equals:2};
+  assert.equal(op('step',6,{steps:1,inputOnly:true,inputTimeMs:0,until:same}).through,3);
+  assert.equal(op('step',7,{steps:1,inputTimeMs:80,until:same}).status,'pending');
+  host.tick();
+  assert.equal(op('operation',7).status,'matched');
+  assert.deepEqual(host.inputTimes,[0,0,0,80]);
+  assert.equal(op('step',8,{steps:3,input:tap.input,until:same}).status,'pending');
+  for (let i=0;i<3;i++) host.tick();
+  assert.equal(op('operation',8).status,'condition_not_met');
+  assert.equal(host.store.value.count,3);
+});
+
+test('Live and manual steps use the same bounded Store predicate and preserve literal null', () => {
+  const target = 'é'.repeat(2047);
+  const store = {count:0, exact:target, large:target + 'x', nested:{'/~':[null]}, object:{a:1,b:[2]}};
+  const host = fixture({initial:store});
+  host.qualify();
+  const {owner} = host.command({kind:'read',path:'/count'}).result;
+  host.command({kind:'pause',owner,operationId:1});
+  let operationId = 1;
+  const step = args => host.command({kind:'step',owner,operationId:++operationId,steps:1,...args});
+  for (const args of [{until:{field:'/exact',equals:target}}, {until:{path:'/exact',equals:store.large}},
+    {until:{path:'/bad~',equals:1}}, {until:{path:'/exact',equals:target,not:true}}, {input:Array(1)}, {events:[]}]) {
+    assert.equal(validPlaytestStep({steps:1,...args}),false);
+    assert.equal(step(args).error.code,'invalid_input');
+  }
+  for (const [path,equals,expected] of [['/exact',target,'matched'],['/nested/~1~0/0',null,'matched'],
+    ['/object',{b:[2],a:1},'matched'],['/nested/~1~0/1',null,'missing'],['/large',target,'wait']]) {
+    const until = {path,equals};
+    assert.equal(validPlaytestStep({steps:1,until}),true);
+    assert.equal(playtestCondition(store,until),expected);
+    const result = step({until}).result;
+    assert.equal(result.status,{matched:'matched',missing:'path_missing',wait:'pending'}[expected]);
+    assert.equal(result.through,0);
+  }
+  host.tick();
+  assert.equal(host.command({kind:'operation',owner,operationId}).result.status,'condition_not_met');
+  assert.equal(playtestStepHasAction({steps:1,input:[],pointers:[],storage:[],deltaMs:16}),false);
+  for (const item of [{inputTimeMs:0},{inputOnly:true},{pointers:[{}]},{input:[{}]},{storage:[{}]}])
+    assert.equal(playtestStepHasAction({steps:1,...item}),true);
 });
 
 test('a cached pause receipt describes its own operation, not the current preview', () => {
@@ -214,13 +278,16 @@ test('paused live steps ignore new human input while still releasing a held poin
   assert.equal(host.game.inputEffect('hover',42),false);
   const release = {...down,phase:'up'};
   assert.equal(host.game.pointer(release),true);
-  assert.equal(op('step',2,{steps:1,inputOnly:true}).status,'advanced');
+  const until = {path:'/count',equals:0};
+  assert.equal(op('step',2,{steps:1,until}).through,1);
+  assert.equal(host.delivered.length,1);
+  assert.equal(op('step',3,{steps:1,inputOnly:true,until}).status,'matched');
   assert.deepEqual(host.delivered.at(-1),{input:[],pointers:[release],effects:[]});
-  assert.equal(op('step',3,{steps:1}).status,'pending');
+  assert.equal(op('step',4,{steps:1}).status,'pending');
   assert.equal(host.command({kind:'read',path:'/count'}).result.paused,undefined);
   host.tick();
   assert.deepEqual(host.delivered.at(-1),{input:[],pointers:[],effects:[]});
-  assert.equal(op('resume',4).status,'resumed');
+  assert.equal(op('resume',5).status,'resumed');
   assert.equal(host.game.pointer(down),true);
 });
 
