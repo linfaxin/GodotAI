@@ -19,7 +19,7 @@ export function stepSceneQuery(contract, props = contract.probes?.filter(compara
 // The native Web hit uses viewport.position + Vector2(x,y) * viewport.size.
 // Its receipt omits the origin. Accept only points consistent with zero origin
 // at Vector2 precision, without interpreting CSS size or DPR as root geometry.
-function matchesRootPoint(normalized, hit) {
+export function matchesRootPoint(normalized, hit) {
   return ['x', 'y'].every(axis => {
     const size = hit.viewport[axis], actual = hit.point[axis];
     const expected = Math.fround(Math.fround(normalized[axis]) * Math.fround(size));

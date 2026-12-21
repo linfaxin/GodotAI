@@ -313,6 +313,35 @@ async function recordWithGodot(build, site, { godot, script, initialStorage, out
   });
 }
 
+async function readInitialStorage(storage) {
+  if (storage === undefined) return;
+  const initial = await readPlaytestInputJSON(storage);
+  if (!validPlaytestStorage(initial)) throw playtestArgumentError('Invalid initial playtest storage', '/storage');
+  return initial;
+}
+
+export async function createPlaytest(project, { site, entry, storage, out }) {
+  const output = path.resolve(out);
+  await requireNewPlaytestOutput(output);
+  const initialStorage = await readInitialStorage(storage);
+  const build = await readBuild(project, site, entry, true);
+  // Opening for capture validates the controlled baseline without starting a recording.
+  const run = await withPreview(site, { ...build, capture: true, initialStorage }, async (_page, opened) => opened);
+  const header = recordingHeader(build, run);
+  let report;
+  await publishPlaytestArchive(output, async database => {
+    const archive = PlaytestArchive.create(database, header);
+    await storeRecordingBuild(archive, build, site, run);
+    archive.finish('original', 'complete');
+    await archive.validatePortable({ assetsAlreadyVerified: true });
+    const { timeline, step, frameId } = archive.frameTarget('original', 0);
+    report = { ok: true, out: output, schemaVersion: archive.schemaVersion, standalone: true, timeline, step, frameId,
+      buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId,
+      sourceTimelineSha256: await archive.timelineDigest(timeline, step) };
+  });
+  return report;
+}
+
 export async function recordPlaytest(project, { site, entry, input, script: preparedInput, out, feedback, storage, godot, artifactSet = false }) {
   const output = path.resolve(out);
   const feedbackNote = feedback ? { text: feedback } : undefined;
@@ -326,8 +355,7 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
   try {
     const script = preparedInput === undefined ? await readPlaytestActions(input) : validatePreparedInput(preparedInput, { ui: true });
     await requireNewPlaytestOutput(output);
-    const initialStorage = storage === undefined ? undefined : await readPlaytestInputJSON(storage);
-    if (storage !== undefined && !validPlaytestStorage(initialStorage)) throw playtestArgumentError('Invalid initial playtest storage', '/storage');
+    const initialStorage = await readInitialStorage(storage);
     signal.throwIfAborted();
     const build = await readBuild(project, site, entry, true, !godot && artifactSet);
     signal.throwIfAborted();
@@ -749,7 +777,9 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
   const replayStart = archive.replayStartFor(timeline);
   const track = archive.paths().find(item => item.id === timeline);
   const through = frameId === undefined ? step ?? track?.through : archive.frameTarget(timeline, step, frameId).step;
-  if (!track || !Number.isSafeInteger(through) || through < Math.max(first, 1) || through > track.through)
+  const observeInitial = through === 0 && (hit || screenshot) && !candidate && restoreFrom === undefined && !render?.screenshot;
+  if (observeInitial) archive.frameTarget(timeline, through, frameId);
+  if (!track || !Number.isSafeInteger(through) || through < Math.max(first, observeInitial ? 0 : 1) || through > track.through)
     throw Error('Replay step is outside the committed timeline');
   if (expectedFrame !== undefined && playtestJSON(archive.frameTarget(timeline, through, frameId).frame) !== expectedFrame)
     throw Error('Frame changed before replay');
@@ -789,15 +819,30 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     qualification = archive.frameTarget(timeline, restoreFrom);
     if (!validPlaytestCheckpoint(qualification.frame, header.contract)) throw Error('Invalid qualification checkpoint');
   }
-  const reachedTarget = ({ event, restoredFrom }) => !!playtestParkedFrame(event, through)
+  const reachedTarget = ({ event, restoredFrom }) => observeInitial
+    ? event.kind === 'ack' && event.command === 'view-frame' && event.step === 0 && event.renderSerial > 0
+    : !!playtestParkedFrame(event, through)
     || (event.kind === 'ack' && event.command === 'restore-checkpoint' && event.step === through && restoredFrom === through);
   const compareCommits = header.contract.version === 2 && requiresCommitComparison(header.contract);
   const readFrames = (first, last) => compareCommits
     ? archive.checkedReplayFrames(timeline, first, last) : archive.replayFrames(timeline, first, last);
   const execute = (root, input, options) => withPreview(root, { ...input, readFrames }, async (page, run) => {
     const { frame: checkpoint, frameId: expectedFrameId, history: retainedHistory } = options?.checkpoint ?? {};
-    if ((checkpoint || hit || render) && (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial)))
+    if ((observeInitial || checkpoint || hit || render) && (playtestJSON(run.contract) !== playtestJSON(header.contract) || playtestJSON(run.initial) !== playtestJSON(header.initial)))
       throw Error('Initial state differs from the playtest archive');
+    const identity = { run: run.identity, releaseId: run.target.releaseId,
+      buildKey: input.header.compiled.buildKey, artifactId: input.header.compiled.artifactId };
+    if (observeInitial) {
+      const deadline = AbortSignal.timeout(timeout);
+      const sample = await interruptible(page.evaluate(
+        ({ runId, initial, hit, hitField, render }) => globalThis.godotPlaytestCLI.observeInitial(runId, initial, hit, hitField, render),
+        { runId: run.identity.runId, initial: run.initial, hit, hitField, render }),
+      signal ? AbortSignal.any([signal, deadline]) : deadline);
+      const receipt = hit ? sample.hit : sample.image;
+      if (!reachedTarget(sample) || receipt?.step !== 0 || receipt.releaseId !== header.releaseId || receipt.runId !== run.identity.runId)
+        throw Error('Initial observation build or position differs');
+      return { ...sample, ...identity };
+    }
     const candidate = options?.candidate && { ...options.candidate, initial: run.initial };
     if (checkpoint && header.contract.version === 2 && !header.contract.checkpointTakeover)
       throw Error('This project requires replay from its initial state');
@@ -807,8 +852,7 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
         globalThis.godotPlaytestCLI.replay(header, steps, through, options),
       { header, steps: track.through, through, options: { timeout, single, candidate, checkpoint, expectedFrameId, history, save,
         ...(firstDraw && { firstScene: { runId: run.identity.runId, query: render } }) } }), signal);
-      return { ...result, run: run.identity, releaseId: run.target.releaseId,
-        buildKey: input.header.compiled.buildKey, artifactId: input.header.compiled.artifactId };
+      return { ...result, ...identity };
     };
     if (!options?.output) {
       const result = await replay(false);
@@ -861,6 +905,7 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, recordingRun: header.recordingRun,
     ...((header.clip || replayStart) && { digestFrom: replayStart }), ...(header.clip && { clip: header.clip }) };
   const evidence = (checkpoint, result) => createPlaytestRecoveryEvidence({ host: 'browser', checkpoint, target: through,
+    baselineReadback: observeInitial && verified,
     terminal: result.event, targetFrame: playtestParkedFrame(result.event, through),
     checkpointReadback: result.restoredFrom, takeover: header.clip ? 'ineligible' : 'unconfirmed',
     visual: result.image ? { kind: 'browser-image', renderSerial: result.image.renderSerial } : undefined });

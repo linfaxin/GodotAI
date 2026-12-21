@@ -13,6 +13,22 @@ echo "$OUT"
 godotai-playtest help
 ```
 
+## 首次输入前观察
+
+`create` 只保存受控初态，目标文件必须是新文件。以下命令创建独立归档，读取第 0 步，再从该位置提交示例输入。计数从 0 变为 1，输入包含按下和松开两步。
+
+```sh
+START="$OUT/start.godotrecord"
+godotai-playtest create "$FULL/playtest/native-template.json" --site "$FULL" --out "$START"
+godotai-playtest frame query "$START" --step 0 --field /count
+godotai-playtest frame screenshot "$START" --step 0 --out "$OUT/start.png"
+godotai-playtest frame hit "$START" --step 0 --point 0.02,0.02
+godotai-playtest step "$START" --expect-head 0 --input "$EX/counter.json"
+godotai-playtest frame query "$START" --step 2 --field /count
+```
+
+截图和命中默认取当前分支末帧。回查时显式指定 `--step 0` 或创建回执的 `--frame-id`。实时观察初态要求项目实现只读呈现，Jump 模板只支持离线查询初态。命中需要 GameProbe，空白处返回 `target: null`。缺少能力时命令会失败。观察不发送输入，建档成功后首次写入仍会检查运行状态。
+
 ## 1. 计数、条件等待与失败定位
 
 `counter.json` 按下 `increment`，最多等三步，直到 `/count` 离开 0，再松开。动作先执行一次，首步命中，松开后 `committedThrough` 为 2。再次执行后第 4 步的计数为 2。

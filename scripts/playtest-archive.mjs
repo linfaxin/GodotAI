@@ -22,7 +22,7 @@ import {
   playtestSwapPath, readPlaytestDryRun, requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
 } from './playtest-dry-run.mjs';
 import { parsePlaytestActions, playtestArgumentError, readPlaytestInputJSON } from './playtest-action-script.mjs';
-import { sceneQuery, verifiedScene } from './playtest-render.mjs';
+import { matchesRootPoint, sceneQuery, verifiedScene } from './playtest-render.mjs';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
 
@@ -229,6 +229,8 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
 const usage = `GodotAI Playtest · Node.js 24+
 Browser recording requires a matching playtest-enabled Worker Direct site and Playwright Chromium.
 The packaged examples use Full/debug.
+create saves the controlled baseline before input. Use frame query, screenshot or hit at --step 0.
+Uncached initial observations need a view-frame presenter. A successful create does not guarantee GUI support.
 See @godot-js/playtest/README.md and examples/{counter,jump,pointer}.json in the installed package.
 Use declared actions and capabilities (pointers, inputFrames, scopedStorage, variableDelta).
 Only inline test steps accept {click: "id"} with project uiTargets/uiHit. Ordinary step takes an input script.
@@ -240,7 +242,7 @@ godotai-playtest frame list FILE [--timeline ID] [--from N] [--to N] [--from-fra
 godotai-playtest frame query FILE (--step N | --frame-id ID) [--timeline ID] [--field JSON_POINTER] [--dry-run]
 godotai-playtest frame hit FILE --point X,Y [--step N | --frame-id ID] [--timeline ID] [--godot EXECUTABLE] [--timeout MS] [--dry-run]
 godotai-playtest frame evidence FILE (--step N | --frame-id ID) [--timeline ID] [--dry-run]
-godotai-playtest frame screenshot FILE [--step N | --frame-id ID] --out FRAME.png [--timeline ID] [--godot EXECUTABLE] [--offline] [--cache NEW_FILE.godotrecord]
+godotai-playtest frame screenshot FILE [--step N | --frame-id ID] --out FRAME.png [--timeline ID] [--godot EXECUTABLE] [--offline] [--cache NEW_FILE.godotrecord] [--timeout MS]
 godotai-playtest migrate FILE --out NEW_FILE
 godotai-playtest frame history FILE (--step N | --frame-id ID) [--timeline ID] [--dry-run]
 godotai-playtest frame history-page FILE [--timeline ID] [--from N] [--to N] [--direction forward|backward] [--limit N] [--cursor JSON] [--revision ID] [--dry-run]
@@ -259,6 +261,7 @@ godotai-playtest branches FILE checkout --timeline ID --out NEW_FILE.godotrecord
 godotai-playtest branches FILE delete --timeline ID [--out NEW_FILE.godotrecord]
 godotai-playtest branches FILE truncate --timeline ID --step N [--out NEW_FILE.godotrecord]
 godotai-playtest extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline ID] [--dry-run] [--replay-prefix] [--timeout MS] [--godot EXECUTABLE]
+godotai-playtest create PROJECT --site DIRECTORY --out FILE.godotrecord [--entry src/start.ts] [--storage SAVE.json]
 godotai-playtest record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--godot EXECUTABLE] [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json]
 godotai-playtest branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
 godotai-playtest step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix] [--check-render [--render-props PROPS.json]]
@@ -297,6 +300,15 @@ function retentionOption(values) {
 }
 
 async function executePlaytest(operation, filename, args) {
+  if (operation === 'create') {
+    const { values } = parseArgs({ args, options: {
+      site: { type: 'string' }, entry: { type: 'string' }, storage: { type: 'string' }, out: { type: 'string' },
+    } });
+    if (!values.site || !values.out?.endsWith('.godotrecord'))
+      throw playtestArgumentError('create requires --site and --out FILE.godotrecord');
+    const { createPlaytest } = await import('./playtest-run.mjs');
+    return createPlaytest(filename, values);
+  }
   if (operation === 'record') {
     const { values } = parseArgs({ args, options: {
       site: { type: 'string' }, entry: { type: 'string' }, input: { type: 'string' },
@@ -461,6 +473,7 @@ async function hitFrame(filename, args) {
   const hit = readPlaytestFrameHit(report.original?.hit);
   if (!report.ok || !hit) throw Error(report.original?.reason ?? report.original?.event?.reason ?? 'Could not query the verified playtest frame');
   const { timeline, through, frameId, execution, source, sourceTimelineSha256 } = report;
+  if (through === 0 && !matchesRootPoint(normalized, hit)) throw Error('Initial hit point differs from the requested position');
   return { ok: true, timeline, step: through, frameId, backend: execution?.backend ?? 'web', ...(execution && { execution }),
     buildKey: source.buildKey, artifactId: source.artifactId, releaseId: source.releaseId, sourceTimelineSha256,
     normalized, ...hit, ...(report.dryRun && { dryRun: true, archivePath: report.archivePath, effectivePath: report.effectivePath, stale: report.stale }) };
@@ -493,10 +506,10 @@ export async function mixedFramePlan(filename, tasks, options = {}, verify = ver
       const target = { taskId, op: task.op, timeline, step, frameId };
       const point = readPlaytestHitPoint(task.point);
       const query = queries[index];
-      if (!point || step < 1 || task.op === 'hit-render' && !query) {
+      if (!point || task.op === 'hit-render' && !query) {
         results[index] = { ...target, ok: false, error: { code: 'invalid_task',
-          message: task.op === 'hit-render' ? 'Expected a recorded frame, normalized point and bounded render tree and props'
-            : 'Expected a recorded frame, normalized point and optional Store field' } };
+          message: task.op === 'hit-render' ? 'Expected a visible frame, normalized point and bounded render tree and props'
+            : 'Expected a visible frame, normalized point and optional Store field' } };
         continue;
       }
       try {
@@ -506,6 +519,7 @@ export async function mixedFramePlan(filename, tasks, options = {}, verify = ver
         const { run, runtimeStore } = report.original ?? {};
         if (!report.ok || !hit || !run?.runId || report.through !== step || report.timeline !== timeline || report.frameId !== frameId)
           throw Error(report.original?.reason ?? 'Missing or mismatched verified hit');
+        if (step === 0 && !query && !matchesRootPoint(point, hit)) throw Error('Initial hit point differs from the requested position');
         if (task.field !== undefined && runtimeStore?.field !== task.field)
           throw Error('Missing or mismatched runtime Store field');
         if (query) {
@@ -829,7 +843,7 @@ async function main([operation, filename, ...args]) {
     console.log(JSON.stringify(await finishPlaytestDryRun(args[0], filename)));
     return;
   }
-  if (filename && ['record', 'branch', 'step', 'verify'].includes(operation)) {
+  if (filename && ['create', 'record', 'branch', 'step', 'verify'].includes(operation)) {
     const result = await executePlaytest(operation, filename, args);
     console.log(JSON.stringify(result));
     if (!result.ok || ['mismatch', 'unavailable'].includes(result.renderCheck?.status)) process.exitCode = 1;

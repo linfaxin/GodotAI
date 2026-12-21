@@ -961,6 +961,25 @@ godotai-playtest step run.godotrecord --ms 12.5 --repeat 2 --dry-run
 
 脚本也可在各项 `steps` 指定不同的 `deltaMs`。归档保存每帧的步长与累计模拟时间 `simulationTimeMs`。回放将同一时间增量交给 Godot 求解器，按累计模拟时间播放、裁剪和恢复 Store 历史。按步调度的玩法计时器仍以物理步计数。
 
+### CLI 首次输入前建档与观察
+
+```sh
+godotai-playtest create "$FULL/playtest/native-template.json" --site "$FULL" --out start.godotrecord
+godotai-playtest frame query start.godotrecord --step 0 --field /count
+godotai-playtest frame screenshot start.godotrecord --step 0 --out start.png
+godotai-playtest frame hit start.godotrecord --step 0 --point 0.02,0.02
+printf '%s\n' '{"steps":[{"steps":1,"input":[{"action":"increment","pressed":true},{"action":"increment","pressed":false}]}]}' > first.json
+godotai-playtest step start.godotrecord --expect-head 0 --input first.json
+godotai-playtest frame query start.godotrecord --step 1 --field /count
+godotai-playtest frame query start.godotrecord --step 0 --field /count
+```
+
+`FULL` 指向匹配的 Full/debug Worker Direct 站点。此例中三次查询依次返回 0、1、0。`create PROJECT --site DIR --out NEW.godotrecord` 用 Web 构建保存源码、运行资产和受控初态，目录项目可指定 `--entry src/start.ts`，声明存档能力的项目可用 `--storage SAVE.json` 注入初始 KV。已有文件不会被覆盖。`record` 仍需输入脚本。建档不试录，后续写入如遇状态变化仍会拒绝。
+
+截图、命中省略位置时使用所选分支的末帧。可按创建回执中的 `frameId` 回查初态，已有归档也支持。片段范围外和滚动归档已裁掉的初态不可查，保留的重演前缀和缓存不会扩大可见范围。命名 Web 计划中的 `hit`、`hit-render` 也可指定 `at: {step: 0}`。请检查每项结果和 `failures`。
+
+未缓存的第 0 步截图和命中要求项目声明 `checkpointVersion: 1` 并提供有效的 `restore` 呈现器。CLI 核对受控基线后等待只读绘制，不推进模拟或写入归档。截图和命中各自运行，联合查询在同一运行读取命中、场景及所选实时字段。无呈现器的 Jump 模板仍可查询初态 Store。缺少探针、呈现失败、坐标换算后越界或超时都会明确报错。可用 `--timeout MS` 限制观察时间。Native 无头录制、续录、核验和命中均按项目设置初始化窗口尺寸，优先使用有效的窗口宽高覆盖值。Native 截图需要图形显示。
+
 ### CLI 帧截图
 
 ```sh
@@ -977,7 +996,7 @@ godotai-playtest frame hit run.godotrecord --frame-id "$frame_id" --point 0.35,0
 godotai-playtest frame hit run.godotrecord --step 42 --point 0.35,0.62 --godot /path/to/godot-js
 ```
 
-`--point` 是相对于根视口左上角的归一化坐标，两轴范围为 `[0,1)`。省略帧坐标时查询所选分支的末帧，也可用 `--dry-run` 查旁档。命令启动独立运行，先核验到指定录制帧，再用 Godot 的 GUI 命中规则查询根视口中的 `Control`。回执给出实际视口坐标和尺寸、命中的节点路径和类型，空白处返回 `target: null`。查询阶段不会额外发送按键、点击或悬停，归档保持原样。
+`--point` 是相对于根视口左上角的归一化坐标，两轴范围为 `[0,1)`。省略帧坐标时查询所选分支的末帧，也可用 `--dry-run` 查旁档。命令启动独立运行，先呈现初态或核验到指定录制帧，再用 Godot 的 GUI 命中规则查询根视口中的 `Control`。回执给出实际视口坐标和尺寸、命中的节点路径和类型，空白处返回 `target: null`。查询阶段不会额外发送按键、点击或悬停，归档保持原样。
 
 浏览器使用归档中支持命中查询的 Full/debug Direct 运行时，已有 Web 归档继续使用录制时的运行时。也可用匹配的新版原生 GodotJS 执行核验和查询。坐标以执行本次核验的视口为准，原生无头和浏览器的视口尺寸可能不同。该命令目前覆盖根视口 GUI，物理碰撞体、子视口内部和嵌入窗口使用各自的坐标与输入规则。
 

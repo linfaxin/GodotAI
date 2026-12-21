@@ -57,7 +57,10 @@ async function native(options, source = [], change = event => event, game = () =
         return { store_line: text => captured.push(JSON.parse(text)), get_error: () => 0, close() {} };
       } },
   };
-  loadDriver(module, name => name === 'godot' ? godot : { internal: {} });
+  const native_runtime = { playtestHit: (x, y) => JSON.stringify({
+    point: { x: x * 200, y: y * 100 }, viewport: { x: 200, y: 100 }, target: { path: '/root/Front', type: 'Button' },
+  }) };
+  loadDriver(module, name => name === 'godot' ? godot : { internal: { native_runtime } });
   const driver = new module.exports.default();
   let result;
   driver.finish = output => { result = output; };
@@ -391,4 +394,26 @@ process.exitCode = exitCode;
     await answer({ ...run.result, event: undefined });
     await assert.rejects(verify(), /zero-step (replay|checkpoint)/);
   }
+});
+
+test('native initial observation draws once, never advances and rejects incomplete evidence', async () => {
+  const { options: { initial } } = await fixture();
+  const hit = { x: 0.25, y: 0.5 };
+  const { result, commands, captured, opened } = await native({ initial, hit });
+  assert.equal(result.ok, true, result.reason);
+  assert.equal(result.hit.target.path, '/root/Front');
+  assert.equal(result.event.step, 0);
+  assert.equal(result.event.afterDraw, true);
+  assert.equal(opened, false);
+  assert.deepEqual(captured, []);
+  assert.deepEqual(commands.filter(c => c.command !== 'describe').map(c => c.command), ['seed-storage', 'view-frame']);
+  assert.match((await native({ initial })).result.reason, /recorded frame/);
+  assert.match((await native({ initial, screenshot: 'test.png' })).result.reason, /graphical/);
+  const failed = await native({ initial, hit }, [], event =>
+    event.command === 'view-frame' ? { ...event, afterDraw: undefined } : event);
+  assert.equal(failed.result.ok, false);
+  assert.equal(failed.result.hit, undefined);
+  const unsupported = await native({ initial, hit }, [], undefined, () => ({ restore: { validate: () => false, rebuild() {}, present() {} } }));
+  assert.equal(unsupported.result.ok, false);
+  assert.equal(unsupported.result.hit, undefined);
 });

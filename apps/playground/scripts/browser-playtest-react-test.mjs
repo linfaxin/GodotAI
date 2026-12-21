@@ -15,7 +15,8 @@ const native = process.argv.includes('--native');
 const renderer = native ? 'native' : 'react';
 const site = path.resolve(option('--site', fileURLToPath(new URL('../dist', import.meta.url))));
 const output = path.resolve(option('--out', '.artifacts/playtest-' + renderer));
-const hasInputScript = JSON.parse(await readFile(path.join(site, 'manifest.json'), 'utf8')).runtime.abi.inputScript === 1;
+const { inputScript, gameProbe } = JSON.parse(await readFile(path.join(site, 'manifest.json'), 'utf8')).runtime.abi;
+const hasInputScript = inputScript === 1;
 const dropBranchReceipt = process.argv.includes('--drop-branch-receipt');
 await mkdir(output, { recursive: true });
 const original = path.join(output, renderer + '.godotrecord');
@@ -233,6 +234,11 @@ try {
   }
 
   const command = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8' }));
+  if (!native && gameProbe === 1) {
+    const initial = command('frame', 'screenshot', original, '--step', '0', '--out', path.join(output, 'react-initial.png'));
+    assert.equal(initial.step, 0);
+    assert.equal(command('frame', 'hit', original, '--frame-id', initial.frameId, '--point', '0.5,0.5').step, 0);
+  }
   assert.equal(command('frame', 'query', branched, '--timeline', branch, '--step', String(cut), '--field', '/count').value, 1);
   assert.equal(command('frame', 'query', branched, '--step', String(cut + 1), '--field', '/count').value, 1);
   assert.deepEqual(command('frame', 'diff', branched, '--from-timeline', 'original', '--timeline', branch,

@@ -40,13 +40,15 @@ async function firstScene({ runId, query }: FirstScene, step: number, signal?: A
 
 // State probes do not imply a draw. Bind the sample to the same settled step on
 // both sides of the request, including any accompanying live Store read.
-async function readScene(runId: string, step: number, query: SceneQuery, mode: 'record' | 'branch' | 'parked',
+async function readScene(runId: string, step: number, query: SceneQuery,
   point?: GameProbeInput['hit'], field?: string) {
   const current = session;
   const active = runner;
   const check = async () => {
+    // observeInitial already guards the complete sample, including the Store read.
+    if (step === 0) return;
     const state = await current.send('describe');
-    if (session !== current || runner !== active || state.mode !== mode || state.step !== step)
+    if (session !== current || runner !== active || state.mode !== 'parked' || state.step !== step)
       throw Error('Scene probe position changed');
   };
   await check();
@@ -54,19 +56,52 @@ async function readScene(runId: string, step: number, query: SceneQuery, mode: '
   if (!capture?.ok) throw Error('Scene probe unavailable: ' + (capture?.error.code ?? 'no-run'));
   if (capture.result.run.runId !== runId || capture.result.mode !== 'state' || !capture.result.viewport)
     throw Error('Missing or mismatched scene probe');
-  const runtimeStore = field === undefined ? undefined : await readParkedStore(runId, step, field);
+  const runtimeStore = field === undefined ? undefined : await readFrameStore(runId, step, field);
   await check();
   return { render: { ...capture.result, step }, ...(runtimeStore && { runtimeStore }) };
 }
 
-async function readParkedStore(runId: string, step: number, field: string) {
+async function readFrameStore(runId: string, step: number, field: string) {
   const read = await runner?.readLiveStore({ runId, path: field });
-  if (!read?.ok) throw Error('Parked Store read failed: ' + (read?.error.code ?? 'no-run'));
+  if (!read?.ok) throw Error('Frame Store read failed: ' + (read?.error.code ?? 'no-run'));
   const snapshot = read.result;
   if (snapshot.kind !== 'snapshot' || snapshot.step !== step || snapshot.path !== field)
-    throw Error('Store read does not match the parked frame');
+    throw Error('Store read does not match the selected frame');
   return { field, found: snapshot.found, storeRevision: snapshot.storeRevision,
     ...(snapshot.found && { value: snapshot.value }) };
+}
+
+async function sampleHit(runId: string, step: number, point: { x: number; y: number }, field?: string, query?: SceneQuery) {
+  if (query) {
+    const sample = await readScene(runId, step, query, point, field);
+    if (!sample.render.hit) throw Error('Missing frame hit');
+    return { ...sample, hit: { step, releaseId: sample.render.releaseId, runId, ...sample.render.hit } };
+  }
+  const capture = await runner?.gameProbe({ runId, hit: point, screenshot: false });
+  if (!capture?.ok || !capture.result.hit)
+    throw Error('Frame hit requires a matching Web runtime with viewport hit support: ' +
+      (capture?.ok ? 'missing_result' : capture?.error.code ?? 'no-run'));
+  if (capture.result.run.runId !== runId) throw Error('Frame hit does not match the current run');
+  const hit = { step, releaseId: capture.result.releaseId, runId, ...capture.result.hit };
+  if (field === undefined) return { hit };
+  return { hit, runtimeStore: await readFrameStore(runId, step, field) };
+}
+
+async function sampleScreenshot(runId: string, step: number, drawn: PlaytestSessionEvent) {
+  const capture = await runner?.screenshot({ runId });
+  if (!capture?.ok) throw Error('Frame screenshot unavailable: ' + (capture?.error.code ?? 'no-run'));
+  const image = capture.result;
+  if (image.run.runId !== runId || image.renderSerial < drawn.renderSerial! ||
+      (step === 0 ? image.geometry.epoch !== drawn.geometryEpoch : image.geometry.epoch < drawn.geometryEpoch!))
+    throw Error('Frame screenshot does not match the selected frame');
+  const dataURL = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(new Blob([image.bytes], { type: image.mimeType }));
+  });
+  return { step, releaseId: image.releaseId, runId, renderSerial: image.renderSerial,
+    width: image.width, height: image.height, png: dataURL.slice('data:image/png;base64,'.length) };
 }
 
 const commitFrames = (frames: readonly PlaytestFrame[], captureId?: number) =>
@@ -322,41 +357,32 @@ const playtestCLI = {
 
   async parkedScene(runId: string, step: number, query: SceneQuery) {
     await session.confirmParkedDraw(step);
-    return readScene(runId, step, query, 'parked');
+    return readScene(runId, step, query);
+  },
+
+  async observeInitial(runId: string, initial: PlaytestState, point?: GameProbeInput['hit'], field?: string, query?: SceneQuery) {
+    const current = session, active = runner;
+    const check = async (mode: 'idle' | 'viewing') => {
+      const state = await current.send('describe');
+      if (current !== session || active !== runner || !state.controlled || state.mode !== mode || state.step !== 0)
+        throw Error('Initial observation position changed');
+    };
+    await check('idle');
+    const event = await current.view(0, initial.store, initial.native);
+    await check('viewing');
+    const sample = point ? await sampleHit(runId, 0, point, field, query) : { image: await sampleScreenshot(runId, 0, event) };
+    await check('viewing');
+    return { event, ...sample };
   },
 
   async hit(runId: string, step: number, point: { x: number; y: number }, field?: string, query?: SceneQuery) {
     await session.confirmParkedDraw(step);
-    if (query) {
-      const sample = await readScene(runId, step, query, 'parked', point, field);
-      if (!sample.render.hit) throw Error('Missing frame hit');
-      return { ...sample, step, releaseId: sample.render.releaseId, runId, ...sample.render.hit };
-    }
-    const capture = await runner?.gameProbe({ runId, hit: point, screenshot: false });
-    if (!capture?.ok || !capture.result.hit)
-      throw Error('Frame hit requires a matching Web runtime with viewport hit support: ' +
-        (capture?.ok ? 'missing_result' : capture?.error.code ?? 'no-run'));
-    if (capture.result.run.runId !== runId) throw Error('Frame hit does not match the parked run');
-    const hit = { step, releaseId: capture.result.releaseId, runId, ...capture.result.hit };
-    if (field === undefined) return hit;
-    return { ...hit, runtimeStore: await readParkedStore(runId, step, field) };
+    const { hit, ...sample } = await sampleHit(runId, step, point, field, query);
+    return { ...hit, ...sample };
   },
 
   async screenshot(runId: string, step: number) {
-    const drawn = await session.confirmParkedDraw(step);
-    const capture = await runner?.screenshot({ runId });
-    if (!capture?.ok) throw Error('Frame screenshot unavailable: ' + (capture?.error.code ?? 'no-run'));
-    const image = capture.result;
-    if (image.run.runId !== runId || image.renderSerial < drawn.renderSerial! || image.geometry.epoch < drawn.geometryEpoch!)
-      throw Error('Frame screenshot does not match the parked frame');
-    const dataURL = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(new Blob([image.bytes], { type: image.mimeType }));
-    });
-    return { step, releaseId: image.releaseId, runId, renderSerial: image.renderSerial,
-      width: image.width, height: image.height, png: dataURL.slice('data:image/png;base64,'.length) };
+    return sampleScreenshot(runId, step, await session.confirmParkedDraw(step));
   },
 
   async close() {

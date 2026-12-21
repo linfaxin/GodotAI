@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaultTestDirectory } from './browser-harness.mjs';
+import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', defaultTestDirectory()));
@@ -224,3 +224,134 @@ if (!rejected) {
 }
 assert.equal(await digest(recording), original);
 await writeFile(path.join(output, 'result.json'), JSON.stringify({ hits, mixed, edges, checks, rejected, sourceUnchanged:true }, null, 2) + '\n');
+
+// A plain empty step leaves count unchanged. Make every simulated tick change
+// both a visible pixel and the topmost Control in a separate test project.
+if (!rejected) {
+  const files = { ...project.files };
+  for (const name of ['Counter.ts', 'start.ts'])
+    files['/src/' + name] = await readFile(new URL('./fixtures/initial-frame/' + name, import.meta.url), 'utf8');
+  const initialProject = path.join(output, 'initial.json'), file = path.join(output, 'initial.godotrecord');
+  await writeFile(initialProject, JSON.stringify({ ...project, files }));
+  const create = ['create', initialProject, '--site', site, '--out', file];
+  const created = check(...create);
+  assert.equal(created.step, 0);
+  assert.match(created.frameId, /^initial:/);
+  const initialDigest = await digest(file);
+  assert.equal(run(...create).status, 1);
+  assert.equal(run('verify', file, '--step', '0').status, 1);
+  const byId = ['--frame-id', created.frameId];
+  await writeFile(plan, JSON.stringify([
+    { taskId: 'saved', op: 'query', at: { step: 0 }, field: '/ticks' },
+    { ...joint, at: { frameId: created.frameId }, field: '' },
+    { taskId: 'rounded', op: 'hit', at: { step: 0 }, point: { x: 0.999999999, y: 0 } },
+  ]));
+  const planned = run('frame', 'plan', file, '--plan-file', plan);
+  assert.equal(planned.status, 0, planned.stderr);
+  const result = JSON.parse(planned.stdout);
+  assert.deepEqual(result.failures, ['rounded'], planned.stdout);
+  assert.equal(result.results[0].value, 0);
+  const sample = result.results[1];
+  assert.equal(sample.hit.target.path, props[0].path);
+  assert.equal(sample.render.properties[0].value, true);
+  assert.deepEqual(sample.runtimeStore.value, { count: 0, ticks: 0 });
+  const observations = [];
+  const observe = async (name, position, step) => {
+    for (const backend of backends) {
+      const hit = check('frame', 'hit', file, ...position, '--point', '0.02,0.02', ...backend);
+      assert.equal(hit.step, step);
+      assert.match(hit.target.path, step ? /\/Back$/ : /\/Front$/);
+      if (!step) assert.equal(hit.frameId, created.frameId);
+      if (backend.length && name === 'start') {
+        // A 64×64 headless viewport would put this blank point inside Front.
+        const blank = check('frame', 'hit', file, '--step', '0', '--point', '0.25,0.25', ...backend);
+        assert.equal(blank.target, null);
+      }
+      if (backend.length && !process.argv.includes('--native-screenshot')) {
+        observations.push({ hit });
+        continue;
+      }
+      const png = path.join(output, name + '-' + hit.backend + '.png');
+      const cache = path.join(output, hit.backend + '-cached.godotrecord');
+      const image = check('frame', 'screenshot', file, ...position, '--out', png, ...backend,
+        ...(name === 'start' ? ['--cache', cache] : []));
+      assert.equal(image.frameId, hit.frameId);
+      assert.deepEqual(hit.viewport, { x: image.width, y: image.height });
+      if (name === 'start') {
+        const cached = check('frame', 'screenshot', cache, ...byId, '--offline', '--out', png + '.offline.png', ...backend);
+        assert.equal(cached.sha256, image.sha256);
+      }
+      observations.push({ hit, image });
+    }
+  };
+  await observe('start', [], 0);
+  assert.equal(await digest(file), initialDigest);
+  const empty = path.join(output, 'empty.json');
+  await writeFile(empty, JSON.stringify({ steps: [{ steps: 1 }] }));
+  check('step', file, '--input', empty, '--dry-run', '--expect-head', '0');
+  for (const [key, value] of [['ticks', 1], ['count', 0]])
+    assert.equal(check('frame', 'query', file, '--dry-run', '--step', '1', '--field', '/' + key).value, value);
+  check('dry-run', 'discard', file);
+  const firstInput = path.join(output, 'first.json');
+  await writeFile(firstInput, JSON.stringify({ steps: [{ steps: 1, input: [
+    { action: 'increment', pressed: true }, { action: 'increment', pressed: false },
+  ] }] }));
+  if (godot) {
+    const native = path.join(output, 'native-record.godotrecord');
+    check('record', initialProject, '--site', site, '--input', firstInput, '--out', native, '--godot', godot);
+    assert.equal(check('verify', native, '--godot', godot).through, 1);
+    for (const [step, name] of [['0', 'Front'], ['1', 'Back']]) {
+      const hit = check('frame', 'hit', native, '--step', step, '--point', '0.02,0.02', '--godot', godot);
+      assert.equal(hit.target.path.split('/').at(-1), name);
+    }
+  }
+  const commit = ['step', file, '--expect-head', '0', '--input', firstInput];
+  const accepted = check(...commit);
+  assert.equal(accepted.committedThrough, 1);
+  const finalDigest = await digest(file);
+  assert.equal(run(...commit).status, 1);
+  await observe('first', ['--step', '1'], 1);
+  await observe('again', byId, 0);
+  for (const key of ['ticks', 'count']) {
+    assert.equal(check('frame', 'query', file, ...byId, '--field', '/' + key).value, 0);
+    assert.equal(check('frame', 'query', file, '--step', '1', '--field', '/' + key).value, 1);
+  }
+  assert.equal(check('verify', file).through, 1);
+  assert.equal(await digest(file), finalDigest);
+  const browser = await launchBrowser({ browser: 'chromium' });
+  try {
+    const page = await browser.newPage();
+    for (const { image } of observations) if (image) {
+      const pixel = await page.evaluate(async url => {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        return Array.from(ctx.getImageData(80, 80, 1, 1).data);
+      }, 'data:image/png;base64,' + await readFile(image.out, 'base64'));
+      assert.deepEqual(pixel, image.step === 0 ? [255, 0, 0, 255] : [0, 255, 0, 255], image.out);
+    }
+  } finally { await browser.close(); }
+  await writeFile(path.join(output, 'initial-result.json'), JSON.stringify({
+    created, accepted, observations, initialDigest, finalDigest, plan: result,
+  }, null, 2));
+}
+
+const baseline = path.join(output, 'baseline.godotrecord');
+const storage = path.join(output, 'storage.json');
+await writeFile(storage, JSON.stringify({ slot: 7 }));
+check('create', path.join(site, 'playtest/pointer-template.json'), '--site', site, '--storage', storage, '--out', baseline);
+const inspect = () => JSON.parse(run('inspect', baseline).stdout);
+assert.deepEqual(inspect().header.initial.storage, { slot: 7 });
+const baselineHit = run('frame', 'hit', baseline, '--point', '0.5,0.5');
+if (rejected) assert.match(baselineHit.stderr, /unsupported/);
+else assert.equal(baselineHit.status, 0, baselineHit.stderr);
+assert.deepEqual(inspect().header.initial.storage, { slot: 7 });
+
+const jump = path.join(output, 'jump.godotrecord');
+check('create', path.join(site, 'playtest/template.json'), '--site', site, '--out', jump);
+assert.equal(check('frame', 'query', jump, '--step', '0', '--field', '/jumpHeld').value, false);
+const unsupported = run('frame', 'screenshot', jump, '--out', path.join(output, 'jump.png'));
+assert.equal(unsupported.status, 1);
+assert.match(unsupported.stderr, /view-unavailable/);
