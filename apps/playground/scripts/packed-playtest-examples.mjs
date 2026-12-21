@@ -23,6 +23,17 @@ for (const text of [guide, help]) {
   assert.match(text, /godotai-playtest (?:help|record)/);
 }
 await mkdir(out);
+// Keep the existing parity examples and their expected end positions independent.
+const start = path.join(out, 'start.godotrecord');
+const created = run('create', path.join(site, 'playtest/native-template.json'), '--site', site, '--out', start);
+assert.equal(created.step, 0);
+assert.equal(run('frame', 'query', start, '--step', '0', '--field', '/count').value, 0);
+assert.equal(run('frame', 'screenshot', start, '--out', path.join(out, 'start.png')).frameId, created.frameId);
+assert.equal(run('frame', 'hit', start, '--point', '0.02,0.02').frameId, created.frameId);
+assert.equal(run('step', start, '--expect-head', '0', '--input', example('counter')).committedThrough, 2);
+assert.equal(run('frame', 'query', start, '--step', '2', '--field', '/count').value, 1);
+assert.equal(run('frame', 'query', start, '--frame-id', created.frameId, '--field', '/count').value, 0);
+
 const reports = {};
 for (const [name, template] of [['counter', 'native-template'], ['jump', 'template'], ['pointer', 'pointer-template']]) {
   assert(guide.includes('playtest/' + template + '.json') && guide.includes('/' + name + '.json'));

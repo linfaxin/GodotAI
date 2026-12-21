@@ -1113,3 +1113,92 @@ test('dry-run adoption refuses a source whose checkout or exported playhead chan
   await assert.rejects(finishPlaytestDryRun(main, 'adopt'), { code: 'E_PLAYTEST_SWAP_STALE' });
   assert.deepEqual(await readFile(main), withPlayhead);
 });
+
+test('zero-step observation reads the baseline without accepting it as a replay or checkpoint', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-initial-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'initial.godotrecord');
+  const data = await fixture();
+  await publishPlaytestArchive(file, async database => {
+    const archive = PlaytestArchive.create(database, data.header);
+    await storeFixture(archive, data);
+    archive.finish('original', 'complete');
+  });
+  const before = await readFile(file);
+  const { archive, close } = await readPlaytestArchive(file);
+  t.after(close);
+  const { header } = archive;
+  const { frameId } = archive.frameTarget('original', 0);
+  const identity = { ...header.recordingRun, runId: 'observation' };
+  const run = { identity, initial: header.initial, contract: header.contract, target: { releaseId: header.releaseId } };
+  const event = { kind: 'ack', command: 'view-frame', step: 0, renderSerial: 1, geometryEpoch: 0 };
+  const image = { step: 0, runId: identity.runId, releaseId: header.releaseId, renderSerial: 1 };
+  let sample = { event, image }, observations = 0, closes = 0;
+  const page = {
+    async goto() {}, async waitForFunction() {},
+    async evaluate(fn, args) {
+      if (args?.root) return run;
+      if (!args) return;
+      observations++;
+      assert.deepEqual(args.initial, header.initial);
+      assert.equal(args.runId, identity.runId);
+      return sample;
+    },
+  };
+  const browser = { newContext: async () => ({ route() {}, newPage: () => page, close() { closes++; } }) };
+  const verify = options => verifyPlaytest(archive, directory, { browser, ...options });
+  for (const options of [{ step: 0 }, { frameId }, { step: 0, render: { screenshot: true } }, { step: 0, hit: {}, restoreFrom: 1 }])
+    await assert.rejects(verify(options), /outside the committed timeline/);
+  await assert.rejects(verify({ screenshot: true, frameId: 'initial:elsewhere' }), /unavailable/);
+  run.initial = { ...header.initial, store: { count: 9 } };
+  await assert.rejects(verify({ screenshot: true }), /Initial state differs/);
+  assert.equal(observations, 0);
+  run.initial = header.initial;
+  const report = await verify({ screenshot: true });
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.recoveryEvidence.targetReadback, { kind: 'baseline', step: 0 });
+  assert.equal(report.recoveryEvidence.replayed, null);
+  assert.equal(report.source.digestThrough, 0);
+  sample = { event, hit: { ...image, runId: 'stale' } };
+  await assert.rejects(verify({ frameId, hit: { x: 0, y: 0 } }), /position differs/);
+  sample = { event: { ...event, command: 'present-parked' }, image };
+  await assert.rejects(verify({ step: 0, screenshot: true }), /position differs/);
+  sample = new Promise(() => {});
+  await assert.rejects(verify({ step: 0, screenshot: true, timeout: 10 }), { name: 'TimeoutError' });
+  assert.equal(closes, 5);
+  assert.deepEqual(await readFile(file), before);
+});
+
+test('initial plan resolves step and ID on an existing recording and rejects a point rounded outside the viewport', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-initial-plan-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'frames.godotrecord');
+  const [frameId] = await writeThreeFrameFixture(file);
+  const { header } = await fixture();
+  const { buildKey, artifactId, releaseId } = header;
+  const at = { frameId }, point = { x: 0.25, y: 0.5 };
+  const tasks = [
+    { taskId: 'saved', op: 'query', at, field: '/count' },
+    { taskId: 'hit', op: 'hit', at: { step: 0 }, point },
+    { taskId: 'joint', op: 'hit-render', at, point, render: { tree: { depth: 4 }, props: [visible] } },
+    { taskId: 'edge', op: 'hit', at, point: { x: 1 - Number.EPSILON, y: 0.5 } },
+  ];
+  const verify = async (_, request) => {
+    assert.equal(request.step, 0);
+    assert.equal(request.frameId, frameId);
+    const render = sceneFixture(header, 'view', 0);
+    const hit = { point: { x: Math.fround(request.hit.x) * 300, y: 75 }, viewport: { x: 300, y: 150 }, target: null };
+    render.hit = hit;
+    return { ok: true, timeline: request.timeline, through: 0, frameId,
+      source: { path: request.timeline, digestThrough: 0, buildKey, artifactId, releaseId },
+      original: { buildKey, artifactId, releaseId, run: render.run, render, hit: { ...hit, step: 0, releaseId, runId: 'view' } } };
+  };
+  for (const options of [{}, { compatibility: '1game' }]) {
+    const plan = await mixedFramePlan(file, tasks, options, verify);
+    assert.deepEqual(plan.failures, ['edge']);
+    assert.equal(plan.results[0].value, 0);
+    assert.equal(plan.results[1].hit.target, null);
+    assert.equal(plan.results[2].render.step, 0);
+    assert.match(plan.results[3].error.message, /point differs/);
+  }
+});

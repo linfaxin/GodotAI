@@ -35,6 +35,15 @@ export default class NativePlaytestDriver extends G.Node {
     try {
       const tree = this.get_tree();
       tree.paused = true;
+      // Headless defaults to 64×64. Recording, replay and hit tests must load
+      // the scene at the same project window size as a graphical capture.
+      if (G.DisplayServer.get_name() === 'headless') {
+        const size = (axis: string) => {
+          const override = G.ProjectSettings.get_setting_with_override('display/window/size/window_' + axis + '_override');
+          return override > 0 ? override : G.ProjectSettings.get_setting_with_override('display/window/size/viewport_' + axis);
+        };
+        tree.root.size = new G.Vector2i(size('width'), size('height'));
+      }
       const epoch = 'native:' + native.environmentId;
       const fragments = new CaptureEventReceiver();
       const binding = createRuntimeBinding({
@@ -131,7 +140,16 @@ export default class NativePlaytestDriver extends G.Node {
     let event: PlaytestSessionEvent | undefined;
     let checkpointReadback: number | undefined;
     if (config.target === 0) {
-      if (!config.advances) throw Error('Native verification needs a recorded frame');
+      if (!advances) {
+        if (!config.hit && !config.screenshot) throw Error('Native verification needs a recorded frame');
+        if (declaration.mode !== 'idle') throw Error('Native initial state is not idle');
+        const { store, native } = declaration.initial;
+        event = await session.send('view-frame', { step: 0, store, ...(native !== undefined && { native }) });
+        if (event.command !== 'view-frame' || event.step !== 0 || !event.afterDraw || event.reason !== undefined)
+          throw Error('Native initial presentation was not confirmed');
+        const state = await session.send('describe');
+        if (state.mode !== 'viewing' || state.step !== 0) throw Error('Native initial observation position changed');
+      }
     } else if (checkpoint) {
       try {
         event = await session.restoreState(checkpoint, config.target, readFrames, { history: config.history, expectedFrameId: config.expectedFrameId, compareCommits });
@@ -173,7 +191,7 @@ export default class NativePlaytestDriver extends G.Node {
     }
     if (config.screenshot) {
       if (G.DisplayServer.get_name() === 'headless') throw Error('Native screenshot requires a graphical Godot display driver');
-      await session.send('present-parked', { step: config.target });
+      if (config.target > 0) await session.send('present-parked', { step: config.target });
       await new Promise<void>((resolve, reject) => {
         const drawn = () => {
           try {
@@ -190,11 +208,12 @@ export default class NativePlaytestDriver extends G.Node {
     let hit;
     if (config.hit) {
       if (typeof native.playtestHit !== 'function') throw Error('This GodotJS build does not support viewport hit queries');
-      await session.send('present-parked', { step: config.target });
+      if (config.target > 0) await session.send('present-parked', { step: config.target });
       hit = readPlaytestFrameHit(JSON.parse(native.playtestHit(config.hit.x, config.hit.y)));
       if (!hit) throw Error('Native viewport hit query returned an invalid viewport or target');
     }
-    const { storeHistoryLength } = await session.send('describe');
+    const { storeHistoryLength, mode, step } = await session.send('describe');
+    if (config.target === 0 && (mode !== 'viewing' || step !== 0)) throw Error('Native initial observation position changed');
     this.finish({ ok: true, event, restoredFrom: checkpoint?.step, checkpointReadback, storeHistoryLength, hit,
       displayDriver: G.DisplayServer.get_name() });
   }

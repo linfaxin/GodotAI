@@ -212,7 +212,8 @@ async function replayNativePlaytest(archive, { godot, timeline: requestedTimelin
   const track = archive.paths().find(item => item.id === timeline);
   if (!track) throw Error('Choose an available playtest branch');
   const { step: through, frame: expected, frameId: resolvedId } = archive.frameTarget(timeline, step ?? (frameId ? undefined : track.through), frameId);
-  if (through < 1 && !advances) throw Error('Native verification requires a recorded frame');
+  const observeInitial = through === 0 && !advances && (hit || screenshot);
+  if (through < 1 && !advances && !observeInitial) throw Error('Native verification requires a recorded frame');
   if (inputHandoff !== undefined && (inputHandoff !== 'script' || !advances || through < 1))
     throw Error('--input-handoff script requires manual steps from a nonzero frame');
   if (expectedFrame !== undefined && expectedFrame !== playtestJSON(expected)) throw Error('Frame changed before native replay');
@@ -237,6 +238,9 @@ async function replayNativePlaytest(archive, { godot, timeline: requestedTimelin
     expected, screenshot, hit, advances, inputHandoff, rolling, signal, timeout,
     readFrames: (first, last) => compareCommits ? archive.checkedReplayFrames(timeline, first, last) : archive.replayFrames(timeline, first, last),
   }, async (native, execution, image, capturedFrames) => {
+    if (observeInitial && native.ok && (native.event?.kind !== 'ack' || native.event.command !== 'view-frame'
+      || native.event.step !== 0 || native.event.afterDraw !== true || native.event.reason !== undefined))
+      throw Error('Unconfirmed native initial observation');
     const reason = native.ok && advances ? captureReason(native) : undefined;
     const digestThrough = native.ok ? through : Math.max(checkpoint?.step ?? 0, native.event?.verifiedThrough ?? 0);
     const sourceTimelineSha256 = await archive.timelineDigest(timeline, digestThrough, check);
