@@ -714,7 +714,7 @@ function onEngineEvent(event:RunnerEvent){
   const shownInDebug=debugPanel.showsRun(event.report.runId);
   if(event.report.diagnostic?.stack)log(event.report.diagnostic.stack,'error',shownInDebug);
   if(event.report.reason==='clean-exit'||event.report.reason==='forced-frame-disposal'){status('已停止');$('telemetry').textContent='场景已释放';}
-  else{status('运行错误','error');log(event.report.detail??event.report.diagnostic?.message??event.report.reason,'error',shownInDebug);}
+  else{status('运行错误','error');log(event.report.diagnostic?.message??event.report.detail??event.report.reason,'error',shownInDebug);}
   return;
  }
  if(event.state==='running'){

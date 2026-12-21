@@ -105,6 +105,7 @@ export class WorkerHeartbeat {
  get state():typeof this.mode{return this.mode;}
  get resumeEpoch():number{return this.epoch;}
  private time(now:number):void{if(!Number.isFinite(now)||now<0)throw Error('E_WORKER_HEARTBEAT_TIME');}
+ startMonitoring(now:number):void{this.time(now);this.lastReceipt=now;}
  suspend():void{if(this.mode!=='closed')this.mode='suspended';}
  beginResume(now:number):number{
   this.time(now);if(this.mode==='closed')throw Error('E_WORKER_HEARTBEAT_CLOSED');

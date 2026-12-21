@@ -73,6 +73,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
   let xr: ReturnType<typeof createWorkerXRHost> | undefined, xrCleanup: Promise<void> | undefined;
   let workletUrl: string | undefined;
   let stopTimeoutMs = 1800, cleanupTimeoutMs = 900, stopTimer: ReturnType<typeof setTimeout> | undefined;
+  let workerClosing = false, cleanupDeadline = Infinity;
   let observer: ResizeObserver | undefined, geometryEpoch = 0;
   let diagnostic: PreviewDiagnostic | undefined, memory: unknown = null, workerState = 'uncreated';
   let projectRuntime: 'godot' | 'react' | null = null, dataSequence = 0;
@@ -227,7 +228,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
     // Retain unexpected shutdown failures even after actions were revoked.
     fail(error);
   }
-  async function finalize(outcome: WorkerEngineOutcome): Promise<void> {
+  async function finalize(outcome: WorkerEngineOutcome, terminationDetail?: string): Promise<void> {
     if (finalized) return;
     // Mark finalization before awaits. Multiple native/errors/deadline paths
     // cannot create a second cleanup or adoption window.
@@ -255,7 +256,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
         for (const port of ownedPorts) { port.onmessage = null; port.close(); } ownedPorts.clear();
         if (workletUrl) { URL.revokeObjectURL(workletUrl); workletUrl = undefined; }
       }
-    }, cleanupTimeoutMs);
+    }, Math.max(1, Math.min(cleanupTimeoutMs, cleanupDeadline - performance.now())));
     // Closing MessagePorts/Blob URLs remains safe when audio close timed out.
     for (const port of ownedPorts) { port.onmessage = null; port.close(); } ownedPorts.clear();
     if (workletUrl) { URL.revokeObjectURL(workletUrl); workletUrl = undefined; }
@@ -266,7 +267,8 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       ...(diagnostic ? {failure: {kind:'runtime',message:diagnostic.message,...(diagnostic.stack?{stack:diagnostic.stack}:{})}} : outcome.kind==='startup-failed'||outcome.kind==='runtime-failed'||outcome.kind==='host-lost' ? {failure:{kind:'runtime',message:outcome.detail??outcome.kind}} : {}),
       hostCleanup: cleanup.status,
     });
-    const report = { ...outcomeReport, reason: sessionExitReason(sessionFacts), sessionFacts };
+    const report = { ...outcomeReport, reason: sessionExitReason(sessionFacts), sessionFacts,
+      ...(terminationDetail ? { detail: terminationDetail } : {}) };
     const reported = runtimeFailure ?? diagnostic;
     terminalReport = report; publish();
     editorPort.postMessage({ ...identity, protocolVersion: WORKER_PROTOCOL, type: 'exit-report', ...report,
@@ -275,19 +277,32 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
       ...(runtimeFailure !== undefined ? {runtimeFailureCapture: runtimeFailure ? 'observed' : 'settled_empty'} : {}) });
     editorPort.onmessage = null; editorPort.close();
   }
-  function terminate(detail?: string): void {
+  function terminate(failure?: string, terminationDetail?: string): void {
     if (finalized) return;
     const existed = !!runtime;
     if (runtime) { runtime.worker.terminate(); workerState = 'terminated'; }
-    if (detail && !diagnostic) diagnostic = previewDiagnostic(detail);
-    void finalize(existed ? { kind: 'terminate-issued' } : { kind: 'startup-failed', detail });
+    if (failure && !diagnostic) diagnostic = previewDiagnostic(failure);
+    void finalize(existed ? { kind: 'terminate-issued' } : { kind: 'startup-failed', detail: failure }, terminationDetail);
   }
   function stop(cause = 'stopped', detail?: string): void {
     if (ending || finalized) return;
     ending = true; lease.cancel(); heartbeat.close(); disposeSafely(()=>audio?.mute());
     disposeSafely(()=>observation.stop());
     disposeSafely(()=>runtimeAccess.stop());
-    if(runtime)stopTimer = setTimeout(() => terminate(detail), stopTimeoutMs);
+    if (runtime) {
+      const budget = stopTimeoutMs + cleanupTimeoutMs;
+      // A native exit can be delivered before an overdue timer runs.
+      cleanupDeadline = performance.now() + budget;
+      const expire = (ms: number) => terminate(detail, `Worker did not exit within ${ms} ms`);
+      stopTimer = setTimeout(() => {
+        // Managed shutdown drains host resources before native exit. Share the
+        // remaining cleanup time only after the Worker has acknowledged closing.
+        if (!managedClose || !workerClosing || cause !== 'stopped' || diagnostic) return expire(stopTimeoutMs);
+        const remaining = cleanupDeadline - performance.now();
+        if (remaining <= 0) return expire(budget);
+        stopTimer = setTimeout(() => expire(budget), remaining);
+      }, stopTimeoutMs);
+    }
     // Browser requests cease at the fence; audio is muted synchronously before
     // asking the Worker to quit. stop() also flushes the old audio epoch.
     if(managedClose){disposeSafely(()=>input?.beginDrain?.());disposeSafely(()=>browser?.beginDrain?.());disposeSafely(()=>audio?.beginDrain());}
@@ -298,7 +313,7 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
     publish();
     if (!runtime) { loaderAbort.abort(new DOMException('Stopped', 'AbortError')); void finalize({ kind: 'startup-failed', detail: detail ?? cause }); return; }
     try { toWorker({ type: 'stop', cause, detail }); }
-    catch { terminate(detail); }
+    catch { terminate(detail, 'Failed to send stop to Worker'); }
   }
   const watchdog = setInterval(() => {
     if (!ending && running && heartbeat.timedOut(performance.now(), 5000)) stop('unresponsive', 'Worker heartbeat stopped');
@@ -543,7 +558,10 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
           if(!isRuntimeSummary(m.runtimeSummary)){fail(Error('E_RUNTIME_SUMMARY'));return;}
           runtimeSummary=m.runtimeSummary;return;
         }
-        if(m.type==='worker-closing'){post({type:'worker-closing'});stop('stopped');return;}
+        if (m.type === 'worker-closing') {
+          workerClosing = true;
+          post({type:'worker-closing'}); stop('stopped'); return;
+        }
         if (m.type === 'script-diagnostic' && scriptDiagnosticsReady) {
           const entry = readScriptDiagnostic(m.entry);
           if (entry && Number.isSafeInteger(m.omitted) && m.omitted >= 0)
@@ -642,6 +660,8 @@ export function startWorkerPreviewHost(identity: WorkerRunIdentity, editorPort: 
               return;
             }
             runtimeCallReady = callVersion !== undefined;
+            // Startup can block the Worker event loop. Match the Runner's first heartbeat window.
+            if (!running) heartbeat.startMonitoring(performance.now());
             running = true; workerState = 'running';
             interactionReady = configuration?.presentationBackend === 'direct' && m.interactionVersion === INTERACTION_VERSION;
             const version = interactionReady && supportsGameProbe(release, configuration!.presentationBackend) ? GAME_PROBE_VERSION : undefined;

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {runLiveCases, settleLiveOperation, stopAndWait} from './browser-playtest-live.mjs';
 import {createPlaygroundApi} from '../src/playground-api.ts';
 import {createDebugRecorder, debugFailure} from '../src/debug-api.ts';
 import {PlaytestArchiveError} from '@godot-js/engine/playtest/archive';
@@ -1101,4 +1102,68 @@ test('property tracing never calls inherited array hooks or rejected input acces
   assert.deepEqual(trace.at(-1).input, {omitted: true});
   assert.equal(getters, 0);
   unsubscribe();
+});
+
+test('full live runs reject custom counter targets before opening the browser', async () => {
+  for (const counterTarget of [0, 3]) {
+    await assert.rejects(runLiveCases({output:import.meta.filename, counterTarget}), /counterTarget must be 1/);
+  }
+});
+
+test('live preview requires a clean exit for both immediate and deferred stops', async () => {
+  const runId = 'run';
+  for (const deferred of [false, true]) {
+    const exit = {report:{runId, reason:'clean-exit'}};
+    const call = async (method, input) => {
+      assert.equal(input.runId, runId);
+      if (method === 'stop') return {ok:true, result:deferred ? {status:'stopping'} : {status:'exited', exit}};
+      assert.equal(method, 'wait_for_event');
+      assert.equal(input.until, 'exited');
+      return {ok:true, result:{outcome:'reached', run:{exit}}};
+    };
+    const clean = {};
+    await stopAndWait(call, runId, clean);
+    assert.equal(clean.exitReason, 'clean-exit');
+    assert(clean.stopElapsedMs >= 0);
+    assert.equal(clean.stopFailure, undefined);
+    const failed = {};
+    exit.report.reason = 'forced-worker-termination';
+    exit.report.engineOutcome = {kind:'terminate-issued'};
+    await assert.rejects(stopAndWait(call, runId, failed), /forced-worker-termination/);
+    assert.equal(failed.exitReason, exit.report.reason);
+    assert.deepEqual(failed.stopFailure, {runId, exit});
+    assert(failed.stopElapsedMs >= 0);
+  }
+});
+
+test('live control recovers a committed input by key after a Runner timeout', async () => {
+  const key = {runId:'run', owner:1, operationId:2};
+  const action = {kind:'step', steps:1, inputOnly:true};
+  const receipt = {status:'advanced', owner:1, operationId:2};
+  const record = {key, action};
+  const calls = [];
+  const call = async (method, {timeoutMs, ...input}) => {
+    calls.push([method, input]);
+    if (method === 'control_live_playtest') return {ok:false, error:{code:'timeout'}};
+    return {ok:true, result:receipt};
+  };
+  assert.deepEqual(await settleLiveOperation(call, record), receipt);
+  assert.deepEqual(calls, [['control_live_playtest', {...key, ...action}], ['get_live_playtest_operation', key]]);
+  assert(record.queried);
+});
+
+test('only pending extends the settlement window and repeated replies cannot restart it', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const record = {key:{runId:'run', owner:1, operationId:2}, action:{kind:'step', steps:10}};
+  const deadlines = [];
+  const repliesAt = [2000, 3000, 7000, 11000, 14000];
+  const call = async (method, input, deadline) => {
+    deadlines.push(deadline);
+    now = repliesAt.shift();
+    if (now === 2000) return {ok:false, error:{code:'timeout'}};
+    return {ok:true, result:{status:repliesAt.length ? 'pending' : 'advanced'}};
+  };
+  assert.equal((await settleLiveOperation(call, record)).status, 'advanced');
+  assert.deepEqual(deadlines, [5000, 5000, 8000, 12000, 15000]);
 });

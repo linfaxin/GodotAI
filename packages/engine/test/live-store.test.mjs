@@ -121,6 +121,50 @@ test('normal input and physical stepping work without a recorded frame size depe
   assert.equal(host.command({kind:'history',owner,cursor:{pruneEpoch:99,index:0}}).error.code,'invalid_cursor');
 });
 
+test('a cached pause receipt describes its own operation, not the current preview', () => {
+  const host = fixture();
+  host.qualify();
+  const read = () => host.command({kind:'read',path:'/count'}).result;
+  const {owner} = read();
+  const pause = {kind:'pause',owner,operationId:1};
+  const first = host.command(pause).result;
+  assert.equal(first.status,'paused');
+  assert.equal(host.command({kind:'resume',owner,operationId:2}).result.status,'resumed');
+  assert.deepEqual(host.command(pause).result,first);
+  assert.equal(read().paused,undefined);
+  assert.equal(host.paused,false);
+});
+
+test('a pause does not discard a physical press already queued before the scripted input', () => {
+  const host = fixture();
+  host.qualify();
+  const read = () => host.command({kind:'read',path:'/count'}).result;
+  const {owner} = read();
+  host.game.input('count',true);
+  host.game.input('count',false);
+  assert.equal(host.command({kind:'pause',owner,operationId:1}).result.status,'paused');
+  assert.equal(read().value,0);
+  const result = host.command({kind:'step',owner,operationId:2,steps:1,inputOnly:true,
+    input:[{action:'count',pressed:true},{action:'count',pressed:false}]}).result;
+  assert.equal(result.status,'advanced');
+  assert.equal(read().value,2);
+});
+
+test('an unmet condition advances exactly the requested number of physical steps', () => {
+  const host = fixture();
+  host.qualify();
+  const {owner} = host.command({kind:'read',path:'/count'}).result;
+  assert.equal(host.command({kind:'pause',owner,operationId:1}).result.status,'paused');
+  const key = {owner,operationId:2};
+  assert.equal(host.command({kind:'step',...key,steps:3,until:{path:'/count',equals:1}}).result.status,'pending');
+  for (let i=0;i<3;i++) {
+    assert.equal(host.game.budget(),1);
+    host.tick();
+  }
+  assert.deepEqual(host.command({kind:'operation',...key}).result,{kind:'operation',...key,from:0,through:3,
+    simulationStep:3,paused:true,status:'condition_not_met'});
+});
+
 test('live manual steps preserve the input clock until a single step explicitly advances it', t => {
   const host = fixture();
   let wallTime = 100;

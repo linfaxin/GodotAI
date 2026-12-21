@@ -140,9 +140,33 @@ export function checkBrowserReport(name, report, result) {
     assert.equal(Boolean(report.rolling),name === 'history-enabled');
   }
   if (name === 'live-store') {
+    assert.equal(report.test, 'playtest-live');
     assert.equal(report.status, 'passed');
     assert.equal(report.candidateId, release.candidateId);
     assert.equal(report.acceptanceBatchId, result.batchId);
+    assert.deepEqual(Object.keys(report.cases ?? {}).sort(), ['counter', 'jump', 'native', 'react']);
+    assert(Array.isArray(report.sessions), 'Missing Live Worker sessions');
+    const sessions = new Map(report.sessions.map(session => [session.runId, session]));
+    assert.equal(sessions.size, report.sessions.length, 'Duplicate Live Worker session');
+    function checkExit(label, runId, checkpoint) {
+      const session = sessions.get(runId);
+      assert(runId && session, label + ' has no matching unused Worker session');
+      sessions.delete(runId);
+      assert.equal(checkpoint?.exitReason, 'clean-exit', label + ' did not exit cleanly');
+      assert.equal(session.workerState, 'native-exited', label);
+      assert.equal(session.exit?.runId, runId, label);
+      assert.equal(session.exit.reason, checkpoint.exitReason, label);
+      assert.deepEqual(session.exit.engineOutcome, {kind:'native-exit',code:0}, label);
+    }
+    for (const [runtime, proof] of Object.entries(report.cases)) {
+      assert.equal(proof?.runtime, runtime);
+      checkExit(runtime, proof.runId, proof.checkpoints);
+      if (templates.includes(runtime)) {
+        const restart = proof.checkpoints.replacement;
+        checkExit(runtime + ' restart', restart?.runId, restart);
+      }
+    }
+    assert.equal(report.cases.counter.checkpoints?.target, 1);
   }
   if (name === '2d-playtest') {
     assert.equal(report.independent.source.releaseId, release.releaseId);

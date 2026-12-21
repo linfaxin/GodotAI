@@ -9,7 +9,7 @@ import {createDebugRecorder} from '../src/debug-api.ts';
 // Execute the production preparation and selection functions, with only DOM,
 // persistence and the asynchronous preview constructor replaced by small ports.
 const source=fs.readFileSync(new URL('../src/main.ts',import.meta.url),'utf8');
-const functions=source.slice(source.indexOf('function select(demo:Demo,'),source.indexOf('function fileForm('))+'\n'+source.slice(source.indexOf('async function prepareRuntime(run:boolean){'),source.indexOf('async function start(){'));
+const functions=source.slice(source.indexOf('function select(demo:Demo,'),source.indexOf('function fileForm('))+'\n'+source.slice(source.indexOf('function onEngineEvent('),source.indexOf('async function start(){'));
 const javascript=ts.transpileModule(functions,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
 function fixture(){
  let resolvePreview;const pending=new Promise(resolve=>{resolvePreview=resolve;}),nodes=new Map(),compiles=[];
@@ -17,7 +17,7 @@ function fixture(){
  const project={engineProfile:'engine-2d-v1',runtime:'react',entry:'/App.tsx',selected:'/App.tsx',files:{'/App.tsx':'export default function App(){return null;}'},mode:'production'};
  const captured={};
  const context={shellOnly:false,current:project,siteEngineProfile:'engine-2d-v1',sessionReleaseContext:{},runtimeSerial:0,ready:false,nativePreview:undefined,nativePreviewPending:undefined,
-  $:node,workbench:{setReady(){},resetTabs(){}},editor:{reset(){}},explorer:{reset(){}},status(){},toast(){},onEngineEvent(){},createEnginePreview:()=>pending,compile:()=>compiles.push('compile'),
+  $:node,workbench:{setReady(){},resetTabs(){},setPreviewCanStop(){}},editor:{reset(){}},explorer:{reset(){}},status(){},toast(){},createEnginePreview:()=>pending,compile:()=>compiles.push('compile'),
   debugRecorder:{setContext(value){Object.assign(captured,value);},recordRunEvent(){}},debugFailure(){},debugRelease(){return {};},
   protectedProjectIds:new Set(),projects:new Map(),projectEvents:[],activeEngineRevision:-1,clearTimeout,checkTimer:undefined,runSerial:0,checking:0,revision:0,selected:undefined,storage:{stage(){}},
   initialProject:()=>project,setDiagnostics(){},selectFile(){},controls(){},invalidatePlay(){},save:async()=>{},document:{querySelectorAll:()=>[]},Option:class{},getEngineProfile};
@@ -25,6 +25,16 @@ function fixture(){
  return {context,node,compiles,captured,prepare:run=>vm.runInContext(`prepareRuntime(${run})`,context),select:profile=>{const demo={id:'retained',name:'Retained',controls:[]};context.projects.set(demo.id,{...project,engineProfile:profile});context.demo=demo;return vm.runInContext('select(demo)',context);},resolve:()=>resolvePreview({stop:async()=>{},runner:{state:'idle'},configuration:{executionBackend:'worker',presentationBackend:'direct'}})};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('preview log keeps the runtime error ahead of a later stop timeout',()=>{
+ const {context}=fixture(),messages=[];
+ context.debugPanel={showsRun:()=>false};
+ context.log=message=>messages.push(message);
+ const report={runId:'run',revision:context.activeEngineRevision,detail:'Worker did not exit within 1800 ms'};
+ context.onEngineEvent({type:'exit',report:{...report,reason:'crashed',diagnostic:{message:'script failed'}}});
+ context.onEngineEvent({type:'exit',report:{...report,reason:'forced-worker-termination'}});
+ assert.deepEqual(messages,['script failed',report.detail]);
+});
 
 test('late preview preparation cannot enable or run an unsupported project selected while loading',async()=>{
  const f=fixture(),old=f.prepare(true);await tick();f.select('future-engine-v9');

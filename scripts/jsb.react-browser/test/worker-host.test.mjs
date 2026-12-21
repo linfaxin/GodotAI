@@ -95,6 +95,7 @@ async function fixture({fetchAsset,loadRuntime,moduleReady,closeReady,inputReady
  async function advance(ms){const target=now+ms;await flush();for(;;){const next=[...timers].filter(([,timer])=>timer.due<=target).sort((a,b)=>a[1].due-b[1].due||a[0]-b[0])[0];if(!next)break;
    const [id,timer]=next;now=timer.due;if(timer.interval)timer.due+=timer.interval;else timers.delete(id);timer.callback();await flush();}now=target;await flush();}
  return {host,editor,identity,counters,channels,contexts,worklets,snapshots,createdUrls,revokedUrls,timers,run,advance,flush,runtime,envelope,clone,setWidth(value){width=value;},makeError:message=>vm.runInContext('new Error('+JSON.stringify(message)+')',context),
+  elapseWithoutTimers(ms){now+=ms;},
   get connect(){return connect;},get inputOptions(){return inputOptions;},get presentationOptions(){return presentationOptions;},get receipt(){return editor.sent.find(message=>message.type==='exit-report');},
   sendControl(fields){if(fields.type==='native-exit'&&!Object.hasOwn(fields,'runtimeSummary'))fields={...fields,runtimeSummary:clone({schemaVersion:1,epoch:'fixture-native',sealed:true,overflow:false,entries:[]})};connect.controlPort.postMessage(envelope(fields));},sendData(fields){connect.dataPort.postMessage(envelope(fields));},
   sendAudio(fields){connect.audioCommandPort.postMessage({runId:identity.runId,audioEpoch:1,...fields});},
@@ -103,6 +104,20 @@ async function fixture({fetchAsset,loadRuntime,moduleReady,closeReady,inputReady
   async cleanup(){host.stop();await advance(200);for(const timer of timers.values())if(!timer.interval)timer.callback();timers.clear();await flush();},
  };
 }
+
+test('slow startup leaves the full heartbeat window after running, then silence still stops the Worker',async()=>{
+ const f=await fixture();
+ try{
+  await f.ready();
+  await f.advance(6000);
+  f.sendControl({type:'phase',phase:'running'});
+  await f.advance(5000);
+  assert.equal(f.host.snapshot.closing,false);
+  await f.advance(250);
+  assert.equal(f.host.snapshot.closing,true);
+  assert.equal(f.connect.controlPort.peer.sent.find(m=>m.type==='stop')?.cause,'unresponsive');
+ }finally{await f.cleanup();}
+});
 
 test('optional screenshot and click leave geometry and the live session intact under backpressure',async()=>{
  const f=await fixture({managed:true,publishResizeState:true,budgets:{maxInputEvents:3}});
@@ -246,8 +261,61 @@ test('host hard termination deadline operates while Worker control and audio por
   f.host.stop();assert.equal(f.counters.terminations,0);await f.advance(29);assert.equal(f.counters.terminations,0);
   await f.advance(1);assert.ok(f.counters.terminations>=1);assert.equal(f.receipt,undefined,'cleanup still owns its independent deadline');
   await f.advance(20);assert.equal(f.receipt.engineOutcome.kind,'terminate-issued');assert.equal(f.receipt.hostCleanup.status,'timed-out');
+  assert.equal(f.receipt.detail,'Worker did not exit within 30 ms');
   assert.equal(f.receipt.reason,'forced-worker-termination');assert.equal(Object.hasOwn(f.receipt,'code'),false);assert.deepEqual(f.revokedUrls,f.createdUrls);
  }finally{closing.resolve();await f.cleanup();}
+});
+
+test('only a managed Worker that acknowledges closing can finish after the initial timeout',async()=>{
+ for(const acknowledged of [false,true]){
+  const f=await fixture({managed:true});
+  try{
+   await f.ready();f.host.stop();
+   if(acknowledged)f.sendControl({type:'worker-closing'});
+   await f.advance(35);
+   if(acknowledged){f.sendControl({type:'native-exit',code:0});await f.flush();}
+   assert.equal(f.receipt.reason,acknowledged?'clean-exit':'forced-worker-termination');
+  }finally{await f.cleanup();}
+ }
+});
+
+for(const delayedTimer of [false,true])test('managed cleanup keeps its original deadline'+(delayedTimer?' when native exit beats an overdue timer':''),async()=>{
+ const input=deferred(),f=await fixture({managed:true,inputReady:input.promise});
+ try{
+  await f.ready();f.host.stop();f.sendControl({type:'worker-closing'});
+  if(delayedTimer){await f.flush();f.elapseWithoutTimers(35);}
+  else await f.advance(35);
+  assert.equal(f.counters.terminations,0);
+  f.sendControl({type:'native-exit',code:0});
+  await f.advance(14);assert.equal(f.receipt,undefined);
+  await f.advance(1);
+  assert.equal(f.receipt.engineOutcome.kind,'native-exit');
+  assert.equal(f.receipt.hostCleanup.status,'timed-out');
+ }finally{input.resolve();await f.cleanup();}
+});
+
+test('repeated closing cannot extend the shared deadline or stand in for native exit',async()=>{
+ const f=await fixture({managed:true});
+ try{
+  await f.ready();f.host.stop();f.sendControl({type:'worker-closing'});
+  await f.advance(49);f.sendControl({type:'worker-closing'});
+  assert.equal(f.receipt,undefined);
+  await f.advance(1);
+  assert.equal(f.receipt.reason,'forced-worker-termination');
+  assert.equal(f.receipt.detail,'Worker did not exit within 50 ms');
+ }finally{await f.cleanup();}
+});
+
+test('a failed stop post reports immediate termination without inventing a runtime failure',async()=>{
+ const f=await fixture({managed:true});
+ try{
+  await f.ready();
+  f.connect.controlPort.peer.postMessage=()=>{throw Error('send failed');};
+  f.host.stop();await f.flush();
+  assert.equal(f.receipt.reason,'forced-worker-termination');
+  assert.equal(f.receipt.detail,'Failed to send stop to Worker');
+  assert.equal(f.receipt.sessionFacts.failure,undefined);
+ }finally{await f.cleanup();}
 });
 
 test('native zero keeps its outcome while stalled AudioContext close produces a bounded cleanup receipt',async()=>{

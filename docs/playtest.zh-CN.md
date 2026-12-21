@@ -233,6 +233,46 @@ Full/debug 在 `control_live_playtest` 确认暂停后可用 `probe_stable_live_
 
 `compare_playtest_render_evidence({archiveId, timeline, frameId, runId})` 用隔离 Worker 重演同一帧，并与当前停帧的节点路径、类型、同级顺序及已声明的属性对照。传入 `source: 'first-parked'` 时，双方都在目标停帧的第一次绘制取样，任一侧缺少首帧证据时返回 `not_ready`。回执的 `treeDepth` 给出场景树的比较深度，根节点深度为 0。确认差异时返回 `mismatch`，并给出差异路径和种类。场景树采样截断后，双方已采到的属性仍可用于确认差异。视口不同或采样不足以判定一致时返回 `unavailable`。两次采样的运行 ID 可用于核对。
 
+### 用独立预览验证计数和跳跃
+
+Agent 可在 [Live 浏览器脚本](../apps/playground/scripts/browser-playtest-live.mjs) 里调用 `runLiveCases`。使用 Node 24、Chromium 和与当前代码匹配的 Full/debug Worker Direct 站点。将 `SITE` 指向含 `playtest/native-template.json`、`playtest/store-template.json` 的站点。引擎需要 `godotjs-web-playtest-v1` 主循环补丁。请在 GodotAI 仓库根目录执行。
+
+```bash
+mkdir -p work
+OUT=$(mktemp -d work/agent-live.XXXXXX)
+node --input-type=module - "${SITE:?请指定站点}" "$OUT" <<'JS'
+import { runLiveCases } from './apps/playground/scripts/browser-playtest-live.mjs'
+const [, , site, output] = process.argv
+const report = await runLiveCases({ site, output, scenario: 'counter', counterTarget: 3 })
+console.log(report.cases.counter.checkpoints.operations.map(op => op.values.count))
+JS
+```
+
+传入 `scenario: 'counter'` 只运行计数，目标是 0–3 的整数，默认 1。改用 `scenario: 'jump'` 可单独验证跳跃，无需传目标。检查返回报告及输出目录的 `counter.json` 或 `jump.json`。两者都不会主动丢弃回执。
+
+在同一终端执行四例回归。命令行和省略 `scenario` 的 JavaScript 调用都固定计数目标为 1，传入其他目标会在启动浏览器前报错。仅此回归会模拟丢失首次增量回执，验证按原操作号查询能恢复结果。
+
+```bash
+node apps/playground/scripts/browser-playtest-live.mjs --site "$SITE" --out "$OUT/live"
+```
+
+检查进程成功退出和 `$OUT/live/result.json`。保留原有 `native`、`react` 注入用例。新增的 `counter`、`jump` 直接导入原版模板。每例使用独立上下文，测试时不要向页面发送额外输入。选局时同时核对工程、版本和构建尝试。切换工程期间，活动运行可能还属于旧工程。
+
+- `counter` 从 0 开始，每次按下并松开逻辑动作 `increment`，核实计数恰好加 1、物理步不变后决定是否继续。目标 0 无需加分。最后验证条件已满足和路径缺失都不推进时钟。
+- `jump` 在实际暂停点按住向右并跳跃，先松开跳跃，再松开向右。核对 `jumpHeld` 在暂停、起跳和松开时依次为 `false`、`true`、`false`。检查第 12、13、14 个物理步的分数依次为 0、6、6，松开后横坐标保持不变。
+
+Live 脚本由 Chromium 自行选择 WebAssembly 编译策略和图形后端。为减少软件绘制开销，测试保留 1280 × 900 的页面布局，将设备像素比设为 0.5。此设置只用于 Live 的状态和输入验证。
+
+四例都要等到对应运行以 `clean-exit` 退出。`native` 和 `react` 还会重启预览，核实计数归零、旧操作不可查，按一次空格确认新运行的计数变为 1，再检查正常退出。重启后的记录位于 `checkpoints.replacement`。
+
+`checkpoints.exitReason` 记录退出原因，`stopElapsedMs` 记录从请求停止到收到结果的耗时。停止失败时，`stopFailure` 保留运行 ID 和已收到的退出回执。若宿主因停止消息发送失败或等待 Worker 退出超时而强制终止，`stopFailure.exit.report.detail` 会说明原因。
+
+默认停止时限为 3 秒。正常停止时，如果受管 Worker 已通知宿主开始退出，原生退出和宿主清理可以共用原有的 2700 毫秒。等待原生退出超过 1800 毫秒的部分会从宿主清理时间中扣除。未收到退出通知或已经报错时仍按原时限终止。重复通知不会延长时限。
+
+`counter` 和 `jump` 的 `cases.<名称>.checkpoints.operations` 按顺序记录输入、原操作键、回执和实测字段。逻辑动作不能证明屏幕命中或实际绘制结果。引擎返回 `pending`、超时或取消时只查原号。宿主失联或结果不明时结束自有上下文，不要重发或改控新运行。排查失败时查看 `<名称>-failed.json`，先区分操作是否结算、状态是否复核。
+
+正式验证使用默认目标。单项通过后执行 `pnpm test:store-parity full --site "$SITE" --out "$OUT/full" --suite release`，其中 `$OUT/full` 应尚未创建。使用同一版测试代码和站点，不能用旧两例报告代替本次结果。
+
 ## 项目接入
 
 Playground 的「新建 React 项目」从受控 Store 计数示例起步。预览中按空格增加计数。修改 `src/Counter.ts` 可改变状态、输入和断言。React 订阅 Store 的场景投影，支持录制的发行构建可浏览和恢复计数检查点。
