@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createPlayerAutosave, openPlayerSave } from '../src/playtest-player-save.ts';
-import { recordPlaytest, runRecordingScript } from '../../../scripts/playtest-run.mjs';
+import { checkPlaytestAdvances, precheckPlaytestSteps, playtestStepOutcome } from '../../../packages/engine/dist/playtest/session.js';
+import { confirmedRecording, recordPlaytest, runRecordingScript } from '../../../scripts/playtest-run.mjs';
 
 test('raw keyboard capture fails when the key release does not reach the page', async () => {
   const failure = Error('key release failed');
@@ -22,17 +23,63 @@ test('manual scripts stop dispatching actions when recording ends during a batch
   const advances = [];
   const page = { async evaluate(_, advance) { advances.push(advance); } };
   const script = { kind: 'manual', steps: [{ steps: 30 }, { steps: 120 }] };
-  assert.equal(await runRecordingScript(page, script, 60, new AbortController().signal), 'capture-ended');
+  assert.deepEqual(await runRecordingScript(page, script, 60, new AbortController().signal), { reason: 'capture-ended' });
   assert.deepEqual(advances, [script.steps[0]]);
 });
 
 test('only the final manual command carries the first-draw request', async () => {
   const advances = [];
-  const page = { async evaluate(_, advance) { advances.push(advance); return { matched: false }; } };
+  const page = { async evaluate(_, advance) { advances.push(advance); return 'complete'; } };
   const script = { kind: 'manual', steps: [{ steps: 1 }, { steps: 4 }] };
   const firstScene = { runId: 'capture', query: { tree: { depth: 4 } } };
-  assert.equal(await runRecordingScript(page, script, 60, new AbortController().signal, undefined, firstScene), 'complete');
+  assert.deepEqual(await runRecordingScript(page, script, 60, new AbortController().signal, undefined, firstScene), { reason: 'complete' });
   assert.deepEqual(advances, [script.steps[0], { step: script.steps[1], firstScene }]);
+});
+
+const waitFor = (equals, path = '/count') => ({ steps: 3, until: { path, equals } });
+
+test('Web manual script checks all capabilities before skipping any satisfied prefix', () => {
+  const contract = { version: 1, actions: ['increment'] };
+  const prefix = [waitFor(0), waitFor(0)];
+  for (const bad of [{ steps: 1, inputTimeMs: 0 }, { steps: 1, deltaMs: 16 }, { click: 'button' },
+    { steps: 1, input: [{ action: 'typo', pressed: false }] },
+    { steps: 1, storage: [{ scope: 'profile', op: 'set', key: 'active', value: true }] }])
+    assert.throws(() => checkPlaytestAdvances([...prefix, bad], contract));
+  assert.deepEqual(precheckPlaytestSteps(prefix, { count: 0 }), { index: 2, missing: false });
+  assert.deepEqual(precheckPlaytestSteps([...prefix, waitFor(null, '/absent')], { count: 0 }), { index: 2, missing: true });
+  for (const next of [{ ...waitFor(0), steps: 1, inputTimeMs: 0 }, { click: 'button' }, waitFor(1)])
+    assert.deepEqual(precheckPlaytestSteps([...prefix, next], { count: 0 }), { index: 2, missing: false });
+});
+
+test('Web manual script keeps original indices and stops immediately on missing fields or exhaustion', async () => {
+  const steps = [waitFor(0), { steps: 1 }, waitFor(1), waitFor(3, '/target'), { steps: 10 }];
+  for (const outcome of ['missing', 'exhausted']) {
+    const sent = [];
+    const page = { async evaluate(_, advance) {
+      sent.push(advance);
+      return advance === steps[3] ? outcome : 'complete';
+    } };
+    const { index } = precheckPlaytestSteps(steps, { count: 0 });
+    const result = await runRecordingScript(page, { kind: 'manual', steps }, 60, new AbortController().signal, undefined, undefined, index);
+    assert.deepEqual(sent, steps.slice(1, 4));
+    assert.deepEqual(result, { reason: 'state-condition-not-met',
+      ...(outcome === 'missing' && { diagnostics: { code: 'path_missing', index: 3, path: '/target' } }) });
+  }
+});
+
+test('manual progress requires the actual terminal frame and a confirmed stop at the committed head', () => {
+  const condition = waitFor(3);
+  const last = { step: 5, store: { count: 2 } };
+  assert.equal(playtestStepOutcome(condition, 2, 5, last), 'exhausted');
+  assert.equal(playtestStepOutcome(condition, 4, 5, { ...last, store: {} }), 'missing');
+  assert.equal(playtestStepOutcome(condition, 4, 5, { ...last, store: { count: 3 } }), 'complete');
+  for (const [from, receipt, frame] of [[5, 5, last], [4, 5, last], [1, 5, last], [2, 6, last], [2, 5, undefined]])
+    assert.throws(() => playtestStepOutcome(condition, from, receipt, frame));
+  assert.throws(() => playtestStepOutcome({ steps: 3 }, 4, 5, last));
+  const stop = { reason: 'complete', acceptedThrough: 5, committedThrough: 5, observedThrough: 5 };
+  assert.equal(confirmedRecording(stop, 5), true);
+  for (const key of Object.keys(stop)) assert.equal(confirmedRecording({ ...stop, [key]: undefined }, 5), false);
+  assert.equal(confirmedRecording(stop, 6), false);
 });
 
 test('oversized encoded feedback is rejected before opening a project or creating an archive', async t => {

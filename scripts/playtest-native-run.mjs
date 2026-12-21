@@ -1,16 +1,17 @@
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { MAX_PLAYTEST_FILE_BYTES } from '../packages/engine/dist/playtest/archive.js';
-import { PLAYTEST_TICK_RATE, playtestJSON } from '../packages/engine/dist/playtest/game.js';
+import { PLAYTEST_TICK_RATE, playtestDifferences, playtestJSON, validPlaytestContract, validPlaytestState } from '../packages/engine/dist/playtest/game.js';
 import { createPlaytestRecoveryEvidence, playtestParkedFrame, retainedPlaytestSource } from '../packages/engine/dist/playtest/recovery.js';
-import { requiresCommitComparison } from '../packages/engine/dist/playtest/session.js';
+import { checkPlaytestAdvances, playtestMissingField, precheckPlaytestSteps, requiresCommitComparison } from '../packages/engine/dist/playtest/session.js';
 import { packProject, readPckIndex } from '../packages/project-tools/dist/pck.js';
+import { godotRelease } from './release/godot-version.mjs';
 import { buildPlaytestNativeDriver } from './playtest-browser-build.mjs';
 
 const exec = promisify(execFile);
@@ -60,8 +61,11 @@ async function nativeDriver({ godot, pack, resources = [], loadResource, through
       XDG_CACHE_HOME: path.join(scratch, 'cache') };
     const { stdout: versionText } = await exec(binary, ['--version'], { cwd: scratch, env, timeout: 10_000, maxBuffer: 64 * 1024 });
     const version = versionText.trim();
-    if (!version.startsWith(index.engineVersion.join('.') + '.'))
-      throw Error('Native Godot does not match the pack version ' + index.engineVersion.join('.'));
+    // Godot omits a zero patch in --version, while a PCK always stores all three numbers.
+    const release = godotRelease(version);
+    const packVersion = index.engineVersion.join('.');
+    if (release === version || (release !== packVersion && release + '.0' !== packVersion))
+      throw Error('Native Godot does not match the pack version ' + packVersion);
 
     const framesDirectory = path.join(scratch, 'frames');
     await mkdir(framesDirectory);
@@ -103,11 +107,49 @@ async function nativeDriver({ godot, pack, resources = [], loadResource, through
       const details = [processError?.message ?? child.signalCode, log.trim()].filter(Boolean).join('\n');
       throw Error('Native playtest ended without a receipt' + (details ? '\n' + details : ''));
     });
+    if (typeof native.ok !== 'boolean' || native.ok && native.reason !== undefined) throw Error('Invalid native playtest receipt');
     if (native.ok && (exitCode !== 0 || processError)) throw Error('Native Godot did not close cleanly after verification');
+    if (native.ok && native.empty === true) {
+      await verifyEmptyCapture(native, { advances, through, contract, initial, initialStorage, checkpoint, expected, capturedFrames });
+      check();
+    }
     const execution = { backend: 'native', version, binarySha256, displayDriver: native.displayDriver };
     const image = imageFile && native.ok ? { png: (await readFile(imageFile)).toString('base64') } : undefined;
     return await use(native, execution, image, capturedFrames);
   } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
+// An empty script result is a verified readback before capture, never an empty recording.
+async function verifyEmptyCapture(native, { advances, through, contract, initial, initialStorage, checkpoint, expected, capturedFrames }) {
+  if (!advances?.length || 'capturedThrough' in native || !validPlaytestContract(native.contract)
+    || !validPlaytestState(native.initial, native.contract)
+    || initial && (playtestJSON(native.contract) !== playtestJSON(contract) || playtestJSON(native.initial) !== playtestJSON(initial))
+    || initialStorage !== undefined && playtestJSON(native.initial.storage ?? null) !== playtestJSON(initialStorage))
+    throw Error('Unconfirmed native zero-step baseline');
+  checkPlaytestAdvances(advances, native.contract);
+  const { event, restoredFrom, checkpointReadback } = native;
+  if (restoredFrom !== checkpoint?.step || checkpointReadback !== checkpoint?.step || !through && event !== undefined)
+    throw Error('Unconfirmed native zero-step restore');
+  let start = native.initial;
+  if (through > 0) {
+    if (checkpoint?.step === through) {
+      if (event?.kind !== 'ack' || event.command !== 'restore-checkpoint' || event.step !== through
+        || event.afterDraw !== true || event.reason !== undefined)
+        throw Error('Unconfirmed native zero-step checkpoint');
+      start = checkpoint;
+    } else {
+      start = playtestParkedFrame(event, through);
+      if (!start || playtestDifferences(expected, start).length) throw Error('Unconfirmed native zero-step replay');
+    }
+  }
+  const { index, missing } = precheckPlaytestSteps(advances, start.store);
+  const diagnostics = missing ? playtestMissingField(index, advances[index].until.path) : undefined;
+  if (!missing && index !== advances.length || native.captureReason !== (missing ? 'state-condition-not-met' : 'complete')
+    || playtestJSON(native.diagnostics ?? null) !== playtestJSON(diagnostics ?? null))
+    throw Error('Native zero-step result differs from the verified state');
+  try { await lstat(capturedFrames); }
+  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  throw Error('Unexpected native capture transcript for a zero-step result');
 }
 
 async function consumeCapture(file, through, end, signal, acceptFrames) {
@@ -136,8 +178,11 @@ function captureReason(native) {
 export async function recordNativePlaytest(pack, { godot, initialStorage, advances, signal }, publish) {
   return nativeDriver({ godot, pack, through: 0, initialStorage, advances, signal }, async (native, execution, _image, capturedFrames) => {
     if (!native.ok) throw Error(native.reason ?? 'Native recording failed');
+    const diagnostics = native.diagnostics && { diagnostics: native.diagnostics };
+    if (native.empty === true) return { ok: false, empty: true, execution,
+      reason: native.captureReason === 'complete' ? 'no-new-frames' : native.captureReason, ...diagnostics };
     return publish({ contract: native.contract, initial: native.initial, storeHistoryDurationMs: native.storeHistoryDurationMs,
-      execution, reason: captureReason(native) }, acceptFrames =>
+      execution, reason: captureReason(native), ...diagnostics }, acceptFrames =>
       consumeCapture(capturedFrames, 0, native.capturedThrough, signal, acceptFrames));
   });
 }
@@ -195,7 +240,7 @@ async function replayNativePlaytest(archive, { godot, timeline: requestedTimelin
     const reason = native.ok && advances ? captureReason(native) : undefined;
     const digestThrough = native.ok ? through : Math.max(checkpoint?.step ?? 0, native.event?.verifiedThrough ?? 0);
     const sourceTimelineSha256 = await archive.timelineDigest(timeline, digestThrough, check);
-    const committedThrough = native.ok && advances
+    const committedThrough = native.ok && advances && native.empty !== true
       ? await consumeCapture(capturedFrames, through, native.capturedThrough, signal, frames => acceptFrames(frames, execution, checkpoint?.step)) : undefined;
     const terminal = native.differences
       ? { kind: 'replay-ended', reason: 'diverged', step: native.event?.step, differences: native.differences } : native.event;
@@ -214,7 +259,8 @@ async function replayNativePlaytest(archive, { godot, timeline: requestedTimelin
       source: { buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, path: timeline,
         schemaVersion: archive.schemaVersion, recordingRun: header.recordingRun, sha256: sourceTimelineSha256, digestThrough,
         ...((header.clip || replayStart) && { digestFrom: replayStart }), ...(header.clip && { clip: header.clip }) },
-      ...(committedThrough !== undefined && { committedThrough, captureReason: reason }),
+      ...(native.ok && advances && { captureReason: reason, ...(native.diagnostics && { diagnostics: native.diagnostics }),
+        ...(native.empty === true ? { empty: true } : { committedThrough }) }),
     };
   });
 }

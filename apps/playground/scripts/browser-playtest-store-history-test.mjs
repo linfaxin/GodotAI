@@ -46,7 +46,9 @@ const archiveFile = path.join(output, 'store-history.godotrecord');
 const increment = pressed => ({ action: 'increment', pressed });
 await writeFile(projectFile, JSON.stringify(project));
 await writeFile(input, JSON.stringify({ steps: [
+  { steps: 3, deltaMs: 12, until: { path: '/count', equals: 0 } },
   { steps: 1, inputOnly: true, inputTimeMs: 10, input: [increment(true)], storage: [{ op: 'set', scope: 'player', key: 'badge', value: null }] },
+  { steps: 3, deltaMs: 16, until: { path: '/count', equals: 1 } },
   { steps: 1, deltaMs: 12, input: [increment(false)] },
   { steps: 1, inputOnly: true, inputTimeMs: 30, input: [increment(true)], storage: [{ op: 'delete', scope: 'player', key: 'badge' }] },
   { steps: 1, deltaMs: 31.5, inputTimeMs: 40, input: [increment(false)] },
@@ -85,7 +87,7 @@ if (values.godot) {
 
   const missedInput = path.join(output, 'predicate-miss.json');
   await writeFile(missedInput, JSON.stringify({ steps: [
-    { steps: 3, input: [increment(true)], until: { field: '/count', equals: 999 } },
+    { steps: 3, input: [increment(true)], until: { path: '/count', equals: 999 } },
     { steps: 1, input: [increment(false)] },
   ] }));
   const nativeMiss = path.join(output, 'native-predicate-miss.godotrecord');
@@ -105,6 +107,10 @@ if (values.godot) {
   const receipt = runToMiss(3, 'record', projectFile, '--site', site, '--out', nativeMiss);
   const webMiss = await recordPlaytest(projectFile, { site, input: missedInput, out: path.join(output, 'web-predicate-miss.godotrecord') });
   assert.deepEqual(progress(receipt), progress(webMiss));
+  assert.equal(webMiss.observedThrough, webMiss.committedThrough);
+  const replayMiss = await verifyPlaytestArchive(webMiss.out, { godot: values.godot });
+  assert.equal(replayMiss.ok, true, replayMiss.original?.reason);
+  assert.equal(replayMiss.through, 3);
   const prefix = await readPlaytestArchive(nativeMiss);
   try {
     assert.equal(prefix.archive.header.storeHistoryDurationMs, 10_000);

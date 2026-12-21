@@ -12,7 +12,6 @@ import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', 'apps/playground/dist'));
 const output = path.resolve(option('--out', '.artifacts/playtest-store'));
-const storeDelta = process.argv.includes('--store-delta');
 await mkdir(output, { recursive: true });
 const bundle = path.join(output, 'bundle');
 const original = path.join(output, 'store.godotrecord');
@@ -156,7 +155,7 @@ try {
   check('真实按键录制和检查点', { through, recordingElapsedMs, archiveBytes: (await stat(original)).size });
   check('默认定位直接恢复接地帧，拖动后从新实例续播下一步', await checkPhysicsResume(page, floorContact.step));
   await panel();
-  if (storeDelta) {
+  {
     const db = new DatabaseSync(original, { readOnly: true });
     try {
       const counts = Object.fromEntries(db.prepare('SELECT store_kind,COUNT(*) AS count FROM frames GROUP BY store_kind')
@@ -205,7 +204,7 @@ try {
   assert(await input('takeover').isEnabled());
   check('原画面浏览复用 Worker，拖动合并，无物理重跑', { baseline, at50 });
 
-  await holdArchive('export');
+  await holdArchive('export-snapshot');
   const viewingExport = page.waitForEvent('download');
   await press('export');
   await waitForHeldArchive();
@@ -332,7 +331,7 @@ try {
   await note(anchor, '较早的分支反馈');
   await note(anchor, text);
   await download(branched);
-  if (storeDelta) {
+  {
     const db = new DatabaseSync(branched, { readOnly: true });
     try {
       assert.equal(db.prepare('SELECT store_kind FROM frames WHERE path=? AND step=?').get(branch, anchor + 1).store_kind, 'full');
@@ -421,7 +420,7 @@ try {
   await clearCommands();
   await press('resume');
   await status('已核验第 ' + (anchor + 1) + '–' + through);
-  assert((await commands()).every(({ command }) => ['describe', 'resume', 'source', 'source-ready', 'source-failed'].includes(command)));
+  assert((await commands()).every(({ command }) => ['describe', 'set-replay-rate', 'resume', 'source', 'source-ready', 'source-failed'].includes(command)));
   assert.equal((await commands()).find(command => command.command === 'source').first, anchor + 1);
   check('未收到接管输入便结束录制时，可直接继续原输入');
 

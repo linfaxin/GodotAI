@@ -214,7 +214,7 @@ if (!rejected) {
   assert.equal(trial.committedRevision, JSON.parse(run('inspect', copy, '--dry-run').stdout).revision);
   assert.equal(miss.committedRevision, JSON.parse(run('inspect', copy).stdout).revision);
   checks.push(trial);
-  await writeFile(input, JSON.stringify({ steps: [{ steps: 1, until: { field, equals: 9 } }, { steps: 8 }] }));
+  await writeFile(input, JSON.stringify({ steps: [{ steps: 1, until: { path: field, equals: 9 } }, { steps: 8 }] }));
   const stopped = run('step', copy, '--dry-run', '--input', input, '--check-render');
   assert.equal(stopped.status, 1);
   const partial = JSON.parse(stopped.stdout);

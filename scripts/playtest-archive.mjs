@@ -21,7 +21,7 @@ import {
   assertNoPlaytestSwap, assertPlaytestDryRunSnapshot, dryRunOutput, finishPlaytestDryRun, hasPlaytestSwap, markPlaytestDryRun,
   playtestSwapPath, readPlaytestDryRun, requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
 } from './playtest-dry-run.mjs';
-import { parsePlaytestActions } from './playtest-action-script.mjs';
+import { parsePlaytestActions, playtestArgumentError, readPlaytestInputJSON } from './playtest-action-script.mjs';
 import { sceneQuery, verifiedScene } from './playtest-render.mjs';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
@@ -251,7 +251,7 @@ node scripts/playtest-archive.mjs branches FILE checkout --timeline ID --out NEW
 node scripts/playtest-archive.mjs branches FILE delete --timeline ID [--out NEW_FILE.godotrecord]
 node scripts/playtest-archive.mjs branches FILE truncate --timeline ID --step N [--out NEW_FILE.godotrecord]
 node scripts/playtest-archive.mjs extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline ID] [--dry-run] [--replay-prefix] [--timeout MS] [--godot EXECUTABLE]
-node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--godot EXECUTABLE] [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json] [--store-delta]
+node scripts/playtest-archive.mjs record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--godot EXECUTABLE] [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json]
 node scripts/playtest-archive.mjs branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
 node scripts/playtest-archive.mjs step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix] [--check-render [--render-props PROPS.json]]
   --input-handoff script continues held actions and pointers from a nonzero frame for manual branch or step scripts.
@@ -272,19 +272,19 @@ node scripts/playtest-archive.mjs suite SUITE.json --site DIRECTORY --out NEW_DI
 function integerOption(values, key) {
   const value = values[key];
   if (value === undefined) return undefined;
-  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw Error('Expected a nonnegative integer for --' + key);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw playtestArgumentError('Expected a nonnegative integer for --' + key);
   return Number(value);
 }
 
 function timeoutOption(values) {
   const timeout = integerOption(values, 'timeout');
-  if (timeout !== undefined && (timeout < 1 || timeout > 2147483647)) throw Error('Invalid --timeout');
+  if (timeout !== undefined && (timeout < 1 || timeout > 2147483647)) throw playtestArgumentError('Invalid --timeout');
   return timeout;
 }
 
 function retentionOption(values) {
   const seconds = integerOption(values, 'retain-seconds');
-  if (seconds !== undefined && ![0, 10, 30, 60].includes(seconds)) throw Error('Expected 0, 10, 30, or 60 for --retain-seconds');
+  if (seconds !== undefined && ![0, 10, 30, 60].includes(seconds)) throw playtestArgumentError('Expected 0, 10, 30, or 60 for --retain-seconds');
   return seconds;
 }
 
@@ -292,11 +292,11 @@ async function executePlaytest(operation, filename, args) {
   if (operation === 'record') {
     const { values } = parseArgs({ args, options: {
       site: { type: 'string' }, entry: { type: 'string' }, input: { type: 'string' },
-      out: { type: 'string' }, feedback: { type: 'string' }, storage: { type: 'string' }, 'store-delta': { type: 'boolean' }, godot: { type: 'string' },
+      out: { type: 'string' }, feedback: { type: 'string' }, storage: { type: 'string' }, godot: { type: 'string' },
     } });
     if (!values.site || !values.input || !values.out?.endsWith('.godotrecord'))
-      throw Error('record requires --site, --input and --out FILE.godotrecord');
-    if (values.godot === '') throw Error('--godot requires an executable');
+      throw playtestArgumentError('record requires --site, --input and --out FILE.godotrecord');
+    if (values.godot === '') throw playtestArgumentError('--godot requires an executable');
     const { recordPlaytest } = await import('./playtest-run.mjs');
     return recordPlaytest(filename, values);
   }
@@ -307,8 +307,8 @@ async function executePlaytest(operation, filename, args) {
       'retain-seconds': { type: 'string' }, godot: { type: 'string' }, 'input-handoff': { type: 'string' },
     } });
     if (!values.input || !values.out?.endsWith('.godotrecord'))
-      throw Error('branch requires FILE.godotrecord --input SCRIPT.json --out NEW_FILE.godotrecord');
-    if (values.godot === '') throw Error('--godot requires an executable');
+      throw playtestArgumentError('branch requires FILE.godotrecord --input SCRIPT.json --out NEW_FILE.godotrecord');
+    if (values.godot === '') throw playtestArgumentError('--godot requires an executable');
     const { branchPlaytest } = await import('./playtest-run.mjs');
     return branchPlaytest(filename, { ...values, frameId: values['frame-id'], replayPrefix: values['replay-prefix'], inputHandoff: values['input-handoff'],
       step: integerOption(values, 'step'), timeout: timeoutOption(values), retentionSeconds: retentionOption(values) });
@@ -321,16 +321,16 @@ async function executePlaytest(operation, filename, args) {
       'retain-seconds': { type: 'string' }, godot: { type: 'string' }, 'input-handoff': { type: 'string' },
     } });
     if (Boolean(values.input) === (values.ms !== undefined) || values.repeat !== undefined && values.ms === undefined)
-      throw Error('Choose --input SCRIPT.json or --ms MS with optional --repeat N');
-    if (values['render-props'] !== undefined && !values['check-render']) throw Error('--render-props requires --check-render');
-    if (values.godot === '') throw Error('--godot requires an executable');
+      throw playtestArgumentError('Choose --input SCRIPT.json or --ms MS with optional --repeat N');
+    if (values['render-props'] !== undefined && !values['check-render']) throw playtestArgumentError('--render-props requires --check-render');
+    if (values.godot === '') throw playtestArgumentError('--godot requires an executable');
     const script = values.ms === undefined ? undefined : parsePlaytestActions({
       steps: [{ steps: integerOption(values, 'repeat') ?? 1, deltaMs: Number(values.ms) }],
     });
     const { stepPlaytest } = await import('./playtest-run.mjs');
     return stepPlaytest(filename, { timeline: values.timeline, input: values.input, script, godot: values.godot, dryRun: values['dry-run'], replayPrefix: values['replay-prefix'],
       inputHandoff: values['input-handoff'], checkRender: values['check-render'], verify: verifyPlaytestArchive,
-      renderProps: values['render-props'] === undefined ? undefined : JSON.parse(await readFile(values['render-props'], 'utf8')),
+      renderProps: values['render-props'] === undefined ? undefined : await readPlaytestInputJSON(values['render-props']),
       from: integerOption(values, 'from'), frameId: values['frame-id'], expectHead: integerOption(values, 'expect-head'),
       timeout: timeoutOption(values), retentionSeconds: retentionOption(values) });
   }
@@ -704,7 +704,7 @@ async function main([operation, filename, ...args]) {
   if (operation === 'help' || operation === '--help') { console.log(usage); return; }
   if (operation === 'test') {
     const { values } = parseArgs({ args, options: { site: { type: 'string' }, out: { type: 'string' } } });
-    if (!filename || !values.site || !values.out) throw Error('test requires TESTS.json --site DIRECTORY --out NEW_DIR');
+    if (!filename || !values.site || !values.out) throw playtestArgumentError('test requires TESTS.json --site DIRECTORY --out NEW_DIR');
     const { runProjectPlaytests } = await import('./playtest-project-tests.mjs');
     const { recordPlaytest } = await import('./playtest-run.mjs');
     const result = await runProjectPlaytests(filename, { ...values, execute: executePlaytest,
@@ -870,8 +870,10 @@ async function main([operation, filename, ...args]) {
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { await main(process.argv.slice(2)); }
   catch (error) {
-    console.error(JSON.stringify({ ok: false, code: error.code ?? 'E_PLAYTEST', error: String(error),
+    const code = typeof error.code === 'string' && error.code.startsWith('ERR_PARSE_ARGS_')
+      ? 'CLI_BAD_ARGS' : error.code ?? 'E_PLAYTEST';
+    console.error(JSON.stringify({ ok: false, code, error: String(error),
       ...(error.diagnostics ? { diagnostics: error.diagnostics } : {}) }));
-    process.exitCode = error.code === 'CLI_BAD_ARGS' ? 2 : 1;
+    process.exitCode = code === 'CLI_BAD_ARGS' ? 2 : 1;
   }
 }

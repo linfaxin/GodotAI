@@ -266,7 +266,7 @@ export interface PlaytestPath {
   visibleStart?: number;
 }
 
-type PlaytestContinuationHead = PlaytestPath & { source?: { revision: string; frameId: string } };
+type PlaytestContinuationHead = PlaytestPath & { source: { revision: string; frameId: string } };
 
 export interface PlaytestForkExpectation {
   source: PlaytestFramePosition;
@@ -3106,16 +3106,13 @@ export class PlaytestArchive {
     if (!head) throw Error('Unknown playtest timeline');
     const start = frameId === undefined ? from ?? head.through : this.resolvePosition({ timeline: id, step: from, frameId }).step;
     this.requireContinuationStart(head, start, paths);
-    const expected: PlaytestContinuationHead = { ...head };
-    if (this.header.contract.version === 2) {
-      // Pin the original copy, including an implicit HEAD, before any capture writes change its revision.
-      const revision = this.revision;
-      const sourceId = this.frameTarget(id, start).frameId;
-      if (!revision || !sourceId) throw new PlaytestArchiveError('invalid_archive', 'Missing continuation source identity');
-      expected.source = { revision, frameId: sourceId };
-      // The execution audit runs after trimming and cannot check a discarded suffix.
-      if (start < head.through) await this.auditFrames({ check });
-    }
+    // Pin even an implicit HEAD before any capture writes change the copy's revision.
+    const revision = this.revision;
+    const sourceId = this.frameTarget(id, start).frameId;
+    if (!revision || !sourceId) throw new PlaytestArchiveError('invalid_archive', 'Missing continuation source identity');
+    const expected: PlaytestContinuationHead = { ...head, source: { revision, frameId: sourceId } };
+    // The execution audit runs after trimming and cannot check a discarded suffix.
+    if (this.header.contract.version === 2 && start < head.through) await this.auditFrames({ check });
     const baseSha256 = start < head.through ? await this.continuationBaseDigest(id, start, head.through, check) : undefined;
     check();
     const retention = this.branchWindow(window);
@@ -3150,11 +3147,9 @@ export class PlaytestArchive {
       if (!current || current.through !== head || current.parent !== parent || current.cut !== cut || current.state !== state
         || (current.retainedFrom ?? 0) !== (expected.retainedFrom ?? 0))
         throw new PlaytestHeadChangedError('Playtest HEAD changed for ' + id + ' (expected ' + head + ', found ' + (current?.through ?? 'missing') + ')');
-      if (expected.source || this.header.contract.version === 2) {
-        if (!expected.source || expected.source.revision !== this.revision
-          || expected.source.frameId !== this.frameTarget(id, from).frameId)
-          throw new PlaytestHeadChangedError('Playtest continuation source changed at ' + id + ':' + from);
-      }
+      if (!expected.source || expected.source.revision !== this.revision
+        || expected.source.frameId !== this.frameTarget(id, from).frameId)
+        throw new PlaytestHeadChangedError('Playtest continuation source changed at ' + id + ':' + from);
       if (frameId !== undefined) this.resolvePosition({ timeline: id, step: from, frameId });
       this.requireContinuationStart(current, from, paths);
       const replacing = from < head;

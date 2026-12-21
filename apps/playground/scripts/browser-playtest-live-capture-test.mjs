@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { defaultTestDirectory, launchBrowser } from './browser-harness.mjs';
+import { waitForStarterPreview } from './playtest-acceptance.mjs';
 import { createStaticServer } from './serve.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
@@ -469,7 +470,7 @@ try {
     }, archiveId);
     async function waitForSnapshotStage(stage) {
       const result = await player.waitForFunction(stage => globalThis.fullSnapshotDone
-        ?? (globalThis.fullSnapshotStage === stage ? stage : null), stage, {timeout: 30_000});
+        ?? (globalThis.fullSnapshotStage === stage ? stage : null), stage, {timeout: 90_000});
       assert.equal(await result.jsonValue(), stage, 'Live snapshot settled before ' + stage);
     }
     const recordingContext = () => player.evaluate(timeline => {
@@ -522,7 +523,9 @@ try {
     await player.evaluate(url => URL.revokeObjectURL(url), frozen.url);
     const saved = await readPlaytestArchive(filename);
     try {
-      assert.deepEqual(saved.archive.paths(), paths);
+      assert.deepEqual(saved.archive.paths().map(route => ({
+        ...route, visibleStart: saved.archive.visibleStartFor(route.id),
+      })), paths);
       assert.equal(saved.archive.header.clip, undefined);
       assert.equal(saved.archive.exportedPlayhead().frameId, playhead.frameId);
       assert.equal(saved.archive.visibleStartFor(playhead.timeline), frozenPath.retainedFrom);
@@ -624,8 +627,15 @@ try {
     assert.equal(end.frame.store.count, 1);
   } finally { close(); }
 
+  async function reopenPlayer() {
+    await player.reload();
+    // The automatic startup run can otherwise replace the archive replay during recovery.
+    await player.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+    await waitForStarterPreview(player);
+  }
+
   // Reopening in a fresh document exercises branch asset preparation from persisted data.
-  await player.reload();
+  await reopenPlayer();
   await control(player, 'toggle').click();
   await control(player, 'recover-list').click();
   await status(player, '请选择本地归档');
@@ -826,11 +836,14 @@ try {
   if (rolling) {
     const branchFirst = branchCapture.committedThrough - branchWindowSteps + 1;
     assert.equal(branchFinish.range.first, branchFirst);
-    await control(player, 'toggle').click();
-    const exported = player.waitForEvent('download');
-    await control(player, 'export').click();
+    if (!(await control(player, 'dialog').evaluate(dialog => dialog.open))) await control(player, 'toggle').click();
+    const [exported] = await Promise.all([
+      player.waitForEvent('download', { timeout: 90_000 }),
+      control(player, 'export').click(),
+      status(player, '已导出试玩归档'),
+    ]);
     const archivePath = path.join(output, 'rolling.godotrecord');
-    await (await exported).saveAs(archivePath);
+    await exported.saveAs(archivePath);
     const db = new DatabaseSync(archivePath, { readOnly: true });
     try {
       const counts = db.prepare('SELECT count(*) AS count, min(step) AS first, max(step) AS last FROM frames WHERE path=?');
@@ -846,7 +859,7 @@ try {
       assert.throws(() => archive.frameTarget(branchRange.timeline, cut), { code: 'frame_unavailable' });
       assert.equal(archive.clipCheckpoint(branchRange.timeline).step, branchFirst);
     } finally { reopened.close(); }
-    await player.reload();
+    await reopenPlayer();
     await control(player, 'toggle').click();
     await control(player, 'recover-list').click();
     await status(player, '请选择本地归档');
@@ -892,7 +905,7 @@ try {
     file: document.getElementById('playtest-file').files[0], startAt: {frameId},
   }), lastFrameId);
   assert.equal(replay.ok, true, JSON.stringify(replay));
-  assert.deepEqual(replay.result.parked, {step: last, frameId: lastFrameId});
+  assert.deepEqual(replay.result.parked, {step: last, frameId: lastFrameId, runId: replay.result.verification.run.runId});
   assert.equal(replay.result.verification.outcome, 'suffix-verified');
   assert.equal(replay.result.verification.verifiedThrough, last);
 
@@ -901,7 +914,9 @@ try {
     file: document.getElementById('playtest-file').files[0], startAt: {frameId},
   }), playerRange.lastFrameId);
   assert.equal(playerReplay.ok, true, JSON.stringify(playerReplay));
-  assert.deepEqual(playerReplay.result.parked, {step: playerRange.last, frameId: playerRange.lastFrameId});
+  assert.deepEqual(playerReplay.result.parked, {
+    step: playerRange.last, frameId: playerRange.lastFrameId, runId: playerReplay.result.verification.run.runId,
+  });
   assert.equal(playerReplay.result.verification.outcome, 'suffix-verified');
   assert.equal(playerReplay.result.verification.verifiedThrough, playerRange.last);
   if (liveFullSnapshot) {

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ControlledPlaytestStore, MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, PlaytestController } from '../dist/playtest/game.js';
 import { createWorkerPlaytest } from '../dist/browser/dedicated/worker-playtest.js';
+import { LIVE_STORE_CHANNEL } from '../dist/playtest/live.js';
 
 const contract = { version: 1, stateVersion: 'test', tickRate: 60, actions: ['increment'], assertions: { reached: 'target' } };
 
@@ -92,7 +93,7 @@ test('manual capture pauses at the first matching settled step and records logic
   assert.equal(events.at(-1).manual, true);
   tick();
   assert.equal(store.step, 0);
-  command('capture-step', 2, { advance: { steps: 5, input: [{ action: 'increment', pressed: true }], until: { field: '/count', equals: 2 } } });
+  command('capture-step', 2, { advance: { steps: 5, input: [{ action: 'increment', pressed: true }], until: { path: '/count', equals: 2 } } });
   assert.equal(controller.budget(), 1);
   assert.equal(paused, false);
   command('capture-step', 3, { advance: { steps: 1 } });
@@ -103,21 +104,111 @@ test('manual capture pauses at the first matching settled step and records logic
   tick();
   assert.deepEqual(events.filter(event => event.kind === 'frame').map(({ frame }) => [frame.step, frame.store.count, frame.input]),
     [[1, 1, [{ action: 'increment', pressed: true }]], [2, 2, []]]);
-  assert.deepEqual(events.at(-1), { channel: PLAYTEST_CHANNEL, kind: 'ack', command: 'capture-step', request: 2, step: 2, matched: true });
+  assert.deepEqual(events.at(-1), { channel: PLAYTEST_CHANNEL, kind: 'ack', command: 'capture-step', request: 2, step: 2 });
   assert.equal(paused, true);
   assert.equal(controller.budget(), 0);
   tick();
   assert.equal(store.step, 2);
   command('capture-step', 4, { advance: { steps: 1, input: [{ action: 'increment', pressed: false }],
-    until: { field: '/values/~1~0/0', equals: null } } });
+    until: { path: '/values/~1~0/0', equals: null } } });
   tick();
   assert.deepEqual(events.at(-2).frame.held, []);
-  assert.equal(events.at(-1).matched, true);
-  command('capture-step', 5, { advance: { steps: 2, until: { field: '/missing', equals: null } } });
+  assert.equal(events.at(-1).step, 3);
+  // The host skips pure zero-step requests. The lower-level capture always delivers its first frame.
+  command('capture-step', 5, { advance: { steps: 2, until: { path: '/missing', equals: null } } });
   tick();
   tick();
-  assert.equal(events.at(-1).step, 5);
-  assert.equal(events.at(-1).matched, false);
+  assert.equal(events.at(-1).step, 4);
+  assert.equal(events.at(-1).kind, 'ack');
+  assert.equal(store.step, 4);
+});
+
+test('Live and manual batches settle on the first matching or missing frame, including the last allowed tick', () => {
+  const press = [{action:'increment',pressed:true}];
+  for (const live of [false,true]) for (const [path,equals,input,steps,status] of [
+    ['/created',1,press,1,'matched'],
+    ['/removed',true,press,1,'path_missing'],
+    ['/absent',null,press,1,'path_missing'],
+    ['/count',0,press,120,'condition_not_met'],
+    ['/removed',false,[],2,'path_missing'],
+    ['/time',2,[],2,'matched'],
+    ['/time',120,[],120,'matched'],
+  ]) {
+    const store = new ControlledPlaytestStore('test', {count:0,time:0,removed:true});
+    const events = [];
+    const controller = new PlaytestController({
+      contract, store, staged:{}, pause() {},
+      observe: () => ({native:{},assertions:{reached:false}}),
+      advance: (step,edges) => store.update(draft => {
+        draft.time = step;
+        if (edges.length) {
+          draft.created = 1;
+          draft.count += edges.length;
+        }
+        if (edges.length || step === 2) delete draft.removed;
+      }),
+      publish: event => { events.push(event); return true; },
+    });
+    const clock = step => ({physicsFrame:step,iteration:step,rendersBeforeStep:step});
+    controller.ready({pause:false});
+    controller.postStep(clock(0));
+    const advance = {steps:120,input,until:{path,equals}};
+    if (live) {
+      controller.command({channel:LIVE_STORE_CHANNEL,request:1,command:{kind:'pause',owner:1,operationId:1}});
+      controller.command({channel:LIVE_STORE_CHANNEL,request:2,command:{kind:'step',owner:1,operationId:2,...advance}});
+    } else {
+      controller.command({channel:PLAYTEST_CHANNEL,command:'record',request:1,manual:true});
+      controller.command({channel:PLAYTEST_CHANNEL,command:'capture-step',request:2,advance});
+    }
+    for (let i=1;i<=steps;i++) {
+      assert.equal(controller.budget(),1);
+      controller.advance(1/60);
+      controller.postStep(clock(i));
+    }
+    assert.equal(controller.budget(),0);
+    assert.equal(store.value.time,steps);
+    assert.equal(store.value.count,input.length);
+    if (live) {
+      controller.command({channel:LIVE_STORE_CHANNEL,request:3,command:{kind:'operation',owner:1,operationId:2}});
+      assert.equal(events.at(-1).result.result.status,status);
+      assert.equal(events.at(-1).result.result.through,steps);
+    } else {
+      assert.equal(events.at(-1).step,steps);
+      assert.equal(events.filter(e => e.kind==='frame').length,steps);
+    }
+  }
+});
+
+test('manual input-only validation runs before queuing the first edge', () => {
+  const store = new ControlledPlaytestStore('test', { count: 0 }, undefined, { scopedStorage:true });
+  const events = [];
+  const controller = new PlaytestController({
+    contract:{...contract,inputFrames:true,pointers:true,storage:true,scopedStorage:true},
+    store, staged:{}, pause() {}, advance() {},
+    observe: () => ({native:{},assertions:{reached:false}}),
+    publish: event => {events.push(event);return true;},
+  });
+  controller.ready();
+  controller.postStep({physicsFrame:0,iteration:0,rendersBeforeStep:0});
+  controller.command({ channel:PLAYTEST_CHANNEL,command:'record',request:1,manual:true });
+  const send = advance => {
+    controller.command({channel:PLAYTEST_CHANNEL,command:'capture-step',request:events.length+1,
+      advance:{steps:1,inputOnly:true,inputTimeMs:0,...advance}});
+    return events.at(-1);
+  };
+  const input = [{action:'increment',pressed:true}];
+  const pointers = [{device:'mouse',id:0,phase:'down',x:0,y:1}];
+  for (const invalid of [{input},{pointers},{input,pointers}])
+    assert.equal(send({...invalid,until:{path:'/count',equals:0}}).reason,'input-frame-unavailable');
+  for (const invalid of [{events:input},{input:Array(1)},{pointers:Array(1)},{storage:Array(1)},
+    {until:{field:'/count',equals:0}},{until:{path:'/count',equals:0,not:true}}])
+    assert.equal(send(invalid).reason,'invalid-capture-step');
+  assert.equal(events.some(e => e.kind==='frame'),false);
+  assert.equal(store.hasPendingEffects,false);
+  assert.equal(send({storage:[{op:'set',scope:'save',key:'slot',value:{events:1}}]}).step,1);
+  assert.deepEqual(events.at(-2).frame.input,[]);
+  assert.deepEqual(events.at(-2).frame.pointers,[]);
+  assert.deepEqual(store.storageSnapshot().save.slot,{events:1});
 });
 
 test('the worker admits capture-step only for a current manual capture owner', () => {

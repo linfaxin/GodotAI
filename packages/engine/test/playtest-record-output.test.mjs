@@ -317,6 +317,27 @@ test('step rejects invalid render options before starting a capture or creating 
   await assert.rejects(stat(file + '.swp'), { code: 'ENOENT' });
 });
 
+test('failed first dry-run preflights leave no trial blocking the original archive', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-trial-preflight-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'archive.godotrecord'), input = path.join(directory, 'script.json');
+  const ids = await writeThreeFrameFixture(file);
+  await writePlaytestArchive(file, archive => archive.addFeedback('original', 3, 'keep', ids[3]));
+  const before = await readFile(file);
+  const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+  const reject = async (args, expected) => {
+    await assert.rejects(promisify(execFile)(process.execPath, [cli, 'step', file, '--dry-run', ...args]), expected);
+    await assert.rejects(stat(file + '.swp'), { code: 'ENOENT' });
+    assert.deepEqual(await readFile(file), before);
+  };
+  await writeFile(input, JSON.stringify({ steps: [{ steps: 1 }] }));
+  await reject(['--input', input, '--from', '4'], /E_PLAYTEST_STEP_RANGE/);
+  await reject(['--input', input, '--expect-head', '2'], /E_PLAYTEST_HEAD_CHANGED/);
+  await reject(['--ms', '16'], /variableDelta/);
+  await writeFile(input, JSON.stringify({ steps: [{ steps: 1, input: [{ action: 'unknown', pressed: true }] }] }));
+  await reject(['--input', input], /undeclared/);
+});
+
 function sceneFixture(header, runId, step = 3) {
   const run = { ...header.recordingRun, runId, buildKey: header.buildKey };
   return { step, run, releaseId: header.releaseId, requestId: runId + ':probe:1', mode: 'state', image: null,
@@ -711,6 +732,9 @@ test('branch copy publication keeps the source and discards failed private write
   });
 
   const original = await readFile(source);
+  assert.equal(await publishPlaytestCopy(source, destination, () => false, undefined,
+    () => assert.fail('Skipped copy should not be verified for publication')), false);
+  await assert.rejects(stat(destination), { code: 'ENOENT' });
   const append = archive => archive.forkAndAppendFirst('branch', 'original', 1, {
     ...data.frame, step: 2, store: { count: 9 },
   });
@@ -724,6 +748,7 @@ test('branch copy publication keeps the source and discards failed private write
   await publishPlaytestCopy(source, destination, archive => {
     append(archive);
     archive.finish('branch', 'complete');
+    return { ok: false };
   });
   assert.deepEqual(await readFile(source), original);
   const saved = await readPlaytestArchive(destination);
@@ -750,19 +775,24 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
   const branchFrame = step => ({ ...data.frame, step, store: { count: step } });
   writer.archive.forkAndAppendFirst('branch', 'original', 1, branchFrame(2));
   writer.archive.finish('branch', 'complete');
-  const head = writer.archive.paths().find(item => item.id === 'branch');
+  const branch = writer.archive.paths().find(item => item.id === 'branch');
+  const atHead = (archive, selected) => ({ ...selected,
+    source: { revision: archive.revision, frameId: archive.frameTarget(selected.id, selected.through).frameId } });
+  const head = atHead(writer.archive, branch);
   let prefixSha256 = await writer.archive.timelineDigest(head.id, head.through);
   writer.close();
   const origin = { run: data.header.recordingRun, captureId: 1 };
   const read = (first, last) => Array.from({ length: last - first + 1 }, (_, index) => branchFrame(first + index));
 
+  await assert.rejects(writePlaytestArchive(filename, archive => archive.appendAtHead(branch, prefixSha256, 3, read, origin)),
+    { code: 'E_PLAYTEST_HEAD_CHANGED' });
   await assert.rejects(writePlaytestArchive(filename, archive => archive.appendAtHead(head, prefixSha256, 35, (first, last) => {
     if (first === 35) return [];
     return read(first, last);
   }, origin, undefined, head.through, undefined, 0, 'state-condition-not-met')), /Incomplete playtest HEAD append/);
   const afterFailure = await readPlaytestArchive(filename);
   try {
-    assert.deepEqual(afterFailure.archive.paths().find(item => item.id === head.id), head);
+    assert.deepEqual(afterFailure.archive.paths().find(item => item.id === head.id), branch);
     assert.equal(await afterFailure.archive.timelineDigest(head.id, head.through), prefixSha256);
     assert.deepEqual(afterFailure.archive.observations(head.id), []);
   } finally { afterFailure.close(); }
@@ -781,7 +811,7 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
     assert.equal(archive.observations(head.id)[0].kind, 'head-append');
     assert.deepEqual(archive.frames('original', 1, 1), [data.frame]);
     assert.deepEqual(archive.frames(head.id, 2, 4).map(frame => frame.store.count), [99, 3, 4]);
-    const nextHead = archive.paths().find(item => item.id === 'branch');
+    const nextHead = atHead(archive, archive.paths().find(item => item.id === 'branch'));
     assert.equal(nextHead.state, 'complete');
     const nextDigest = await archive.timelineDigest(nextHead.id, nextHead.through);
     await archive.appendAtHead(nextHead, nextDigest, 6, read, origin, undefined, nextHead.through, undefined, 0, 'state-condition-not-met');
@@ -791,20 +821,20 @@ test('HEAD append rolls back every batch on late failure and refuses a changed p
   });
 });
 
-test('v2 continuation audits a discarded suffix and pins the implicit HEAD to its source revision', async t => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-v2-head-'));
+for (const version of [1, 2]) test('contract ' + version + ' pins implicit HEAD and historical continuation to the source revision', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-pinned-head-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const filename = path.join(directory, 'source.godotrecord');
   const data = await fixture();
-  Object.assign(data.header.contract, { version: 2, archiveProtocol: 9, storeHistoryMode: 'dense' });
-  const frame = step => ({ ...data.frame, step, storeCommits: [] });
+  if (version === 2) Object.assign(data.header.contract, { version, archiveProtocol: 9, storeHistoryMode: 'dense' });
+  const frame = step => ({ ...data.frame, step, ...(version === 2 && { storeCommits: [] }) });
   const writer = await publishPlaytestRecording(filename, data.header, archive => storeFixture(archive, data));
   try {
     writer.archive.append('original', [1, 2, 3].map(frame));
     writer.archive.finish('original', 'complete');
   } finally { writer.close(); }
 
-  await withPlaytestArchiveCopy(filename, path.join(directory, 'damaged'), async (archive, db) => {
+  if (version === 2) await withPlaytestArchiveCopy(filename, path.join(directory, 'damaged'), async (archive, db) => {
     db.exec("DELETE FROM frame_ids WHERE path='original' AND step=3");
     const revision = archive.revision;
     await assert.rejects(archive.prepareContinuationCapture('original', { from: 1 }), /identity/);
@@ -812,20 +842,23 @@ test('v2 continuation audits a discarded suffix and pins the implicit HEAD to it
     assert.equal(archive.paths()[0].through, 3);
   });
 
-  const prepare = name => withPlaytestArchiveCopy(filename, path.join(directory, name), async archive => ({
+  const prepare = (name, from) => withPlaytestArchiveCopy(filename, path.join(directory, name), async archive => ({
     digest: await archive.timelineDigest('original', 3), id: archive.frameTarget('original', 3).frameId,
-    ...await archive.prepareContinuationCapture('original'),
+    ...await archive.prepareContinuationCapture('original', { from }),
   }));
   const commit = plan => writePlaytestArchive(filename, archive =>
-    archive.appendAtHead(plan.head, plan.digest, 4, () => [frame(4)], { run: data.header.recordingRun, captureId: 2 }));
+    archive.appendAtHead(plan.head, plan.baseSha256 ?? plan.digest, plan.start + 1, () => [frame(plan.start + 1)],
+      { run: data.header.recordingRun, captureId: 2 }, undefined, plan.start));
   const stale = await prepare('first');
   const replaced = await replaceFinalFrame(filename, 0);
   assert.notEqual(replaced, stale.id);
   const next = await prepare('second');
   assert.equal(next.digest, stale.digest);
   await assert.rejects(commit(stale), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+  const historical = await prepare('historical', 1);
   await writePlaytestArchive(filename, archive => archive.addObservation('original', 1, 'feedback', { text: 'changed' }));
   await assert.rejects(commit(next), { code: 'E_PLAYTEST_HEAD_CHANGED' });
+  await assert.rejects(commit(historical), { code: 'E_PLAYTEST_HEAD_CHANGED' });
   assert.deepEqual(await commit(await prepare('fresh')), { through: 4 });
 });
 
@@ -869,7 +902,7 @@ test('historical continuation replaces only an exclusive suffix and rolls back f
 
   const shared = path.join(directory, 'shared.godotrecord');
   await publishPlaytestCopy(filename, shared, archive => { archive.fork('late-child', 'original', from + 2); });
-  await assert.rejects(commit(shared, plan, oldHead), { code: 'E_PLAYTEST_SUFFIX_OCCUPIED' });
+  await assert.rejects(commit(shared, plan, oldHead), { code: 'E_PLAYTEST_HEAD_CHANGED' });
   await writePlaytestArchive(filename, archive =>
     archive.addObservation('original', oldHead, 'feedback', { text: 'arrived during capture' }));
   await assert.rejects(commit(filename, plan, oldHead), { code: 'E_PLAYTEST_HEAD_CHANGED' });
@@ -890,7 +923,7 @@ test('historical continuation replaces only an exclusive suffix and rolls back f
   } finally { rewritten.close(); }
   const beforeStaleAppend = await readFile(identical);
   await assert.rejects(commit(identical, { ...pendingAppend, baseSha256: digest }, oldHead + 1, read, frameId),
-    { code: 'frame_unavailable' });
+    { code: 'E_PLAYTEST_HEAD_CHANGED' });
   assert.deepEqual(await readFile(identical), beforeStaleAppend);
 
   const refreshed = await prepare('original', from);

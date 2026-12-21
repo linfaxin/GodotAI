@@ -2,7 +2,8 @@ import { isProjectData } from '../browser/protocol.js';
 import { CAPTURE_FRAME_BYTES, frameChecksum, splitCaptureFrame } from './capture-frame-parts.js';
 import { CHECKPOINT_HISTORY_CHUNK_CHARS, CheckpointHistory, MAX_CHECKPOINT_HISTORY_INLINE_BYTES } from './store-history.js';
 import { retainedCommits, checkpointHistoryError, playtestSimulationStep, MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON,
-  requiresCommitComparison, validPlaytestCheckpoint, validPlaytestContract,
+  playtestCondition, playtestStepHasAction, requiresCommitComparison, validPlaytestCheckpoint, validPlaytestContract, validPlaytestStep,
+  type PlaytestStepRequest,
   type PlaytestCaptureStatus, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
 export { requiresCommitComparison };
 import type { PlaytestHeader } from './archive.js';
@@ -57,7 +58,6 @@ export interface PlaytestSessionEvent {
   renderSerial?: number;
   geometryEpoch?: number;
   manual?: boolean;
-  matched?: boolean;
   found?: boolean;
   keys?: string[];
   value?: PlaytestValue;
@@ -460,11 +460,12 @@ export class PlaytestSession {
     } finally { this.replacing = false; }
   }
 
-  async captureStep(advance: import('./game.js').PlaytestStepRequest, script?: { takeoverRequest: number; fromStep: number }) {
+  async captureStep(advance: PlaytestStepRequest, script?: { takeoverRequest: number; fromStep: number }) {
     const receipt = await this.send('capture-step', { advance, ...script }, 15_000);
-    if (receipt.command !== 'capture-step' || typeof receipt.step !== 'number' || !Number.isSafeInteger(receipt.step) || receipt.step < 1
-      || typeof receipt.matched !== 'boolean') throw Error('Invalid playtest step receipt');
-    return { step: receipt.step, matched: receipt.matched };
+    if (receipt.command !== 'capture-step' || receipt.reason !== undefined
+      || typeof receipt.step !== 'number' || !Number.isSafeInteger(receipt.step) || receipt.step < 1)
+      throw Error('Invalid playtest step receipt');
+    return { step: receipt.step };
   }
 
   private async show(command: 'view-frame' | 'restore-checkpoint' | 'present-parked' | 'rollback-checkpoint', step: number, payload: Record<string, unknown>) {
@@ -697,4 +698,56 @@ export class PlaytestSession {
     };
     return load;
   }
+}
+
+// A locator is resolved against the last committed UI frame by the browser host.
+type ScriptStep = PlaytestStepRequest | { click: string; expectHit?: string };
+
+/** Validate the whole request before any input or output, including steps after a wait. */
+export function checkPlaytestAdvances(advances: readonly ScriptStep[], contract: PlaytestContract) {
+  let total = 0;
+  for (const [index, step] of advances.entries()) {
+    const click = 'click' in step;
+    total += click ? 1 : step.steps;
+    if (total > MAX_PLAYTEST_STEPS) throw Error('Script exceeds the playtest step budget');
+    if ((click || step.pointers?.length) && !contract.pointers) throw Error('Pointer input unavailable at step ' + index);
+    if (click) continue;
+    if (!validPlaytestStep(step, contract.version === 2)) throw Error('Invalid controlled step ' + index);
+    if (step.input?.some(edge => !contract.actions.includes(edge.action))) throw Error('Script contains an undeclared playtest action at step ' + index);
+    if (step.deltaMs !== undefined && !contract.variableDelta) throw Error('Millisecond steps require a project that enables variableDelta');
+    if ((step.inputOnly || step.inputTimeMs !== undefined) && !contract.inputFrames) throw Error('Input frames unavailable at step ' + index);
+    if (step.storage?.length && !contract.scopedStorage) throw Error('Scoped storage unavailable at step ' + index);
+  }
+}
+
+/** Skip satisfied waits on the verified start frame before record/takeover resets input. */
+export function precheckPlaytestSteps(advances: readonly ScriptStep[], store: PlaytestState['store']) {
+  let index = 0;
+  for (const step of advances) {
+    if ('click' in step || !step.until || playtestStepHasAction(step)) break;
+    const state = playtestCondition(store, step.until);
+    if (state === 'missing') return { index, missing: true };
+    if (state !== 'matched') break;
+    index++;
+  }
+  return { index, missing: false };
+}
+
+export function playtestMissingField(index: number, path: string) {
+  return { code: 'path_missing' as const, index, path };
+}
+
+/** The subscribed frame stream must be contiguous. An ack alone proves no condition. */
+export function playtestStepOutcome(advance: PlaytestStepRequest, from: number, receiptStep: number,
+  last: Pick<PlaytestFrame, 'step' | 'store'> | undefined) {
+  const count = receiptStep - from;
+  if (!last || last.step !== receiptStep || !Number.isSafeInteger(count) || count < 1 || count > advance.steps)
+    throw Error('Invalid playtest step progress');
+  if (advance.until) {
+    const state = playtestCondition(last.store, advance.until);
+    if (state === 'matched') return 'complete';
+    if (state === 'missing') return 'missing';
+  }
+  if (count !== advance.steps) throw Error('Playtest step ended before its budget');
+  return advance.until ? 'exhausted' : 'complete';
 }

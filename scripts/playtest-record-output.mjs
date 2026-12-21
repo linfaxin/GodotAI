@@ -161,11 +161,12 @@ export async function withPlaytestArchiveCopy(source, temporary, update, signal)
   }
 }
 
-/** Publish a copy only after all its work has completed and SQLite has closed. */
+/** Publish the closed copy unless the update explicitly returns false (no new frames). */
 export async function publishPlaytestCopy(source, destination, update, signal, verifyClosedCopy) {
   let result;
   await stageOutput(path.resolve(destination), async temporary => {
     result = await withPlaytestArchiveCopy(source, temporary, update, signal);
+    if (result === false) return false;
     if (verifyClosedCopy) await verifyClosedCopy(temporary);
   }, signal);
   return result;

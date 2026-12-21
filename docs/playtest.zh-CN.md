@@ -221,7 +221,7 @@ PLAYGROUND_DIRECTORY="$PWD/replay-bundle/preview" PORT=4174 node apps/playground
 
 `read_live_store_history({runId, owner, path?, cursor?, limit?}, signal?)` 分页读取当前 Store 的保留历史。首次调用可省略游标，后续传入上一页的 `next`。默认最多返回八条，每页最多十六条。每条记录给出提交信息、所选字段和原始操作是否可用。快照中的 `history.index` 是当前选择的位置，和用于下一页的 `next.index` 各自独立。历史裁剪、恢复或分支截断后，旧的 `pruneEpoch` 返回 `invalid_cursor`，可重新从当前保留窗口读取。
 
-`capabilities.pause` 为真时，可在普通预览调用 `control_live_playtest({runId, owner, operationId, kind:'pause'}, signal?)`。在同一代次中按递增的正整数分配操作 ID。暂停后，`kind:'step'` 接受 `steps`、可选的 `input` 及 `until:{path,equals}`。默认推进物理步。项目支持独立输入帧时，`inputOnly:true` 和 `steps:1` 只交付输入，不推进物理时钟。谓词已满足或字段缺失时保持原步号。`kind:'resume'` 恢复正常运行。脚本按住的动作由脚本释放。实体按键的松开和预览失焦只释放当前由实体输入按住的动作。
+`capabilities.pause` 为真时，可在普通预览调用 `control_live_playtest({runId, owner, operationId, kind:'pause'}, signal?)`。在同一代次中按递增的正整数分配操作 ID。暂停后，`kind:'step'` 接受 `steps`、可选的 `input` 及 `until:{path,equals}`。默认推进物理步。项目支持独立输入帧时，`inputOnly:true` 和 `steps:1` 只交付输入，不推进物理时钟。只有纯等待在条件已满足或路径缺失时保持原步号。如果同一步提供了输入、独立输入帧或显式时钟，先交付一次再检查条件。`kind:'resume'` 恢复正常运行。脚本按住的动作由脚本释放。实体按键的松开和预览失焦只释放当前由实体输入按住的动作。
 
 支持独立输入帧的项目可通过 `read_live_store` 读取已提交的 `inputTimeMs`。手动步进默认沿用这个时间。设置 `steps:1` 时可显式传入一个大于等于当前值的整数 `inputTimeMs`，用于控制长按等依赖输入时间的行为。
 
@@ -469,7 +469,7 @@ node scripts/playtest-archive.mjs verify grounded.godotrecord
 
 ### 从命令行录制和验证
 
-完整录制、滚动录制和回放片段默认写为 v7，显式详细历史使用 v8，dense 使用 v9。v2 契约要求 v9 和 dense。各版本用同一套增量编码保存 Store 与项目声明的键值状态。录制定期写入完整状态，滚动裁剪会重建保留区间的第一帧。旧归档仍可读取和按原格式继续。CLI 仍接受旧脚本中的 `--store-delta`。
+完整录制、滚动录制和回放片段默认写为 v7，显式详细历史使用 v8，dense 使用 v9。v2 契约要求 v9 和 dense。各版本用同一套增量编码保存 Store 与项目声明的键值状态。录制定期写入完整状态，滚动裁剪会重建保留区间的第一帧。录制时无需指定编码参数。
 
 需要已构建的 SDK、Chromium 和匹配的本地 Direct 站点。可以使用 Full/debug 或下文启用试玩的 2D release。项目输入可以是 schema 4 JSON 或 Godot 工程目录。录制目录项目时，用 `--entry` 指定绑定受控玩法 Store 的 `start` 脚本。
 
@@ -477,18 +477,37 @@ node scripts/playtest-archive.mjs verify grounded.godotrecord
 {"actions":[{"key":"Space","holdSteps":3,"waitSteps":8}]}
 ```
 
-把输入脚本存为 `input.json`。脚本通过 Chromium 发出真实按键，`holdSteps` 和 `waitSteps` 分别规定派发按下和释放后等待的最少结算步数。归档保存引擎实际消费的步号，后续验证按该归档重放。
+把输入脚本存为 `input.json`。Web 在加载游戏前通过 Playwright 检查整份脚本的键名。键名无效时退出 2，报告对应的 `/actions/下标/key`，不创建归档。脚本通过 Chromium 发出真实按键，`holdSteps` 和 `waitSteps` 分别规定派发按下和释放后等待的最少结算步数。归档保存引擎实际消费的步号，后续验证按该归档重放。
 
-Agent 要精确控制玩法时，可以用 `steps` 脚本给同一受控 Store 投递项目声明的逻辑动作。每项最多推进 120 步，`until` 可选。谓词只在结算后检查，按 JSON Pointer 对比值。命中后停在相应步。达到预算仍未命中时退出非零，并保留已写入的连续前缀。
+用 `steps` 向受控 Store 投递项目声明的逻辑动作。每项 1–120 步，按以下规则等待。Live、Web 手动录制和 Native 使用相同的 `until: {path, equals}`。路径是相对 Store 的 JSON Pointer，最长 512 字符，空串表示根。目标值可为 `null`、数组或对象，JSON 编码不超过 4096 字节。以 `equals` 的值为第 0 层，子值最多嵌套 13 层。存在但超出比较预算的实值视为不等。
+
+- 纯等待先读取当前位置。已满足时跳过该项，路径缺失时立即停止，不产生帧。未命中则逐帧检查。若需要至少推进一帧，先加一个不带条件的步骤。
+- 非空 `input`、`pointers`、`storage`，显式 `inputTimeMs`（含 0）或 `inputOnly:true` 表示有动作。动作仅在第一帧交付，首帧计入预算。后续帧可延续按住状态。首次命中或路径消失时停止等待。仅指定 `deltaMs` 不强制推进。
+- `inputOnly:true` 或显式 `inputTimeMs` 要求 `steps:1`。独立输入帧不推进物理时钟。末步命中算成功，条件失败则不再执行后续项。
+
+以下脚本从 Counter 初态开始，第一项和末项立即匹配，中间一项加分一次并释放按键。最终计数为 1，新增一个逻辑帧，物理步增量为 0。
 
 ```json
-{"steps":[{"steps":30,"input":[{"action":"increment","pressed":true}],"until":{"field":"/count","equals":1}},{"steps":1,"input":[{"action":"increment","pressed":false}]}]}
+{
+  "steps": [
+    {"steps":3,"until":{"path":"/count","equals":0}},
+    {"steps":1,"inputOnly":true,"input":[
+      {"action":"increment","pressed":true},
+      {"action":"increment","pressed":false}
+    ],"until":{"path":"/count","equals":1}},
+    {"steps":3,"until":{"path":"/count","equals":1}}
+  ]
+}
 ```
+
+将第二项的目标值改为 0 可复现条件失败。此时动作仍执行一次，计数仍为 1，第三项不执行。检查退出码和回执才能区分两组。条件路径缺失时会附加 `diagnostics.code: "path_missing"`、从 0 开始的项下标 `index` 和路径 `path`。
+
+脚本根只写 `steps` 或 `actions` 其中之一。额外字段、无效列表或超限条件会在执行前以 `CLI_BAD_ARGS` 退出 2，`diagnostics.path` 定位输入项。使用 `--dry-run` 选择旁档。输入帧和存档写入 API 同样拒绝传错的顶层字段，存档内容中的业务字段名不受此限制。
 
 ```sh
 node scripts/playtest-archive.mjs record /path/to/project --entry src/start.ts \
   --site /path/to/full-debug-site --input input.json --out run.godotrecord --feedback "检查末尾状态"
-node scripts/playtest-archive.mjs frames run.godotrecord original 1 3
+node scripts/playtest-archive.mjs frames run.godotrecord original 1 1
 node scripts/playtest-archive.mjs verify run.godotrecord
 node scripts/playtest-archive.mjs verify run.godotrecord \
   --candidate /path/to/candidate --entry src/start.ts --site /path/to/full-debug-site \
@@ -497,7 +516,7 @@ node scripts/playtest-archive.mjs verify run.godotrecord \
 
 验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。`--candidate-mode` 默认使用 `regression`，使用 `repair` 时还要求原版在末步未满足目标。结果包含归档时间线摘要、两次运行和构建身份、目标断言在原版和候选的值，以及首处差异的位置。`source.digestThrough` 标明摘要覆盖的末步，重跑提前停止时取运行回执中的末步。差异值过大时，报告保留位置并以 `valuesOmitted` 标明原值和候选值已省略。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。命令在录制前检查反馈编码后的 64 KiB 上限。录制输出需要使用新文件名。
 
-使用 `branch` 从现有归档续录。命令用归档内的运行资产，优先为声明了 `checkpointTakeover` 的项目恢复指定检查点。项目未声明该能力、检查点不可用或传入 `--replay-prefix` 时，命令从起点逐步核验到分叉点。默认从活动时间线的最后已提交步分叉，也可用 `--timeline` 和 `--step` 指定父路径与步号。省略 `--name` 时生成分支 ID，结果中的 `timeline` 可传给 `verify`。
+以下分支和续录示例使用独立的多帧样例，执行前按实际线头调整 `--expect-head` 和起点。使用 `branch` 从现有归档续录。命令用归档内的运行资产，优先为声明了 `checkpointTakeover` 的项目恢复指定检查点。项目未声明该能力、检查点不可用或传入 `--replay-prefix` 时，命令从起点逐步核验到分叉点。默认从活动时间线的最后已提交步分叉，也可用 `--timeline` 和 `--step` 指定父路径与步号。省略 `--name` 时生成分支 ID，结果中的 `timeline` 可传给 `verify`。
 
 ```sh
 node scripts/playtest-archive.mjs branch run.godotrecord --timeline original --step 1 \
@@ -517,7 +536,7 @@ node scripts/playtest-archive.mjs verify branched.godotrecord --timeline another
 
 显式传入 `--from N` 可以保留第 N 步及之前的轨迹，用新输入替换后面的独占帧和归属该时间线的批注。根时间线可以从第 0 步开始，分支的起点必须位于其分叉步至 HEAD 之间。其他分支引用了待替换的帧时，命令返回 `E_PLAYTEST_SUFFIX_OCCUPIED`。起点落在分叉步之前或 HEAD 之后时返回 `E_PLAYTEST_STEP_RANGE`。可先用旁档试跑，再查看新轨迹。
 
-v2 在裁尾前校验原档帧。提交时再次核对源修订和起点帧 ID，省略 `--from` 时也会核对。若其他进程已写入，即使步号和状态值相同也会返回 `E_PLAYTEST_HEAD_CHANGED`。请重新读取归档，再决定从哪一帧续写。
+契约 v2 在裁尾前校验原档帧。所有续录在提交时都核对源修订和起点帧 ID，省略 `--from` 时也会核对。若其他进程已写入，即使步号和状态值相同也会返回 `E_PLAYTEST_HEAD_CHANGED`。请重新读取归档，再决定从哪一帧续写。
 
 ```sh
 node scripts/playtest-archive.mjs step branched.godotrecord --timeline another-run \
@@ -526,9 +545,11 @@ node scripts/playtest-archive.mjs step branched.godotrecord --timeline another-r
 
 录制先写入私有副本。提交时在同一 SQLite 事务内核对路径、HEAD 和所读内容。历史步续写还会核对待替换的批注和其他分支的引用，再截断并追加。并发操作改变了所读的版本时，过期的命令返回 `E_PLAYTEST_HEAD_CHANGED`。写入回执包含 `previousHead` 和新的 `committedThrough`，指定历史起点时还报告 `from` 和被替换的旧帧数 `replacedSteps`。档案在替换起点记录 `head-replace`，包括旧 HEAD、新末步和输入捕获身份。
 
-`branch` 和 `step` 的 `until` 用尽预算时，命令先确认已结算帧完整写入，再以退出码 `1` 返回 `ok: false`、`reason: state-condition-not-met` 和实际 `committedThrough`。分支副本可打开并核验，`step` 从历史位置续录时会用这段新前缀替换独占后缀。归档将终止原因写入时间线状态和末帧的 `recording-result`。取消、运行故障、归档冲突和未确认的写入仍使整次续录回滚。
+整份脚本都是在起点已满足的等待，或第一次需要推进之前即发现字段缺失时，不接管输入、不改变线头、历史或反馈。`step` 命中返回成功，缺失退出 1，均报告 `from`、`previousHead`、`replacedSteps: 0`，没有新提交位置。要求交付文件的 `record` 和 `branch` 不生成空文件，纯命中也会以 `no-new-frames` 退出 1。字段缺失优先报条件失败。
 
-使用 `step --dry-run` 在旁档试跑。首次调用把主档的已提交内容复制到同目录的 `文件名.godotrecord.swp`。后续调用在当前旁档上选择起点和核对 HEAD。旁档存在时，主档的 `step` 写入返回 `E_PLAYTEST_SWAP_EXISTS`。两种写入在选择目标和提交时共用 SQLite 锁。
+已有新帧时，`record`、`branch` 和 `step` 的 `until` 用尽预算或字段缺失，命令先确认已结算帧完整写入，再以退出码 `1` 返回 `ok: false`、`reason: state-condition-not-met` 和实际 `committedThrough`。分支副本可打开并核验，`step` 从历史位置续录时会用这段新前缀替换独占后缀。归档将终止原因写入时间线状态和末帧的 `recording-result`。提交前取消、运行故障或归档冲突会放弃本次续录。发布后回执丢失时只读重开目标，核对修订、帧和实际输入，不要重复发送动作。
+
+使用 `step --dry-run` 在旁档试跑。首次试跑仅在确认写入新帧后才发布同目录的 `文件名.godotrecord.swp`。后续调用在当前旁档上选择起点和核对 HEAD。旁档存在时，主档的 `step` 写入返回 `E_PLAYTEST_SWAP_EXISTS`。两种写入在提交时共用 SQLite 锁，并检查来源修订与起点帧 ID。
 
 ```sh
 node scripts/playtest-archive.mjs step branched.godotrecord --dry-run \
@@ -538,7 +559,7 @@ node scripts/playtest-archive.mjs frame query branched.godotrecord --dry-run \
 node scripts/playtest-archive.mjs verify branched.godotrecord --dry-run --timeline another-run
 ```
 
-`frame query`、`frame diff`、`frame evidence`、`frame plan` 和 `verify` 可以用 `--dry-run` 直接读取既有旁档，回执给出 `effectivePath`。用 `inspect --dry-run` 比对主档并查看 `stale`。主档被其他工具修改后，旁档仍可查询和核验，继续试跑会返回 `E_PLAYTEST_SWAP_STALE`。`until` 未命中时，已确认的帧留在旁档中。其他错误回滚本次续录，首次试跑会留下主档的初始副本。
+`frame query`、`frame diff`、`frame evidence`、`frame plan` 和 `verify` 可以用 `--dry-run` 直接读取既有旁档，回执给出 `effectivePath`。用 `inspect --dry-run` 比对主档并查看 `stale`。主档被其他工具修改后，旁档仍可查询和核验，继续试跑会返回 `E_PLAYTEST_SWAP_STALE`。`until` 未命中时，已确认的帧留在旁档中。首次试跑预检失败或整批零步不会创建旁档。零步报告 `swapCreated:false`，已有旁档原样保留。首次有效提交报告 `swapCreated:true`。
 
 用主档路径采纳或丢弃当前试跑。
 
@@ -549,7 +570,7 @@ node scripts/playtest-archive.mjs dry-run discard branched.godotrecord
 
 `adopt` 校验旁档的帧和执行资产，确认主档仍匹配试跑基线（包括当前分支和导出停帧），收束两档的 SQLite 日志并关闭连接后原子替换主档。成功回执含 `adopted`、`archivePath`、`swapPath`、`schemaVersion` 和 `paths`，随后可在主档直接运行 `verify`。旁档过期会返回 `E_PLAYTEST_SWAP_STALE`。`discard` 删除当前旁档，支持丢弃过期试跑，回执含 `discarded`、`archivePath` 和 `swapPath`。两条命令共用 `step` 的跨进程写入锁，并处理锁内读到的已提交版本。旁档被采纳或丢弃后，已选中该旁档的在途试跑无法提交。
 
-旧版 CLI 创建的旁档需要重新试跑才能采纳，原旁档仍可查看或用 `recover` 导出。运行前请停止用外部 SQLite 工具读写相关归档并关闭连接。遇到占用或未收束的 SQLite 日志会返回 `E_PLAYTEST_HEAD_BUSY`，释放后可重试。旁档已被采纳、丢弃或尚未创建时返回 `E_PLAYTEST_SWAP_MISSING`。
+运行前请停止用外部 SQLite 工具读写相关归档并关闭连接。遇到占用或未收束的 SQLite 日志会返回 `E_PLAYTEST_HEAD_BUSY`，释放后可重试。旁档已被采纳、丢弃或尚未创建时返回 `E_PLAYTEST_SWAP_MISSING`。
 
 ### 手动步进后的场景比较
 
@@ -617,7 +638,6 @@ node apps/playground/scripts/browser-playtest-trial-test.mjs --site /path/to/ful
 node apps/playground/scripts/browser-playtest-pointer-test.mjs --site /path/to/full-debug-site --out /path/to/pointer
 node apps/playground/scripts/browser-playtest-cli-hit-test.mjs --site /path/to/full-debug-site --out /path/to/cli-hit
 node apps/playground/scripts/browser-playtest-archive-review-test.mjs
-node apps/playground/scripts/browser-playtest-store-test.mjs --store-delta --site /path/to/full-debug-site --out /path/to/store-delta-evidence
 node apps/playground/scripts/browser-playtest-joints-test.mjs --site /path/to/full-debug-site --out /path/to/joint-evidence
 node apps/playground/scripts/browser-playtest-react-test.mjs --site /path/to/full-debug-site --out /path/to/react-evidence
 node apps/playground/scripts/browser-playtest-react-test.mjs --native --site /path/to/full-debug-site --out /path/to/native-evidence
@@ -783,6 +803,8 @@ pnpm exec godotai-playtest test playtest.json --site /path/to/full-debug-site --
   }]
 }
 ```
+
+断言的 `checks[].field` 从完整帧读取，例如 `/store/count`。步骤的 `until.path` 从 Store 读取同一个值时用 `/count`。用例误写 `check` 或给断言添加未知字段会使该用例失败。内联步骤中至少有一次点击或一个 `until` 条件时才可省略 `checks`。仅推进步数或发送输入的用例须提供至少一条断言。
 
 路径相对于测试清单。每个测试单独录制、重跑和检查目标帧。测试失败时返回非零退出码，`result.json` 保留实际值、运行回执和失败帧 ID。已有帧上的失败断言也会写成可回放的归档反馈。安装包同时提供录制、归档查询、多轮回归和玩家页打包。
 
@@ -951,7 +973,7 @@ godotai-playtest branch run.godotrecord --step 5 --input release.json --input-ha
 
 动作按顺序去掉重复边沿。已按下的指针可以继续移动、抬起或取消。v2 手动脚本中，触摸 ID 可使用任意 JavaScript 安全整数，包括负数。按设备和 ID 区分，最多同时按住 8 个指针。同一触点重按更新按下位置，不补发抬起或取消。未知指针的移动、抬起或取消会拒绝整批输入。鼠标只接受 ID 0，鼠标和 v1 触摸重按前仍需先释放。物理输入继续使用设备槽位。
 
-仅输入帧中有实际事件时，项目需要 `inputFrames: true` 和 `applyInput`，否则改用普通物理步。试跑写入临时副本，原档保持不变。省略 `--from` 和 `--frame-id` 时使用所选分支的末帧。若末帧是第 0 步，脚本续按会在创建临时副本前被拒绝。开局录制、键盘动作脚本和旧驱动不能使用这个选项。省略时仍执行默认交接。
+独立输入帧要求 `inputFrames: true`。交付按键或触点时还需要 `applyInput`，包括默认接管自动松开的按键、取消的触点和排队中的实体输入。缺少该回调时先用普通物理步交付这些事件。试跑写入临时副本，原档保持不变。省略 `--from` 和 `--frame-id` 时使用所选分支的末帧。若末帧是第 0 步，脚本续按会在创建临时副本前被拒绝。开局录制和键盘动作脚本不能使用这个选项。省略时仍执行默认交接。
 
 ### 原生 CLI 录制、续录与恢复
 
@@ -962,7 +984,7 @@ godotai-playtest step run.godotrecord --godot /path/to/godot-js --ms 7.25 --repe
 godotai-playtest frame screenshot run.godotrecord --godot /path/to/godot-js --step 4 --out native-frame.png
 ```
 
-`--godot` 使用 PCK 对应版本、含 GodotJS 原生生命周期接口的本机可执行文件。原生录制和续录使用受控 `steps` 脚本，也可用 `branch --godot` 从历史位置录制分支。执行器直接挂载原始 PCK，使用原生物理结算和同一套 Store 核验协议。Web 发行目录提供编译与归档资产，执行这些命令无需启动浏览器。运行的可执行文件及其 SHA-256 写入核验回执。
+`--godot` 使用 PCK 对应版本、含 GodotJS 原生生命周期接口的本机可执行文件。Godot 4.8 的 `4.8.stable` 对应 PCK 版本 `4.8.0`，非零补丁号必须一致。自编译用于本地测试的 Native 模板时需设置 `disable_path_overrides=no`，允许测试器通过 `--main-pack` 和 `--script` 加载指定项目与驱动。原生录制和续录使用受控 `steps` 脚本，也可用 `branch --godot` 从历史位置录制分支。执行器直接挂载原始 PCK，使用原生物理结算和同一套 Store 核验协议。Web 发行目录提供编译与归档资产，执行这些命令无需启动浏览器。运行的可执行文件及其 SHA-256 写入核验回执。
 
 新建录制和续录的 `until` 用尽步数仍未命中时，都会保存已确认结算的连续帧，输出 `state-condition-not-met` 回执并以非零状态退出。
 

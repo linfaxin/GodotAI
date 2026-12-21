@@ -48,18 +48,33 @@ const unmet = path.join(output, 'unmet.json');
 await writeFile(input, JSON.stringify({
   steps: [true, false].map(pressed => ({ steps: 1, input: [{ action: 'increment', pressed }] })),
 }));
-await writeFile(unmet, JSON.stringify({ steps: [{ steps: 2, until: { field: '/count', equals: 99 } }] }));
-assert.equal(check('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', main,
-  '--store-delta').committedThrough, 2);
+await writeFile(unmet, JSON.stringify({ steps: [{ steps: 2, until: { path: '/count', equals: 99 } }] }));
+assert.equal(check('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', main).committedThrough, 2);
 const mainHash = await hash(main);
 
 reject('E_PLAYTEST_SWAP_MISSING', 'inspect', main, '--dry-run');
 await assert.rejects(stat(swap), { code: 'ENOENT' });
-reject('E_PLAYTEST_HEAD_CHANGED', 'step', main, '--dry-run', '--expect-head', '1', '--input', input);
-assert.equal(check('inspect', main, '--dry-run').paths[0].through, 2);
+const unknown = path.join(output, 'unknown-action.json');
+await writeFile(unknown, JSON.stringify({ steps: [{ steps: 1 }, { steps: 1, input: [{ action: 'typo', pressed: true }] }] }));
+const originalHead = frameIdAt(main, 2);
+const originalRevision = check('inspect', main).revision;
+for (const [error, ...args] of [
+  [/E_PLAYTEST_STEP_RANGE/, '--from', '4', '--input', input],
+  [/E_PLAYTEST_HEAD_CHANGED/, '--expect-head', '1', '--input', input],
+  [/undeclared playtest action/, '--input', unknown],
+  [/variableDelta/, '--ms', '16'],
+]) {
+  const result = run('step', main, '--dry-run', ...args);
+  assert.equal(result.status, 1, result.error?.message ?? result.stdout);
+  assert.match(result.stderr, error);
+  assert.equal(check('inspect', main).revision, originalRevision);
+  assert.equal(frameIdAt(main, 2), originalHead);
+  await assert.rejects(stat(swap), { code: 'ENOENT' });
+}
 const first = check('step', main, '--dry-run', '--expect-head', '2', '--input', input);
 const second = check('step', main, '--dry-run', '--expect-head', '4', '--input', input);
-assert.equal(first.swapCreated, false);
+assert.equal(first.swapCreated, true);
+assert.equal(second.swapCreated, false);
 assert.equal(first.committedThrough, 4);
 assert.equal(second.committedThrough, 6);
 assert.equal(second.sourceTimelineSha256, first.timelineSha256);
@@ -72,6 +87,19 @@ assert.equal(check('verify', main, '--dry-run').sourceTimelineSha256, second.tim
 assert.equal(check('inspect', main).paths[0].through, 2);
 reject('E_PLAYTEST_SWAP_EXISTS', 'step', main, '--input', input);
 assert.equal(await hash(main), mainHash);
+
+// A failed first trial still publishes the single settled action, never the following increment.
+const firstMiss = path.join(output, 'first-miss.godotrecord');
+await copyFile(main, firstMiss);
+const interrupted = path.join(output, 'first-miss.json');
+const press = { steps: 1, inputOnly: true, input: [{ action: 'increment', pressed: true }, { action: 'increment', pressed: false }] };
+await writeFile(interrupted, JSON.stringify({ steps: [{ ...press, until: { path: '/missing', equals: 1 } }, press] }));
+const failedTrial = predicateMiss(3, 'step', firstMiss, '--dry-run', '--input', interrupted);
+assert.equal(failedTrial.swapCreated, true);
+assert.deepEqual(failedTrial.diagnostics, { code: 'path_missing', index: 0, path: '/missing' });
+assert.equal(check('frame', 'query', firstMiss, '--dry-run', '--step', '3', '--field', '/count').value, 2);
+assert.equal(check('verify', firstMiss, '--dry-run').sourceTimelineSha256, failedTrial.timelineSha256);
+assert.equal(check('inspect', firstMiss).revision, originalRevision);
 
 const originalSwapHash = await hash(swap);
 const partialTrial = path.join(output, 'partial-trial.godotrecord');
@@ -139,7 +167,7 @@ reject('frame_unavailable', 'verify', historical, '--dry-run', '--frame-id', ret
 reject('frame_unavailable', 'step', historical, '--dry-run', '--frame-id', retiredId, '--input', idle);
 assert.equal(await hash(historical), historicalMainHash);
 const historicalUnmet = path.join(output, 'historical-unmet.json');
-await writeFile(historicalUnmet, JSON.stringify({ steps: [{ steps: 1, until: { field: '/count', equals: 99 } }] }));
+await writeFile(historicalUnmet, JSON.stringify({ steps: [{ steps: 1, until: { path: '/count', equals: 99 } }] }));
 const partialReplacement = predicateMiss(3, 'step', historical, '--dry-run', '--from', '2', '--frame-id', retainedId,
   '--expect-head', '4', '--input', historicalUnmet);
 assert.equal(partialReplacement.replacedSteps, 2);
@@ -175,28 +203,39 @@ assert.equal(race.filter(result => result.status === 'fulfilled').length, 1, JSO
 if (normal.status === 'fulfilled') {
   assert.match(trial.reason.stderr, /E_PLAYTEST_HEAD_CHANGED/);
   assert.equal(check('inspect', raced).paths[0].through, 4);
-  assert.equal(check('inspect', raced, '--dry-run').paths[0].through, 4);
+  await assert.rejects(stat(raced + '.swp'), { code: 'ENOENT' });
 } else {
   assert.match(normal.reason.stderr, /E_PLAYTEST_SWAP_EXISTS/);
   assert.equal(check('inspect', raced).paths[0].through, 2);
   assert.equal(JSON.parse(trial.value.stdout).swapCreated, true);
   assert.equal(check('inspect', raced, '--dry-run').paths[0].through, 4);
 }
-assert.equal(check('inspect', raced, '--dry-run').stale, false);
-const raceMainHash = await hash(raced);
-const raceSwapHash = await hash(raced + '.swp');
+
+// Race two first-time trial writers on the same unmodified source. Use the winning trial for settlement.
+const concurrent = path.join(output, 'concurrent.godotrecord');
+await copyFile(main, concurrent);
+const trials = await Promise.allSettled([1, 2].map(() => compete(process.execPath,
+  [cli, 'step', concurrent, '--dry-run', '--expect-head', '2', '--input', input], { timeout: 120_000 })));
+assert.equal(trials.filter(result => result.status === 'fulfilled').length, 1, JSON.stringify(trials));
+assert.equal(JSON.parse(trials.find(result => result.status === 'fulfilled').value.stdout).swapCreated, true);
+assert.match(trials.find(result => result.status === 'rejected').reason.stderr, /E_PLAYTEST_(HEAD_CHANGED|SWAP_EXISTS)/);
+assert.equal(check('inspect', concurrent).revision, originalRevision);
+assert.equal(check('inspect', concurrent, '--dry-run').paths[0].through, 4);
+assert.equal(check('inspect', concurrent, '--dry-run').stale, false);
+const raceMainHash = await hash(concurrent);
+const raceSwapHash = await hash(concurrent + '.swp');
 const settlement = await Promise.allSettled(['adopt', 'discard'].map(operation =>
-  compete(process.execPath, [cli, 'dry-run', operation, raced], { timeout: 120_000 })));
+  compete(process.execPath, [cli, 'dry-run', operation, concurrent], { timeout: 120_000 })));
 const [adopt, discard] = settlement;
 assert.equal(settlement.filter(result => result.status === 'fulfilled').length, 1, JSON.stringify(settlement));
 if (adopt.status === 'fulfilled') {
   assert.match(discard.reason.stderr, /E_PLAYTEST_SWAP_MISSING/);
-  assert.equal(await hash(raced), raceSwapHash);
+  assert.equal(await hash(concurrent), raceSwapHash);
 } else {
   assert.match(adopt.reason.stderr, /E_PLAYTEST_SWAP_MISSING/);
-  assert.equal(await hash(raced), raceMainHash);
+  assert.equal(await hash(concurrent), raceMainHash);
 }
-await assert.rejects(stat(raced + '.swp'), { code: 'ENOENT' });
+await assert.rejects(stat(concurrent + '.swp'), { code: 'ENOENT' });
 
 // Simulate a writer outside this CLI editing the main archive behind an existing trial.
 const outsider = new DatabaseSync(main);

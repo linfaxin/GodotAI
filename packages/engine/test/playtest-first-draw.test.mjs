@@ -78,7 +78,7 @@ async function capture(t, split, fault, cut = 0) {
   }
   return { worker, session, events, tick, drawn, commands, parts: () => parts, deliverLate: () => publish(deferred),
     ack: (request, step) => publish({ channel: PLAYTEST_CHANNEL, command: 'capture-step', kind: 'ack',
-      contractVersion: 2, request, step, matched: false }) };
+      contractVersion: 2, request, step }) };
 }
 
 for (const split of [false, true]) {

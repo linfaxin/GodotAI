@@ -353,6 +353,24 @@ ${INPUT_SCRIPT_WASM_MARKER}${digest(linkedWasm)}\n`;
   assert.doesNotThrow(() => assertInputScriptRuntimeExports(Buffer.from(debugGlue), wasm));
   assert.throws(() => assertInputScriptRuntimeExports(Buffer.from(debugGlue.replace("createExportWrapper('c', 3)", "createExportWrapper('c', 0)")), wasm),
     /E_INPUT_SCRIPT_EXPORT: Incorrect JavaScript wrapper arity for .*_stage/);
+  const splitGlue = linkedGlue(INPUT_SCRIPT_EXPORTS.map((symbol, index) =>
+    `assert(typeof wasmExports['${names[index]}'] != 'undefined', 'missing Wasm export: ${names[index]}');
+     ${symbol} = Module['${symbol}'] = createExportWrapper('${names[index]}', wasmExports['${names[index]}'], ${[0, 0, 3, 2, 1][index]});`).join('\n'), wasm, placeholders)
+    .replace('var wasmExports = await createWasm();', 'var wasmExports; wasmExports = await createWasm();')
+    .replace('createExportWrapper(name, nargs)', 'createExportWrapper(name, func, nargs)')
+    .replace('wasmExports[name](', 'func(');
+  const verifyGlue = text => assertInputScriptRuntimeExports(Buffer.from(text), wasm);
+  assert.doesNotThrow(() => verifyGlue(splitGlue));
+  const shortCall = "createExportWrapper('c', 3)";
+  const fullCall = "createExportWrapper('c', wasmExports['c'], 3)";
+  assert.throws(() => verifyGlue(splitGlue.replace(fullCall, shortCall)), /Missing JavaScript binding for .*_stage/);
+  assert.throws(() => verifyGlue(debugGlue.replace(shortCall, fullCall)), /Missing JavaScript binding for .*_stage/);
+  assert.throws(() => verifyGlue(splitGlue.replace("createExportWrapper('c', wasmExports['c']", "createExportWrapper('c', wasmExports['b']")),
+    /Incorrect JavaScript wrapper target for .*_stage/);
+  assert.throws(() => verifyGlue(splitGlue.replace('wasmExports = await createWasm()', 'if (false) wasmExports = await createWasm()')),
+    /Missing Emscripten input script initialization path/);
+  assert.throws(() => verifyGlue(splitGlue.replace('     _godotjs_input_script_stage = Module[', '     other = Module[')),
+    /Missing JavaScript binding for .*_stage/);
   const stubOnly = linkedGlue(bindings.replace(stage, ''), wasm, placeholders);
   assert.throws(() => assertInputScriptRuntimeExports(Buffer.from(stubOnly), wasm), /Missing JavaScript binding for .*_stage/);
   const stagePlaceholder = placeholders.split('\n').find(line => line.startsWith('var _godotjs_input_script_stage = '));

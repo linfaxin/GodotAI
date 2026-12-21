@@ -8,7 +8,7 @@ const point = (phase, x = 0.25, device = 'mouse') => ({ device, id: 0, phase, x,
 const script = { manual: true, inputHandoff: 'script', step: 1, positionId: 0 };
 
 // A zero-time checkpoint holds two actions in press order and the left button.
-function setup({ applyInput = true, pointers = [point('down')], pending = [] } = {}) {
+function setup({ applyInput = true, pointers = [point('down')], pending = [], heldOrder = ['right', 'left'] } = {}) {
   const store = new ControlledPlaytestStore('script-test', { count: 0 }, undefined, { scopedStorage: true });
   const events = [], delivered = [];
   function deliver(step, input, held, time) {
@@ -39,15 +39,15 @@ function setup({ applyInput = true, pointers = [point('down')], pending = [] } =
   game.postStep(clock(0));
   const frame = {
     ...events[0].initial, storage: { save: { slot: 0 } }, step: 1, kind: 'input-only', simulationStep: 0, inputTimeMs: 1000,
-    input: [key(true), key(true, 'left')], held: ['left', 'right'], pointers, clock: clock(0),
+    input: heldOrder.map(action => key(true, action)), held: [...heldOrder].sort(), pointers, clock: clock(0),
     effects: pointers.map(value => ({ kind: 'external', name: 'playtest-pointer', value })),
-    checkpoint: { timers: [], pending, heldOrder: ['right', 'left'] },
+    checkpoint: { timers: [], pending, heldOrder },
   };
   assert.equal(send('describe').inputHandoff, 'script');
   assert.equal(send('record', { manual: true, inputHandoff: 'script' }).kind, 'rejected');
   assert.equal(send('restore-checkpoint', { frame, steps: 1 }).kind, 'ack');
   return {
-    send, events, store, delivered,
+    game, send, events, store, delivered,
     tick(beforeSolve) { game.advance(1 / 60); beforeSolve?.(); game.postStep(clock(++tick)); return events.at(-1); },
     start() {
       const receipt = send('takeover', script);
@@ -96,6 +96,21 @@ test('invalid batches leave pointer and action ownership intact for a corrected 
   assert.deepEqual(h.store.activePointers(), [sequence.at(-1)]);
 });
 
+test('the first tick must fit queued effects, pointers and KV changes together before admitting input', () => {
+  const pending = Array.from({length:40}, () => ({kind:'native', name:'sample', value:0}));
+  const h = setup({ pending });
+  const run = h.start();
+  const request = { input:[key(false)], pointers:[point('up')], storage:Array(24).fill({op:'clear-all'}) };
+  assert.equal(run.step(1,request).reason,'input-capacity');
+  assert.equal(h.events.some(e => e.kind==='started-branch'),false);
+  assert.equal(h.store.pendingEffectCount,40);
+  assert.deepEqual(h.delivered,[]);
+  run.step(1,{...request,storage:request.storage.slice(1)});
+  assert.equal(h.tick().step,2);
+  assert.deepEqual(h.delivered[0].pointers,[point('up')]);
+  assert.deepEqual(h.delivered[0].input,[key(false)]);
+});
+
 test('a project without applyInput may receive a clock or KV update, but actual input needs a tick', () => {
   const h = setup({ applyInput: false });
   const run = h.start();
@@ -107,13 +122,45 @@ test('a project without applyInput may receive a clock or KV update, but actual 
   assert.equal(run.step(2, { inputOnly: true, inputTimeMs: 1020,
     storage: [{ op: 'set', scope: 'save', key: 'other', value: 7 }] }).kind, 'ack');
   assert.equal(h.store.storageSnapshot().save.other, 7);
-  run.step(3, { steps: 5, until: { field: '/count', equals: 2 }, input: [key(false)], pointers: [point('up')] });
+  run.step(3, { steps: 5, until: { path: '/count', equals: 2 }, input: [key(false)], pointers: [point('up')] });
   const receipt = h.tick();
-  assert.equal(receipt.matched, true);
+  assert.equal(h.store.value.count, 2);
   assert.equal(receipt.step, 4);
   assert.deepEqual(h.delivered, [{ step: 1, input: [key(false)], held: ['left'], time: 1020, pointers: [point('up')] }]);
   assert.equal(run.step(8, {}).reason, 'stale-step');
   assert.equal(run.step(receipt.step, { inputOnly: true, inputTimeMs: 1020 }).step, 5);
+});
+
+test('default takeover without applyInput preserves automatic releases for the next tick', () => {
+  for (const { heldOrder, pointers } of [
+    { heldOrder: ['right', 'left'], pointers: [] },
+    { heldOrder: [], pointers: [point('down')] },
+  ]) {
+    const h = setup({ applyInput: false, heldOrder, pointers });
+    assert.equal(h.send('takeover', { manual: true, step: 1, positionId: 0 }).kind, 'ack');
+    const advance = { steps: 1, inputOnly: true, inputTimeMs: 1020 };
+    assert.equal(h.send('capture-step', { advance }).reason, 'input-frame-unavailable');
+    assert.equal(h.events.some(e => e.kind === 'started-branch'), false);
+    h.send('capture-step', { advance: { steps: 1 } });
+    assert.equal(h.tick().step, 2);
+    assert.deepEqual(h.delivered, [{ step: 1, held: [], time: 1000,
+      input: heldOrder.map(action => ({ ...key(false, action), cause: 'takeover' })),
+      pointers: pointers.map(() => point('cancel')) }]);
+  }
+});
+
+test('a paused capture cannot drain queued physical input without applyInput', () => {
+  const h = setup({ applyInput: false, heldOrder: [], pointers: [] });
+  assert.equal(h.send('takeover', { step: 1, positionId: 0 }).kind, 'ack');
+  h.game.input('right', true);
+  assert.equal(h.send('pause-capture').kind, 'ack');
+  const advance = { steps: 1, inputOnly: true, inputTimeMs: 1020 };
+  assert.equal(h.send('capture-input-frame', { advance }).reason, 'input-frame-unavailable');
+  assert.equal(h.send('capture-state').pendingEventCount, 1);
+  assert.equal(h.send('resume-capture').kind, 'ack');
+  h.game.postStep(clock(0));
+  h.tick();
+  assert.deepEqual(h.delivered[0].input, [key(true)]);
 });
 
 test('script takeover requires a manual parked target without any pending pointer phase', () => {

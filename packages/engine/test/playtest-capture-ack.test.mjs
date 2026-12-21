@@ -17,6 +17,24 @@ const { maxProjectEvents, maxProjectBytes } = DEFAULT_WORKER_RUN_CONFIGURATION.b
 const clock = step => ({ physicsFrame: step, iteration: step, rendersBeforeStep: step });
 const event = data => ({ type: 'project', runId: 'run', data });
 
+test('a step acknowledges only a positive position and cannot also report a failure', async t => {
+  let receive, reply;
+  const session = new PlaytestSession({
+    subscribe(fn) { receive = fn; return () => {}; },
+    command({command, request}) {
+      receive(event({channel: PLAYTEST_CHANNEL,kind:'ack',request,command,...reply}));
+      return true;
+    },
+  }, 'run');
+  t.after(() => session.close());
+  for (reply of [{step:0},{step:1,reason:'failure'},{step:1.1}])
+    await assert.rejects(session.captureStep({steps:1}),/Invalid playtest step receipt/);
+  reply = {step:1,matched:true};
+  assert.deepEqual(await session.captureStep({steps:1}),{step:1});
+  reply = {step:2};
+  assert.deepEqual(await session.captureStep({steps:1}),{step:2});
+});
+
 // Leave the Worker port full until the frame and command reply have both been attempted.
 async function exercise(t, { slots = 0, bytes = 25000, count = 1, loseStop = false, failPublish = false }) {
   const owner = {}, sent = [], receiver = new CaptureEventReceiver();

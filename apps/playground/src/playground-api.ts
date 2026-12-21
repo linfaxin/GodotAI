@@ -546,6 +546,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
     && input.step !== 0 && !input.frameId?.startsWith('initial:');
   const validCaptureIdentity = (input: {runId?: unknown; captureId?: unknown} | undefined) =>
     isId(input?.runId) && isRevision(input?.captureId) && input?.captureId !== 0;
+  const validCaptureWrite = (input: PlaytestCaptureIdentity, fields: string[]) =>
+    !!input && typeof input === 'object' && !Array.isArray(input)
+    && Object.keys(input).every(key => key === 'archiveId' || key === 'runId' || key === 'captureId' || fields.includes(key))
+    && isId(input.archiveId) && validCaptureIdentity(input);
   const validCurrentReplayPosition = (input: PlaytestResumeReplayInput | undefined) => !!input && isId(input.archiveId) && isId(input.timeline)
     && input.runId === undefined && input.step === undefined && input.frameId === undefined;
   function validReplayStepOrigin(input: PlaytestStepReplayInput) {
@@ -805,19 +809,20 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
       controlCapture(input, false, signal)),
     capture_playtest_input_frame: tool('capture_playtest_input_frame',
       (input: PlaytestCaptureIdentity & Pick<PlaytestStepRequest, 'input' | 'inputTimeMs' | 'pointers' | 'storage'>, signal?: AbortSignal) => {
+        if (!validCaptureWrite(input, ['input', 'pointers', 'inputTimeMs', 'storage']))
+          return fail('invalid_input', '需要录制身份及有效的输入帧字段');
         const advance = { steps: 1, inputOnly: true,
-          ...(input?.input !== undefined && { input: input.input }), ...(input?.pointers !== undefined && { pointers: input.pointers }),
-          ...(input?.inputTimeMs !== undefined && { inputTimeMs: input.inputTimeMs }),
-          ...(input?.storage !== undefined && { storage: input.storage }) } as const;
-        if (!isId(input?.archiveId) || !validCaptureIdentity(input) || !validPlaytestStep(advance))
+          ...(input.input !== undefined && { input: input.input }), ...(input.pointers !== undefined && { pointers: input.pointers }),
+          ...(input.inputTimeMs !== undefined && { inputTimeMs: input.inputTimeMs }),
+          ...(input.storage !== undefined && { storage: input.storage }) } as const;
+        if (!validPlaytestStep(advance))
           return fail('invalid_input', '需要录制身份和输入时间、输入事件或存档变更');
         if (signal?.aborted) return fail('cancelled', '操作已取消');
         return archivedEvidence(() => actions.playtestArchive?.()?.captureInputFrame(input, advance, signal));
       }),
     write_playtest_storage: tool('write_playtest_storage',
       (input: PlaytestCaptureIdentity & { changes: NonNullable<PlaytestStepRequest['storage']> }, signal?: AbortSignal) => {
-        const advance = { steps: 1, inputOnly: true, storage: input?.changes } as const;
-        if (!isId(input?.archiveId) || !validCaptureIdentity(input) || !validPlaytestStep(advance))
+        if (!validCaptureWrite(input, ['changes']) || !validPlaytestStep({ steps: 1, inputOnly: true, storage: input.changes }))
           return fail('invalid_input', '需要录制身份及有效的分域存档写入');
         if (signal?.aborted) return fail('cancelled', '操作已取消');
         return archivedEvidence(() => actions.playtestArchive?.()?.writeStorage(input, input.changes, signal));
