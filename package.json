@@ -9,6 +9,8 @@
     "build:engine-js": "pnpm --filter @godot-js/jsb-runtime --filter @godot-js/jsb-editor --filter @godot-js/web-bridge --fail-if-no-match run build",
     "build:packages": "pnpm --filter \"./packages/**\" --filter @godot-js/react --filter @godot-js/react-build --filter @godot-js/react-browser --fail-if-no-match run build",
     "typecheck:packages": "pnpm --filter \"./packages/**\" --fail-if-no-match run typecheck",
+    "build:agent-kit": "node scripts/agent-kit/build.mjs",
+    "test:agent-kit": "node --test scripts/agent-kit/*.test.mjs",
     "build:playground": "pnpm --filter @godot-js/playground build",
     "build:playground:2d": "pnpm --filter @godot-js/playground build:2d",
     "dev:playground": "pnpm --filter @godot-js/playground dev",

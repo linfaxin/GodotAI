@@ -68,6 +68,8 @@ export async function runProjectPlaytests(filename, { site, out, execute, record
           storage: test.storage && resolve(test.storage), script });
       receipt.capture = captured;
       if (captured.ok || captured.committedThrough) receipt.archive = archivePath;
+      // Keep the interrupted receipt, but skip replay and all remaining cases.
+      if (captured.signal || captured.reason === 'signal-interrupted') break;
       if (!captured.ok && (test.steps === undefined || !captured.committedThrough)) continue;
       await withSnapshot(archivePath, async (snapshot, archive) => {
         receipt.replay = await execute('verify', snapshot, []);

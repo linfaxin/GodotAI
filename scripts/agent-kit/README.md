@@ -1,0 +1,93 @@
+# GodotAI Agent Kit
+
+面向 Linux x86_64 和 Node 24。把 Godot 4.8 Full/debug 站点、编译器、试玩工具和一个可编辑的 Store Jump 工程装在同一个压缩包里。使用者需准备 Chromium 及其系统库。
+
+## 生成开发包
+
+在仓库根目录运行。使用项目指定的 pnpm 10.11 和 npm。首次安装与打包需要依赖源或已填充的本地缓存。
+
+```bash
+set -euo pipefail
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test:agent-kit
+: "${FULL:?请把 FULL 指向完整的 Full/debug 站点}"
+OUT=$(mktemp -d)
+pnpm build:agent-kit --site "$FULL" --out "$OUT/kit"
+echo "$OUT"
+```
+
+使用同一版本的站点和工具。传入包含 `manifest.json`、`engine-release.json`、`.playground/` 和 `playtest/store-template.json` 的站点根目录。输出必须是站点外的新目录。发布者交付 `kit.tar.gz` 和外部校验文件 `kit.tar.gz.sha256`，把可信摘要单独告知接手人。
+
+若没有站点，先按 [Godot 4.8 构建说明](../../docs/godot-4.8.zh-CN.md) 准备干净的上游 Git 检出、Emscripten 6.0.12、SCons 4.10、Python zstandard 和带 glTF 的官方 4.8 编辑器。在有 Git 提交记录的仓库根目录、完成 `pnpm build` 后运行以下命令。构建目录须位于两份源码树之外。
+
+```bash
+set -euo pipefail
+: "${GODOT_SOURCE:?Godot 源码目录}" "${GODOT_IMPORTER:?4.8 编辑器可执行文件}"
+test "$(git -C "$GODOT_SOURCE" rev-parse HEAD)" = 6b1d9928daae3867beddb1110a99468b4b09cf34
+WORK=$(mktemp -d)
+node scripts/test/check-godot-48.mjs "$GODOT_SOURCE"
+node scripts/test/build-browser-engine.mjs --godot-source "$GODOT_SOURCE" \
+  --build-dir "$WORK/engine" --out "$WORK/full.json" --target template_debug \
+  --profile full-engine-v1 --execution-model window --jobs 4
+FULL="$WORK/site"
+GODOT_SOURCE="$GODOT_SOURCE" GODOT_IMPORTER="$GODOT_IMPORTER" GODOT="$GODOT_IMPORTER" \
+  node apps/playground/scripts/build.mjs --engine-report "$WORK/full.json" \
+  --profile full-engine-v1 --target template_debug --execution-model window \
+  --work-dir "$WORK/build" --out "$FULL"
+```
+
+## 解压、试玩和继续开发
+
+在新目录下放入两个交付文件。核对可信摘要后解压。
+
+```bash
+set -euo pipefail
+sha256sum -c kit.tar.gz.sha256
+tar -xzf kit.tar.gz
+export KIT="$PWD/kit"
+```
+
+首次运行前准备自动测试用的浏览器。推荐使用验收时的 Playwright 1.57 配套 Chromium Headless Shell 143.0.7499.4。仅安装 Headless Shell 时需要显式指定路径，否则工具可能选用系统浏览器。系统 Chromium 154 上曾出现录制或重演中断。
+
+已有浏览器时，直接将 `BROWSER_EXECUTABLE` 设为可执行文件的绝对路径，例如 `export BROWSER_EXECUTABLE="$(command -v chromium)"`。需要安装配套版本时，在有网的机器上运行以下命令。
+
+```bash
+export PLAYWRIGHT_BROWSERS_PATH="$(mktemp -d)"
+"$KIT/tools/node_modules/.bin/playwright" install chromium --only-shell
+export BROWSER_EXECUTABLE="$(find "$PLAYWRIGHT_BROWSERS_PATH" -name chrome-headless-shell -type f -print -quit)"
+```
+
+离线使用时，将整个浏览器目录复制到目标机，并将 `BROWSER_EXECUTABLE` 指向复制后的 `chrome-headless-shell`。实际试玩仍用带界面的浏览器。在解压目录中运行以下命令。
+
+```bash
+test -x "$BROWSER_EXECUTABLE"
+test ! -e my-game
+cp -R "$KIT/starter" my-game
+cd my-game
+node "$KIT/tools/play.mjs"
+```
+
+通过时打开打印的本机玩家页，使用隐身窗口关闭录制，点击「开始试玩」。点击游戏画面，按左右键和空格。确认人物移动、跳起、落地，且 Jumps 只增加一次。按 Ctrl+C 后确认服务关闭。该页面只供本机可信开发，勿转发端口。
+
+**快速试玩**　调整画面或手感时，在工程目录运行 `node "$KIT/tools/play.mjs" --quick`。脚本检查 `game/` 后用内置输入录制 5 步，无需 `tests/`。只生成本轮的 `jump.godotrecord` 和 `web/`，跳过重演与断言。交接前请去掉 `--quick`。
+
+**完整回归**　默认命令逐条构建用例。录制中按 Ctrl+C，工具收到中断结果后会写出当前报告，跳过重演和剩余用例，以非零退出码结束。各次录制的 `artifactId` 必须一致，混用不同构建会停止试玩并返回非零退出码。这时请保存所有改动后重新运行。查看本轮目录中的 `test/result.json` 与 `test/jump.godotrecord` 排查错误。若仅业务断言失败，仍可从开局试玩，停止服务后退出码为 1。构建、录制、重演、版本或归档错误会阻止本次预览。修复后重新运行。归档、玩家包和存档按私有材料管理，确认无需排错后可清理本轮目录。
+
+从[模板指南](starter/AGENTS.md)开始改游戏。交接时只复制工程的 `game/`、`tests/` 与更新后的 `AGENTS.md`，保留原版供恢复。接手人用同一 Kit，直接在收到的工程根运行试玩命令，无需再复制模板。
+
+## 交付验收
+
+范围与验收条件见 [R5 方案](../../docs/design/agent-kit-v1-r5.zh-CN.md)。
+
+1. 在没有仓库和外网的环境中，从只读 Kit 复制模板，完成上述试玩。检查测试报告中录制、重演和跳跃的五项断言。
+2. 首个会话做一关持币到终点才通关的游戏，扩充回归用例。独立试玩者验证空手到达、原地起跳、重复拾取和持币到达。提供一条可复现的反馈，修复后重试原路径和另一条路径。如需使用故障副本，明确记录。
+3. 在独立目录让无前文的会话只拿 Kit 和可编辑工程。先重建并验证旧版，再提出增加重开的需求。检查重开后本局状态清空、关卡仍可完成、旧用例和新增用例通过。
+
+### 首次实测记录
+
+基于 GodotAI `dee3a763` 加本次工具改动，使用 Godot 4.8-stable、Node 24.19.0 和 Chromium 154。在同一台 Linux x86_64 机器上，分别隔离工作目录和外网，挂载只读 Kit。此结果只覆盖这次交接。
+
+- 原版 Store Jump 通过 5 项检查。故意改错第 1 步的预期后，仍可试玩，退出码为 1。
+- 首个会话完成 Moon Gate。独立试玩发现空手在门前跳起会丢失锁门提示。修复后，原路线和直接取币路线都能按规则通关。
+- 新会话在含中文和空格的目录先复跑旧版，31 项检查通过，重建的 PCK 与交接前逐字节相同。加入 R 重开后，4 个用例共 63 项检查通过。Chromium 键盘试玩验证了局中重开、通关后重开和再次通关。
