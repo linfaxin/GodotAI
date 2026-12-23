@@ -604,7 +604,7 @@ node scripts/playtest-archive.mjs dry-run discard branched.godotrecord
 3. 前一步接地、按下后离台并连续两步上升才算起跳。从上方下降、脚底贴合台面、水平重叠、重新接触同一平台并随台移动才算落回。下落时水平错开并越过台面算落空。尚在空中或刚接地时，用相同输入只在脚本末尾加一次等待。仍不确定就说明。持键时直接续录默认会松键，见[从按住的输入继续脚本](#从按住的输入继续脚本)。
 4. 每条新线都从开局重演。缺帧、输入意外变化、接触与位置矛盾或重演偏离时，报告异常步并停止。用一句话回答作者，附实际输入、关键步、构建与浏览器版本，以及保留原线和已试分支的一份新档。无改试时引用原档即可。两次失败只说明已试范围。
 
-#### 公开样例与复跑命令
+#### 复跑公开样例
 
 本局提前按住没有再次起跳，刚落地就按会跳到蓝台左边。给作者的提示只描述画面中能看见的动作。
 
@@ -612,8 +612,12 @@ node scripts/playtest-archive.mjs dry-run discard branched.godotrecord
 
 在仓库根目录运行，使用 Node 24、已构建的 SDK 和[匹配的 Chromium](../scripts/agent-kit/README.md#解压试玩和继续开发)。新检出先用 pnpm 10.11 执行 `pnpm install --frozen-lockfile` 和 `pnpm build`。设置 `BROWSER_EXECUTABLE` 为浏览器可执行文件的绝对路径并导出。
 
+**下方脚本仅用于本节的公开样例**，固定复演 `original`、`early`、`retry` 三条时间线，每条 208 步。
+
 - 从零录制时，将 `SITE` 指向含 `playtest/platform-template.json` 的同版 Worker Direct 站点，例如[启用试玩的 2D release](#用-2d-发布模板验收)。不设 `ANSWER`。
-- 接手复演时，将 `ANSWER` 指向收到的完整三线 `.godotrecord`。归档内含运行资产，无需 `SITE`。
+- 已有本例的 `answer.godotrecord` 时，将 `ANSWER` 指向该文件。命令行复演使用归档内的运行资产，无需 `SITE`。
+
+盲测或其他归档请跳过下方脚本。将 `file` 设为归档路径，先用 `node scripts/playtest-archive.mjs branches "$file"` 查看各线的 `id` 和末步 `through`。将 `line` 设为实际的 `id`，逐线执行 `node scripts/playtest-archive.mjs verify "$file" --timeline "$line"`，默认核验到该线末步。
 
 ```sh
 set -eu
@@ -652,10 +656,7 @@ node "$cli" frame diff "$answer" --from-timeline early --timeline retry \
   --from 183 --to 183 --field /rider/x
 ```
 
-脚本先打印工作目录。从零录制时只需交付其中的 `answer.godotrecord`。两支都应从 `original` 第 159 步分出，第二次分支仍要显式指定原线。
-
-- **逐线重演**　检查三条时间线各自的 `*-check.json`。`ok` 应为 `true`，`timeline` 与所选线一致，`through` 为 208。`recoveryEvidence.replayed` 应覆盖 1–208，`recoveryEvidence.targetReadback` 应为第 208 步的 `replay`。
-- **制作时核对来源**　录制、原档和交付档原线的 `sourceTimelineSha256` 应一致。分支回执的 `timelineSha256` 应等于该支核验的 `sourceTimelineSha256`。
+脚本先打印工作目录。确认两支都从 `original` 第 159 步分出，三条线各自的 `*-check.json` 均显示 `ok: true`、`through: 208`。从零录制时只需交付其中的 `answer.godotrecord`。
 
 #### 核对玩法与作者试用
 
@@ -667,13 +668,24 @@ node "$cli" frame diff "$answer" --from-timeline early --timeline retry \
 | `early` | 161 → 175 | 黄块向左起跳，平台转向右。第 191 步脚底越过台面，水平边缘相距 106 像素，落空。 |
 | `retry` | 169 → 175 | 黄块和平台都向右。第 199 步落回同一 `Platform`，保持接触至 208 步，一起右移 18 像素。 |
 
-末条命令应显示第 183 步 `early` 和 `retry` 的黄块横坐标分别为 32 和 120。按[碰撞尺寸](../apps/playground/playtest-template-platform/main.tscn)，落回时两中心横距小于 68 像素，黄块中心纵坐标加 14 与平台中心纵坐标相差不足 1 像素。第 208 步原线与成功线的运动状态相同。[模板](../apps/playground/playtest-template-platform/MovingPlatform.ts)的 `inheritsVelocity` 只检查腾空且有水平速度，此时落空线为真，成功线为假。必须结合离台、下降和接触过程判断。
+判断是否跳回要看离台、下降和重新接触的过程。第 208 步原线与成功线的运动状态相同。[模板](../apps/playground/playtest-template-platform/MovingPlatform.ts)的 `inheritsVelocity` 只检查腾空且有水平速度，此时落空线为真，成功线为假。
 
-**作者试用**需要同版 Playground。在本地用[两个不同的源](../apps/playground/README.md#preview-deployment)提供编辑器和预览。例如在仓库根目录执行 `PLAYGROUND_DIRECTORY="$SITE" PORT=4173 node apps/playground/scripts/serve.mjs`，另开终端将端口改为 4174，使用同一站点目录。在有界面的 Chromium 打开 `http://127.0.0.1:4173/?presentationBackend=direct&previewOrigin=http%3A%2F%2F127.0.0.1%3A4174`。
+**作者试用**需要同版 Playground。为编辑器和预览准备[两个不同的源](../apps/playground/README.md#preview-deployment)。在仓库根目录打开两个终端，分别将 `SITE` 设为同一站点根目录的绝对路径，再各执行一条命令。若 `SITE` 未设置或为空，命令会在启动前停止。
+
+- 编辑器　`PLAYGROUND_DIRECTORY="${SITE:?请先设置站点根目录}" PORT=4173 node apps/playground/scripts/serve.mjs`
+- 预览　`PLAYGROUND_DIRECTORY="${SITE:?请先设置站点根目录}" PORT=4174 node apps/playground/scripts/serve.mjs`
+
+在有界面的 Chromium 打开 `http://127.0.0.1:4173/?presentationBackend=direct&previewOrigin=http%3A%2F%2F127.0.0.1%3A4174`。
 
 1. 在「试玩归档」打开交付档，选 `original`，快进到第 129 步，点「从这里继续玩（新分支）」。接管要等首次输入才推进，从首跳前接管能避免替作者选好第二跳时机。
 2. 只给作者看一句提示。分支就绪后聚焦预览，让作者按放空格完成首跳，自选第二次按键时机。
 3. 等结果明确再结束录制，记下实际按键、落点和作者采纳、修改或弃用提示的理由。只有作者独立跳回才算提示有效。若失败，先调整提示再试，保留工程复演结果。
+
+#### 可选排查
+
+- **重演范围**　核验回执的 `timeline` 应与所选线一致，`recoveryEvidence.replayed` 覆盖 1–208，`recoveryEvidence.targetReadback` 为第 208 步的 `replay`。
+- **归档来源**　录制、原档和交付档原线的 `sourceTimelineSha256` 应一致。分支回执的 `timelineSha256` 应等于该支核验的 `sourceTimelineSha256`。
+- **落点**　末条 `frame diff` 命令应显示第 183 步 `early` 和 `retry` 的黄块横坐标分别为 32 和 120。按[本模板的碰撞尺寸](../apps/playground/playtest-template-platform/main.tscn)，落回时两中心横距小于 68 像素，黄块中心纵坐标加 14 与平台中心纵坐标相差不足 1 像素。
 
 ### 手动步进后的场景比较
 
