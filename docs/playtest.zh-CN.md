@@ -16,6 +16,8 @@
 
 有稳定 ID 的反馈可用「复制反馈分享链接」。将链接和包含该反馈的完整归档或可执行片段一起交给接收方。接收方打开链接后，如果已有匹配的本地副本，Playground 会核对录制身份、来源时间线、帧 ID 和反馈 ID，快进到原帧并打开指定反馈。需要选择文件时，在面板中选取 `.godotrecord` 并点击「打开」。如果当前归档和链接提示的副本均不可用，而且浏览器保存了多个匹配副本，面板会请接收方选择共享的文件。导入文件匹配失败，或目标帧和反馈已失效时，Playground 会保留当前归档和预览。
 
+想让 Agent 复现一次失败、尝试不同按法并交回可复演的分支，见[让 AI 试玩移动平台](#让-ai-试玩移动平台)。
+
 ## 从回看进入续玩
 
 - **录制中**可展开已提交帧记录。手动选帧后，只有读取成功才能点「结束录制并回看」。读取失败时请重新选帧，或收起历史后回看末帧。停录时若面板书签已过期，面板会提示并重新读取首个可见帧。显式指定的旧帧 ID 仍会报错。运行时先处理已接收的输入，队列落盘后才定位。如果还有输入待消费，按提示恢复录制或稍后重试。尚未保存第一帧的接管可取消，返回来源帧。
@@ -588,6 +590,90 @@ node scripts/playtest-archive.mjs dry-run discard branched.godotrecord
 `adopt` 校验旁档的帧和执行资产，确认主档仍匹配试跑基线（包括当前分支和导出停帧），收束两档的 SQLite 日志并关闭连接后原子替换主档。成功回执含 `adopted`、`archivePath`、`swapPath`、`schemaVersion` 和 `paths`，随后可在主档直接运行 `verify`。旁档过期会返回 `E_PLAYTEST_SWAP_STALE`。`discard` 删除当前旁档，支持丢弃过期试跑，回执含 `discarded`、`archivePath` 和 `swapPath`。两条命令共用 `step` 的跨进程写入锁，并处理锁内读到的已提交版本。旁档被采纳或丢弃后，已选中该旁档的在途试跑无法提交。
 
 运行前请停止用外部 SQLite 工具读写相关归档并关闭连接。遇到占用或未收束的 SQLite 日志会返回 `E_PLAYTEST_HEAD_BUSY`，释放后可重试。旁档已被采纳、丢弃或尚未创建时返回 `E_PLAYTEST_SWAP_MISSING`。
+
+### 让 AI 试玩移动平台
+
+> 我提前按住空格，落地也没再跳。改成一落地就按，能跳回蓝台吗？保留首跳，给一句能用的提示。
+
+#### 交给 Agent 的任务
+
+盲测只给上面的问题、另一局可信的完整失败归档和以下四条。只用移动平台模板已有的 `jump` 动作，保留原档、工程和存档。
+
+1. 从开局重演 `original`。对照按下、持键、松开、接触与运动，找出第一次真正起跳，保留首跳的按下、松开及此前的全部输入。原线已成功就报告未复现。首跳已错过平台且没有再次接地，就解释为什么只改下次按键无法补救，停止改试。
+2. 最多改试两次。每次先说准备何时按、依据和预期。都从原线目标按键前同一个无持键的时刻分支，固定松开时机。先试落地后的第一步，成功就停。若跳空，结合平台运动再选一次。没有可用的按键窗口就说明限制。
+3. 前一步接地、按下后离台并连续两步上升才算起跳。从上方下降、脚底贴合台面、水平重叠、重新接触同一平台并随台移动才算落回。下落时水平错开并越过台面算落空。尚在空中或刚接地时，用相同输入只在脚本末尾加一次等待。仍不确定就说明。持键时直接续录默认会松键，见[从按住的输入继续脚本](#从按住的输入继续脚本)。
+4. 每条新线都从开局重演。缺帧、输入意外变化、接触与位置矛盾或重演偏离时，报告异常步并停止。用一句话回答作者，附实际输入、关键步、构建与浏览器版本，以及保留原线和已试分支的一份新档。无改试时引用原档即可。两次失败只说明已试范围。
+
+#### 公开样例与复跑命令
+
+本局提前按住没有再次起跳，刚落地就按会跳到蓝台左边。给作者的提示只描述画面中能看见的动作。
+
+> 第一跳后松开空格。落回蓝台，等它带着黄块向右走一小段，再按一次。
+
+在仓库根目录运行，使用 Node 24、已构建的 SDK 和[匹配的 Chromium](../scripts/agent-kit/README.md#解压试玩和继续开发)。新检出先用 pnpm 10.11 执行 `pnpm install --frozen-lockfile` 和 `pnpm build`。设置 `BROWSER_EXECUTABLE` 为浏览器可执行文件的绝对路径并导出。
+
+- 从零录制时，将 `SITE` 指向含 `playtest/platform-template.json` 的同版 Worker Direct 站点，例如[启用试玩的 2D release](#用-2d-发布模板验收)。不设 `ANSWER`。
+- 接手复演时，将 `ANSWER` 指向收到的完整三线 `.godotrecord`。归档内含运行资产，无需 `SITE`。
+
+```sh
+set -eu
+out=$(mktemp -d)
+echo "$out"
+cli=scripts/playtest-archive.mjs
+if [ -z "${ANSWER:-}" ]; then
+  : "${SITE:?请指定同版试玩站点根目录}"
+  down='{"steps":1,"input":[{"action":"jump","pressed":true}]}'
+  up='{"steps":1,"input":[{"action":"jump","pressed":false}]}'
+  cat > "$out/original.json" <<EOF
+{"steps":[$down,$up,{"steps":120},{"steps":7},$down,$up,{"steps":28},
+          $down,{"steps":14},$up,{"steps":33}]}
+EOF
+  printf '{"steps":[{"steps":1},%s,{"steps":13},%s,{"steps":33}]}\n' "$down" "$up" > "$out/early.json"
+  printf '{"steps":[{"steps":9},%s,{"steps":5},%s,{"steps":33}]}\n' "$down" "$up" > "$out/retry.json"
+  base="$out/base.godotrecord"
+  first="$out/first.godotrecord"
+  answer="$out/answer.godotrecord"
+  node "$cli" record "$SITE/playtest/platform-template.json" --site "$SITE" \
+    --input "$out/original.json" --out "$base" > "$out/record.json"
+  node "$cli" verify "$base" --timeline original > "$out/base-check.json"
+  node "$cli" branch "$base" --timeline original --step 159 --replay-prefix \
+    --name early --input "$out/early.json" --out "$first" > "$out/early-branch.json"
+  node "$cli" branch "$first" --timeline original --step 159 --replay-prefix \
+    --name retry --input "$out/retry.json" --out "$answer" > "$out/retry-branch.json"
+else
+  answer=$ANSWER
+fi
+node "$cli" branches "$answer"
+for line in original early retry; do
+  node "$cli" verify "$answer" --timeline "$line" > "$out/$line-check.json"
+  node "$cli" extract "$answer" --timeline "$line" --from 0 --to 208 --out "$out/$line-steps.json"
+done
+node "$cli" frame diff "$answer" --from-timeline early --timeline retry \
+  --from 183 --to 183 --field /rider/x
+```
+
+脚本先打印工作目录。从零录制时只需交付其中的 `answer.godotrecord`。两支都应从 `original` 第 159 步分出，第二次分支仍要显式指定原线。
+
+- **逐线重演**　检查三条时间线各自的 `*-check.json`。`ok` 应为 `true`，`timeline` 与所选线一致，`through` 为 208。`recoveryEvidence.replayed` 应覆盖 1–208，`recoveryEvidence.targetReadback` 应为第 208 步的 `replay`。
+- **制作时核对来源**　录制、原档和交付档原线的 `sourceTimelineSha256` 应一致。分支回执的 `timelineSha256` 应等于该支核验的 `sourceTimelineSha256`。
+
+#### 核对玩法与作者试用
+
+每秒 60 步。对照 `*-steps.json` 中的 `input`、`held`、`native` 和 `store`。第 1 步按、第 2 步松只启动，黄块到第 27 步才首次接地。三条线均在第 130 步起跳，131 松开，160 步末落回。第二跳只改按下时机。
+
+| 时间线 | 按下 → 松开 | 预期结果 |
+| --- | --- | --- |
+| `original` | 160 → 175 | 处理按下时还在空中，着地后没有新的按下事件，未再起跳。 |
+| `early` | 161 → 175 | 黄块向左起跳，平台转向右。第 191 步脚底越过台面，水平边缘相距 106 像素，落空。 |
+| `retry` | 169 → 175 | 黄块和平台都向右。第 199 步落回同一 `Platform`，保持接触至 208 步，一起右移 18 像素。 |
+
+末条命令应显示第 183 步 `early` 和 `retry` 的黄块横坐标分别为 32 和 120。按[碰撞尺寸](../apps/playground/playtest-template-platform/main.tscn)，落回时两中心横距小于 68 像素，黄块中心纵坐标加 14 与平台中心纵坐标相差不足 1 像素。第 208 步原线与成功线的运动状态相同。[模板](../apps/playground/playtest-template-platform/MovingPlatform.ts)的 `inheritsVelocity` 只检查腾空且有水平速度，此时落空线为真，成功线为假。必须结合离台、下降和接触过程判断。
+
+**作者试用**需要同版 Playground。在本地用[两个不同的源](../apps/playground/README.md#preview-deployment)提供编辑器和预览。例如在仓库根目录执行 `PLAYGROUND_DIRECTORY="$SITE" PORT=4173 node apps/playground/scripts/serve.mjs`，另开终端将端口改为 4174，使用同一站点目录。在有界面的 Chromium 打开 `http://127.0.0.1:4173/?presentationBackend=direct&previewOrigin=http%3A%2F%2F127.0.0.1%3A4174`。
+
+1. 在「试玩归档」打开交付档，选 `original`，快进到第 129 步，点「从这里继续玩（新分支）」。接管要等首次输入才推进，从首跳前接管能避免替作者选好第二跳时机。
+2. 只给作者看一句提示。分支就绪后聚焦预览，让作者按放空格完成首跳，自选第二次按键时机。
+3. 等结果明确再结束录制，记下实际按键、落点和作者采纳、修改或弃用提示的理由。只有作者独立跳回才算提示有效。若失败，先调整提示再试，保留工程复演结果。
 
 ### 手动步进后的场景比较
 
