@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "tests": [{
+    "name": "jump",
+    "project": "../game",
+    "entry": "src/start.ts",
+    "steps": [
+      { "steps": 4, "input": [{ "action": "jump", "pressed": true }] },
+      { "steps": 1, "input": [{ "action": "jump", "pressed": false }] }
+    ],
+    "checks": [
+      { "at": 0, "field": "/store/jumps", "equals": 0 },
+      { "at": 1, "field": "/store/jumps", "equals": 1 },
+      { "at": 4, "field": "/store/jumpHeld", "equals": true },
+      { "at": 5, "field": "/store/jumpHeld", "equals": false },
+      { "at": 5, "field": "/store/jumps", "equals": 1 }
+    ]
+  }]
+}
