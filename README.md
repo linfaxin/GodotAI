@@ -15,6 +15,8 @@
     <a href="https://github.com/godotjs/GodotJS/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License"></a>
 </p>
 
+**Agents that build and maintain games are GodotAI's primary users.** An agent should be able to start with a game project and its matching tools, make a change, verify what a player experiences, and hand the project to another agent. Creators set goals, judge the result, and decide what to adopt and publish.
+
 ## Documentation
 
 For full documentation, visit [godotjs.github.io](https://godotjs.github.io/documentation/getting-started/).
@@ -26,7 +28,7 @@ The [GodotAI product strategy](docs/product-strategy.zh-CN.md) describes the pla
 The [Agent Kit guide](scripts/agent-kit/README.md) covers packaging the offline Store Jump starter, testing it in Chromium and handing the project to another session.
 The [reviewed runtime properties and Summer API plan V2](docs/design/runtime-properties-and-summer-api-v2.zh-CN.md) defines typed exported scalar access, the Summer operation subset, implementation contracts, parallel work packages and real Playground validation gates.
 See the Playground guide for current API coverage and instructions for replaying the verified lifecycle demo. The console design records the initial implementation and its browser acceptance. [API coverage](apps/playground/README.md#agent-tools) · [Lifecycle demo](apps/playground/README.md#lifecycle-events) · [Console design](docs/design/playground-api-console.zh-CN.md)
-The [next-stage proposal](docs/engine-next-stage.zh-CN.md) prioritizes independent platform integration, runtime observation and interaction, with concrete acceptance criteria.
+The [next-stage proposal](docs/engine-next-stage.zh-CN.md) describes how to evaluate a fresh agent taking over a game, alongside the technical criteria for independent platform integration.
 The [minimum engine contracts and core regression plan V4](docs/design/engine-minimum-contracts-v4.zh-CN.md) defines the engine prerequisites for adding the Playground AI assistant. The [implementation and integration record](docs/engine-minimum-contracts-delivery.zh-CN.md) documents the completed SDK/Playground/Node integration and passing core regression scope.
 
 For the React / TSX renderer and scene migration workflow, see the [React / TSX guide](docs/react-tsx.zh-CN.md).

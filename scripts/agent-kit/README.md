@@ -58,13 +58,18 @@ export PLAYWRIGHT_BROWSERS_PATH="$(mktemp -d)"
 export BROWSER_EXECUTABLE="$(find "$PLAYWRIGHT_BROWSERS_PATH" -name chrome-headless-shell -type f -print -quit)"
 ```
 
-离线使用时，将整个浏览器目录复制到目标机，并将 `BROWSER_EXECUTABLE` 指向复制后的 `chrome-headless-shell`。实际试玩仍用带界面的浏览器。在解压目录中运行以下命令。
+离线使用时，将整个浏览器目录复制到目标机，并将 `BROWSER_EXECUTABLE` 指向复制后的 `chrome-headless-shell`。首次使用在解压目录中复制模板。
 
 ```bash
 test -x "$BROWSER_EXECUTABLE"
 test ! -e my-game
 cp -R "$KIT/starter" my-game
 cd my-game
+```
+
+Agent 在修改前后可按[工程指南](starter/AGENTS.md#先验证原版)运行会自行退出的自动回归，读取结构化结果和失败帧。需要实际试玩或交接时，在工程目录运行完整脚本并用带界面的浏览器验证。
+
+```bash
 node "$KIT/tools/play.mjs"
 ```
 
@@ -75,6 +80,8 @@ node "$KIT/tools/play.mjs"
 **完整回归**　默认命令逐条构建用例。录制中按 Ctrl+C，工具收到中断结果后会写出当前报告，跳过重演和剩余用例，以非零退出码结束。各次录制的 `artifactId` 必须一致，混用不同构建会停止试玩并返回非零退出码。这时请保存所有改动后重新运行。查看本轮目录中的 `test/result.json` 与 `test/jump.godotrecord` 排查错误。若仅业务断言失败，仍可从开局试玩，停止服务后退出码为 1。构建、录制、重演、版本或归档错误会阻止本次预览。修复后重新运行。归档、玩家包和存档按私有材料管理，确认无需排错后可清理本轮目录。
 
 从[模板指南](starter/AGENTS.md)开始改游戏。交接时只复制工程的 `game/`、`tests/` 与更新后的 `AGENTS.md`，保留原版供恢复。接手人用同一 Kit，直接在收到的工程根运行试玩命令，无需再复制模板。
+
+要复跑已验收的 Store Jump 两轮续改，按[示例工程指南](../../examples/store-jump/AGENTS.md)将五个改动文件复制到新的模板副本。该版本支持向右加速和 R 重开，保留原版跳跃用例。见[独立复验记录](../../docs/engine-next-stage.zh-CN.md#agent-独立续改试点)。
 
 ## 交付验收
 
