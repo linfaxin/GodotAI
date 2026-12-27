@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile,readdir} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {buildFrontend} from './build-frontend.mjs';
+import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';
 import {newEngineReactProject,defaultProject,demoProject} from '../src/project-templates.ts';
 import {legacyDefaultProject} from './fixtures/legacy-project.mjs';
 import {parseProject,exportProject,projectCompileRequest} from '../src/project-model.ts';
@@ -123,3 +126,44 @@ async function checkReactTemplate(actual){
 }
 test('React Schema4 template passes the shared checked compiler with production renderer modules and generated fixture types',{timeout:45000},()=>checkReactTemplate(false));
 test('React Schema4 template also compiles against actual generated native declarations',{timeout:45000,skip:nativeFiles.length?false:'Native declarations require a matching engine build'},()=>checkReactTemplate(true));
+
+test('JSX playtest ships a standalone React project opening App.tsx', {timeout:90000}, async t => {
+ const dist=await mkdtemp(join(tmpdir(),'godot-jsx-'));
+ t.after(()=>rm(dist,{recursive:true,force:true}));
+ await buildFrontend(dist,undefined,{runtimeProfile:'engine-2d-v1'});
+ const document=JSON.parse(await readFile(join(dist,'playtest/jsx-template.json'),'utf8'));
+ const project=parseProject(document),files=project.files,app=files['/src/App.tsx'];
+ assert.equal(project.selected,'/src/App.tsx');
+ assert.equal(project.entry,'/src/start.ts');
+ assert.equal(app,await readFile(new URL('../playtest-template-jsx/App.tsx',import.meta.url),'utf8'));
+ assert.match(files['/driver.tscn'],/res:\/\/src\/Driver.ts/);
+ assert.match(files['/project.godot'],/^window\/stretch\/mode="canvas_items"$/m);
+ assert.equal(files['/src/Counter.ts'],undefined);
+ assert.deepEqual(parseProject(exportProject(project)).files,files);
+ await t.test('JSX author types and native/browser compiler parity', {
+  skip:nativeFiles.length?false:'Native declarations require a matching engine build',
+ },async()=>{
+  const environment=await rendererEnvironment(true),request=projectCompileRequest(project);
+  async function compile(source){
+   const snapshot=await createSourceSnapshot({...files,'/src/App.tsx':source});
+   const plan=await createBuildPlan(snapshot,request.launch);
+   return compileProject({plan,environment,pack:{maxBytes:64*1024*1024,maxFiles:10000}});
+  }
+  const checked=await compile(app);
+  const browser=await compileEngineProject({...request,files,compilerEnvironment:environment});
+  assert.equal(browser.buildKey,checked.buildKey);
+  assert.equal(browser.artifactId,checked.artifactId);
+  assert.deepEqual(browser.pack,checked.pack);
+  assert(checked.index['res://driver.tscn']);
+  await compile(app.replace('createGameStore({ x: 100, score: 0 })',
+   'createGameStore<{x:number,score:number,done:boolean,items:number[]}>({x:100,score:0,done:false,items:[]})')
+   .replace('draft.score += n','draft.score += n; draft.done = true; draft.items.push(n)'));
+  const invalid=app.replace('import { createGameStore','import { defineGame, createGameStore')
+   .replace("held('right')","held('rigth')").replace('s => s.x','s => s.x = 3').replace('draft.score += n','draft.points += n');
+  await assert.rejects(compile(invalid),error=>{
+   const messages=error.diagnostics.filter(d=>d.file==='/src/App.tsx').map(d=>d.message).join('\n');
+   for(const text of ['defineGame','rigth','read-only','points'])assert(messages.includes(text),messages);
+   return true;
+  });
+ });
+});

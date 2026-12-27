@@ -1440,6 +1440,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     label('模板已打开。先开始录制，' + instructions);
   }
   bind('playtest-template', () => openTemplate('template'));
+  bind('playtest-jsx-template', () => openTemplate('jsx-template', '用左右方向键或 A/D 移动，按空格键加分。'));
   bind('playtest-store-template', () => openTemplate('store-template'));
   bind('playtest-native-template', () => openTemplate('native-template', '再按空格键计数。'));
   bind('playtest-joint-template', () => openTemplate('joint-template', '按空格键连接关节，稍等片刻后用右方向键释放刚体。'));
