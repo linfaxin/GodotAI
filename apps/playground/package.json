@@ -59,6 +59,7 @@
     "test:browser:playtest-cli-extract": "node scripts/browser-playtest-cli-extract-test.mjs",
     "test:browser:playtest-cli-hit": "node scripts/browser-playtest-cli-hit-test.mjs",
     "test:browser:playtest-react": "node scripts/browser-playtest-react-test.mjs",
+    "test:browser:playtest-jsx": "node scripts/browser-playtest-jsx-test.mjs",
     "test:browser:playtest-native": "node scripts/browser-playtest-react-test.mjs --native",
     "test:browser:playtest-replay": "node scripts/browser-playtest-replay-test.mjs",
     "test:browser:playtest-replay-control": "node scripts/browser-playtest-replay-control-test.mjs",

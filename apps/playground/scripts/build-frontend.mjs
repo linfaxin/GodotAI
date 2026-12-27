@@ -4,7 +4,7 @@ import {promises as fs} from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {catalog} from '../src/catalog.ts';
-import {demoProject} from '../src/project-templates.ts';
+import {demoProject,newEngineReactProject} from '../src/project-templates.ts';
 import {exportProject} from '../src/project-model.ts';
 import {profileCatalog} from './profile-resources.mjs';
 import {buildPlaytestApprovals} from './build-playtest-approvals.mjs';
@@ -40,6 +40,14 @@ export async function buildFrontend(dist,mainSource,options={}){
  await build({...common,define:{...common.define,GODOTAI_STORE_STARTER_FILES:JSON.stringify(reactStarter)},
   ...(mainSource?{stdin:{contents:mainSource,loader:'ts',resolveDir:path.join(app,'src')}}:{entryPoints:[path.join(app,'src/main.ts')]}),outfile:path.join(dist,'main.js'),loader:{'.ttf':'file'},assetNames:'assets/[name]-[hash]'});
  await fs.mkdir(path.join(dist,'playtest'),{recursive:true});
+ const jsxProject=newEngineReactProject(runtimeProfile,{
+  ...playtestFiles,...await readProjectFiles('playtest-template-jsx',{
+   '/project.godot':'project.godot',
+   '/src/App.tsx':'App.tsx','/src/start.ts':'start.ts','/src/game.ts':'game.ts',
+   '/src/Driver.ts':'Driver.ts','/driver.tscn':'driver.tscn','/README.md':'README.md',
+  }),
+ });
+ await fs.writeFile(path.join(dist,'playtest','jsx-template.json'),JSON.stringify(exportProject(jsxProject)));
  const levelEntry=await fs.readFile(path.join(app,'playtest-starter/start-level.ts'),'utf8');
  const nativeEntry=await fs.readFile(path.join(app,'playtest-starter/start-native.ts'),'utf8');
  await fs.writeFile(path.join(dist,'playtest','native-template.json'),JSON.stringify({

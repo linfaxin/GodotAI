@@ -1586,6 +1586,13 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       && (releasing || !this.livePaused && this.activeLiveOperation?.kind !== 'pause');
   }
 
+  /** @internal Check ownership before a native driver remembers another key for this action. */
+  nativeKeyState(action: string): 'ignore' | 'held' | 'free' {
+    const sampled = this.physical && !this.streamFailed && ['record', 'branch', 'takeover'].includes(this.mode);
+    if (sampled || !this.admitsInput()) return 'ignore';
+    return this.physicalHeld.has(action) ? 'held' : 'free';
+  }
+
   input(action: string, pressed: boolean, repeated = false) {
     if (!this.admitsInput(!pressed) || repeated || !this.game.contract.actions.includes(action)) return;
     if (!this.physicalHeld.has(action)) {
