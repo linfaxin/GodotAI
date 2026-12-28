@@ -80,7 +80,10 @@ test('Store Jump reads the height of a static horizontal Goal and releases an in
   class Line2D {
     constructor(y) { this.position = { y }; }
   }
-  const player = {};
+  const player = {
+    drop(body, delta) { assert.equal(this, player); return { y: body.y + delta }; },
+    movePlayer(pose) { assert.equal(this, player); return pose; },
+  };
   for (const node of [null, { position: { y: 184 } }, new Line2D(NaN), new Line2D(160)]) {
     const mount = { add_child() {}, remove_child(child) { assert.equal(child, level); } };
     let freed = 0;
@@ -92,10 +95,22 @@ test('Store Jump reads the height of a static horizontal Goal and releases an in
     const api = { Line2D, NodePath: String, ResourceLoader: { load: () => ({ instantiate: () => level }) } };
     const { start } = load('store/start', {
       godot: api, './mount': load('jsx/mount', { godot: api }), './Player': load('store/Player'),
-      './App': { createGame(actual, height) {
+      './App': { createGame(actual, height, drop, checkpointEntries) {
         assert.equal(actual, player);
         assert.equal(height, 160);
-        return async () => async () => {};
+        assert.equal(actual.movePlayer(3), 3);
+        assert.throws(checkpointEntries, /require tick/);
+        assert.throws(() => drop({}, 0), /requires tick/);
+        return async ({ scene }) => {
+          assert.equal(scene.motion.key, 'body');
+          assert.equal(scene.contact.name, 'checkpoint-entered');
+          assert.equal(scene.contact.inside({ zoneInside: true }), true);
+          scene.contact.count = 2;
+          scene.motion.run = (previous, sample) => sample();
+          assert.equal(checkpointEntries(), 2);
+          assert.deepEqual(drop({ y: 2 }, 1), { y: 3 });
+          return async () => {};
+        };
       } },
     });
     if (node?.position.y === 160) {
@@ -153,12 +168,13 @@ test('both Store Jump games use the supplied goal height for reachedTarget', () 
   for (const [path] of jumpApps) {
     const createGame = jumpGame(path);
     for (const [height, expected] of [[184, true], [160, false]]) {
-      const { tick, assertions } = createGame(player, height);
+      const { tick, assertions } = createGame(player, height, undefined, () => 2);
       const draft = newRound();
       tick({
         input: { edges: [], held: () => false }, read: newRound, step: 1, delta: 1 / 60,
-        external: () => [], timerDue: () => false, commitChange: (_, edit) => edit(draft),
+        timerDue: () => false, commitChange: (_, edit) => edit(draft),
       });
+      assert.equal(draft.entered, 2);
       assert.equal(draft.reachedTarget, expected, `${path} Goal y=${height}`);
       assert.equal(assertions.reachedTarget.test(draft), expected);
     }
@@ -169,10 +185,10 @@ test('Store Jump counts a complete tap once, cancels opposite inputs and ignores
   const {newRound} = load('store/Player');
   for (const [path, speed] of jumpApps) {
     let vx;
-    const { tick } = jumpGame(path)({ movePlayer(pose, x) { vx = x; return pose; }, inZone: () => false }, 184);
+    const { tick } = jumpGame(path)({ movePlayer(pose, x) { vx = x; return pose; }, inZone: () => false }, 184, undefined, () => 0);
     function move(edges,held=[]) {
       vx = undefined;
-      tick({input:{edges,held:key=>held.includes(key)},read:newRound,delta:1/60,step:1,external:()=>[],timerDue:()=>false,
+      tick({input:{edges,held:key=>held.includes(key)},read:newRound,delta:1/60,step:1,timerDue:()=>false,
         commitChange:(_,edit)=>edit(newRound())});
       return vx;
     }
@@ -183,6 +199,30 @@ test('Store Jump counts a complete tap once, cancels opposite inputs and ignores
     assert.equal(move([],['left','right']),0);
     assert.equal(move([up],['left']),-300);
     for(const cause of ['focus-lost','takeover'])assert.equal(move([down,{...up,cause}]),0);
+  }
+});
+
+test('solver templates write only tracked poses in a fixed order and keep the full observation', async () => {
+  for (const [folder, module, pair] of [
+    ['platform', './MovingPlatform', { platform: { x: 1 }, rider: { x: 2 } }],
+    ['rigid-body', './RigidPair', { left: { x: 1 }, right: { x: 2 } }],
+  ]) {
+    let samples = 0;
+    // Native observations can expose extra fields and list the bodies in either order.
+    const observation = pair.left ? pair : { rider: pair.rider, debug: { x: 3 }, platform: pair.platform };
+    const level = { sample() { samples++; return observation; } };
+    const { start } = load(folder + '/start', {
+      './mount': { mountLevel: (_, run) => run(level) },
+      './App': { createGame: () => ({ scene }) => scene },
+      [module]: {},
+    });
+    const scene = await start({});
+    assert.deepEqual(Object.keys(scene.afterSolve({ trackRight: true })), Object.keys(pair));
+    assert.equal(samples, 1);
+    assert.deepEqual(scene.afterSolve({ trackRight: false }), pair.left ? { left: pair.left } : pair);
+    assert.equal(samples, 2);
+    assert.deepEqual(scene.observe(), observation);
+    assert.equal(samples, 3);
   }
 });
 

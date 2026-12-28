@@ -60,7 +60,7 @@ test('a native scene requiring writeback rejects a missing post-solve method bef
   const { f, ctx, start } = game();
   const driver = new f.Node();
   f.godot.ResourceLoader = { load: () => ({ instantiate: () => driver }) };
-  await assert.rejects(start({ ...ctx, scene: { writeback() {}, validate: () => true, observe: () => ({}), present() {} } }), /post-solve driver/);
+  await assert.rejects(start({ ...ctx, scene: { afterSolve() { return {}; }, validate: () => true, observe: () => ({}), present() {} } }), /post-solve driver/);
   assert.equal(driver.get_parent(), null);
   assert.equal(f.calls.filter(([method, node]) => node === driver && method === 'queue_free').length, 1);
   await f.flushDeletes();

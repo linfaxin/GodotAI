@@ -1412,10 +1412,12 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     return true;
   }
 
-  external(name: string): readonly PlaytestValue[] {
+  external(name: string, origin?: 'native' | 'external'): readonly PlaytestValue[] {
     if (!this.#draft) throw Error('External results must be consumed in a controlled step');
     // A signal emitted by Godot must be observed again. Only explicitly supplied host results are injected.
-    return this.#draft.events.filter(effect => (effect.kind === 'external' || effect.kind === 'native') && effect.name === name).map(effect => effect.value);
+    return this.#draft.events.filter(effect => effect.name === name
+      && (effect.kind === 'external' || effect.kind === 'native') && (origin === undefined || effect.kind === origin))
+      .map(effect => effect.value);
   }
 }
 

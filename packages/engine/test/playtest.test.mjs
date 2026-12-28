@@ -865,3 +865,36 @@ test('terminal write failure reports an interrupted finalization with the commit
   assert.equal(result.committedThrough, 1);
   assert.match(result.error, /quota exceeded/);
 });
+
+test('native contact counts exclude host results across input frames, checkpoint restore and replay', () => {
+  const name = 'checkpoint-entered';
+  const initial = { entered: 0 };
+  for (const count of [0, 1, 2]) {
+    const store = new ControlledPlaytestStore('jump', initial);
+    store.begin(1);
+    for (let i = 0; i < count; i++) store.enqueue(name, 1, 'native');
+    store.enqueue(name, 1, 'external');
+    store.finish(true);
+    const checkpoint = store.captureCheckpoint(new Set());
+    const replay = new ControlledPlaytestStore('jump', initial);
+    replay.restoreCheckpoint(1, initial, checkpoint);
+    let effects;
+    for (const current of [store, replay]) {
+      for (const storageOnly of [false, true]) {
+        current.begin(1, undefined, [], true, storageOnly);
+        assert.deepEqual(current.external(name, 'native'), []);
+        current.finish(true);
+        assert.deepEqual(current.captureCheckpoint(new Set()).pending, checkpoint.pending);
+      }
+      current.begin(2, effects);
+      assert.equal(current.external(name, 'native').length, count);
+      assert.deepEqual(current.external(name, 'external'), [1]);
+      assert.equal(current.external(name).length, count + 1);
+      effects = current.finish(true);
+      assert.deepEqual(effects, checkpoint.pending);
+      current.begin(3);
+      assert.deepEqual(current.external(name), []);
+      current.finish(true);
+    }
+  }
+});

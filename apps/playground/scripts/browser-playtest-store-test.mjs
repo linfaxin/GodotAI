@@ -626,8 +626,8 @@ try {
   // This deliberately incomplete fixture only projects the pose. It cannot reconstruct contact.
   assert.match(nativeProject.files[entry], /rebuild: state => player.rebuildBody/);
   nativeProject.files[entry] = nativeProject.files[entry]
-    .replace("        takeover: 'rebuild',\n", '')
-    .replace('        rebuild: state => player.rebuildBody(state.body),\n', '')
+    .replace(/^ +takeover: 'rebuild',\n/m, '')
+    .replace(/^ +rebuild: state => player\.rebuildBody\(state\.body\),\n/m, '')
     .replace('present: (state, native) => player.presentFrame(state, native)', 'present: state => player.present(state)');
   assert.doesNotMatch(nativeProject.files[entry], /takeover:|rebuild:|presentFrame/);
   for (const [before, after] of [

@@ -14,6 +14,8 @@ import fixture from '../../../scripts/jsb.react/tests/engine-native-fixture.cjs'
 
 const source = file => readFileSync(new URL('../playtest-template-jsx/' + file, import.meta.url), 'utf8');
 const app = source('App.tsx');
+const inputRule = /\bonInput\s*\(\s*\{[^}]*\}\s*\)\s*\{/;
+const tickRule = /\btick\s*\(\s*\{[^}]*\}\s*\)\s*\{/;
 const counter = source('../playtest-starter/App.tsx');
 const codes = { ArrowLeft: 1, ArrowRight: 2, KeyA: 65, KeyD: 68, KeyJ: 74, Space: 32,
   KeyW: 87, KeyS: 83, ArrowUp: 4194320, Enter: 4194309 };
@@ -39,7 +41,7 @@ function project(appSource = app, scene, controlled = true) {
   g.ResourceLoader = { load: () => ({ instantiate: () => driver = new modules['./Driver'].default() }) };
   Object.assign(g.Engine, { time_scale: 1, physics_ticks_per_second: 60,
     get_physics_frames: () => frame, get_process_frames: () => frame, get_frames_drawn: () => frame });
-  const modules = { react: React, godot: g, '@godot-js/react/game': game, '@godot-js/react/engine': { EngineNode } };
+  const modules = { './level': scene, react: React, godot: g, '@godot-js/react/game': game, '@godot-js/react/engine': { EngineNode } };
   for (const file of ['Driver.ts', 'App.tsx', 'start.ts']) {
     const { outputText } = ts.transpileModule(file === 'App.tsx' ? appSource : source(file), { fileName: file,
       compilerOptions: { jsx: ts.JsxEmit.React, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
@@ -130,7 +132,7 @@ test('ordinary previews play native scenes without a post-solve callback', async
     assert.equal(shown, 1);
     await p.close(entry);
   }
-  const p = project(app, { observe: () => ({}), writeback() {} }, false);
+  const p = project(app, { observe: () => ({}), afterSolve() { return {}; } }, false);
   await assert.rejects(p.start(), /requires a runtime with a post-solve hook/);
   await p.close();
 });
@@ -273,7 +275,7 @@ test('a batch of two short taps reaches exactly one callback in each supported c
 });
 
 test('tick sees the staged result of onInput and the held state without receiving the same edges', async () => {
-  const p = project(app.replace('tick({ input, delta, commitChange })', 'tick({ input, delta, commitChange, read })')
+  const p = project(app.replace(tickRule, 'tick({ input, delta, commitChange, read }) {')
     .replace('const dir =', `if ('edges' in input) throw Error('duplicate edges')
     if (input.held('add')) commitChange('show', d => { d.x += read().score })
     const dir =`));
@@ -475,10 +477,10 @@ test('pointer-only input ignores emulated duplicates and saves real mouse and to
 
 test('a click reaches tick once, with or without simultaneous key edges', async () => {
   const p = project(app.replace('  bindStore,', '  bindStore, pointers: true,')
-    .replace('onInput({ input, commitChange }) {', `onInput(scope) {
+    .replace(inputRule, `onInput(scope) {
       if ('pointerEvents' in scope) throw Error('Pointer events belong to tick');
       const { input, commitChange } = scope;`)
-    .replace('tick({ input, delta, commitChange }) {', `tick({ input, delta, commitChange, pointerEvents }) {
+    .replace(tickRule, `tick({ input, delta, commitChange, pointerEvents }) {
       for (const e of pointerEvents()) if (e.phase === 'up') commitChange('click', d => { d.score += 10; });`));
   const { entry, driver } = await p.start();
   driver.get_viewport = () => ({ get_visible_rect: () => ({ size: { x: 100, y: 100 } }) });
@@ -507,21 +509,21 @@ test('scene restoration requires matching validation, projection and takeover su
 function fallingBody(tick) {
   return app.replace('x: 100, score: 0', 'x: 100, score: 0, body: { y: 0 }')
     .replace("stateVersion: 'runner-v1',", "stateVersion: 'runner-v1', seed: 27931,")
-    .replace('tick({ input, delta, commitChange }) {', `tick(scope) {
-      const { input, delta, commitChange, read, writeback, step } = scope;
+    .replace(tickRule, `tick(scope) {
+      const { input, delta, commitChange, read, step } = scope;
+      const level = require('./level');
       ${tick}
     `);
 }
 
 test('only a settled native sample reaches the Store, assertions and HUD', async () => {
-  let y = 0, lateWrite, samples = 0;
+  let y = 0, samples = 0;
   const p = project(fallingBody('').replace('s.score > 0', 's.body.y > 0')
     .replace('const score = useStore(s => s.score)', 'const score = useStore(s => s.body.y)'), {
     observe: () => ({ y }), validate: () => true, present() {},
-    writeback(write) {
+    afterSolve() {
       samples++;
-      lateWrite = write;
-      write(s => s.body, { y });
+      return { body: { y } };
     },
   });
   const { entry } = await p.start();
@@ -538,14 +540,13 @@ test('only a settled native sample reaches the Store, assertions and HUD', async
   assert.equal(frame.native.y, 42);
   assert.equal(frame.assertions.scored, true);
   assert.equal(p.score(), 'Score 42');
-  assert.throws(() => lateWrite(s => s.body, { y: 0 }), /has ended/);
   await p.close(entry);
 });
 
 test('asynchronous scene writeback discards the entire pending step', async () => {
   const p = project(fallingBody(''), {
     observe: () => ({}), validate: () => true, present() {},
-    async writeback(write) { write(s => s.body, { y: 42 }); },
+    async afterSolve() { return { body: { y: 42 } }; },
   });
   const { entry } = await p.start();
   p.record();
@@ -557,36 +558,181 @@ test('asynchronous scene writeback discards the entire pending step', async () =
   await p.close(entry);
 });
 
-test('native samples publish in the current step and signals and timers arrive on the next step', async () => {
-  const p = project(fallingBody(`
+test('native ticking requires one contact source, and rejects motion or contacts without tick', async () => {
+  const inputOnly = app.replace(/  tick\(.*?  assertions:/s, '  assertions:');
+  for (const [code, options, reason] of [
+    [app, { contact: { name: 'hit' } }, /one contact source/],
+    [app, { contact: { name: 'hit', listen() {}, inside: () => false } }, /one contact source/],
+    [inputOnly, { contact: { name: 'hit', listen() {} } }, /require tick/],
+    [inputOnly, { motion: { key: 'body' } }, /require tick/],
+  ]) {
+    const p = project(code, { ...options, observe: () => ({}) });
+    await assert.rejects(p.start(), reason);
+    await p.close();
+  }
+});
+
+test('native methods are absent in every rule configuration', async () => {
+  const guard = `for (const name of ['external', 'enqueueNative', 'writeback'])
+    if (name in ctx) throw Error(name + ' leaked');`;
+  assert.match(app, inputRule);
+  assert.match(app, tickRule);
+  const both = app.replace(inputRule, `onInput(ctx) {
+    ${guard} const { input, commitChange } = ctx;`)
+    .replace(tickRule, `tick(ctx) {
+    ${guard} const { input, delta, commitChange } = ctx;`);
+  const onlyInput = both.replace(/\btick\(ctx\).*?assertions:/s, 'assertions:');
+  assert.doesNotMatch(onlyInput, /tick\(ctx\)/);
+  const onlyTick = onlyInput.replace('onInput(ctx)', 'tick(ctx)');
+  for (const code of [both, onlyInput, onlyTick]) {
+    const p = project(code);
+    const { entry } = await p.start();
+    p.key('Space', true); p.tick();
+    assert.equal(p.score(), 'Score 1');
+    assert.deepEqual(p.diagnostics, []);
+    await p.close(entry);
+  }
+});
+
+test('contacts survive an input-only frame and count real signals once with or without a keyup', async () => {
+  for (const release of [false, true]) {
+    let notify;
+    const contact = { name: 'hit', listen(fn) { notify = fn; } };
+    const p = project(fallingBody(`
+      const count = level.contact.count;
+      if (count !== level.contact.count) throw Error('destructive read');
+      commitChange('reward', d => { d.score += count; });
+    `), { contact, observe: () => ({}) });
+    const { entry } = await p.start();
+    assert.equal(p.command('record', { manual: true }).kind, 'ack');
+    const capture = advance => p.command('capture-step', { advance: { steps: 1, ...advance } });
+    capture({ input: [{ action: 'left', pressed: true }] });
+    p.tick();
+    notify(); notify();
+    capture({ inputOnly: true, inputTimeMs: 0, input: [{ action: 'right', pressed: true }] });
+    assert.equal(contact.count, undefined);
+    capture({ input: release ? [{ action: 'left', pressed: false }] : [] });
+    p.tick();
+    capture({}); p.tick();
+    const frames = p.events.filter(e => e.kind === 'frame').map(e => e.frame);
+    assert.deepEqual(frames.map(f => [f.store.score, f.effects.length]), [[0, 0], [0, 0], [2, 2], [2, 0]]);
+    assert.equal(contact.count, undefined);
+    await p.close(entry);
+    notify();
+  }
+});
+
+test('motion writes synchronously and each rising edge delivers on the next physics step, including replay', async () => {
+  const code = fallingBody(`
     const body = read().body;
-    writeback(s => s.body, body, { y: body.y + 1 });
-    if (step === 1) {
-      scope.schedule('reward', step + 1);
-      scope.enqueueNative('landed', read().body.y);
-    }
+    level.saved = level.motion.run;
+    level.motion.run(body, () => ({ y: body.y + 1 }));
+    if (read().body.y !== step) throw Error('late sample');
+    if (step === 1) scope.schedule('reward', step + 1);
     const reward = scope.timerDue('reward') ? 1 + scope.random('reward') % 7 : 0;
-    const hits = scope.external('landed');
-    commitChange('reward', d => { d.score += reward; d.x += hits[0] ?? 0; });
-  `));
+    const hits = level.contact.count;
+    commitChange('reward', d => { d.score += reward; d.x += hits; });
+  `);
+  const scene = () => ({ motion: { key: 'body' }, observe: () => ({}),
+    contact: { name: 'landed', inside: s => [1, 2, 4].includes(s.body.y) } });
+  const level = scene();
+  const p = project(code, level);
+  const { entry } = await p.start();
+  const { contract, initial } = p.events.find(e => e.kind === 'ready' && e.contract);
+  p.record();
+  p.key('ArrowLeft', true); p.key('ArrowLeft', false); p.post(); p.tick(5);
+  const frames = p.events.filter(e => e.kind === 'frame').map(e => e.frame);
+  assert.deepEqual(frames.map(f => [f.store.x, f.store.score, f.store.body.y]), [
+    [100, 0, 1], [101, 6, 2], [101, 6, 3], [101, 6, 4], [102, 6, 5],
+  ]);
+  assert.deepEqual(frames[1].storeCommits.map(c => c.reason), ['native-writeback', 'reward']);
+  assert.equal(level.motion.run, undefined);
+  assert.throws(() => level.saved({}, () => ({})), /tick has ended/);
+  await p.close(entry);
+
+  const replay = project(code, scene());
+  const { entry: second } = await replay.start();
+  assert.equal(replay.command('prepare', { contract, initial, steps: frames.length }).kind, 'ack');
+  assert.equal(replay.command('source', { frames }).kind, 'ack');
+  assert.equal(replay.command('seek', { step: frames.length }).kind, 'ack');
+  replay.tick(frames.length);
+  assert.equal(replay.events.at(-1).kind, 'parked');
+  assert.equal(replay.x(), 102);
+  assert.deepEqual(replay.diagnostics, []);
+  await replay.close(second);
+});
+
+test('stale, reentrant and asynchronous motion aborts and clears the tick binding', async () => {
+  const replace = "commitChange('replace', d => { d.body = { y: 3 }; });";
+  for (const [before, during, calls, message] of [
+    [replace, '', 0, 'Stale target'],
+    ['', replace, 1, 'Stale target'],
+    ['', 'level.motion.run(stale, sample);', 1, 'Reentrant sampling'],
+    ['', 'return Promise.resolve({ y: 1 });', 1, 'Sample must be synchronous'],
+    ['', 'return [];', 1, 'Invalid native sample'],
+    ['', 'throw Error("drop failed");', 1, 'drop failed'],
+  ]) {
+    const level = { calls: 0, motion: { key: 'body' }, observe: () => ({}) };
+    const p = project(fallingBody(`
+      const stale = read().body;
+      ${before}
+      function sample() { level.calls++; ${during} return { y: 10 }; }
+      level.motion.run(stale, sample);
+    `), level);
+    const { entry } = await p.start();
+    p.record();
+    p.key('Space', true); p.post(); p.tick();
+    assert.equal(level.calls, calls);
+    assert.equal(level.motion.run, undefined);
+    assert.equal(p.score(), 'Score 0');
+    assert.equal(p.diagnostics.at(-1).message, 'tick: Motion body: ' + message);
+    assert(!p.events.some(event => event.kind === 'frame'));
+    assert(p.events.some(event => event.kind === 'capture-ended' && event.through === 0));
+    await p.close(entry);
+  }
+});
+
+test('catching a failed drop cannot publish a frame with stale motion', async () => {
+  const level = { motion: { key: 'body' }, y: 0, observe: () => ({ y: level.y }) };
+  const p = project(fallingBody(`
+    try {
+      level.motion.run(read().body, () => {
+        level.y++;
+        throw Error('sampling failed after moving');
+      });
+    } catch {
+      commitChange('fallback', draft => { draft.score++; });
+    }
+  `), level);
   const { entry } = await p.start();
   p.record();
-  p.key('ArrowLeft', true); p.key('ArrowLeft', false); p.post(); p.tick(3);
-  assert.deepEqual(p.events.filter(e => e.kind === 'frame').map(e => e.frame.store), [
-    { x: 100, score: 0, body: { y: 1 } },
-    { x: 101, score: 6, body: { y: 2 } },
-    { x: 101, score: 6, body: { y: 3 } },
-  ]);
+  p.key('Space', true); p.post(); p.tick();
+  assert.equal(level.y, 1);
+  assert.equal(p.score(), 'Score 0');
+  assert.equal(p.diagnostics.at(-1)?.message, 'tick: Motion body: sampling failed after moving');
+  assert(!p.events.some(event => event.kind === 'frame'));
+  assert(p.events.some(event => event.kind === 'capture-ended' && event.through === 0));
   await p.close(entry);
+});
+
+test('a bad second solver sample aborts the whole frame and reports the field', async () => {
+  for (const bad of [{ right: { y: NaN } }, { unknown: { y: 2 } }, { right: null }]) {
+    const p = project(fallingBody('').replace('body: { y: 0 }', 'body: { y: 0 }, right: { y: 0 }'), {
+      observe: () => ({}), afterSolve: () => ({ body: { y: 7 }, ...bad }),
+    });
+    const { entry } = await p.start();
+    p.record();
+    p.key('Space', true); p.post(); p.tick();
+    assert.equal(p.score(), 'Score 0');
+    assert(!p.events.some(event => event.kind === 'frame'));
+    assert(p.events.some(event => event.kind === 'capture-ended' && event.through === 0));
+    assert.match(p.diagnostics.at(-1).message, /Scene writeback (right|unknown)/);
+    await p.close(entry);
+  }
 });
 
 test('async callbacks, invalid observations and escaped writes cannot publish a failed frame', async () => {
   for (const code of [
-    fallingBody(`
-      const stale = read().body;
-      commitChange('replace', d => { d.body = { y: 3 }; });
-      writeback(s => s.body, stale, { y: 10 });
-    `),
     app.replace('onInput(', 'async onInput('),
     app.replace('tick(', 'async tick('),
     app.replace("'score', d", "'score', async d"),
@@ -635,7 +781,7 @@ for (const key of ['ArrowUp', 'KeyW', 'KeyS', 'Enter']) {
 }
 
 function editTick(body, methods) {
-  const edited = app.replace('tick({ input, delta, commitChange }) {',
+  const edited = app.replace(tickRule,
     `tick({ input, delta, commitChange, ${methods} }) {\n${body}\n`);
   assert.notEqual(edited, app);
   return edited;
@@ -645,7 +791,7 @@ test('only physics steps deliver timers during capture and replay', async () => 
   const code = editTick(`
     if (step === 1) schedule('bonus', 2);
     if (timerDue('bonus')) commitChange('pay', d => { d.score += 100 });
-  `, 'step, schedule, timerDue').replace('onInput({ input, commitChange }) {', `onInput(ctx) {
+  `, 'step, schedule, timerDue').replace(inputRule, `onInput(ctx) {
     if ('schedule' in ctx || 'timerDue' in ctx) throw Error('timer exposed in onInput');
     const { input, commitChange } = ctx;
   `);
@@ -684,7 +830,7 @@ test('only physics steps deliver timers during capture and replay', async () => 
 
 test('a read saved from onInput expires before tick in the same step', async () => {
   const p = project(app.replace('function Game()', 'let late; function Game()')
-    .replace('onInput({ input, commitChange }) {', 'onInput({ input, commitChange, read }) { late = read;')
+    .replace(inputRule, 'onInput({ input, commitChange, read }) { late = read;')
     .replace('const dir =', 'late(); const dir ='));
   const { entry } = await p.start();
   p.record();

@@ -22,13 +22,15 @@ function HUD({ targetY }: { targetY: number }) {
   </>;
 }
 
-export function createGame(player: Player, targetY: number) {
+export function createGame(
+  player: Omit<Player, 'drop'>, targetY: number, drop: Player['drop'], checkpointEntries: () => number,
+) {
   return renderGame(() => <HUD targetY={targetY} />, {
     bindStore,
     stateVersion: 'store-jump-v2',
     seed: 27931,
     actions,
-    tick({ input, step, delta, read, commitChange, writeback, schedule, timerDue, random, external, enqueueNative }) {
+    tick({ input, step, delta, read, commitChange, schedule, timerDue, random }) {
       if (input.edges.some(e => e.action === 'restart' && e.pressed)) {
         const initial = newRound();
         initial.jumpHeld = input.held('jump');
@@ -58,11 +60,9 @@ export function createGame(player: Player, targetY: number) {
       const vy = jump ? -342 : Math.min(720, previous.player.vy + 1080 * delta);
       const pose = player.movePlayer(previous.player, vx, vy, delta);
       const dropActive = previous.dropActive || firstJump;
-      const body = dropActive ? player.drop(previous.body, delta) : previous.body;
+      const body = dropActive ? drop(previous.body, delta) : previous.body;
       const zoneInside = player.inZone(body);
-      if (zoneInside && !previous.zoneInside) enqueueNative('checkpoint-entered', 1);
-      const entries = external('checkpoint-entered').length;
-      if (dropActive) writeback(s => s.body, previous.body, body);
+      const entries = checkpointEntries();
       commitChange('move', draft => {
         draft.player = pose;
         draft.jumpHeld = jumpHeld;
