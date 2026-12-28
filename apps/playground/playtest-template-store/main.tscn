@@ -17,7 +17,8 @@ size = Vector2(24, 10)
 [node name="PlaytestJump" type="Node2D"]
 
 [node name="Goal" type="Line2D" parent="."]
-points = PackedVector2Array(24, 184, 616, 184)
+position = Vector2(0, 184)
+points = PackedVector2Array(24, 0, 616, 0)
 width = 2.0
 default_color = Color(0.38, 0.68, 0.82, 0.55)
 

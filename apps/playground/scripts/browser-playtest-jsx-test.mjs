@@ -6,7 +6,7 @@ import { prepareNodeProject } from '@godot-js/project-tools/node';
 import { compileProject } from '@godot-js/project-tools/compiler';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { defaultTestDirectory } from './browser-harness.mjs';
-import { runStoreCase, waitForStarterPreview } from './playtest-acceptance.mjs';
+import { assertVisibleLabels, runStoreCase, styledScore, waitForStarterPreview } from './playtest-acceptance.mjs';
 
 const { values } = parseArgs({ options: { site: { type: 'string' }, out: { type: 'string' } } });
 const site = path.resolve(values.site ?? defaultTestDirectory());
@@ -46,7 +46,11 @@ await runStoreCase({ site, out, name: 'jsx' }, async ({
         960 * scale, 640 * scale, 0, 0, 960, 640);
       const score = Array.from(ctx.getImageData(20, 20, 100, 40).data);
       const white = (x, y) => ctx.getImageData(x, y, 1, 1).data.slice(0, 3).every(channel => channel > 230);
+      const orange = score.filter((r, i) => i % 4 === 0 && r > 200 && score[i + 1] > 150 && score[i + 2] < 125).length;
+      const rows = new Set();
+      for (let i = 0; i < score.length; i += 4) if (score[i] > 160) rows.add(Math.floor(i / 400));
       return {
+        orange, height: rows.size,
         score, visible: score.filter((value, i) => i % 4 === 0 && value > 160).length,
         square: [4, 20].every(dx => [164, 180].every(y => white(x + dx, y))),
       };
@@ -134,8 +138,9 @@ await runStoreCase({ site, out, name: 'jsx' }, async ({
   // scripted 'add' actions cannot distinguish Space from its second binding.
   await start();
   const previous = (await call('get_project_context')).projectId;
-  project.files['/src/App.tsx'] = project.files['/src/App.tsx']
-    .replace('300 * delta', '360 * delta').replace("['Space']", "['Space', 'KeyJ']").replace('score > 0', 'score >= 2');
+  const bindings = ['Space', 'KeyJ', 'ArrowUp', 'KeyW', 'KeyS', 'Enter'];
+  project.files['/src/App.tsx'] = styledScore(project.files['/src/App.tsx'], project.files['/README.md'])
+    .replace('300 * delta', '360 * delta').replace("['Space']", JSON.stringify(bindings)).replace('score > 0', 'score >= 2');
   const edited = path.join(out, 'edited.json');
   await writeFile(edited, JSON.stringify(project));
   await page.locator('#import').setInputFiles(edited);
@@ -145,6 +150,9 @@ await runStoreCase({ site, out, name: 'jsx' }, async ({
   await press('record');
   await status('正在录制。');
   await canvas.focus();
+  const styled = await sample('edited-initial', 100);
+  assert(styled.orange > 10 && styled.height > first.height, 'Score 0 should be larger and orange');
+  await assertVisibleLabels(call, 1);
   await page.keyboard.down('ArrowRight');
   await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.some(event =>
     event.kind === 'frame' && event.frame.store.x >= 112));
@@ -152,26 +160,31 @@ await runStoreCase({ site, out, name: 'jsx' }, async ({
   const moved = await (await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events
     .findLast(event => event.kind === 'frame' && event.frame.store.x > 100 && !event.frame.held.includes('right'))?.frame)).jsonValue();
   let after = moved.step;
-  for (const [code, phase, score, edge] of [
-    ['Space', 'down', 1, true], ['KeyJ', 'down', 1], ['Space', 'up', 1],
-    ['KeyJ', 'up', 1, false], ['KeyJ', 'down', 2, true],
-  ]) {
-    await page.keyboard[phase](code);
-    const current = await (await page.waitForFunction(({ after, code, phase }) =>
-      globalThis.__playgroundWorkbench.inspect().events.findLast(event => event.kind === 'frame'
-        && event.frame.step > after && event.frame.inputEvidence?.samples.some(sample =>
-          sample.device === 'keyboard' && sample.control === code && sample.phase === phase))?.frame,
-    { after, code, phase })).jsonValue();
-    assert.equal(current.store.score, score);
-    assert.equal(current.assertions.scored, score >= 2);
-    assert.equal(current.held.includes('add'), edge !== false);
-    assert.deepEqual(current.input, edge === undefined ? [] : [{ action: 'add', pressed: edge }]);
-    after = current.step;
+  let total = 0;
+  for (const key of bindings.slice(1)) {
+    for (const [code, phase, count, edge] of [
+      ['Space', 'down', 1, true], [key, 'down', 1], ['Space', 'up', 1],
+      [key, 'up', 1, false], [key, 'down', 2, true], [key, 'up', 2, false],
+    ]) {
+      await page.keyboard[phase](code);
+      const current = await (await page.waitForFunction(({ after, code, phase }) =>
+        globalThis.__playgroundWorkbench.inspect().events.findLast(event => event.kind === 'frame'
+          && event.frame.step > after && event.frame.inputEvidence?.samples.some(sample =>
+            sample.device === 'keyboard' && sample.control === code && sample.phase === phase))?.frame,
+      { after, code, phase })).jsonValue();
+      assert.equal(current.store.score, total + count);
+      assert.equal(current.assertions.scored, total + count >= 2);
+      assert.equal(current.held.includes('add'), edge !== false);
+      assert.deepEqual(current.input, edge === undefined ? [] : [{ action: 'add', pressed: edge }]);
+      after = current.step;
+    }
+    total += 2;
   }
-  await page.keyboard.up('KeyJ');
-  const two = await sample('edited-scored', moved.store.x);
-  assert(two.visible > 10 && two.square);
-  assert.notDeepEqual(two.score, scored.score);
-  report.edited = await finish('edited', { x: moved.store.x, score: 2 }, 360, 2);
+  await assertVisibleLabels(call, 1);
+  const final = await sample('edited-scored', moved.store.x);
+  assert(final.orange > 10 && final.square);
+  assert.notDeepEqual(final.score, styled.score);
+  report.score = { bindings, initialHeight: first.height, editedHeight: styled.height, orangePixels: final.orange };
+  report.edited = await finish('edited', { x: moved.store.x, score: total }, 360, 2);
   assert.notEqual(report.builds.jsx.browser.buildKey, report.builds.edited.browser.buildKey);
 });

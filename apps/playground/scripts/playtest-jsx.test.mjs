@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import React from 'react';
 import ts from 'typescript';
-import { EngineSession } from '@godot-js/react/engine';
+import { styledScore } from './playtest-acceptance.mjs';
+import { EngineNode, EngineSession } from '@godot-js/react/engine';
 import * as game from '@godot-js/react/game';
 import * as playtest from '@godot-js/engine/playtest/game';
 import { createRuntimeBinding } from '@godot-js/engine/runtime';
@@ -14,7 +15,8 @@ import fixture from '../../../scripts/jsb.react/tests/engine-native-fixture.cjs'
 const source = file => readFileSync(new URL('../playtest-template-jsx/' + file, import.meta.url), 'utf8');
 const app = source('App.tsx');
 const counter = source('../playtest-starter/App.tsx');
-const codes = { ArrowLeft: 1, ArrowRight: 2, KeyA: 65, KeyD: 68, KeyJ: 74, Space: 32 };
+const codes = { ArrowLeft: 1, ArrowRight: 2, KeyA: 65, KeyD: 68, KeyJ: 74, Space: 32,
+  KeyW: 87, KeyS: 83, ArrowUp: 4194320, Enter: 4194309 };
 
 // Exercise the shipped TSX, React binding, controller and sampler. Only the Godot nodes are simulated.
 function project(appSource = app, scene, controlled = true) {
@@ -26,7 +28,8 @@ function project(appSource = app, scene, controlled = true) {
   g.InputEvent = { DEVICE_ID_EMULATION: -1 };
   for (const type of ['InputEventKey', 'InputEventMouseButton', 'InputEventMouseMotion', 'InputEventScreenTouch', 'InputEventScreenDrag'])
     g[type] = class {};
-  g.Key = { KEY_LEFT: 1, KEY_RIGHT: 2, KEY_A: 65, KEY_D: 68, KEY_J: 74, KEY_SPACE: 32 };
+  g.Key = { KEY_LEFT: 1, KEY_RIGHT: 2, KEY_A: 65, KEY_D: 68, KEY_J: 74, KEY_SPACE: 32,
+    KEY_W: 87, KEY_S: 83, KEY_UP: 4194320, KEY_ENTER: 4194309 };
   g.Node.ProcessMode = { PROCESS_MODE_ALWAYS: 3 };
   g.Node.prototype.add_to_group = group => assert.equal(group, playtest.PLAYTEST_GROUP);
   f.tree.get_node_count_in_group = group => {
@@ -36,7 +39,7 @@ function project(appSource = app, scene, controlled = true) {
   g.ResourceLoader = { load: () => ({ instantiate: () => driver = new modules['./Driver'].default() }) };
   Object.assign(g.Engine, { time_scale: 1, physics_ticks_per_second: 60,
     get_physics_frames: () => frame, get_process_frames: () => frame, get_frames_drawn: () => frame });
-  const modules = { react: React, godot: g, '@godot-js/react/game': game };
+  const modules = { react: React, godot: g, '@godot-js/react/game': game, '@godot-js/react/engine': { EngineNode } };
   for (const file of ['Driver.ts', 'App.tsx', 'start.ts']) {
     const { outputText } = ts.transpileModule(file === 'App.tsx' ? appSource : source(file), { fileName: file,
       compilerOptions: { jsx: ts.JsxEmit.React, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
@@ -209,6 +212,20 @@ test('JSX starts at zero, merges keys in either release order and isolates resta
     await p.close(entry);
     await closed;
   }
+});
+
+test('the README score example styles the native label and keeps its text bound to the Store', async () => {
+  const p = project(styledScore(app, source('README.md')));
+  const theme = {};
+  p.godot.Color = class Color { constructor(...rgba) { this.rgba = rgba; } };
+  p.godot.Label.prototype.add_theme_font_size_override = (key, value) => { theme[key] = value; };
+  p.godot.Label.prototype.add_theme_color_override = (key, value) => { theme[key] = value.rgba; };
+  const { entry } = await p.start();
+  assert.deepEqual(theme, { font_size: 20, font_color: [1, 0.8, 0.3, 1] });
+  p.record();
+  p.key('Space', true); p.post(); p.tick();
+  assert.equal(p.score(), 'Score 1');
+  await p.close(entry);
 });
 
 test('editing only App.tsx changes speed, key bindings and target in the recorded frames', async () => {
@@ -570,9 +587,6 @@ test('async callbacks, invalid observations and escaped writes cannot publish a 
       commitChange('replace', d => { d.body = { y: 3 }; });
       writeback(s => s.body, stale, { y: 10 });
     `),
-    app.replace('function Game()', 'let late; function Game()')
-      .replace('onInput({ input, commitChange }) {', 'onInput({ input, commitChange, schedule }) { late = schedule;')
-      .replace('const dir =', "late('late', 12); const dir ="),
     app.replace('onInput(', 'async onInput('),
     app.replace('tick(', 'async tick('),
     app.replace("'score', d", "'score', async d"),
@@ -592,4 +606,149 @@ test('async callbacks, invalid observations and escaped writes cannot publish a 
     assert(p.events.some(event => event.kind === 'capture-ended'));
     await p.close(entry);
   }
+});
+
+for (const key of ['ArrowUp', 'KeyW', 'KeyS', 'Enter']) {
+  for (const recorded of [false, true]) {
+    test(`${recorded ? 'Capture' : 'Driver'} merges ${key} and Space until both keys are released`, async () => {
+      const edited = app.replace("['Space']", JSON.stringify(['Space', key]));
+      assert.notEqual(edited, app);
+      const p = project(edited, undefined, recorded);
+      const { entry } = await p.start();
+      if (recorded) p.record();
+      for (const [code, pressed, score] of [
+        ['Space', true, 1], [key, true, 1], ['Space', false, 1], [key, false, 1], [key, true, 2],
+      ]) {
+        p.key(code, pressed);
+        if (recorded) p.post();
+        p.tick();
+        assert.equal(p.score(), 'Score ' + score);
+      }
+      if (recorded) {
+        const samples = p.events.filter(e => e.kind === 'frame').flatMap(e => e.frame.inputEvidence?.samples ?? []);
+        assert.deepEqual(samples.filter(s => s.control === key).map(s => s.phase), ['down', 'up', 'down']);
+      }
+      assert.deepEqual(p.diagnostics, []);
+      await p.close(entry);
+    });
+  }
+}
+
+function editTick(body, methods) {
+  const edited = app.replace('tick({ input, delta, commitChange }) {',
+    `tick({ input, delta, commitChange, ${methods} }) {\n${body}\n`);
+  assert.notEqual(edited, app);
+  return edited;
+}
+
+test('only physics steps deliver timers during capture and replay', async () => {
+  const code = editTick(`
+    if (step === 1) schedule('bonus', 2);
+    if (timerDue('bonus')) commitChange('pay', d => { d.score += 100 });
+  `, 'step, schedule, timerDue').replace('onInput({ input, commitChange }) {', `onInput(ctx) {
+    if ('schedule' in ctx || 'timerDue' in ctx) throw Error('timer exposed in onInput');
+    const { input, commitChange } = ctx;
+  `);
+  assert.match(code, /onInput\(ctx\)/);
+  const p = project(code);
+  const { entry } = await p.start();
+  const { contract, initial } = p.events.find(e => e.kind === 'ready' && e.contract);
+  assert.equal(p.command('record', { manual: true }).kind, 'ack');
+  for (const pressed of [true, false]) {
+    const input = [{ action: 'add', pressed }];
+    p.command('capture-step', { advance: { steps: 1, inputOnly: true, inputTimeMs: 0, input } });
+    p.command('capture-step', { advance: { steps: 1 } });
+    p.tick();
+  }
+  const frames = p.events.filter(e => e.kind === 'frame').map(e => e.frame);
+  assert.deepEqual(frames.map(f => [f.kind, f.simulationStep, f.store.score, f.effects]), [
+    ['input-only', 0, 1, []],
+    ['tick', 1, 1, []],
+    ['input-only', 1, 1, []],
+    ['tick', 2, 101, [{ kind: 'timer', name: 'bonus', value: 2 }]],
+  ]);
+  await p.close(entry);
+
+  const replay = project(code);
+  const { entry: second } = await replay.start();
+  assert.equal(replay.command('prepare', { contract, initial, steps: 4 }).kind, 'ack');
+  assert.equal(replay.command('source', { frames }).kind, 'ack');
+  assert.equal(replay.command('seek', { step: 4 }).kind, 'ack');
+  replay.tick(4);
+  assert.equal(replay.events.at(-1).kind, 'parked');
+  assert.equal(replay.events.at(-1).step, 4);
+  assert.equal(replay.score(), 'Score 101');
+  assert.deepEqual(replay.diagnostics, []);
+  await replay.close(second);
+});
+
+test('a read saved from onInput expires before tick in the same step', async () => {
+  const p = project(app.replace('function Game()', 'let late; function Game()')
+    .replace('onInput({ input, commitChange }) {', 'onInput({ input, commitChange, read }) { late = read;')
+    .replace('const dir =', 'late(); const dir ='));
+  const { entry } = await p.start();
+  p.record();
+  p.key('Space', true); p.post(); p.tick();
+  assert.match(p.diagnostics.at(-1).message, /onInput has ended/);
+  assert.equal(p.score(), 'Score 0');
+  assert(!p.events.some(e => e.kind === 'frame'));
+  await p.close(entry);
+});
+
+for (const method of ['schedule', 'timerDue']) {
+  test(method + ' expires when tick ends', async () => {
+    const p = project('let late;\n' + editTick(`if (late) late('bonus', 6); late = ${method};`, method));
+    const { entry } = await p.start();
+    p.record();
+    p.key('Space', true); p.post(); p.tick(2);
+    assert.match(p.diagnostics.at(-1).message, /tick has ended/);
+    assert.deepEqual(p.events.filter(e => e.kind === 'frame').map(e => e.frame.step), [1]);
+    await p.close(entry);
+  });
+}
+
+for (const [method, call, reason] of [
+  ['readStorage', "readStorage('slot')", /readStorage requires storage/],
+  ['writeStorage', "writeStorage('slot', 1)", /writeStorage requires storage/],
+  ['random', "random('roll')", /random requires a configured seed/],
+  ['pointerEvents', 'pointerEvents()', /pointerEvents requires pointers: true/],
+]) {
+  test(method + ' diagnoses missing configuration without publishing staged input', async () => {
+    const p = project(editTick(call + ';', method));
+    const { entry } = await p.start();
+    p.record();
+    p.key('Space', true); p.post(); p.tick();
+    assert.match(p.diagnostics.at(-1).message, reason);
+    assert.equal(p.score(), 'Score 0');
+    assert(!p.events.some(e => e.kind === 'frame'));
+    assert(p.events.some(e => e.kind === 'capture-ended'));
+    await p.close(entry);
+  });
+}
+
+test('startup rejects empty assertions and empty actions without pointers', async () => {
+  for (const [code, reason] of [
+    [app.replace(/actions: .*/, 'actions: {},'), /actions must be non-empty/],
+    [app.replace(/assertions: \{.*?\n  \},/s, 'assertions: {},'), /assertions must be non-empty/],
+  ]) {
+    assert.notEqual(code, app);
+    const p = project(code);
+    await assert.rejects(p.start(), reason);
+    await p.close();
+  }
+});
+
+test('empty storage and a pointer step without events are valid when enabled', async () => {
+  const code = editTick(`
+    if (pointerEvents().length || readStorage('slot') !== undefined) throw Error('unexpected initial value');
+    writeStorage('slot', 7);
+    commitChange('load', d => { d.score = readStorage('slot'); });
+  `, 'pointerEvents, readStorage, writeStorage').replace('  bindStore,', '  bindStore, pointers: true, storage: {},');
+  const p = project(code);
+  const { entry } = await p.start();
+  p.record();
+  p.key('ArrowRight', true); p.post(); p.tick();
+  assert.deepEqual(p.diagnostics, []);
+  assert.equal(p.score(), 'Score 7');
+  await p.close(entry);
 });

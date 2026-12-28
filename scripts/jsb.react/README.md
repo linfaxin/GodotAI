@@ -19,7 +19,15 @@ and `commitChange(reason, draft => { ... })` during the current callback.
 Define `onInput`, `tick`, or both. When both are present, `onInput` handles
 each batch of edges first. The physics tick sees the updated state and held
 actions. With only `tick`, input arrives on physics steps, including taps that
-begin and end in the same step.
+begin and end in the same step. Only `tick` has `schedule` and `timerDue`.
+Input-only frames never advance timers. For a delayed reaction to an edge,
+save the intent in `onInput`, then schedule it using the physics step in `tick`.
+
+Supply at least one assertion and, unless `pointers: true`, at least one action.
+TypeScript checks callback ownership. Configuration is checked at runtime.
+Calling `random` requires a `seed`, `pointerEvents` requires `pointers: true`,
+and both storage methods require `storage` (an empty object is valid).
+A failed rule aborts the step before its state is published.
 
 The [default counter](../../apps/playground/playtest-starter/App.tsx) uses only
 `onInput`. It binds Space and the capture sampler's `Gamepad0.Button0` to the

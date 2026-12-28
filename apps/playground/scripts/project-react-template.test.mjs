@@ -209,6 +209,19 @@ test('JSX playtest ships a standalone React project opening App.tsx', {timeout:9
   await compile(app.replace('300 * delta','360 * delta').replace("['Space']","['Space', 'KeyJ']").replace('score > 0','score >= 2'));
   await compile(onlyInput);
   await compile(onlyTick);
+  for (const source of [app, onlyTick]) {
+   const timers=source.replace(/tick\(\{ ([^}]+)\}\) \{/,
+    "tick({ step, schedule, timerDue, $1}) { if (!timerDue('bonus')) schedule('bonus', step + 12);");
+   assert.match(timers,/schedule\('bonus'/);
+   await compile(timers);
+  }
+  for (const source of [app, onlyInput]) {
+   await reject(source.replace('onInput({ input,','onInput({ schedule, timerDue, input,'),/schedule/,/timerDue/);
+  }
+  const keys=app.replace("['Space']", "['Space', 'ArrowUp', 'KeyW', 'KeyS', 'Enter']");
+  assert.notEqual(keys,app);
+  await compile(keys);
+  await reject(keys.replace('KeyW','KeyWW'), /KeyWW/);
   const withPointers=source=>source.replace('  bindStore,', '  bindStore, pointers: true,');
   await compile(withPointers(app).replace('tick({ input,', 'tick({ pointerEvents, input,'));
   await reject(withPointers(onlyInput),/tick/);

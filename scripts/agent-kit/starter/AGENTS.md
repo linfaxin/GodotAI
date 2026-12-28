@@ -39,8 +39,9 @@ node "$KIT/tools/play.mjs"
 ## 从哪里改
 
 - 打开 `game/src/App.tsx`，通过 `@godot-js/react/game` 的 `renderGame` 修改动作、tick、断言和 HUD。按住右键走 4 步应从 x = 64 到 84。把 `direction * 300` 改为 `direction * 360` 后应到 88。分别验证左右、同时按下、松开和短按。
+- 修改目标线高度只需改 `game/main.tscn` 里 Goal 的 `position.y`，保持与 Player 同父且静止、两端局部 y 为 0。重新启动后核对提示和越线判定。
 - `game/src/Player.ts` 保存初态和校验，提供运动、区域查询、原生观测与接触恢复。碰撞体在 `game/main.tscn`。保留 `game/src/start.ts` 的场景装配和唯一的 Driver，勿添加第二个物理循环。
-- tick 里用 `read()` 取快照，`writeback` 将落体实测值写回原子树，其他规则通过 `commitChange` 修改状态。不要把这些函数带出回调。计时按物理步，随机数来自本局种子。第 1 步起跳，第 13 步应得 6 分。
+- tick 里用 `read()` 取快照，`writeback` 将落体实测值写回原子树，其他规则通过 `commitChange` 修改状态。不要把这些函数带出回调。只在 `tick` 里用 `schedule` 和 `timerDue` 按物理步计时，随机数来自本局种子。第 1 步起跳，第 13 步应得 6 分。
 - Godot 绑定采用 snake_case。查看 `$KIT/site/api/declarations/godot/index.d.ts` 核对方法。用下面的命令定位类型错误。类型通过后仍要试玩。
 
 ```bash
