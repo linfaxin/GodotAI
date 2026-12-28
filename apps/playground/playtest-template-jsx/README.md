@@ -23,11 +23,33 @@
 | --- | --- |
 | 同时写两个回调 | 有按放事件时先由 `onInput` 处理 `input.edges`。`tick` 用 `input.held(action)` 和 `delta` 更新持续移动，可读到本步已暂存的变更。 |
 | 只写 `onInput` | 按顺序处理 `input.edges`，也能读 `input.held(action)`。 |
-| 只写 `tick` | 在物理步中读取 `input.edges` 和 `input.held(action)`，不支持纯输入帧。 |
+| 只写 `tick` | 在物理步中读取 `input.edges` 和 `input.held(action)`。 |
 
-提供 `onInput` 且未开启指针时，纯输入帧只交付输入，不推进物理时间。开启 `pointers: true` 后必须提供 `tick`，所有输入都随物理步交付，不支持纯输入帧。只有 `tick` 能读取 `pointerEvents()`，也只有它能用 `schedule(name, step + 12)` 安排计时、用 `timerDue(name)` 判断到期。回调内用 `read()` 读本步暂存状态，用 `commitChange('score', d => { d.score++ })` 提交变更。两种回调及修改函数都要同步执行，不返回值。断言要返回布尔值。
+只有提供 `onInput` 且未开启指针时，才能单独交付输入而不推进物理时间。只有 `tick` 能用 `schedule(name, step + 12)` 安排计时、用 `timerDue(name)` 判断到期。回调内用 `read()` 读本步暂存状态，用 `commitChange('score', d => { d.score++ })` 提交变更。两种回调及修改函数都要同步执行，不返回值。断言要返回布尔值。
 
 至少提供一项断言。每个动作至少绑定一个键，同一个键只能绑定一次。键盘支持 ArrowLeft、ArrowRight、ArrowUp、ArrowDown、KeyA、KeyD、KeyW、KeyS、KeyJ、KeyR、Space 和 Enter。录制采样还支持 Gamepad0.Button0、Gamepad0.Button13、Gamepad0.Button14 和 Gamepad0.Button15。纯指针项目可设置 `actions: {}`。计算复杂时可把纯函数提取到 `src/sim.ts`，由 App 调用。保留 `src/start.ts` 的单行转发和现有驱动。
+
+## 按住画面左右移动
+
+在 `src/App.tsx` 中，只替换 `tick({ input, delta, commitChange }) {` 和下一行 `const dir = …`。从 `if (dir)` 起保留原代码，沿用已调整的速度和边界。`pointers: true` 只写一次。
+
+```tsx
+  pointers: true,
+  tick({ input, delta, commitChange, activePointers }) {
+    const points = activePointers()
+    const left = input.held('left') || points.some(p => p.x < 0.5)
+    const right = input.held('right') || points.some(p => p.x >= 0.5)
+    const dir = Number(right) - Number(left)
+```
+
+鼠标主键或手指按住左半边向左走，按住中线或右半边向右走，滑过中线就换向。同向的多个来源不会加速，同时按住相反方向会停止。要忽略鼠标，在两个 `some` 的判断中都加上 `p.device === 'touch' &&`。
+
+启用指针后必须提供 `tick`。两个方法都只能在 `tick` 中调用。
+
+- `activePointers()` 返回本步输入处理后仍按住的指针，即使本步没有新事件。用 `device` 和 `id` 一起区分来源，顺序不固定。`x`、`y` 是归一化到 0 至 1 的画布坐标。
+- `pointerEvents()` 按顺序返回本步事件。同一步按下又松开的触点只在这里出现，适合处理短按、轨迹或取消。
+
+保持 `runner-v1`，保存后重启预览并重新录制。按住右侧，再按下并松开右方向键，角色应继续右移。全部松开后应停止，空格仍可计分。触控与键盘按住相同步数时，位移应一致。
 
 ## 修改分数样式
 

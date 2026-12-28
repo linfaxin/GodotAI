@@ -225,8 +225,9 @@ test('JSX playtest ships a standalone React project opening App.tsx', {timeout:9
   for(const [source,signature] of [[app,inputArgs],[app,tickArgs],[onlyInput,inputArgs],[onlyTick,tickArgs]]){
    await reject(addFields(source,signature,'external, enqueueNative, writeback'),/external/,/enqueueNative/,/writeback/);
   }
+  const tickHeader=/tick\s*\(\s*\{([^}]+)\}\s*\)\s*\{/;
   for (const source of [app, onlyTick]) {
-   const timers=source.replace(/tick\s*\(\s*\{([^}]+)\}\s*\)\s*\{/,
+   const timers=source.replace(tickHeader,
     "tick({ step, schedule, timerDue, $1}) { if (!timerDue('bonus')) schedule('bonus', step + 12);");
    assert.match(timers,/schedule\('bonus'/);
    await compile(timers);
@@ -239,9 +240,20 @@ test('JSX playtest ships a standalone React project opening App.tsx', {timeout:9
   await compile(keys);
   await reject(keys.replace('KeyW','KeyWW'), /KeyWW/);
   const withPointers=source=>source.replace('  bindStore,', '  bindStore, pointers: true,');
-  await compile(addFields(withPointers(app),tickArgs,'pointerEvents'));
+  const pointerMethods='pointerEvents, activePointers';
+  for (const source of [app,onlyTick]) await compile(addFields(withPointers(source),tickArgs,pointerMethods));
   await reject(withPointers(onlyInput),/tick/);
-  await reject(addFields(withPointers(app),inputArgs,'pointerEvents'),/pointerEvents/);
+  await reject(addFields(withPointers(app),inputArgs,pointerMethods),/pointerEvents/,/activePointers/);
+  const snippets=[...files['/README.md'].matchAll(/```tsx\n([\s\S]*?)\n```/g)].filter(m=>m[1].includes('activePointers'));
+  assert.equal(snippets.length,1);
+  const movement=/^  tick\(.*\n    const dir = .+$/gm;
+  assert.equal(app.match(movement)?.length,1);
+  const touch=app.replace('300 * delta','360 * delta').replace(movement,snippets[0][1]);
+  assert.match(touch,/dir \* 360 \* delta/);
+  await compile(touch);
+  await reject(withPointers(app).replace(tickHeader,
+    'tick({ activePointers, $1}) { activePointers()[0].x = 1; activePointers().pop(); activePointers()[0].phase;'),
+    /read-only/,/pop/,/phase/);
   await compile(app.replace('score: number }','score: number, done: boolean, items: number[] }')
    .replace('score: 0 }','score: 0, done: false, items: [] }')
    .replace('d.score += n','d.score += n; d.done = true; d.items.push(n)'));

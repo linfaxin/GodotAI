@@ -104,6 +104,8 @@ type Tick = {
   timerDue(name: string): boolean;
   readonly step: number;
   readonly delta: number;
+  /** Active contacts after this tick's events. Requires pointers: true. */
+  activePointers(): readonly Readonly<Pick<Pointer, 'device' | 'id' | 'x' | 'y'>>[];
   pointerEvents(): readonly Readonly<Pointer>[];
 };
 type Options<S, M> = {
@@ -296,6 +298,12 @@ export function renderGame<S extends State, const M extends Actions>(
           step, delta,
           schedule(name, due) { check(); store.schedule(name, due); },
           timerDue(name) { check(); return store.timerDue(name); },
+          activePointers() {
+            check();
+            const active = store.activePointers();
+            if (!active) throw Error('activePointers requires pointers: true');
+            return active.map(({ device, id, x, y }) => ({ device, id, x, y }));
+          },
           pointerEvents() {
             check();
             if (!pointers) throw Error('pointerEvents requires pointers: true');

@@ -496,6 +496,118 @@ test('a click reaches tick once, with or without simultaneous key edges', async 
   await p.close(entry);
 });
 
+function touchMovement() {
+  const snippet = [...source('README.md').matchAll(/```tsx\n([\s\S]*?)\n```/g)].find(m => m[1].includes('activePointers'));
+  assert(snippet);
+  const code = app.replace(/^  tick\(.*\n    const dir = .+$/m, snippet[1]);
+  assert.notEqual(code, app);
+  return code;
+}
+
+test('held movement reads final contacts without consuming pointer events during capture or replay', async () => {
+  // Inspect the tick argument without depending on how the README names or uses its locals.
+  const code = touchMovement().replace(tickRule, "$& require('./level').check(arguments[0]);");
+  const reads = [];
+  const scene = {
+    observe: () => ({}),
+    check({ activePointers, pointerEvents }) {
+      const first = activePointers();
+      const events = pointerEvents();
+      if (first.length) first[0].x = -1;
+      const points = activePointers();
+      assert.deepEqual(pointerEvents(), events);
+      reads.push({ points, phases: events.map(e => e.phase) });
+    },
+  };
+  const p = project(code, scene);
+  const { entry } = await p.start();
+  const { contract, initial } = p.events.find(e => e.kind === 'ready' && e.contract);
+  assert.equal(p.command('record', { manual: true }).kind, 'ack');
+  const a = { device: 'touch', id: 0, x: 0.5, y: 0.4 };
+  const b = { device: 'touch', id: 7, x: 0.75, y: 0.35 };
+  const left = { ...a, x: 0.25, y: 0.6 };
+  const mouse = { device: 'mouse', id: 0, x: 0.75, y: 0.4 };
+  for (const step of [
+    { input: [{ action: 'right', pressed: true }], pointers: [{ ...a, phase: 'down' }, { ...b, phase: 'down' }] },
+    { input: [{ action: 'right', pressed: false }], pointers: [{ ...b, phase: 'up' }] },
+    {},
+    { pointers: [{ ...left, phase: 'move' }] },
+    { pointers: [{ ...mouse, phase: 'down' }] },
+    { pointers: [{ ...left, phase: 'cancel' }] },
+    { pointers: [{ ...mouse, phase: 'up' }] },
+    { input: [{ action: 'add', pressed: true }, { action: 'add', pressed: false }],
+      pointers: [{ ...a, x: 0.75, phase: 'down' }, { ...left, phase: 'move' }, { ...left, phase: 'up' }] },
+  ]) {
+    p.command('capture-step', { advance: { steps: 1, ...step } });
+    p.tick();
+  }
+  assert.deepEqual(p.diagnostics, []);
+  const frames = p.events.filter(e => e.kind === 'frame').map(e => e.frame);
+  assert.deepEqual(frames.map(f => f.store.x), [105, 110, 115, 110, 110, 115, 115, 115]);
+  assert.deepEqual(frames.map(f => f.pointers.length), [2, 1, 1, 1, 2, 1, 0, 0]);
+  assert.equal(playtest.playtestSimulationStep(frames[7]), playtest.playtestSimulationStep(frames[6]) + 1);
+  assert.equal(frames[7].store.score, 1);
+  const sorted = points => [...points].sort((a, b) => a.device.localeCompare(b.device) || a.id - b.id);
+  const expected = frames.map(f => sorted(f.pointers.map(({ device, id, x, y }) => ({ device, id, x, y }))));
+  assert.deepEqual(reads.map(r => sorted(r.points)), expected);
+  assert.deepEqual(reads[7].phases, ['down', 'move', 'up']);
+  await p.close(entry);
+
+  reads.length = 0;
+  const replay = project(code, scene);
+  const { entry: second } = await replay.start();
+  assert.equal(replay.command('prepare', { contract, initial, steps: frames.length }).kind, 'ack');
+  assert.equal(replay.command('source', { frames }).kind, 'ack');
+  assert.equal(replay.command('seek', { step: frames.length }).kind, 'ack');
+  replay.tick(frames.length);
+  assert.equal(replay.events.at(-1).kind, 'parked');
+  assert.deepEqual(replay.diagnostics, []);
+  assert.deepEqual(reads.map(r => sorted(r.points)), expected);
+  assert.equal(replay.x(), 115);
+  assert.equal(replay.score(), 'Score 1');
+  await replay.close(second);
+});
+
+test('only script handoff keeps a restored contact moving without a new press', async () => {
+  const code = touchMovement().replace('  assertions:', `  validateStoreCheckpoint: s =>
+    Object.keys(s).length === 2 && typeof s.x === 'number' && Number.isFinite(s.x) && s.x >= 0 && s.x <= 900 &&
+    typeof s.score === 'number' && Number.isSafeInteger(s.score) && s.score >= 0,
+  assertions:`);
+  const p = project(code);
+  const { entry } = await p.start();
+  const touch = { device: 'touch', id: 0, x: 0.75, y: 0.4 };
+  p.command('record', { manual: true });
+  p.command('capture-step', { advance: { steps: 1, pointers: [{ ...touch, phase: 'down' }] } });
+  p.tick();
+  const { frame } = p.events.find(e => e.kind === 'frame');
+  assert.equal(frame.store.x, 105);
+  await p.close(entry);
+
+  for (const script of [true, false]) {
+    const branch = project(code);
+    const { entry: next } = await branch.start();
+    branch.command('restore-checkpoint', { frame, steps: 1 });
+    EngineSession.for(branch.godot).pump();
+    await new Promise(resolve => setImmediate(resolve));
+    const restored = branch.events.at(-1);
+    assert.equal(restored.command, 'restore-checkpoint');
+    assert.equal(restored.kind, 'ack');
+    const ack = branch.command('takeover', { manual: true, step: 1, ...(script && { inputHandoff: 'script' }) });
+    assert.equal(ack.kind, 'ack');
+    for (const fromStep of [1, 2]) {
+      branch.command('capture-step', {
+        fromStep, ...(script && { takeoverRequest: ack.request }),
+        advance: { steps: 1, ...(script && fromStep === 2 && { pointers: [{ ...touch, phase: 'up' }] }) },
+      });
+      branch.tick();
+    }
+    assert.deepEqual(branch.diagnostics, []);
+    const frames = branch.events.filter(e => e.kind === 'frame').map(e => e.frame);
+    assert.deepEqual(frames.map(f => [f.store.x, f.pointers.length]), script ? [[110, 1], [110, 0]] : [[105, 0], [105, 0]]);
+    await branch.close(next);
+  }
+});
+
 test('scene restoration requires matching validation, projection and takeover support', async () => {
   const validate = () => true;
   for (const scene of [{validate}, {present() {}}, {rebuild() {}},
@@ -853,10 +965,27 @@ for (const method of ['schedule', 'timerDue']) {
   });
 }
 
+test('an expired activePointers cannot read a later tick or publish its staged score', async () => {
+  const code = editTick('if (late) late(); late = activePointers;', 'activePointers')
+    .replace('  bindStore,', '  bindStore, pointers: true,');
+  const p = project('let late;\n' + code);
+  const { entry } = await p.start();
+  p.command('record', { manual: true });
+  for (let i = 0; i < 2; i++) {
+    p.command('capture-step', { advance: { steps: 1, input: [{ action: 'add', pressed: true }, { action: 'add', pressed: false }] } });
+    p.tick();
+  }
+  assert.match(p.diagnostics.at(-1).message, /tick has ended/);
+  assert.deepEqual(p.events.filter(e => e.kind === 'frame').map(e => e.frame.step), [1]);
+  assert.equal(p.score(), 'Score 1');
+  await p.close(entry);
+});
+
 for (const [method, call, reason] of [
   ['readStorage', "readStorage('slot')", /readStorage requires storage/],
   ['writeStorage', "writeStorage('slot', 1)", /writeStorage requires storage/],
   ['random', "random('roll')", /random requires a configured seed/],
+  ['activePointers', 'activePointers()', /activePointers requires pointers: true/],
   ['pointerEvents', 'pointerEvents()', /pointerEvents requires pointers: true/],
 ]) {
   test(method + ' diagnoses missing configuration without publishing staged input', async () => {
