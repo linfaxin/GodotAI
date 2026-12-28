@@ -4,7 +4,7 @@ import test from 'node:test';
 import React from 'react';
 import ts from 'typescript';
 import { styledScore } from './playtest-acceptance.mjs';
-import { EngineNode, EngineSession } from '@godot-js/react/engine';
+import { EngineSession } from '@godot-js/react/engine';
 import * as game from '@godot-js/react/game';
 import * as playtest from '@godot-js/engine/playtest/game';
 import { createRuntimeBinding } from '@godot-js/engine/runtime';
@@ -17,6 +17,8 @@ const app = source('App.tsx');
 const inputRule = /\bonInput\s*\(\s*\{[^}]*\}\s*\)\s*\{/;
 const tickRule = /\btick\s*\(\s*\{[^}]*\}\s*\)\s*\{/;
 const counter = source('../playtest-starter/App.tsx');
+const fontColor = 'theme_override_colors/font_color';
+const fontSize = 'theme_override_font_sizes/font_size';
 const codes = { ArrowLeft: 1, ArrowRight: 2, KeyA: 65, KeyD: 68, KeyJ: 74, Space: 32,
   KeyW: 87, KeyS: 83, ArrowUp: 4194320, Enter: 4194309 };
 
@@ -24,8 +26,27 @@ const codes = { ArrowLeft: 1, ArrowRight: 2, KeyA: 65, KeyD: 68, KeyJ: 74, Space
 function project(appSource = app, scene, controlled = true) {
   const f = fixture(), g = f.godot, events = [], diagnostics = [];
   let driver, frame = 0;
+  g.Color = class Color {
+    constructor(hex) {
+      this.r = parseInt(hex.slice(1, 3), 16) / 255;
+      this.g = parseInt(hex.slice(3, 5), 16) / 255;
+      this.b = parseInt(hex.slice(5, 7), 16) / 255;
+      this.a = 1;
+    }
+  };
+  g.Label = class Label extends g.Label {
+    constructor() {
+      super();
+      this.properties[fontColor] = null;
+      this.properties[fontSize] = null;
+    }
+  };
   g.ColorRect = class ColorRect extends g.Node {
-    constructor() { super(); this.properties.size = new g.Vector2(); }
+    constructor() {
+      super();
+      this.properties.size = new g.Vector2();
+      this.properties.color = new g.Color('#ffffff');
+    }
   };
   g.InputEvent = { DEVICE_ID_EMULATION: -1 };
   for (const type of ['InputEventKey', 'InputEventMouseButton', 'InputEventMouseMotion', 'InputEventScreenTouch', 'InputEventScreenDrag'])
@@ -41,7 +62,7 @@ function project(appSource = app, scene, controlled = true) {
   g.ResourceLoader = { load: () => ({ instantiate: () => driver = new modules['./Driver'].default() }) };
   Object.assign(g.Engine, { time_scale: 1, physics_ticks_per_second: 60,
     get_physics_frames: () => frame, get_process_frames: () => frame, get_frames_drawn: () => frame });
-  const modules = { './level': scene, react: React, godot: g, '@godot-js/react/game': game, '@godot-js/react/engine': { EngineNode } };
+  const modules = { './level': scene, react: React, godot: g, '@godot-js/react/game': game };
   for (const file of ['Driver.ts', 'App.tsx', 'start.ts']) {
     const { outputText } = ts.transpileModule(file === 'App.tsx' ? appSource : source(file), { fileName: file,
       compilerOptions: { jsx: ts.JsxEmit.React, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
@@ -79,7 +100,9 @@ function project(appSource = app, scene, controlled = true) {
   }
   const node = type => f.container.children.find(child => child instanceof type);
   const x = () => node(g.ColorRect).properties.position.x;
-  const score = () => node(g.Label).properties.text;
+  const scoreLabel = () => f.container.children.find(child =>
+    child instanceof g.Label && /^Score \d+$/.test(child.properties.text));
+  const score = () => (scoreLabel() ?? node(g.Label)).properties.text;
   async function drain() {
     for (let i = 0; i < 4; i++) {
       await host.drainClose();
@@ -118,7 +141,7 @@ function project(appSource = app, scene, controlled = true) {
     assert.equal(host.closeProgress().status, 'complete');
     if (driver) assert.equal(f.calls.filter(([method, node]) => method === 'queue_free' && node === driver).length, 1);
   }
-  return { godot: g, start, close, command, live, post, tick, x, score, record, key, sampler, events, diagnostics };
+  return { godot: g, node, scoreLabel, start, close, command, live, post, tick, x, score, record, key, sampler, events, diagnostics };
 }
 
 test('ordinary previews play native scenes without a post-solve callback', async () => {
@@ -216,18 +239,71 @@ test('JSX starts at zero, merges keys in either release order and isolates resta
   }
 });
 
+test('styling a multiline score preserves other labels and ignores unrelated README examples', () => {
+  const hint = '<Text x={10} y={60} text="Help" />';
+  const score = '<Text\n  x={24} y={24}\n  text={`Score ${score}`}\n/>';
+  const example = score.replace('/>', '  fontSize={20}\n/>');
+  const readme = ['```tsx', hint, '```', '```tsx', example, '```'].join('\n');
+  assert.equal(styledScore(hint + score, readme), hint + example);
+});
+
 test('the README score example styles the native label and keeps its text bound to the Store', async () => {
   const p = project(styledScore(app, source('README.md')));
-  const theme = {};
-  p.godot.Color = class Color { constructor(...rgba) { this.rgba = rgba; } };
-  p.godot.Label.prototype.add_theme_font_size_override = (key, value) => { theme[key] = value; };
-  p.godot.Label.prototype.add_theme_color_override = (key, value) => { theme[key] = value.rgba; };
   const { entry } = await p.start();
-  assert.deepEqual(theme, { font_size: 20, font_color: [1, 0.8, 0.3, 1] });
+  const label = p.scoreLabel();
+  assert.equal(label.properties[fontSize], 20);
+  assert.deepEqual(label.properties[fontColor], new p.godot.Color('#ffcc55'));
   p.record();
   p.key('Space', true); p.post(); p.tick();
   assert.equal(p.score(), 'Score 1');
+  assert.equal(p.scoreLabel(), label);
+  assert.equal(label.properties[fontSize], 20);
   await p.close(entry);
+});
+
+test('styles can change or drop independently on the same nodes and reset on restart', async () => {
+  const p = project(app
+    .replace('text={`Score ${score}`}', '$& color={[undefined, "#FfCc55", undefined, "#123456"][score]} fontSize={[undefined, 20, 24][score]}')
+    .replace('<Rect ', '<Rect color={score === 1 ? "#38bdf8" : undefined} '));
+  const { Color, ColorRect } = p.godot;
+  const { entry } = await p.start();
+  const label = p.scoreLabel(), rect = p.node(ColorRect);
+  function check(color, size, fill = '#ffffff') {
+    assert.equal(p.scoreLabel(), label);
+    assert.equal(p.node(ColorRect), rect);
+    assert.deepEqual(label.properties[fontColor], color ? new Color(color) : null);
+    assert.equal(label.properties[fontSize], size);
+    assert.deepEqual(rect.properties.color, new Color(fill));
+  }
+  function add() {
+    p.key('Space', true); p.key('Space', false); p.tick();
+  }
+  check(null, null);
+  add(); check('#ffcc55', 20, '#38bdf8');
+  add(); check(null, 24);
+  add(); check('#123456', null);
+  add(); check(null, null);
+  await p.close(entry);
+  const next = await p.start();
+  assert.notEqual(p.scoreLabel(), label);
+  assert.equal(p.scoreLabel().properties[fontColor], null);
+  assert.equal(p.scoreLabel().properties[fontSize], null);
+  assert.deepEqual(p.node(ColorRect).properties.color, new Color('#ffffff'));
+  await p.close(next.entry);
+});
+
+test('invalid game styles identify the component and property and release the failed root', async () => {
+  for (const [component, property, values, error] of [
+    ['Text', 'color', ['null', '"#fff"', '"#aa22zz"', '123'], /Text\.color expects #RRGGBB/],
+    ['Rect', 'color', ['"#ffff00ff"', '" #ffffff"', '"ffcc55"'], /Rect\.color expects #RRGGBB/],
+    ['Text', 'fontSize', ['null', '0', '-1', '1.5', 'NaN', 'Infinity', '2147483648'], /Text\.fontSize.*1\.\.2147483647/],
+  ]) {
+    for (const value of values) {
+      const p = project(app.replace(`<${component}`, `<${component} ${property}={${value}}`));
+      await assert.rejects(p.start(), error);
+      await p.close();
+    }
+  }
 });
 
 test('editing only App.tsx changes speed, key bindings and target in the recorded frames', async () => {

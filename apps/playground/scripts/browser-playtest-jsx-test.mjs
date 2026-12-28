@@ -58,6 +58,7 @@ await runStoreCase({ site, out, name: 'jsx' }, async ({
   }
   const first = await sample('initial', 100);
   assert(first.square && first.visible > 10, 'The initial player and score must be visible');
+  const labelCount = await assertVisibleLabels(call);
   const frame = async (minimum, held, x) => (await page.waitForFunction(({ minimum, held, x }) =>
     globalThis.__playgroundWorkbench.inspect().events.findLast(event => event.kind === 'frame'
       && event.frame.step >= minimum && event.frame.store.score === 1
@@ -152,7 +153,7 @@ await runStoreCase({ site, out, name: 'jsx' }, async ({
   await canvas.focus();
   const styled = await sample('edited-initial', 100);
   assert(styled.orange > 10 && styled.height > first.height, 'Score 0 should be larger and orange');
-  await assertVisibleLabels(call, 1);
+  await assertVisibleLabels(call, labelCount);
   await page.keyboard.down('ArrowRight');
   await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.some(event =>
     event.kind === 'frame' && event.frame.store.x >= 112));
@@ -180,7 +181,7 @@ await runStoreCase({ site, out, name: 'jsx' }, async ({
     }
     total += 2;
   }
-  await assertVisibleLabels(call, 1);
+  await assertVisibleLabels(call, labelCount);
   const final = await sample('edited-scored', moved.store.x);
   assert(final.orange > 10 && final.square);
   assert.notDeepEqual(final.score, styled.score);

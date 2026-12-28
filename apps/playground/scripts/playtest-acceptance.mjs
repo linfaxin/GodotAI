@@ -19,12 +19,13 @@ export function waitForStarterPreview(page) {
 
 // Exercise the copyable score example in both the Driver fixture and the real project importer.
 export function styledScore(source, readme) {
-  const snippets = [...readme.matchAll(/```tsx\n([\s\S]*?)\n```/g)].map(match => match[1]);
-  const label = snippets.find(code => code.startsWith('<EngineNode '));
-  const importLabel = snippets.find(code => code.includes('function styleScore('));
-  assert(importLabel && label, 'Missing score example in the template README');
-  assert.match(source, /<Text .*?\/>/);
-  return importLabel + '\n' + source.replace(', Text }', ' }').replace(/<Text .*?\/>/, label);
+  function scoreTag(code, file) {
+    const labels = (code.match(/<Text\b[\s\S]*?\/>/g) ?? []).filter(tag => tag.includes('`Score ${score}`'));
+    assert.equal(labels.length, 1, 'Expected one score label in ' + file);
+    return labels[0];
+  }
+  const snippets = [...readme.matchAll(/```tsx\r?\n([\s\S]*?)\r?\n```/g)].map(match => match[1]);
+  return source.replace(scoreTag(source, 'App.tsx'), scoreTag(snippets.join('\n'), 'README.md'));
 }
 
 // The native observer exposes CanvasItem visibility. Label text is not an exported property.
@@ -32,11 +33,13 @@ export async function assertVisibleLabels(call, count) {
   const { activeRunId: runId } = await call('get_project_context');
   const { nodes } = await call('get_runtime_tree', { runId, depth: 6 });
   const labels = nodes.filter(node => node.type === 'Label');
-  assert.equal(labels.length, count);
+  assert(labels.length > 0, 'Expected a visible label');
+  if (count !== undefined) assert.equal(labels.length, count);
   for (const { path } of labels) {
     const { properties } = await call('inspect_runtime_node', { runId, path, properties: ['visible'] });
     assert.deepEqual(properties, [{ name: 'visible', value: true }]);
   }
+  return labels.length;
 }
 
 /** Isolated editor and preview origins. Always write the failing candidate and diagnostics as well. */

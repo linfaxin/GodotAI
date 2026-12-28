@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {buildFrontend} from './build-frontend.mjs';
+import {styledScore} from './playtest-acceptance.mjs';
 import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
 import {newEngineReactProject,defaultProject,demoProject} from '../src/project-templates.ts';
 import {legacyDefaultProject} from './fixtures/legacy-project.mjs';
@@ -204,6 +205,10 @@ test('JSX playtest ships a standalone React project opening App.tsx', {timeout:9
   assert.doesNotMatch(onlyInput,/\btick\s*\(/);
   assert.doesNotMatch(onlyTick,/\bonInput\s*\(/);
   await compile(app);
+  const styled = styledScore(app, files['/README.md']).replace('<Rect ', '<Rect color="#38bdf8" ');
+  await compile(styled);
+  await reject(styled.replace('fontSize={20}', 'fontSize="20"'), /number/);
+  await reject(styled.replace('color="#38bdf8"', 'color={123}'), /string/);
   await compile(counterApp);
   await compile(counterApp.replace('count: number', 'count: number, active: boolean')
    .replace('count: 0', 'count: 0, active: false')

@@ -20,7 +20,8 @@ const godot = {
   PhysicsTestMotionParameters2D:Node, PhysicsTestMotionResult2D:Node, PhysicsShapeQueryParameters2D:Node,
 };
 function load(name, overrides = {}) {
-  const source = readFileSync(new URL('../playtest-template-' + name + '.ts',import.meta.url),'utf8');
+  const path = '../playtest-template' + (name.includes('/') ? '-' : '/') + name + '.ts';
+  const source = readFileSync(new URL(path,import.meta.url),'utf8');
   const {outputText} = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}});
   const exports = {};
   const modules = {godot,
@@ -67,19 +68,24 @@ test('Store Jump projects body positions and checks native float precision and f
   assert.throws(()=>instance.presentFrame(state,{...native,body:{...native.body,floorNormal:{x:0,y:-1}}}));
 });
 
-test('Store Jump reads the height of a static horizontal Goal and releases an invalid level', async () => {
-  const scene = readFileSync(new URL('../playtest-template-store/main.tscn', import.meta.url), 'utf8');
-  const children = parseSceneText(scene, { worldValues: true })
-    .filter(section => section.name === 'node' && section.attributes.parent === '.');
-  const goal = children.find(node => node.attributes.name === 'Goal');
-  assert.equal(children.find(node => node.attributes.name === 'Player')?.attributes.type, 'CharacterBody2D');
-  assert.equal(goal?.attributes.type, 'Line2D');
-  assert.deepEqual(goal.properties.position, { x: 0, y: 184 });
-  assert.deepEqual(goal.properties.points, [{ x: 24, y: 0 }, { x: 616, y: 0 }]);
+class Line2D {
+  constructor(y) { this.position = { y }; }
+}
 
-  class Line2D {
-    constructor(y) { this.position = { y }; }
-  }
+for (const [directory, height] of [['playtest-template', 160], ['playtest-template-store', 184]]) {
+  test(`${directory} places Player and a horizontal Goal in the same coordinate space`, () => {
+    const scene = readFileSync(new URL(`../${directory}/main.tscn`, import.meta.url), 'utf8');
+    const children = parseSceneText(scene, { worldValues: true })
+      .filter(section => section.name === 'node' && section.attributes.parent === '.');
+    const goal = children.find(node => node.attributes.name === 'Goal');
+    assert.equal(children.find(node => node.attributes.name === 'Player')?.attributes.type, 'CharacterBody2D');
+    assert.equal(goal?.attributes.type, 'Line2D');
+    assert.deepEqual(goal.properties.position, { x: 0, y: height });
+    assert.deepEqual(goal.properties.points, [{ x: 24, y: 0 }, { x: 616, y: 0 }]);
+  });
+}
+
+test('Store Jump reads the height of a static horizontal Goal and releases an invalid level', async () => {
   const player = {
     drop(body, delta) { assert.equal(this, player); return { y: body.y + delta }; },
     movePlayer(pose) { assert.equal(this, player); return pose; },
@@ -122,6 +128,66 @@ test('Store Jump reads the height of a static horizontal Goal and releases an in
   }
 });
 
+test('native jump releases invalid levels and passes the next Goal height to the game', async () => {
+  let goal, mounted, releases = 0;
+  const mount = {
+    add_child(level) { mounted = level; releases = 0; },
+    remove_child(level) { assert.equal(mounted, level); mounted = null; },
+  };
+  const player = {};
+  const instantiate = () => ({
+    get_node: path => String(path) === 'Player' ? player : null,
+    get_node_or_null(path) {
+      assert(path instanceof api.NodePath);
+      assert.equal(String(path), 'Goal');
+      return goal;
+    },
+    get_parent: () => mount,
+    queue_free() { releases++; },
+  });
+  const api = { Line2D, NodePath: String, ResourceLoader: { load: () => ({ instantiate }) } };
+  const { start } = load('start', {
+    godot: api, './mount': load('jsx/mount', { godot: api }),
+    './App': { createGame(actual, height) {
+      assert.equal(actual, player);
+      assert.equal(height, goal.position.y);
+      return async () => async () => {};
+    } },
+  });
+  for (const invalid of [null, { position: { y: 160 } }, new Line2D(NaN)]) {
+    goal = invalid;
+    await assert.rejects(start({ mount }), /Goal.*Line2D.*position.y/);
+    assert.equal(mounted, null);
+    assert.equal(releases, 1);
+  }
+  for (const height of [160, 184]) {
+    goal = new Line2D(height);
+    const close = await start({ mount });
+    assert(mounted);
+    await close();
+    assert.equal(mounted, null);
+    assert.equal(releases, 1);
+  }
+});
+
+const nativeJump = '../playtest-template/App.tsx';
+test('native jump requires strict crossing and keeps the target reached after landing', () => {
+  const createGame = jumpGame(nativeJump);
+  const player = { position: {}, is_on_floor: () => true, movePlayer() {} };
+  for (const height of [160, 184]) {
+    const game = createGame(player, height, () => 0);
+    const state = structuredClone(game.bindStore);
+    for (const [offset, expected] of [[1, false], [0, false], [-1, true], [1, true]]) {
+      player.position.y = height + offset;
+      game.tick({
+        input: { edges: [], held: () => false }, read: () => state, delta: 1 / 60,
+        timerDue: () => false, commitChange: (_, edit) => edit(state),
+      });
+      assert.equal(game.assertions.reachedTarget.test(state), expected);
+    }
+  }
+});
+
 const jumpApps = [['../playtest-template-store/App.tsx', 300], ['../../../examples/store-jump/game/src/App.tsx', 360]];
 function jumpGame(path, withW = false) {
   const { newRound } = load('store/Player');
@@ -137,15 +203,15 @@ function jumpGame(path, withW = false) {
   const exports = {};
   const modules = { react: React, './Player': { newRound }, '@godot-js/react/game': {
     Text,
-    createGameStore: () => ({ useStore: select => select(newRound()) }),
+    createGameStore: initial => ({ bindStore: initial, useStore: select => select(initial) }),
     renderGame: (render, options) => ({ render, ...options }),
   } };
   new Function('exports', 'require', outputText)(exports, key => modules[key]);
   return exports.createGame;
 }
 
-test('both Store Jump HUDs use the first jump binding and the supplied goal height', async () => {
-  for (const [path] of jumpApps) {
+test('jump HUDs use the first jump binding and the supplied goal height', async () => {
+  for (const path of [nativeJump, ...jumpApps.map(([path]) => path)]) {
     for (const [withW, height, hint, y] of [[false, 184, 'Space', 155], [true, 160, 'W', 131]]) {
       const { render, actions } = jumpGame(path, withW)({}, height);
       assert.deepEqual(actions.jump, withW ? ['KeyW', 'Space', 'Gamepad0.Button0'] : ['Space', 'Gamepad0.Button0']);

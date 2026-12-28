@@ -27,6 +27,8 @@
 
 只有提供 `onInput` 且未开启指针时，才能单独交付输入而不推进物理时间。只有 `tick` 能用 `schedule(name, step + 12)` 安排计时、用 `timerDue(name)` 判断到期。回调内用 `read()` 读本步暂存状态，用 `commitChange('score', d => { d.score++ })` 提交变更。两种回调及修改函数都要同步执行，不返回值。断言要返回布尔值。
 
+在 `renderGame` 中为 `random(name)` 配置固定种子，如 `seed: 1`，取值为 1 到 4294967295 的整数。使用 `readStorage` 和 `writeStorage` 前传入初始存档，如 `storage: {}`。
+
 至少提供一项断言。每个动作至少绑定一个键，同一个键只能绑定一次。键盘支持 ArrowLeft、ArrowRight、ArrowUp、ArrowDown、KeyA、KeyD、KeyW、KeyS、KeyJ、KeyR、Space 和 Enter。录制采样还支持 Gamepad0.Button0、Gamepad0.Button13、Gamepad0.Button14 和 Gamepad0.Button15。纯指针项目可设置 `actions: {}`。计算复杂时可把纯函数提取到 `src/sim.ts`，由 App 调用。保留 `src/start.ts` 的单行转发和现有驱动。
 
 ## 按住画面左右移动
@@ -53,24 +55,13 @@
 
 ## 修改分数样式
 
-在 `src/App.tsx` 顶部增加以下代码，从原导入中移除 `Text`。用原生 Label 的主题覆盖设置字号和颜色。
+在 `src/App.tsx` 中只替换分数标签，保留原导入。按空格确认左上角的 20 号橙色文字从 `Score 0` 变成 `Score 1`。
 
 ```tsx
-import { EngineNode } from '@godot-js/react/engine'
-import { Color, Label, Vector2 } from 'godot'
-
-function styleScore(label: Label | null) {
-  label?.add_theme_font_size_override('font_size', 20)
-  label?.add_theme_color_override('font_color', new Color(1, 0.8, 0.3, 1))
-}
+<Text x={24} y={24} text={`Score ${score}`} fontSize={20} color="#ffcc55" />
 ```
 
-在 `Game` 中把原来的计分 `<Text ... />` 换成下面的组件，沿用已有的 `score`。确认左上角显示 20 号橙黄色文字，按空格后从 Score 0 变成 Score 1。
-
-```tsx
-<EngineNode ctor={Label} ref={styleScore}
-  native={{ position: new Vector2(24, 24), text: `Score ${score}` }} />
-```
+`Text` 和 `Rect` 的 `color` 接受 `#RRGGBB` 格式的颜色，例如给方块加上 `color="#38bdf8"`。`Text` 的 `fontSize` 使用 32 位有符号整数范围内的正整数。去掉属性或传入 `undefined` 可恢复主题或节点初值。
 
 ## 精确复验移动步数
 

@@ -14,6 +14,10 @@ Edit [src/App.tsx](../../apps/playground/playtest-template-jsx/App.tsx) and impo
 Keep the project's `start.ts`, `Driver.ts` and `driver.tscn` in place. The host
 calls the exported `start` for each run and supplies the Godot constructors.
 
+Both `Text` and `Rect` accept a six-digit hex `color` such as `"#ffcc55"`.
+`Text` also accepts a positive integer `fontSize`. Omit a style or pass
+`undefined` to restore the inherited label theme or the rectangle's initial color.
+
 Components use `useStore` to read published state. Synchronous rules use `read()`
 and `commitChange(reason, draft => { ... })` during the current callback.
 Define `onInput`, `tick`, or both. When both are present, `onInput` handles
