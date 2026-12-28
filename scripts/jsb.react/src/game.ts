@@ -53,8 +53,9 @@ export function Text({ x, y, text }: { x: number; y: number; text: string }): Re
 }
 
 const keyNames = {
-  ArrowLeft: 'KEY_LEFT', ArrowRight: 'KEY_RIGHT', ArrowDown: 'KEY_DOWN', KeyA: 'KEY_A',
-  KeyD: 'KEY_D', KeyJ: 'KEY_J', KeyR: 'KEY_R', Space: 'KEY_SPACE',
+  ArrowLeft: 'KEY_LEFT', ArrowRight: 'KEY_RIGHT', ArrowUp: 'KEY_UP', ArrowDown: 'KEY_DOWN',
+  KeyA: 'KEY_A', KeyD: 'KEY_D', KeyW: 'KEY_W', KeyS: 'KEY_S',
+  KeyJ: 'KEY_J', KeyR: 'KEY_R', Space: 'KEY_SPACE', Enter: 'KEY_ENTER',
   // These bindings are sampled by the capture host rather than Godot Key.
   'Gamepad0.Button0': null, 'Gamepad0.Button13': null, 'Gamepad0.Button14': null, 'Gamepad0.Button15': null,
 } as const;
@@ -88,8 +89,6 @@ type Step<S, A extends string> = {
   readonly input: { held(action: A): boolean };
   read(): Snapshot<S>;
   commitChange(reason: string, recipe: (draft: S) => undefined): void;
-  schedule(name: string, dueStep: number): void;
-  timerDue(name: string): boolean;
   random(name: string): number;
   enqueueNative(name: string, value: Value): void;
   readStorage(key: string): unknown;
@@ -103,6 +102,8 @@ type WithEdges<A extends string> = {
   };
 };
 type Tick = {
+  schedule(name: string, dueStep: number): void;
+  timerDue(name: string): boolean;
   readonly step: number;
   readonly delta: number;
   pointerEvents(): readonly Readonly<Pointer>[];
@@ -207,8 +208,11 @@ export function renderGame<S extends State, const M extends Actions>(
       Key: Parameters<typeof keyboard>[1];
       ResourceLoader: { load(path: string): { instantiate(): Driver | null } | null };
     };
-    const { keys, native } = keyboard(actions, godot.Key);
+    const actionNames = Object.keys(actions);
+    if (!pointers && !actionNames.length) throw Error('actions must be non-empty unless pointers is true');
     const checks = Object.entries(assertions);
+    if (!checks.length) throw Error('assertions must be non-empty');
+    const { keys, native } = keyboard(actions, godot.Key);
     const store = new ControlledPlaytestStore<S>(stateVersion, initial, seed, { storage });
     let scroll: ReturnType<typeof bindPlaytestScroll<S>> | undefined;
 
@@ -229,11 +233,17 @@ export function renderGame<S extends State, const M extends Actions>(
             input: { held(action) { check(); return held.has(action); } },
             read() { check(); return store.read(); },
             commitChange(reason, recipe) { check(); store.commitChange(reason, recipe); },
-            schedule(name, due) { check(); store.schedule(name, due); },
-            timerDue(name) { check(); return store.timerDue(name); },
             random(name) { check(); return store.random(name); },
-            readStorage(key) { check(); return store.readStorage(key); },
-            writeStorage(key, value) { check(); store.writeStorage(key, value); },
+            readStorage(key) {
+              check();
+              if (!storage) throw Error('readStorage requires storage');
+              return store.readStorage(key);
+            },
+            writeStorage(key, value) {
+              check();
+              if (!storage) throw Error('writeStorage requires storage');
+              store.writeStorage(key, value);
+            },
             external(name) { check(); return store.external(name); },
             enqueueNative(name, value) {
               check();
@@ -255,7 +265,16 @@ export function renderGame<S extends State, const M extends Actions>(
       if (onInput && edges.length) invoke('onInput', scope => onInput(withEdges(scope)));
       if (delta === undefined) return;
       if (tick) invoke('tick', (scope, check) => {
-        const clock = { step, delta, pointerEvents() { check(); return store.pointerEvents(); } };
+        const clock: Tick = {
+          step, delta,
+          schedule(name, due) { check(); store.schedule(name, due); },
+          timerDue(name) { check(); return store.timerDue(name); },
+          pointerEvents() {
+            check();
+            if (!pointers) throw Error('pointerEvents requires pointers: true');
+            return store.pointerEvents();
+          },
+        };
         return onInput ? tick({ ...scope, ...clock }) : tick({ ...withEdges(scope), ...clock });
       });
       scroll?.advance();
@@ -315,7 +334,7 @@ export function renderGame<S extends State, const M extends Actions>(
           historyRequirement: 'diagnostic',
           checkpointRetention: true, checkpointInPlace: true,
         } as const),
-        actions: Object.keys(actions),
+        actions: actionNames,
         assertions: Object.fromEntries(checks.map(([name, check]) => [name, check.kind])),
       },
       observe(state) {

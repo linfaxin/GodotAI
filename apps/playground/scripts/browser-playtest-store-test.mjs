@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { launchBrowser } from './browser-harness.mjs';
 import { checkPhysicsResume, seekPhysicsFrame } from './playtest-physics-seek.mjs';
 import { createStaticServer } from './serve.mjs';
-import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { assertVisibleLabels, runStoreCase, waitForStarterPreview } from './playtest-acceptance.mjs';
+import { recordPlaytest } from '../../../scripts/playtest-run.mjs';
+import { readPlaytestArchive, verifyPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const site = path.resolve(option('--site', 'apps/playground/dist'));
@@ -211,7 +213,7 @@ try {
   check('原画面浏览复用 Worker，拖动合并，无物理重跑', { baseline, at50 });
 
   await holdArchive('export-snapshot');
-  const viewingExport = page.waitForEvent('download');
+  const viewingExport = page.waitForEvent('download', { timeout: 90_000 });
   await press('export');
   await waitForHeldArchive();
   for (const name of ['step', 'path', 'view-slider']) assert(await input(name).isDisabled());
@@ -799,3 +801,120 @@ try {
   await browser.close();
   await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
 }
+
+// Run the handoff App and README over the same starter files shipped in the Kit.
+const out = path.join(output, 'handoff');
+await runStoreCase({ site, out, name: 'store-handoff' }, async ({
+  page, start, panel, press, status, canvas, call, pixels, download, checkArchive, report,
+}) => {
+  const example = new URL('../../../examples/store-jump/', import.meta.url);
+  const project = JSON.parse(await readFile(path.join(site, 'playtest/store-template.json'), 'utf8'));
+  for (const name of ['/README.md', '/src/App.tsx']) {
+    project.files[name] = await readFile(new URL('game' + name, example), 'utf8');
+  }
+  const app = project.files['/src/App.tsx'];
+  const scene = project.files['/main.tscn'];
+  const tests = JSON.parse(await readFile(new URL('tests/jump.json', example), 'utf8'));
+  const { steps } = tests.tests.find(test => test.name === 'running-jump');
+  const input = path.join(out, 'running-jump.json');
+  await writeFile(input, JSON.stringify({ steps }));
+  report.goals = [];
+  const traces = [];
+  for (const y of [184, 160]) {
+    const file = path.join(out, 'goal-' + y);
+    project.files['/main.tscn'] = scene.replace('position = Vector2(0, 184)', 'position = Vector2(0, ' + y + ')');
+    if (y === 160) assert.notEqual(project.files['/main.tscn'], scene);
+    await writeFile(file + '.json', JSON.stringify(project));
+    const capture = await recordPlaytest(file + '.json', { site, input, out: file + '.godotrecord' });
+    assert.equal(capture.ok, true);
+    const { archive, close } = await readPlaytestArchive(file + '.godotrecord', { stateOnly: true });
+    try {
+      checkArchive(archive);
+      assert.equal(archive.paths()[0].through, 44);
+      const frames = archive.frames('original', 1, 44);
+      assert.equal(Math.min(...frames.map(f => f.native.player.y)), 175);
+      assert.deepEqual([19, 20].map(step => frames[step - 1].native.player.y), [175, 175]);
+      assert.deepEqual([12, 13].map(step => frames[step - 1].store.score), [0, 6]);
+      assert.deepEqual([38, 39].map(step => frames[step - 1].store.player.grounded), [false, true]);
+      traces.push(frames.map(({ step, input, held, effects, native, store, assertions }) => {
+        const expected = y === 184 && step >= 12;
+        const { reachedTarget, ...state } = store;
+        const { reachedTarget: passed, ...checks } = assertions;
+        assert.equal(reachedTarget, expected, 'Goal ' + y + ' step ' + step);
+        assert.equal(passed, expected);
+        return { step, input, held, effects, native, state, checks };
+      }));
+    } finally { close(); }
+
+    const replay = await verifyPlaytestArchive(file + '.godotrecord', { screenshot: true });
+    assert.equal(replay.ok, true);
+    const { png } = replay.original.image;
+    await writeFile(file + '.png', Buffer.from(png, 'base64'));
+    // The right side contains only the line and its caption in this height range.
+    const visible = await page.evaluate(async png => {
+      const image = new Image();
+      image.src = 'data:image/png;base64,' + png;
+      await image.decode();
+      const ctx = new OffscreenCanvas(640, 360).getContext('2d');
+      const scale = Math.min(image.width / 640, image.height / 360);
+      ctx.drawImage(image, (image.width - 640 * scale) / 2, (image.height - 360 * scale) / 2,
+        640 * scale, 360 * scale, 0, 0, 640, 360);
+      const blue = y => ctx.getImageData(400, y, 1, 1).data[2];
+      const rows = Array.from({ length: 100 }, (_, i) => i + 110);
+      return {
+        line: rows.find(y => blue(y) > blue(110) + 20),
+        caption: rows.find(y => ctx.getImageData(472, y, 120, 1).data.some((v, i) => i % 4 === 0 && v > 160)),
+      };
+    }, png);
+    assert(Math.abs(visible.line - y) <= 2, JSON.stringify(visible));
+    assert(visible.caption > y - 30 && visible.caption < y - 10, JSON.stringify(visible));
+    report.goals.push({ y, ...visible, artifactId: capture.artifactId });
+  }
+  assert.deepEqual(traces[1], traces[0]);
+  for (const field of ['line', 'caption']) assert.equal(report.goals[0][field] - report.goals[1][field], 24);
+
+  project.files['/main.tscn'] = scene;
+  project.files['/src/App.tsx'] = app.replace("jump: ['Space',", "jump: ['KeyW', 'Space',");
+  assert.notEqual(project.files['/src/App.tsx'], app);
+  const edited = path.join(out, 'jump-w.json');
+  await writeFile(edited, JSON.stringify(project));
+  await start();
+  const previous = (await call('get_project_context')).projectId;
+  await page.locator('#import').setInputFiles(edited);
+  await page.waitForFunction(id => globalThis.godotPlayground.get_project_context().result.projectId !== id, previous);
+  await waitForStarterPreview(page);
+  await panel();
+  await press('record');
+  await status('正在录制。');
+  await canvas.focus();
+  await assertVisibleLabels(call, 3);
+  await pixels('jump-w');
+  await canvas.evaluate(el => {
+    const win = el.ownerDocument.defaultView;
+    Object.defineProperty(win.navigator, 'getGamepads', { value: () => [{
+      index: 0, id: 'test', connected: true, mapping: 'standard', axes: [], timestamp: 1,
+      buttons: [{ pressed: !!win.padDown, touched: !!win.padDown, value: win.padDown ? 1 : 0 }],
+    }] });
+  });
+  const pad = pressed => canvas.evaluate((el, value) => { el.ownerDocument.defaultView.padDown = value; }, pressed);
+  for (const [control, jumps] of [['KeyW', 1], ['Space', 2], ['Gamepad0.Button0', 3]]) {
+    if (jumps === 3) await pad(true);
+    else await page.keyboard.down(control);
+    await page.waitForFunction(({ control, jumps }) => globalThis.__playgroundWorkbench.inspect().events.some(e =>
+      e.kind === 'frame' && e.frame.store.jumps === jumps && !e.frame.store.player.grounded &&
+      e.frame.inputEvidence?.samples.some(s => s.control === control && s.phase === 'down')), { control, jumps });
+    if (jumps === 3) await pad(false);
+    else await page.keyboard.up(control);
+    await page.waitForFunction(jumps => globalThis.__playgroundWorkbench.inspect().events.some(e =>
+      e.kind === 'frame' && e.frame.store.jumps === jumps && e.frame.store.player.grounded && !e.frame.held.includes('jump')), jumps);
+    const last = await page.evaluate(() => globalThis.__playgroundWorkbench.inspect().events.findLast(e => e.kind === 'frame').frame);
+    assert.equal(last.store.score, 6);
+    await pixels('jump-' + jumps);
+  }
+  await panel();
+  await press('finish');
+  await status('录制结束');
+  const recording = path.join(out, 'jump-w.godotrecord');
+  await download(recording);
+  assert.equal((await verifyPlaytestArchive(recording)).ok, true);
+});

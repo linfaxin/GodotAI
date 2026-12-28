@@ -3,7 +3,6 @@ import { createGameStore, renderGame, Text } from '@godot-js/react/game';
 import Player, { newRound } from './Player';
 
 const { bindStore, useStore } = createGameStore(newRound());
-const targetY = 184; // Goal line in main.tscn
 
 const actions = {
   left: ['ArrowLeft', 'Gamepad0.Button14'],
@@ -13,7 +12,7 @@ const actions = {
 } as const;
 const key = (action: keyof typeof actions) => actions[action][0].replace(/^(Arrow|Key)/, '');
 
-function HUD() {
+function HUD({ targetY }: { targetY: number }) {
   const jumps = useStore(s => s.jumps);
   const score = useStore(s => s.score);
   return <>
@@ -23,8 +22,8 @@ function HUD() {
   </>;
 }
 
-export function createGame(player: Player) {
-  return renderGame(HUD, {
+export function createGame(player: Player, targetY: number) {
+  return renderGame(() => <HUD targetY={targetY} />, {
     bindStore,
     stateVersion: 'store-jump-v2',
     seed: 27931,

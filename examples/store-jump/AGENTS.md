@@ -36,9 +36,10 @@ echo "$RUN"
 
 ## 当前版本
 
-- Kit 压缩包 SHA-256 为 `4e9c6382e1873d9c9b18c27f9e9f35270162ef1c8f34cd3de0cb52365d4a37cf`。
-- 5 个用例共 104 项断言，交付版各例的 `capture.artifactId` 均为 `cbefc5407131927a0a171c5d467290912b0d3e602582b4cabab872bf46122948`。
-- `running-jump` 第 11 步仍在目标线下方，第 12 步角色中心越过目标线，`reachedTarget` 变为真。改线高时同步调整 `game/main.tscn` 的 Goal 和 `game/src/App.tsx` 的 `targetY`。
+- Kit 压缩包 SHA-256 为 `9c3c40db2fae19d1d9a2993fc2f4451046429f58d5c06671843805c2da2b284d`。
+- 5 个用例共 104 项断言，交付版各例的 `capture.artifactId` 均为 `48e9ccfd2cfe902e05aa0553862c69479c6c847b84b63670d7da49287a9c091d`。
+- `running-jump` 第 11 步仍在目标线下方，第 12 步角色中心越过目标线，`reachedTarget` 变为真。改线高只调 `game/main.tscn` 中 Goal 的 `position.y`，保留水平线的局部 y 为 0。提示和判定在启动时读取该高度。
 - `restart` 第 53 步检查重开复位，第 54 步检查再次起跳。第 52 步玩家是否刚好落地不影响重开，落地时机由 `running-jump` 验证。
 - `restart-timing` 第 25 步得 6 分，第 26 步保持，第 27 步按 R 清零。后续一局第 42 步得 5 分，第 83 步应为 2 跳、5 分。
-- 同一步内按下并松开方向键，仍按一次移动处理。失焦或接管导致的强制释放不算短按。实体手柄未测。
+- 同一步内按下并松开方向键，仍按一次移动处理。失焦或接管导致的强制释放不算短按。
+- 默认键位保持不变。候选将 `jump` 设为 `['KeyW', 'Space', 'Gamepad0.Button0']` 后，提示显示 W。Chromium 实测 W、空格和模拟手柄按钮依次起跳，最终为 3 跳、6 分，录制重演通过。实体手柄未测。

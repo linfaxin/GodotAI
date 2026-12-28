@@ -17,6 +17,28 @@ export function waitForStarterPreview(page) {
   });
 }
 
+// Exercise the copyable score example in both the Driver fixture and the real project importer.
+export function styledScore(source, readme) {
+  const snippets = [...readme.matchAll(/```tsx\n([\s\S]*?)\n```/g)].map(match => match[1]);
+  const label = snippets.find(code => code.startsWith('<EngineNode '));
+  const importLabel = snippets.find(code => code.includes('function styleScore('));
+  assert(importLabel && label, 'Missing score example in the template README');
+  assert.match(source, /<Text .*?\/>/);
+  return importLabel + '\n' + source.replace(', Text }', ' }').replace(/<Text .*?\/>/, label);
+}
+
+// The native observer exposes CanvasItem visibility. Label text is not an exported property.
+export async function assertVisibleLabels(call, count) {
+  const { activeRunId: runId } = await call('get_project_context');
+  const { nodes } = await call('get_runtime_tree', { runId, depth: 6 });
+  const labels = nodes.filter(node => node.type === 'Label');
+  assert.equal(labels.length, count);
+  for (const { path } of labels) {
+    const { properties } = await call('inspect_runtime_node', { runId, path, properties: ['visible'] });
+    assert.deepEqual(properties, [{ name: 'visible', value: true }]);
+  }
+}
+
 /** Isolated editor and preview origins. Always write the failing candidate and diagnostics as well. */
 export async function runStoreCase({ site, out, name, hasTouch = false }, run) {
   await mkdir(out, {recursive:true});

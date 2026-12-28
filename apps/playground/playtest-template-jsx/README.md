@@ -25,9 +25,30 @@
 | 只写 `onInput` | 按顺序处理 `input.edges`，也能读 `input.held(action)`。 |
 | 只写 `tick` | 在物理步中读取 `input.edges` 和 `input.held(action)`，不支持纯输入帧。 |
 
-提供 `onInput` 且未开启指针时，纯输入帧只交付输入，不推进物理时间。开启 `pointers: true` 后必须提供 `tick`，所有输入都随物理步交付，不支持纯输入帧。只有 `tick` 能读取 `pointerEvents()`。回调内用 `read()` 读本步暂存状态，用 `commitChange('score', d => { d.score++ })` 提交变更。两种回调及修改函数都要同步执行，不返回值。断言要返回布尔值。
+提供 `onInput` 且未开启指针时，纯输入帧只交付输入，不推进物理时间。开启 `pointers: true` 后必须提供 `tick`，所有输入都随物理步交付，不支持纯输入帧。只有 `tick` 能读取 `pointerEvents()`，也只有它能用 `schedule(name, step + 12)` 安排计时、用 `timerDue(name)` 判断到期。回调内用 `read()` 读本步暂存状态，用 `commitChange('score', d => { d.score++ })` 提交变更。两种回调及修改函数都要同步执行，不返回值。断言要返回布尔值。
 
-每个动作至少绑定一个键，同一个键只能绑定一次。键盘支持 ArrowLeft、ArrowRight、ArrowDown、KeyA、KeyD、KeyJ、KeyR 和 Space。录制采样还支持 Gamepad0.Button0、Gamepad0.Button13、Gamepad0.Button14 和 Gamepad0.Button15。纯指针项目可设置 `actions: {}`。计算复杂时可把纯函数提取到 `src/sim.ts`，由 App 调用。保留 `src/start.ts` 的单行转发和现有驱动。
+至少提供一项断言。每个动作至少绑定一个键，同一个键只能绑定一次。键盘支持 ArrowLeft、ArrowRight、ArrowUp、ArrowDown、KeyA、KeyD、KeyW、KeyS、KeyJ、KeyR、Space 和 Enter。录制采样还支持 Gamepad0.Button0、Gamepad0.Button13、Gamepad0.Button14 和 Gamepad0.Button15。纯指针项目可设置 `actions: {}`。计算复杂时可把纯函数提取到 `src/sim.ts`，由 App 调用。保留 `src/start.ts` 的单行转发和现有驱动。
+
+## 修改分数样式
+
+在 `src/App.tsx` 顶部增加以下代码，从原导入中移除 `Text`。用原生 Label 的主题覆盖设置字号和颜色。
+
+```tsx
+import { EngineNode } from '@godot-js/react/engine'
+import { Color, Label, Vector2 } from 'godot'
+
+function styleScore(label: Label | null) {
+  label?.add_theme_font_size_override('font_size', 20)
+  label?.add_theme_color_override('font_color', new Color(1, 0.8, 0.3, 1))
+}
+```
+
+在 `Game` 中把原来的计分 `<Text ... />` 换成下面的组件，沿用已有的 `score`。确认左上角显示 20 号橙黄色文字，按空格后从 Score 0 变成 Score 1。
+
+```tsx
+<EngineNode ctor={Label} ref={styleScore}
+  native={{ position: new Vector2(24, 24), text: `Score ${score}` }} />
+```
 
 ## 精确复验移动步数
 

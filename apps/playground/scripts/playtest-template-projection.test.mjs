@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
+import React from 'react';
+import { parseSceneText } from '@godot-js/project-tools/scene-text';
+import { Text } from '@godot-js/react/game';
+import fixture from '../../../scripts/jsb.react/tests/engine-native-fixture.cjs';
 // Exercise the shipped template callbacks. Browser tests cover the real Godot solver and draw fences.
 class Node {
   queue_redraw() {}
@@ -15,12 +19,12 @@ const godot = {
   PhysicsServer2D:{BodyState:{},BodyMode:{}}, PhysicsServer3D:{BodyState:{},has_method:()=>false},
   PhysicsTestMotionParameters2D:Node, PhysicsTestMotionResult2D:Node, PhysicsShapeQueryParameters2D:Node,
 };
-function load(name) {
+function load(name, overrides = {}) {
   const source = readFileSync(new URL('../playtest-template-' + name + '.ts',import.meta.url),'utf8');
   const {outputText} = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}});
   const exports = {};
   const modules = {godot,
-    './PhysicsCheckpoint2D':{supportsPhysicsCheckpoint2D:()=>false}};
+    './PhysicsCheckpoint2D':{supportsPhysicsCheckpoint2D:()=>false}, ...overrides};
   new Function('exports','require',outputText)(exports,key=>modules[key]);
   return exports;
 }
@@ -63,18 +67,109 @@ test('Store Jump projects body positions and checks native float precision and f
   assert.throws(()=>instance.presentFrame(state,{...native,body:{...native.body,floorNormal:{x:0,y:-1}}}));
 });
 
+test('Store Jump reads the height of a static horizontal Goal and releases an invalid level', async () => {
+  const scene = readFileSync(new URL('../playtest-template-store/main.tscn', import.meta.url), 'utf8');
+  const children = parseSceneText(scene, { worldValues: true })
+    .filter(section => section.name === 'node' && section.attributes.parent === '.');
+  const goal = children.find(node => node.attributes.name === 'Goal');
+  assert.equal(children.find(node => node.attributes.name === 'Player')?.attributes.type, 'CharacterBody2D');
+  assert.equal(goal?.attributes.type, 'Line2D');
+  assert.deepEqual(goal.properties.position, { x: 0, y: 184 });
+  assert.deepEqual(goal.properties.points, [{ x: 24, y: 0 }, { x: 616, y: 0 }]);
+
+  class Line2D {
+    constructor(y) { this.position = { y }; }
+  }
+  const player = {};
+  for (const node of [null, { position: { y: 184 } }, new Line2D(NaN), new Line2D(160)]) {
+    const mount = { add_child() {}, remove_child(child) { assert.equal(child, level); } };
+    let freed = 0;
+    const level = {
+      get_node: path => ({ Player: player, Goal: node })[path],
+      get_parent: () => mount,
+      queue_free() { freed++; },
+    };
+    const api = { Line2D, NodePath: String, ResourceLoader: { load: () => ({ instantiate: () => level }) } };
+    const { start } = load('store/start', {
+      godot: api, './mount': load('jsx/mount', { godot: api }), './Player': load('store/Player'),
+      './App': { createGame(actual, height) {
+        assert.equal(actual, player);
+        assert.equal(height, 160);
+        return async () => async () => {};
+      } },
+    });
+    if (node?.position.y === 160) {
+      const close = await start({ mount });
+      assert.equal(freed, 0);
+      await close();
+    } else await assert.rejects(start({ mount }), /Goal.*Line2D.*position.y/);
+    assert.equal(freed, 1);
+  }
+});
+
+const jumpApps = [['../playtest-template-store/App.tsx', 300], ['../../../examples/store-jump/game/src/App.tsx', 360]];
+function jumpGame(path, withW = false) {
+  const { newRound } = load('store/Player');
+  let source = readFileSync(new URL(path, import.meta.url), 'utf8');
+  if (withW) {
+    const edited = source.replace("jump: ['Space',", "jump: ['KeyW', 'Space',");
+    assert.notEqual(edited, source);
+    source = edited;
+  }
+  const { outputText } = ts.transpileModule(source, { fileName: 'App.tsx', compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React,
+  } });
+  const exports = {};
+  const modules = { react: React, './Player': { newRound }, '@godot-js/react/game': {
+    Text,
+    createGameStore: () => ({ useStore: select => select(newRound()) }),
+    renderGame: (render, options) => ({ render, ...options }),
+  } };
+  new Function('exports', 'require', outputText)(exports, key => modules[key]);
+  return exports.createGame;
+}
+
+test('both Store Jump HUDs use the first jump binding and the supplied goal height', async () => {
+  for (const [path] of jumpApps) {
+    for (const [withW, height, hint, y] of [[false, 184, 'Space', 155], [true, 160, 'W', 131]]) {
+      const { render, actions } = jumpGame(path, withW)({}, height);
+      assert.deepEqual(actions.jump, withW ? ['KeyW', 'Space', 'Gamepad0.Button0'] : ['Space', 'Gamepad0.Button0']);
+      const f = fixture(), root = f.setup();
+      root.render(render());
+      const labels = [...f.objects].filter(node => node instanceof f.Label).map(node => node.properties);
+      const text = labels.map(label => label.text).join(' ').replace(/\s+/g, ' ');
+      assert.match(text, new RegExp(`\\b${hint} · Jump\\b`));
+      assert.match(text, /\bJumps 0 · Score 0\b/);
+      assert.equal(labels.find(label => label.text === 'Jump target')?.position.y, y);
+      root.shutdown();
+      await f.flushDeletes();
+    }
+  }
+});
+
+test('both Store Jump games use the supplied goal height for reachedTarget', () => {
+  const { newRound } = load('store/Player');
+  const player = { movePlayer: pose => ({ ...pose, y: 175, grounded: false }), inZone: () => false };
+  for (const [path] of jumpApps) {
+    const createGame = jumpGame(path);
+    for (const [height, expected] of [[184, true], [160, false]]) {
+      const { tick, assertions } = createGame(player, height);
+      const draft = newRound();
+      tick({
+        input: { edges: [], held: () => false }, read: newRound, step: 1, delta: 1 / 60,
+        external: () => [], timerDue: () => false, commitChange: (_, edit) => edit(draft),
+      });
+      assert.equal(draft.reachedTarget, expected, `${path} Goal y=${height}`);
+      assert.equal(assertions.reachedTarget.test(draft), expected);
+    }
+  }
+});
+
 test('Store Jump counts a complete tap once, cancels opposite inputs and ignores forced releases', () => {
   const {newRound} = load('store/Player');
-  for (const [path, speed] of [['../playtest-template-store/App.tsx',300], ['../../../examples/store-jump/game/src/App.tsx',360]]) {
-    const source = readFileSync(new URL(path,import.meta.url),'utf8');
-    const {outputText} = ts.transpileModule(source,{fileName:'App.tsx',compilerOptions:{
-      module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React,
-    }});
-    const exports = {};
-    const modules = {'./Player':{newRound},'@godot-js/react/game':{createGameStore:()=>({}),renderGame:(_,options)=>options}};
-    new Function('exports','require',outputText)(exports,key=>modules[key]);
+  for (const [path, speed] of jumpApps) {
     let vx;
-    const { tick } = exports.createGame({movePlayer(pose,x) { vx=x; return pose; },inZone:()=>false});
+    const { tick } = jumpGame(path)({ movePlayer(pose, x) { vx = x; return pose; }, inZone: () => false }, 184);
     function move(edges,held=[]) {
       vx = undefined;
       tick({input:{edges,held:key=>held.includes(key)},read:newRound,delta:1/60,step:1,external:()=>[],timerDue:()=>false,
