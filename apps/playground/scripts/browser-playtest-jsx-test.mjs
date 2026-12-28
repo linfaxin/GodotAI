@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { prepareNodeProject } from '@godot-js/project-tools/node';
+import { compileProject } from '@godot-js/project-tools/compiler';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { defaultTestDirectory } from './browser-harness.mjs';
-import { runStoreCase } from './playtest-acceptance.mjs';
+import { runStoreCase, waitForStarterPreview } from './playtest-acceptance.mjs';
 
 const { values } = parseArgs({ options: { site: { type: 'string' }, out: { type: 'string' } } });
 const site = path.resolve(values.site ?? defaultTestDirectory());
@@ -18,10 +20,40 @@ await runStoreCase({ site, out, name: 'jsx' }, async ({
   await press('jsx-template');
   await status('模板已打开');
   assert.equal(await page.evaluate(() => globalThis.__playgroundWorkbench.inspect().project.selected), '/src/App.tsx');
+  await press('close');
+  await page.locator('#project-menu summary').click();
+  const exported = path.join(out, 'jsx.json');
+  const projectDownload = page.waitForEvent('download');
+  await page.locator('#export').click();
+  await (await projectDownload).saveAs(exported);
+  const project = JSON.parse(await readFile(exported, 'utf8'));
+  assert.match(project.files['/src/App.tsx'], /from '@godot-js\/react\/game'/);
+  assert(!('/src/game.ts' in project.files));
+  await panel();
   await press('record');
   await status('正在录制。');
   await canvas.focus();
-  const first = await pixels('initial');
+  // Compare the score region on its own. A moving square cannot make a missing label pass.
+  async function sample(name, x) {
+    await pixels(name);
+    return page.evaluate(async ({ url, x }) => {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      const ctx = new OffscreenCanvas(960, 640).getContext('2d');
+      const scale = Math.min(image.width / 960, image.height / 640);
+      ctx.drawImage(image, (image.width - 960 * scale) / 2, (image.height - 640 * scale) / 2,
+        960 * scale, 640 * scale, 0, 0, 960, 640);
+      const score = Array.from(ctx.getImageData(20, 20, 100, 40).data);
+      const white = (x, y) => ctx.getImageData(x, y, 1, 1).data.slice(0, 3).every(channel => channel > 230);
+      return {
+        score, visible: score.filter((value, i) => i % 4 === 0 && value > 160).length,
+        square: [4, 20].every(dx => [164, 180].every(y => white(x + dx, y))),
+      };
+    }, { x, url: 'data:image/png;base64,' + await readFile(path.join(out, name + '.png'), 'base64') });
+  }
+  const first = await sample('initial', 100);
+  assert(first.square && first.visible > 10, 'The initial player and score must be visible');
   const frame = async (minimum, held, x) => (await page.waitForFunction(({ minimum, held, x }) =>
     globalThis.__playgroundWorkbench.inspect().events.findLast(event => event.kind === 'frame'
       && event.frame.step >= minimum && event.frame.store.score === 1
@@ -38,52 +70,108 @@ await runStoreCase({ site, out, name: 'jsx' }, async ({
   const settled = await frame(stopped.step + 4, false);
   assert(continued.store.x > right.store.x);
   assert.equal(settled.store.x, stopped.store.x);
-  assert.notEqual(await pixels('scored'), first);
+  const scored = await sample('scored', stopped.store.x);
+  assert(scored.visible > 10);
+  assert.notDeepEqual(scored.score, first.score);
 
   await page.keyboard.down('ArrowRight');
   const edge = await frame(settled.step + 1, true, 900);
   await page.keyboard.up('ArrowRight');
   const end = await frame(edge.step + 1, false);
-  await pixels('right-edge');
-  // Sample the white square's center in game coordinates, away from the score.
-  const center = await page.evaluate(async url => {
-    const image = new Image();
-    image.src = url;
-    await image.decode();
-    const ctx = new OffscreenCanvas(960, 640).getContext('2d');
-    ctx.drawImage(image, 0, 0, 960, 640);
-    return Array.from(ctx.getImageData(912, 172, 1, 1).data);
-  }, 'data:image/png;base64,' + await readFile(path.join(out, 'right-edge.png'), 'base64'));
-  assert.deepEqual(center, [255, 255, 255, 255], 'Player must remain visible at x=900');
-  await panel();
-  await press('finish');
-  await status('录制结束');
-  const file = path.join(out, 'jsx.godotrecord');
-  await download(file);
-
-  const { archive, close } = await readPlaytestArchive(file);
-  try {
-    checkArchive(archive);
-    assert.deepEqual(archive.header.initial.store, { x: 100, score: 0 });
-    assert.equal(archive.header.contract.checkpointVersion, undefined);
-    const through = archive.paths()[0].through;
-    const target = archive.frameTarget('original', through);
-    const edges = [];
-    for (let from = 1; from <= through; from += 128) {
-      for (const item of archive.frames('original', from, Math.min(from + 127, through))) {
-        assert.equal(item.assertions.scored, item.store.score > 0);
-        assert.equal(item.assertions.inBounds, true);
-        for (const edge of item.input) if (edge.action === 'right') edges.push(edge.pressed);
+  assert((await sample('right-edge', 900)).square, 'The entire player must remain visible at x=900');
+  async function finish(name, expected, speed, goal) {
+    await panel();
+    await press('finish');
+    await status('录制结束');
+    const file = path.join(out, name + '.godotrecord');
+    await download(file);
+    const { archive, close } = await readPlaytestArchive(file);
+    try {
+      checkArchive(archive);
+      assert.deepEqual(JSON.parse(archive.project()).files, project.files);
+      const request = await prepareNodeProject({
+        project: path.join(out, name + '.json'), release: path.join(site, 'engine-release.json'),
+      });
+      const compiled = await compileProject({ ...request, artifactSet: !!archive.header.artifactSet });
+      const packs = compiled.variant === 'pack-set' ? [...compiled.artifactSet.packs.keys()] : [compiled.receipt.packSha256];
+      report.builds ??= {};
+      report.builds[name] = {
+        node: { buildKey: compiled.buildKey, artifactId: compiled.artifactId, packs },
+        browser: { buildKey: archive.header.buildKey, artifactId: archive.header.artifactId, packs: archive.header.packs },
+      };
+      assert.equal(compiled.buildKey, archive.header.buildKey);
+      assert.equal(compiled.artifactId, archive.header.artifactId);
+      assert.deepEqual(packs.sort(), [...archive.header.packs].sort());
+      assert.deepEqual(archive.header.initial.store, { x: 100, score: 0 });
+      assert.equal(archive.header.contract.checkpointVersion, undefined);
+      const through = archive.paths()[0].through;
+      const target = archive.frameTarget('original', through);
+      const edges = [];
+      let x = 100;
+      for (let from = 1; from <= through; from += 128) {
+        for (const item of archive.frames('original', from, Math.min(from + 127, through))) {
+          assert.equal(item.assertions.scored, item.store.score >= goal);
+          assert.equal(item.assertions.inBounds, true);
+          for (const edge of item.input) if (edge.action === 'right') edges.push(edge.pressed);
+          if (item.kind === 'tick' && item.held.includes('right')) x = Math.min(900, x + speed / 60);
+          assert.equal(item.store.x, x, 'Unexpected movement at step ' + item.step);
+        }
       }
-    }
-    assert.deepEqual(edges, [true, false, true, false]);
-    assert.deepEqual(target.frame.store, end.store);
-    const address = await open(file);
-    const replay = await call('seek_playtest_frame', { ...address, step: through });
-    assert.equal(replay.parked.frameId, target.frameId);
-    assert.equal(replay.verification.outcome, 'verified');
-    assert.deepEqual(replay.verification.recoveryEvidence.strategy, { kind: 'input-replay', from: 0 });
-    assert.deepEqual(replay.verification.storeVerification.replayed, { first: 1, last: through });
-    report.end = { through, store: target.frame.store, verification: replay.verification };
-  } finally { close(); }
+      assert.deepEqual(edges, name === 'jsx' ? [true, false, true, false] : [true, false]);
+      assert.deepEqual(target.frame.store, expected);
+      const address = await open(file);
+      const replay = await call('seek_playtest_frame', { ...address, step: through });
+      assert.equal(replay.parked.frameId, target.frameId);
+      assert.equal(replay.verification.outcome, 'verified');
+      assert.deepEqual(replay.verification.recoveryEvidence.strategy, { kind: 'input-replay', from: 0 });
+      assert.deepEqual(replay.verification.storeVerification.replayed, { first: 1, last: through });
+      return { through, store: target.frame.store, verification: replay.verification };
+    } finally { close(); }
+  }
+  report.end = await finish('jsx', end.store, 300, 1);
+
+  // Reopen an author's copy through the normal project importer. Use physical keys:
+  // scripted 'add' actions cannot distinguish Space from its second binding.
+  await start();
+  const previous = (await call('get_project_context')).projectId;
+  project.files['/src/App.tsx'] = project.files['/src/App.tsx']
+    .replace('300 * delta', '360 * delta').replace("['Space']", "['Space', 'KeyJ']").replace('score > 0', 'score >= 2');
+  const edited = path.join(out, 'edited.json');
+  await writeFile(edited, JSON.stringify(project));
+  await page.locator('#import').setInputFiles(edited);
+  await page.waitForFunction(id => globalThis.godotPlayground.get_project_context().result.projectId !== id, previous);
+  await waitForStarterPreview(page);
+  await panel();
+  await press('record');
+  await status('正在录制。');
+  await canvas.focus();
+  await page.keyboard.down('ArrowRight');
+  await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events.some(event =>
+    event.kind === 'frame' && event.frame.store.x >= 112));
+  await page.keyboard.up('ArrowRight');
+  const moved = await (await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().events
+    .findLast(event => event.kind === 'frame' && event.frame.store.x > 100 && !event.frame.held.includes('right'))?.frame)).jsonValue();
+  let after = moved.step;
+  for (const [code, phase, score, edge] of [
+    ['Space', 'down', 1, true], ['KeyJ', 'down', 1], ['Space', 'up', 1],
+    ['KeyJ', 'up', 1, false], ['KeyJ', 'down', 2, true],
+  ]) {
+    await page.keyboard[phase](code);
+    const current = await (await page.waitForFunction(({ after, code, phase }) =>
+      globalThis.__playgroundWorkbench.inspect().events.findLast(event => event.kind === 'frame'
+        && event.frame.step > after && event.frame.inputEvidence?.samples.some(sample =>
+          sample.device === 'keyboard' && sample.control === code && sample.phase === phase))?.frame,
+    { after, code, phase })).jsonValue();
+    assert.equal(current.store.score, score);
+    assert.equal(current.assertions.scored, score >= 2);
+    assert.equal(current.held.includes('add'), edge !== false);
+    assert.deepEqual(current.input, edge === undefined ? [] : [{ action: 'add', pressed: edge }]);
+    after = current.step;
+  }
+  await page.keyboard.up('KeyJ');
+  const two = await sample('edited-scored', moved.store.x);
+  assert(two.visible > 10 && two.square);
+  assert.notDeepEqual(two.score, scored.score);
+  report.edited = await finish('edited', { x: moved.store.x, score: 2 }, 360, 2);
+  assert.notEqual(report.builds.jsx.browser.buildKey, report.builds.edited.browser.buildKey);
 });

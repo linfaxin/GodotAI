@@ -30,6 +30,10 @@
       "types": "./dist/engine.d.ts",
       "default": "./dist/engine.js"
     },
+    "./game": {
+      "types": "./dist/game.d.ts",
+      "default": "./dist/game.js"
+    },
     "./engine-components": {
       "types": "./dist/engine-components.d.ts",
       "default": "./dist/engine-components.js"
@@ -78,6 +82,7 @@
     "scheduler": "0.28.0"
   },
   "devDependencies": {
+    "@godot-js/engine": "workspace:*",
     "@types/react": "19.3.0",
     "typescript": "^6.0.3",
     "esbuild": "0.25.12"

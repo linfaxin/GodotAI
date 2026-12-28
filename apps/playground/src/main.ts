@@ -750,6 +750,9 @@ async function start(){
    const context=await loadReleaseContext();if(context.engineProfile!==siteEngineProfile)throw Error('E_SITE_ENGINE_PROFILE');
    const manifest=await loadEngineRelease();
    if(manifest.engine.version)engineLabel=manifest.engine.version+' · '+engineLabel;
+   const canSettle=manifest.runtimeAbi?.playtest===1||manifest.runtimeAbi?.inputScript===1;
+   $('playtest-platform-template').hidden=!canSettle;
+   $('playtest-rigid-body-template').hidden=!canSettle;
    $('playtest-jolt-template').hidden=!manifest.build?.engineRecipe?.patches?.some(patch=>patch.patchId==='godotjs-playtest-jolt-v1');
    methodExampleAvailable=manifest.api.authoring?.runtimeMethod===true&&manifest.runtimeAbi?.runtimeCall===1 &&
     new URL(location.href).searchParams.get('presentationBackend')!=='bitmap';

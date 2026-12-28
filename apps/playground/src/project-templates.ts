@@ -96,7 +96,9 @@ export type StoreStarterFiles = Record<string, string>;
 export function newReactStoreProject(engineProfile: string, starter: StoreStarterFiles): EditorProject {
  return newEngineReactProject(engineProfile,{
   ...starter,
-  '/README.md':`Press Space in the preview to increment the counter. Edit src/Counter.ts to change gameplay and src/App.tsx to change its presentation.
+  '/README.md':`Edit src/App.tsx for the rules, UI and assertions. Press Space once to add one. Holding it keeps the same count. Release and press again to reach two.
+
+To change the increment, edit the onInput recipe and replay two presses. To add a toggle, declare \`active: boolean\` in State and initialize it with \`active: false\`. Update stateVersion and validateStoreCheckpoint when the Store shape changes. Remove validateStoreCheckpoint if restoration also needs state outside the Store. Edits require a new recording and do not inherit the built-in preview approval.
 
 In a matching Full/debug Direct preview, start recording from the playtest panel before pressing Space. The archive captures the counter and its assertions on each logical step.
 `,

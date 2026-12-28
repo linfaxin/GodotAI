@@ -1,17 +1,49 @@
 # JSX 移动与计分
 
-打开 `src/App.tsx`。用左右方向键或 A/D 移动方块，按空格键加一分。要录制时，在 Chromium 的 Full/debug Direct 工作台打开「试玩归档」，先开始录制再按键。停止后可以导出归档，重新打开并从起点重演。
+运行原版，打开 `src/App.tsx`。先看左上角的 `Score 0` 和 x = 100 的方块。按左右方向键或 A/D 移动，按空格加一分。预览和工作台录制都会等到首次按下已绑定的键才从第 0 步开始推进，此后每秒走 60 个物理步。
 
-普通预览和工作台录制都会停在第 0 步，直到你首次按下 `actions` 中绑定的键。此后每个物理步都会调用 `tick`，松开按键后也会继续。
+## 只改 App.tsx
 
-试着只改 `src/App.tsx`。
+1. 在 `tick` 把速度 300 改为 360。
+2. 在 `actions` 把 `add` 改为 `['Space', 'KeyJ']`。两个键都松开后，再按才算下一次。
+3. 在 `assertions` 把 `scored` 的条件改成 `s.score >= 2`。
 
-- 在 `tick` 把速度 300 改为 360。
-- 把 `add` 改为 `['Space', 'KeyJ']`。两个键按住只算一次，全部松开再按才加下一分。
-- 把 `scored` 的条件改成 `s.score >= 2`。
+在 Chromium 的 Full/debug Direct 工作台打开「试玩归档」，重新运行，先开始录制再按键。核对画面和录制中同一步的 Store 与断言。
 
-`createGameStore` 提供只读的 `useStore` 和传给 `renderGame` 的 `bindStore`。在 JSX 中读取画面需要的数据。用 `onInput` 处理有序按放，用 `tick` 按秒更新持续移动。两个回调内都可以用 `read()` 读暂存状态、用 `commitChange` 同步修改。纯输入帧不推进模拟时间。
+- 按住右方向键 12 个物理步，再松开 12 步。修改后第 12 和第 24 步的 x 都应为 172，原版均为 160。`inBounds` 应始终为真。
+- 依次按下空格、按下 J、松开空格、松开 J、再按下 J。分数依次为 1、1、1、1、2，只有最后一次 `scored` 为真。
 
-模板支持 ArrowLeft、ArrowRight、KeyA、KeyD、KeyJ 和 Space。初始状态使用普通数据。含布尔值或空数组时，可以显式写 `type State = { done: boolean, items: number[] }` 和 `createGameStore<State>({ done: false, items: [] })`。状态结构改变时更新 `stateVersion`。
+停止录制，导出 `.godotrecord`，在匹配的站点重新打开并从起点重演。本模板不提供检查点接管和任意帧只读浏览。交接时附上导出的工程和归档，记录修改位置、复验命令、构建标识和未测项。
 
-断言每次都要返回布尔值。模板支持从初始状态重演，未提供检查点接管和任意帧只读浏览。
+## 画面和规则
+
+从 `@godot-js/react/game` 导入 `createGameStore`、`renderGame`、`Rect` 和 `Text`。`createGameStore<State>` 提供只读的 `useStore` 和传给 `renderGame` 的 `bindStore`。每个游戏调用一次 `renderGame`，每次启动都会创建独立的 Store。组件读取已发布的状态，用 `Rect` 画方块，`Text` 显示分数。初始状态使用普通数据，状态结构改变时更新 `stateVersion`。
+
+| 规则 | 按放事件与按住状态 |
+| --- | --- |
+| 同时写两个回调 | 有按放事件时先由 `onInput` 处理 `input.edges`。`tick` 用 `input.held(action)` 和 `delta` 更新持续移动，可读到本步已暂存的变更。 |
+| 只写 `onInput` | 按顺序处理 `input.edges`，也能读 `input.held(action)`。 |
+| 只写 `tick` | 在物理步中读取 `input.edges` 和 `input.held(action)`，不支持纯输入帧。 |
+
+提供 `onInput` 且未开启指针时，纯输入帧只交付输入，不推进物理时间。开启 `pointers: true` 后必须提供 `tick`，所有输入都随物理步交付，不支持纯输入帧。只有 `tick` 能读取 `pointerEvents()`。回调内用 `read()` 读本步暂存状态，用 `commitChange('score', d => { d.score++ })` 提交变更。两种回调及修改函数都要同步执行，不返回值。断言要返回布尔值。
+
+每个动作至少绑定一个键，同一个键只能绑定一次。键盘支持 ArrowLeft、ArrowRight、ArrowDown、KeyA、KeyD、KeyJ、KeyR 和 Space。录制采样还支持 Gamepad0.Button0、Gamepad0.Button13、Gamepad0.Button14 和 Gamepad0.Button15。纯指针项目可设置 `actions: {}`。计算复杂时可把纯函数提取到 `src/sim.ts`，由 App 调用。保留 `src/start.ts` 的单行转发和现有驱动。
+
+## 精确复验移动步数
+
+用脚本控制按住和松开的步数。准备好已构建的 SDK 和 Chromium，在 GodotAI 仓库根目录运行。将 `SITE` 设为匹配的 Full/debug Direct 本地站点目录，`PROJECT` 设为导出的工程 JSON 路径。
+
+```sh
+OUT=$(mktemp -d)
+cat > "$OUT/steps.json" <<'JSON'
+{"steps":[{"steps":12,"input":[{"action":"right","pressed":true}]},
+          {"steps":12,"input":[{"action":"right","pressed":false}]}]}
+JSON
+CLI=scripts/playtest-archive.mjs
+node "$CLI" record "$PROJECT" --site "$SITE" --input "$OUT/steps.json" --out "$OUT/move.godotrecord"
+node "$CLI" frame query "$OUT/move.godotrecord" --step 12 --field /x
+node "$CLI" frame query "$OUT/move.godotrecord" --step 24 --field /x
+node "$CLI" verify "$OUT/move.godotrecord"
+```
+
+脚本直接投递 `right` 动作。空格和 J 的组合仍需用实际按键检查。

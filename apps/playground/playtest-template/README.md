@@ -1,5 +1,9 @@
 # Playtest Jump
 
-Use the arrow keys and Space. Record a first jump and a second Space press while airborne. Save the archive. Change `allowDoubleJump` in Player.ts and validate the candidate with the same recorded actions. The candidate should reach the marked height and preserve the earlier physics and checkpoint behavior.
+Record a jump with Space, release it, then press Space again about ten physics steps later while airborne. The arrow keys move the player. On the first jump the yellow body falls through the checkpoint. The score increases twelve steps after takeoff.
 
-The authoritative gameplay state is committed in JumpStore. Keep gameplay mutations inside the controlled fixed step and use stable keys for native observations. Playtest.ts implements the shared v1 contract directly in the project.
+Save the original recording. In `src/App.tsx`, change `allowDoubleJump` from `false` to `true` and run candidate verification against the same inputs. Choose `reachedTarget` and preserve the prefix through the step just before the second press. The first difference should occur at that press. The HUD should show two jumps and the player should reach the target line. The checkpoint and reward should match the original run.
+
+With double jump enabled, landing restores one air jump. Repeat the two presses after landing. The HUD should show four jumps, with the same score as after the first pair.
+
+Edit controls, rules, HUD and assertions together in `src/App.tsx`. Keep the shared Driver. The scene entry in `src/start.ts` connects the zone signal and the two native probes. In `src/Player.ts`, warmup waits for a stable floor contact before step zero. Verify changes by replaying from the start. A saved checkpoint assertion records progress through the zone, but cannot rebuild the running rigid-body simulation.

@@ -258,9 +258,32 @@ On a matching Full/debug site, set `PLAYGROUND_INPUT_SCRIPT_CASE=supported` and 
 
 ### Playtest archives
 
-Open **试玩归档** in the preview status bar on the Chromium Full/debug Direct path. New capture requires a ready gameplay Store binding. The native Godot counter and React 2D templates cover recording, SQLite export and import, seeking, and taking over a timeline. The 2D level also supports candidate comparison. Read-only playback supports frame stepping, scrubbing and 0.25× to 4× speed. To continue, pause at a drawn frame and choose the original input or a new branch. Use a writable copy to continue an executable clip. New archives default to v7. Opt in to v8 detailed commit history with `storeHistoryMode: 'detailed'`. See the [usage and independent consumer guide](../../docs/playtest.zh-CN.md).
+Open **试玩归档** in the preview status bar on the Chromium Full/debug Direct path. New capture requires a ready gameplay Store binding. The React counter and 2D level cover recording, SQLite export and import, seeking, and taking over a timeline. The 2D level also supports candidate comparison. Read-only playback supports frame stepping, scrubbing and 0.25× to 4× speed. To continue, pause at a drawn frame and choose the original input or a new branch. Use a writable copy to continue an executable clip. New archives default to v7. Opt in to v8 detailed commit history with `storeHistoryMode: 'detailed'`. See the [usage and independent consumer guide](../../docs/playtest.zh-CN.md).
 
-Choose **打开 JSX 移动与计分模板** for a keyboard game you can edit in `src/App.tsx`. Move with the arrow keys or A/D, and press Space to score. To try a second binding, change `add` to `['Space', 'KeyJ']`. Both keys share one press until you release both. The template's local `createGameStore` and `renderGame` connect JSX to the existing gameplay Store. Use synchronous `onInput` for ordered edges and `tick` for movement. Record before pressing a key, export the archive, reopen it and replay from the initial state. This example doesn't provide checkpoint takeover or frame browsing. See the [template guide](playtest-template-jsx/README.md).
+Choose **新建 React 项目** for the [default counter](playtest-starter/App.tsx). The same project ships as `playtest/counter-template.json`. Edit rules, UI and assertions together in `src/App.tsx`. Press Space twice to reach 2. Holding it counts once. The Store contains the entire simulation, so `validateStoreCheckpoint` checks it before frame browsing and restoration. Changing the rules requires a new recording. The modified build does not inherit approval for isolated trials.
+
+Choose **打开 JSX 移动与计分模板** to edit a keyboard game in `src/App.tsx`. Move with the arrow keys or A/D and press Space to score. Change `add` to `['Space', 'KeyJ']` to try a second binding. Both keys share one press until you release both. Start recording before pressing a key, export the archive, reopen it and replay from the initial state. This template doesn't support checkpoint takeover or frame browsing.
+
+The game imports `createGameStore`, `renderGame`, `Rect` and `Text` from `@godot-js/react/game`. In this example, `onInput` handles ordered presses and releases while `tick` reads held actions to move the square. If you omit `onInput`, `tick` receives the edges on physics steps and the game rejects input-only frames. Keep both callbacks and Store updates synchronous. The [template guide](playtest-template-jsx/README.md) walks through changing speed, bindings and the score target, with expected positions and scores for replay.
+
+The [Store Jump template](playtest-template-store/App.tsx) also uses `@godot-js/react/game`.
+Edit its actions, physics rules and HUD in `src/App.tsx`. The [Agent Kit project](../../examples/store-jump/AGENTS.md)
+adds faster movement to the right and an R key restart. Both versions use the
+same native motion and contact recovery code in `src/Player.ts`.
+
+In the [moving platform project](playtest-template-platform/README.md), press
+Space to start and press it again after landing. Edit `src/App.tsx` to change
+the jump speed. Keep the shared driver and the post-solve sampling in
+`src/start.ts` so the rider inherits the correct velocity at a reversal.
+
+All ten playable templates in the Full Direct build open `src/App.tsx`.
+The 2D build leaves out [Jolt 3D](playtest-template-jolt/README.md).
+Start with the [jump level](playtest-template/README.md) to compare a fix,
+[pointer saves](playtest-template-pointer/README.md) to record touch input,
+or [scrolling](playtest-template-scroll/README.md) to keep two offsets.
+The [rigid pair](playtest-template-rigid-body/README.md) and
+[2D joint](playtest-template-joints/README.md) show how scene observations
+feed assertions. Each project keeps a single physics driver.
 
 ### Game probe
 

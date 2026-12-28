@@ -46,7 +46,7 @@
 
 ### 首绘与指针
 
-仅在[渲染脚本](../../apps/playground/scripts/browser-playtest-render-evidence-test.mjs)的测试工程里给计数 Label 增加 Node2D 父节点 CountAnchor，并声明 position 探针。Label 局部位置归零，在[原有 paint](../../apps/playground/playtest-starter/start-native.ts) 中将锚点设为 (32 + 10 × count, 32)。保留固定 Marker 检查首绘时机。
+仅在[渲染脚本](../../apps/playground/scripts/browser-playtest-render-evidence-test.mjs)的测试工程里给计数 Label 增加 Node2D 父节点 CountAnchor，并声明 position 探针。Label 局部位置归零，在[原有 paint](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/start-native.ts) 中将锚点设为 (32 + 10 × count, 32)。保留固定 Marker 检查首绘时机。
 
 该脚本使用独立的完整档 checkpointSource，第 1 步已按下空格。显式开启快速定位，捕获第 6 步首绘。确认实际直达、坐标为 (42, 32)，再对照隔离实例从开局重跑的同帧首绘。要求不同运行且结果为 match。这里只证明已采样的树和属性一致。首绘取证会关闭原地复用，复用由主用例验证。
 

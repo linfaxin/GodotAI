@@ -1,3 +1,4 @@
+import { nativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -16,7 +17,7 @@ const site = path.resolve(values.site ?? defaultTestDirectory());
 const output = path.resolve(values.out ?? '.artifacts/playtest-store-history');
 await mkdir(output, { recursive: true });
 
-const project = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+const project = await nativeFixture(site);
 const source = project.files['/src/Counter.ts'];
 project.files['/src/Counter.ts'] = source
   .replace("private readonly store = new ControlledPlaytestStore('counter-v1', { count: 0 });", `

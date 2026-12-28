@@ -1,3 +1,4 @@
+import { nativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -47,7 +48,7 @@ const action = pressed => ({ action: 'increment', pressed });
 const badKeys = path.join(output, 'bad-keys.json');
 const badRecording = path.join(output, 'bad-keys.godotrecord');
 await writeFile(badKeys, JSON.stringify({ actions: [{ key: 'Space', holdSteps: 2 }, { key: 'Spcae', holdSteps: 2 }] }));
-const invalid = run('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', badKeys, '--out', badRecording);
+const invalid = run('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', badKeys, '--out', badRecording);
 assert.equal(invalid.status, 2, invalid.stderr);
 assert.equal(JSON.parse(invalid.stderr).diagnostics.path, '/actions/1/key');
 await assert.rejects(stat(badRecording), { code: 'ENOENT' });
@@ -58,7 +59,7 @@ const input = await script('record-input', [
   { steps: 1, input: [action(true)] },
 ]);
 const source = path.join(output, 'original.godotrecord');
-const recorded = check('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input,
+const recorded = check('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', input,
   '--out', source, '--feedback', 'Preserve the original ending');
 assert.equal(recorded.committedThrough, 4);
 const sourceDigest = await digest(source);
@@ -212,7 +213,7 @@ assert.equal(check('verify', stepped, '--timeline', 'manual').sourceTimelineSha2
 
 const empty = path.join(output, 'empty.godotrecord');
 const invalidInput = await script('invalid-action', [{ steps: 1, input: [{ action: 'unknown-action', pressed: true }] }]);
-const emptyRecording = run('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', invalidInput, '--out', empty);
+const emptyRecording = run('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', invalidInput, '--out', empty);
 assert.equal(emptyRecording.status, 1, emptyRecording.error?.message ?? emptyRecording.stderr);
 assert.match(emptyRecording.stderr, /undeclared playtest action/);
 await assert.rejects(stat(empty), { code: 'ENOENT' });
@@ -238,7 +239,7 @@ assert.equal(initialStep.committedThrough, 2);
 assert.equal(check('verify', empty).sourceTimelineSha256, initialStep.timelineSha256);
 
 // Exercise both directions of the real preview channel, including the CLI writer.
-const project = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+const project = await nativeFixture(site);
 project.files['/src/Counter.ts'] = project.files['/src/Counter.ts']
   .replace("historyRequirement: 'diagnostic'", "archiveProtocol: 9, historyRequirement: 'diagnostic'")
   .replace('{ count: 0 }', "{ count: 0, sample: 'i'.repeat(80 * 1024) }")
@@ -260,7 +261,7 @@ if (godot) {
 }
 
 // The untouched Counter template is shared with the Live test. Keep one idle frame before the branch.
-const counter = path.join(site, 'playtest/native-template.json');
+const counter = path.join(site, 'playtest/counter-template.json');
 const seed = path.join(output, 'counter-seed.godotrecord');
 check('record', counter, '--site', site, '--input', await script('idle', [{ steps: 3 }]),
   '--out', seed, '--feedback', 'preserve frame 3');

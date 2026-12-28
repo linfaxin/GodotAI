@@ -5,26 +5,42 @@ import { parseArgs } from 'node:util';
 import { readPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
 import { recordPlaytest } from '../../../scripts/playtest-run.mjs';
 import { defaultTestDirectory } from './browser-harness.mjs';
-import { runStoreCase } from './playtest-acceptance.mjs';
+import { runStoreCase, waitForStarterPreview } from './playtest-acceptance.mjs';
 
 const {values} = parseArgs({options:{site:{type:'string'},out:{type:'string'},'expect-unavailable':{type:'boolean'}}});
 const site = path.resolve(values.site ?? defaultTestDirectory());
 const out = path.resolve(values.out ?? '.artifacts/playtest-pointer');
 await runStoreCase({site, out, name:'pointer', hasTouch:true}, async ({page, start, report, panel, press, status, call, open, canvas, pixels, download, control, checkArchive}) => {
   await start('?playtestCheckpointSeek=1');
+  await panel();
+  for (const id of ['platform-template', 'rigid-body-template'])
+    assert.equal(await control(id).isVisible(), !values['expect-unavailable'], id);
   if (values['expect-unavailable']) {
-    await panel();
     await press('pointer-template');
     await status('模板已打开');
     await press('record');
     await status('试玩归档需要支持受控步进的 Direct 预览');
     assert.equal(await control('path').locator('option').count(), 0);
     report.capture = 'unsupported';
+    // An engine without recording support must still run the game.
+    await press('close');
+    await page.locator('#run').click();
+    await waitForStarterPreview(page);
+    const box = await canvas.boundingBox();
+    assert(box);
+    let previous = await pixels('initial');
+    for (const [name, x] of [['left', 0.25], ['right', 0.75]]) {
+      await page.touchscreen.tap(box.x + box.width * x, box.y + box.height / 2);
+      const deadline = Date.now() + 10_000;
+      let current;
+      do { current = await pixels(name); } while (current === previous && Date.now() < deadline);
+      assert.notEqual(current, previous, 'The marker should move on a tap to the ' + name);
+      previous = current;
+    }
     return;
   }
 
   // Exercise the real canvas and host controls. A visible dialog is not a commit barrier.
-  await panel();
   await press('pointer-template');
   await status('模板已打开');
   await press('record');
@@ -157,7 +173,8 @@ await runStoreCase({site, out, name:'pointer', hasTouch:true}, async ({page, sta
     await page.mouse.up();
     await page.keyboard.up('Space');
     assert.ok(evidence.through >= (moveWhileScaled ? 3 : 2));
-    assert.deepEqual(evidence.held, moveWhileScaled ? ['Space'] : ['Primary','Space']);
+    // Unbound keys must never enter a pointer-only handoff.
+    assert.deepEqual(evidence.held, moveWhileScaled ? [] : ['Primary']);
     return evidence;
   };
   report.scaledMove = await handoff(true);

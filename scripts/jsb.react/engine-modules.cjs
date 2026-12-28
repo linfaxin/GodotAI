@@ -6,6 +6,7 @@ const ENGINE_SDK_MODULES = {
   'react/jsx-dev-runtime': {exportName:'jsxDevRuntime',declaration:'/react/jsx-dev-runtime.d.ts',scope:'shared'},
   '@godot-js/react': {exportName:'engineReact',declaration:'/engine-sdk/engine.d.ts',scope:'engine'},
   '@godot-js/react/engine': {exportName:'engineReact',declaration:'/engine-sdk/engine.d.ts',scope:'engine'},
+  '@godot-js/react/game': {exportName:'game',declaration:'/engine-sdk/game.d.ts',scope:'engine'},
   '@godot-js/react/engine-components': {exportName:'engineComponents',declaration:'/engine-sdk/engine-components.d.ts',scope:'engine'},
   '@godot-js/react/legacy': {exportName:'legacy',declaration:'/sdk/legacy.d.ts',scope:'legacy'},
   '@godot-js/react/godot': {exportName:'godot',declaration:'/sdk/godot.d.ts',scope:'legacy'},

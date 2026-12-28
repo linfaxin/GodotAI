@@ -1,3 +1,4 @@
+import { importNativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -106,9 +107,7 @@ try {
 
   const previous = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
   if (native) {
-    await openPanel();
-    await press('native-template');
-    await status('模板已打开');
+    await importNativeFixture(page, site);
   } else {
     await page.locator('#project-menu summary').click();
     await page.locator('#new-react-project').click();
@@ -120,7 +119,11 @@ try {
       ? !files['/src/App.tsx'] && files['/src/start.ts']?.includes('entry?.bindPlaytest')
       : files['/src/App.tsx']?.includes('count'));
   }, { id: previous, native });
-  if (!native) await waitForStarterPreview(page);
+  if (!native) {
+    const expected = JSON.parse(await readFile(path.join(site, 'playtest/counter-template.json'), 'utf8'));
+    assert.deepEqual(await page.evaluate(() => globalThis.__playgroundWorkbench.inspect().project.files), expected.files);
+    await waitForStarterPreview(page);
+  }
 
   await openPanel();
   await press('record');
@@ -267,12 +270,12 @@ try {
   const independent = path.join(output, 'independent.godotrecord');
   assert.equal(typeof source, 'string');
   const delayedProject = JSON.parse(source);
-  const bind = native ? '  const channel = entry?.bindPlaytest?.(' : '  const binding = root.bindPlaytest(';
-  assert(delayedProject.files['/src/start.ts'].includes(bind));
-  delayedProject.files['/src/start.ts'] = delayedProject.files['/src/start.ts'].replace(bind,
-    '  await new Promise<void>(resolve => setTimeout(() => resolve(), 3500));\n' + bind);
+  const delay = '  await new Promise<void>(resolve => setTimeout(() => resolve(), 3500));';
   if (native) {
-    delayedProject.files['/src/start.ts'] = delayedProject.files['/src/start.ts'].replace('export function start', 'export async function start');
+    const bind = '  const channel = entry?.bindPlaytest?.(';
+    assert(delayedProject.files['/src/start.ts'].includes(bind));
+    delayedProject.files['/src/start.ts'] = delayedProject.files['/src/start.ts']
+      .replace('export function start', 'export async function start').replace(bind, delay + '\n' + bind);
     for (const [name, text] of Object.entries(delayedProject.files)) {
       assert.equal(typeof text, 'string');
       const filename = path.join(project, name);
@@ -280,6 +283,12 @@ try {
       await writeFile(filename, text);
     }
   } else {
+    assert.equal(delayedProject.files['/src/start.ts'].trim(), "export { start } from './App';");
+    delayedProject.files['/src/start.ts'] = `import { start as run } from './App';
+export async function start(ctx: Parameters<typeof run>[0]) {
+${delay}
+  return run(ctx);
+}`;
     await writeFile(project, JSON.stringify(delayedProject));
   }
   await writeFile(input, JSON.stringify(hasInputScript ? { actions: [{ key: 'Space', holdSteps: 3, waitSteps: 5 }] }

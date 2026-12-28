@@ -1,3 +1,4 @@
+import { importNativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -13,12 +14,10 @@ const site = path.resolve(values.site ?? defaultTestDirectory());
 const out = path.resolve(values.out ?? '.artifacts/playtest-view-' + renderer);
 const benchmark = !!values.benchmark;
 
-await runStoreCase({site,out,name:'view-' + renderer}, async ({page,start,report,panel,press,status,canvas,pixels,control,download,checkArchive}) => {
-  await start();
+await runStoreCase({site,out,name:'view-' + renderer}, async ({page,start,report,panel,press,status,canvas,pixels,control,download,checkArchive,call}) => {
+  await start(values.native || benchmark ? '' : '?playtestCheckpointSeek=1');
   if (values.native) {
-    await panel();
-    await press('native-template');
-    await status('模板已打开');
+    await importNativeFixture(page, site);
   } else {
     const previous = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
     await page.locator('#project-menu summary').click();
@@ -125,5 +124,23 @@ await runStoreCase({site,out,name:'view-' + renderer}, async ({page,start,report
     assert.equal(await control('view-slider').getAttribute('max'), '0');
     assert(await control('view-play').isDisabled());
     assert(await control('resume').isDisabled());
+  } else {
+    // Replacing a parked checkpoint must also project the correct React tree in both directions.
+    const { archiveId } = await call('get_playtest_archive');
+    const restore = step => call('restore_playtest_checkpoint', { archiveId, timeline:'original', step });
+    const first = await restore(1);
+    assert.equal(first.parked.frameId, ids[1]);
+    assert.equal(await pixels('parked-first'), firstImage);
+    report.restores = [first];
+    for (const [step, image] of [[second, secondImage], [1, firstImage]]) {
+      const moved = await restore(step);
+      assert.equal(moved.inPlace, true);
+      assert.equal(moved.parked.runId, first.parked.runId);
+      assert.equal(moved.parked.frameId, ids[step]);
+      assert.equal(moved.restoredFrom, step);
+      assert.equal(await pixels('parked-' + step), image);
+      report.restores.push(moved);
+    }
+    assert.deepEqual(report.restores.map(r => r.storeHistoryLength), [2, 3, 2]);
   }
 });

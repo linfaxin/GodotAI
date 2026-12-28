@@ -123,8 +123,8 @@ let passed = false;
 let sdkSourceHash: string | undefined;
 try {
   if (!args.includes("--skip-package-build")) {
-    command("runtime-build", "pnpm", ["--filter", "@godot-js/react", "build"], moduleRoot);
-    command("compiler-build", "pnpm", ["--filter", "@godot-js/react-build", "build"], moduleRoot);
+    command("runtime-build", "pnpm", ["--filter", "@godot-js/jsb-runtime", "build"], moduleRoot);
+    command("compiler-build", "pnpm", ["--filter", "@godot-js/react-build...", "build"], moduleRoot);
   }
   sdkSourceHash = sdkFingerprint();
   const project = join(work, "project"); rmSync(project, { recursive: true, force: true });

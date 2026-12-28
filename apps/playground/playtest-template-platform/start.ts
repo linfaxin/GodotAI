@@ -1,14 +1,21 @@
-import { PackedScene, ResourceLoader, type Node } from 'godot';
-import type { PlaytestEntry } from './Playtest';
-import type MovingPlatform from './MovingPlatform';
+import { mountLevel } from './mount';
+import { createGame } from './App';
+import MovingPlatform, { validState, checkPose } from './MovingPlatform';
 
-export function start({ mount, entry }: { mount: Node; entry?: PlaytestEntry }) {
-  const scene = ResourceLoader.load('res://main.tscn') as PackedScene;
-  const platform = scene.instantiate() as unknown as MovingPlatform;
-  const channel = entry?.bindPlaytest?.(value => { platform.playtest.command(value); });
-  if (channel) platform.publish = value => channel.emit(value);
-  mount.add_child(platform);
-  platform.playtest.ready({ pause: !!channel });
-  channel?.ready();
-  return () => channel?.dispose();
+export function start(ctx: Parameters<ReturnType<typeof createGame>>[0]) {
+  return mountLevel<MovingPlatform>(ctx, level => createGame(level)({
+    ...ctx,
+    scene: {
+      writeback(write) {
+        const { platform, rider } = level.sample();
+        write(s => s.platform, platform);
+        write(s => s.rider, rider);
+      },
+      observe: () => level.sample(),
+      validate: validState,
+      takeover: 'rebuild',
+      rebuild: state => level.rebuild(state),
+      present: checkPose,
+    },
+  }));
 }

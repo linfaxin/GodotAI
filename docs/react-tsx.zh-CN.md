@@ -2,6 +2,16 @@
 
 `@godot-js/react` 默认直接渲染到 GodotJS 原生引擎。React 提供组件、Hooks、Context、Suspense 和节点协调；GodotJS 提供原生构造器、方法、信号、Resource 和引擎系统。新增引擎类不需要在 React 中登记能力白名单或增加逐类 C++ 桥接；后续 React 扩展集中在语法糖和生命周期集成。
 
+## 编写可录制的游戏
+
+在 Playground 选择「新建 React 项目」，直接修改[计数器的 App.tsx](../apps/playground/playtest-starter/App.tsx)。按住空格只加一次，松开再按累计两次。见[计数器接入与恢复说明](playtest.zh-CN.md#项目接入)。
+
+Playground 的「JSX 移动与计分」是一个带脚本启动入口的工程。打开 [App.tsx](../apps/playground/playtest-template-jsx/App.tsx)，从 `@godot-js/react/game` 导入 `createGameStore`、`renderGame`、`Rect` 和 `Text`。照[工程说明](../apps/playground/playtest-template-jsx/README.md)修改速度、绑定和达标条件，再核对录制与重演结果。此入口随引擎发行描述交付。使用 Playground 或配套 project-tools 构建该工程。
+
+带 Godot 物理的游戏也从同一个入口开始。[Store Jump](../apps/playground/playtest-template-store/App.tsx) 在移动后立即查询碰撞并写回。[移动平台](../apps/playground/playtest-template-platform/App.tsx) 在 tick 中指定运动，物理解算结束后由模板入口同步平台与角色，React 读取已确认的位置。具体按键、修改方法和恢复检查见[移动平台说明](../apps/playground/playtest-template-platform/README.md)。
+
+[指针与存档](../apps/playground/playtest-template-pointer/App.tsx)用 `pointers: true` 和 `storage: { slot: 0 }` 开启指针与存档。纯指针项目可以设置 `actions: {}`。若初态依赖存档，可用 `createGameStore(storage => ({ count: Number(storage.slot ?? 0) }))`。初始化函数先读取默认值，宿主在第 0 步传入存档时会再次调用它，因此要保持纯函数。开启指针后必须提供 `tick`。只有 `tick` 能读取 `pointerEvents()`，每次松开后通过 `readStorage` 和 `writeStorage` 累计。取消触摸不加分。需要观察碰撞时，参考[刚体](../apps/playground/playtest-template-rigid-body/App.tsx)的 `test(state, native)`。更多关卡和恢复条件见[试玩项目接入](playtest.zh-CN.md#项目接入)。
+
 ## 默认用法：原生构造器与 React 组件
 
 ```tsx
@@ -94,8 +104,8 @@ root 和 portal 的挂载容器属于借用对象，卸载时保留容器及其�
 
 ```sh
 pnpm install
-pnpm --filter @godot-js/react build
-pnpm --filter @godot-js/react-build build
+pnpm --filter @godot-js/jsb-runtime build
+pnpm --filter '@godot-js/react-build...' build
 ```
 
 项目依赖 `react@19.3.1`、`@godot-js/react` 和开发依赖 `@godot-js/react-build`、`@types/react@19.3.0`。React 类型作为 SDK 的 peer dependency 声明，编译器优先从消费项目解析，不要求 SDK 内存在 workspace 开发依赖目录。这两个 SDK 包的源码分别位于 `scripts/jsb.react` 和 `scripts/jsb.react-build`。首次使用时应使用本次构建的包和对应 Godot 二进制。

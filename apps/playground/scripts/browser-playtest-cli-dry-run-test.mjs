@@ -49,7 +49,7 @@ await writeFile(input, JSON.stringify({
   steps: [true, false].map(pressed => ({ steps: 1, input: [{ action: 'increment', pressed }] })),
 }));
 await writeFile(unmet, JSON.stringify({ steps: [{ steps: 2, until: { path: '/count', equals: 99 } }] }));
-assert.equal(check('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', main).committedThrough, 2);
+assert.equal(check('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', input, '--out', main).committedThrough, 2);
 const mainHash = await hash(main);
 
 reject('E_PLAYTEST_SWAP_MISSING', 'inspect', main, '--dry-run');

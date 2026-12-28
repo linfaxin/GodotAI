@@ -100,7 +100,7 @@ Live、Web、Native 共用 `until: {path, equals}`。用 [Live 已有路径和�
 
 ### 首次试跑延迟发布，复用原事务
 
-1. **准备**　按[现有入口](../../scripts/playtest-run.mjs#L628-L689)选择来源，首次试跑用主档，已有旁档先查新鲜度与会话。在私有副本裁剪前记录原线头、所选线和起点。将 [prepareContinuationCapture](../../packages/engine/src/playtest/archive.ts#L3098-L3129) 中的 `expected.source = {revision, frameId}` 移出契约版本分支，缺身份拒写。保留契约 2 特有的逐帧审计。当前 [Counter](../../apps/playground/playtest-starter/Counter.ts#L13-L17) 仍用契约 1，这两类均属当前功能。
+1. **准备**　按[现有入口](../../scripts/playtest-run.mjs#L628-L689)选择来源，首次试跑用主档，已有旁档先查新鲜度与会话。在私有副本裁剪前记录原线头、所选线和起点。将 [prepareContinuationCapture](../../packages/engine/src/playtest/archive.ts#L3098-L3129) 中的 `expected.source = {revision, frameId}` 移出契约版本分支，缺身份拒写。保留契约 2 特有的逐帧审计。当前 [Counter](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/Counter.ts#L13-L17) 仍用契约 1，这两类均属当前功能。
 2. **采集**　只在副本上推进，零步绝不发布裁过的副本。有新帧且收尾已确认时再取得原写锁，复核目标、活动线、归档格式、来源修订、帧 ID、原线头和摘要。已有旁档复查会话及新鲜度。主档禁止绕过旁档写入。
 3. **提交**　首次试跑若已有其他写者创建旁档则拒绝。复用 [publishPlaytestCopy](../../scripts/playtest-record-output.mjs#L140-L172) 在锁内复制当前主档，先 `markPlaytestDryRun` 标记未改基线，再由 [appendAtHead](../../packages/engine/src/playtest/archive.ts#L3131-L3195) 校验并追加，校验并关闭副本后发布。普通续录与已有旁档也复用同一追加逻辑。无需新增锁、日志系统或摘要算法。
 

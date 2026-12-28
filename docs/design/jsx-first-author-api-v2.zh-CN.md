@@ -105,7 +105,7 @@ export const start = renderGame(Game, {
 
 ### 4.1 入口与首帧
 
-复用 [Counter 的挂载方式](../../apps/playground/playtest-starter/start-react.ts)。在 `start` 中创建本局 Store、控制器和一个脚本节点，先给驱动设置回调再挂到树上。使用现有 `root.bindPlaytest` 与 `usePlaytestPresentation`。不要增加第二个 root、全局注册表或新的就绪协议。
+复用 [Counter 的挂载方式](https://github.com/linfaxin/GodotAI/blob/e993017a/apps/playground/playtest-starter/start-react.ts)。在 `start` 中创建本局 Store、控制器和一个脚本节点，先给驱动设置回调再挂到树上。使用现有 `root.bindPlaytest` 与 `usePlaytestPresentation`。不要增加第二个 root、全局注册表或新的就绪协议。
 
 | 此时已发生 | 实测能确认的事 | 实施要求 |
 | --- | --- | --- |
@@ -136,8 +136,8 @@ export const start = renderGame(Game, {
 
 | 工作 | 实施位置与边界 | 何时完成 |
 | --- | --- | --- |
-| A　模板与 React | 在 `apps/playground/playtest-template-jsx/` 增加 `App.tsx`、`game.ts`、`start.ts`。game.ts 负责两函数、配置转换、控制器和绑定生命周期。参考 [start-react](../../apps/playground/playtest-starter/start-react.ts) 与 [start-level](../../apps/playground/playtest-starter/start-level.ts) | 示例能编译，状态互相隔离，首屏真实可见。启动异常可以退出和重试，关闭后没有持续推进 |
-| B　驱动与按键 | 同目录增加 `driver.tscn`、`Driver.ts`，参考 [counter.tscn](../../apps/playground/playtest-starter/counter.tscn) 与 [Counter](../../apps/playground/playtest-starter/Counter.ts)。先用假控制器单测，再接 A。只负责 Godot 事件、按键集合、驱动分组、预算和结算转发 | 双键、失焦、重复按放、停止和重新启动都不残留输入。一个场景树内正好一个试玩驱动 |
+| A　模板与 React | 在 `apps/playground/playtest-template-jsx/` 增加 `App.tsx`、`game.ts`、`start.ts`。game.ts 负责两函数、配置转换、控制器和绑定生命周期。参考 [start-react](https://github.com/linfaxin/GodotAI/blob/e993017a/apps/playground/playtest-starter/start-react.ts) 与 [start-level](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/start-level.ts) | 示例能编译，状态互相隔离，首屏真实可见。启动异常可以退出和重试，关闭后没有持续推进 |
+| B　驱动与按键 | 同目录增加 `driver.tscn`、`Driver.ts`，参考 [counter.tscn](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/counter.tscn) 与 [Counter](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/Counter.ts)。先用假控制器单测，再接 A。只负责 Godot 事件、按键集合、驱动分组、预算和结算转发 | 双键、失焦、重复按放、停止和重新启动都不残留输入。一个场景树内正好一个试玩驱动 |
 | C　接入与测试 | 复用 [build-frontend](../../apps/playground/scripts/build-frontend.mjs#L30) 的文件装配生成 `playtest/jsx-template.json`，沿用当前 React 工程依赖。通过 [已有按钮区](../../apps/playground/web/index.html#L191)和 [openTemplate](../../apps/playground/src/workbench/playtest-panel.ts#L1436) 打开。先写断言、录制脚本和故障用例，再接真实模板，更新 [Playground 手册](../../apps/playground/README.md) | 作者可独立完成打开、修改、检查、录制、导出、重开与重演。交付样例和测试使用同一份 App.tsx |
 
 按模板构建约定将脚本放到工程的 `/src`，将场景放到 `/driver.tscn`。在加入场景树前给驱动注入控制器和键表，避免 `_ready` 看到半初始化状态。沿用现有的 `_godotai_playtest_budget` 与 `_godotai_playtest_settled`，保留单一驱动检查。项目加载失败时不影响原来模板，无需持久化开关或兼容分支。

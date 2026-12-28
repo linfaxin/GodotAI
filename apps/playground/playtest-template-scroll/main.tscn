@@ -8,16 +8,6 @@ offset_right = 640.0
 offset_bottom = 360.0
 script = ExtResource("1")
 
-[node name="ActivePane" type="Label" parent="."]
-offset_left = 24.0
-offset_top = 12.0
-text = "Pane A"
-
-[node name="Instructions" type="Label" parent="."]
-offset_left = 24.0
-offset_top = 36.0
-text = "Scroll the map with the wheel or scroll bars. Space switches panes."
-
 [node name="Viewport" type="ScrollContainer" parent="."]
 layout_mode = 0
 offset_left = 24.0

@@ -81,7 +81,7 @@ node "$KIT/tools/play.mjs"
 
 从[模板指南](starter/AGENTS.md)开始改游戏。交接时只复制工程的 `game/`、`tests/` 与更新后的 `AGENTS.md`，保留原版供恢复。接手人用同一 Kit，直接在收到的工程根运行试玩命令，无需再复制模板。
 
-要复跑已验收的 Store Jump 两轮续改，按[示例工程指南](../../examples/store-jump/AGENTS.md)将五个改动文件复制到新的模板副本。该版本支持向右加速和 R 重开，保留原版跳跃用例。见[独立复验记录](../../docs/engine-next-stage.zh-CN.md#agent-独立续改试点)。
+要复跑已验收的 Store Jump 两轮续改，按[示例工程指南](../../examples/store-jump/AGENTS.md)将示例文件复制到新的模板副本。在 `game/src/App.tsx` 调整向右加速和 R 重开的规则。原版和交接版共用 `Player.ts` 的碰撞查询、同一个 Driver 和 `@godot-js/react/game`。完整回归覆盖 5 个用例的 104 项检查，本次录制约占 180 MiB。见 [V5 的构建和复验命令](../../docs/design/jsx-first-author-api-v5.zh-CN.md#6-agent-kit-与-store-jump)。见[独立复验记录](../../docs/engine-next-stage.zh-CN.md#agent-独立续改试点)。
 
 ## 交付验收
 

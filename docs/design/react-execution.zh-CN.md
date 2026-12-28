@@ -123,10 +123,10 @@ M1 执行层要求对应以下检查：
 | 普通脚本自动参与关闭 | scoped host 的 close/tick/seal 关联，拒绝 foreign/closed host，不影响其他 active entry |
 | 封结后不再进入原生 | seal 后进度、统计、帧入口和迟到错误的查询防线 |
 
-包内检查使用：
+在仓库根目录运行以下命令，先构建依赖，再检查 React 包和编译器。
 
 ```sh
-pnpm --filter @godot-js/react test
+pnpm test:react
 ```
 
 回归覆盖多 root 维护计数、同 token render/setState/timer、各 root delta、暂停的 root、多次物理步、阶段暂时不可用、raw native 结构变动、实际释放等待、session 所有权、失败和封结后的行为，以及真实 RuntimeBinding 与 renderer 的入口清理关联。

@@ -1,7 +1,9 @@
-# Pin joint and contact checkpoints
+# 二维关节与碰撞
 
-Press Space to connect the pin joint. Press Right to unfreeze both connected bodies and send the third body onto the floor.
+在工作台开始录制，按空格把蓝球和黄球连接起来，再按右方向键释放刚体。蓝球受到冲量，黄球随关节转动，绿球落到平台上。仅按空格时，两球应保持冻结。
 
-The Store records the setup phase. The native snapshot records poses and the GodotPhysics2D state needed by the next solve, including pin anchors and accumulated joint and contact impulses. Open an active frame, restore it, and continue to verify the remaining inputs. A standalone clip can start at a frame with both a loaded joint and an active contact.
+从 `src/App.tsx` 修改按键、阶段、冲量、提示和断言。例如把 `level.push(-175)` 改成 `level.push(-210)`，用同一输入重新录制。第 1 步按空格，第 2 步松开，第 15 步按右方向键，第 16 步松开，运行到第 100 步。第 14 步应为 `latched`，`connected` 为真。第 15 步变为 `moving`，修改后的蓝球向上速度更大。比较两版的 `native.left.vy` 和 `native.right.y`。用 `driven` 核对黄球纵向位移是否超过 5 像素。
 
-`PhysicsCheckpoint2D.ts` wraps the native calls. Pass the bodies and joints in stable order, including static bodies they contact. Recreate the scene topology and body modes before installing a checkpoint. The native hook runs in the threadless Web playtest runtime with GodotPhysics2D. Builds without the hook can reconstruct the frozen latch and replay the input prefix for moving frames.
+保留共享 Driver 与 `src/start.ts` 中的关卡装配。Store 记录阶段。`src/JointRig.ts` 从 Godot 读取三个刚体和关节，检查点另存原生姿态。普通构建可以重建冻结的连接，运动中恢复需要从开局重演。启用 GodotPhysics2D 实验检查点的构建还会保存关节和接触冲量，可从运动中的有效检查点继续。修改拓扑时，在 `src/PhysicsCheckpoint2D.ts` 的调用处维持相同的刚体和关节顺序，并包含接触的静态地面。
+
+交接时附上修改后的工程、固定输入与预期。用同一发行版验证冻结连接和运动中各一帧，核对恢复后第一步和末步。

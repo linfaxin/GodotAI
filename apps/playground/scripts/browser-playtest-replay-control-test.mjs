@@ -22,7 +22,7 @@ await writeFile(input, JSON.stringify({ steps: [
   { steps: 8 }, { steps: 1, input: [{ action: 'increment', pressed: true }] },
   { steps: 1, input: [{ action: 'increment', pressed: false }] }, { steps: 50 },
 ] }));
-const last = command('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input,
+const last = command('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', input,
   '--out', source).committedThrough;
 assert.equal(last, 60);
 

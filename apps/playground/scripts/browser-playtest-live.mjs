@@ -1,3 +1,4 @@
+import { nativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -41,15 +42,32 @@ function instrumentProject(project, runtime) {
   ${view}
   return () => { unsubscribeProof(); unsubscribe(); };`);
   } else {
-    entry = replace(entry, 'function Screen({ counter, binding }: { counter: Counter; binding: PlaytestBinding }) {',
-      'function Screen({ counter, binding, onCommit }: { counter: Counter; binding: PlaytestBinding; onCommit(count: number): void }) {');
-    entry = replace(entry, '  usePlaytestPresentation(binding);',
-      '  usePlaytestPresentation(binding);\n  React.useLayoutEffect(() => { onCommit(count); }, [count, onCommit]);');
-    entry = replace(entry, '  root.render(React.createElement(Screen, { counter, binding }));',
-      `  const onCommit = (count: number) => ${send('ctx.host', 'presented: count, committed: true')};
-  root.render(React.createElement(Screen, { counter, binding, onCommit }));`);
-    entry = replace(entry, '  counter.playtest.ready({ pause: false });',
-      `  counter.playtest.ready({ pause: false });\n  ${view}\n  await binding.present();`);
+    // Only the low-level fixture can deliberately make the presented Reader differ from Live.
+    entry = `import * as React from 'react';
+import { createRoot, useGameStore, usePlaytestPresentation, type EngineEntryCapability, type EngineRuntimeHost } from '@godot-js/react/engine';
+import { Text } from '@godot-js/react/game';
+import type { Node } from 'godot';
+import { mountCounter } from './mount-counter';
+
+export async function start(ctx: { mount: Node; host?: EngineRuntimeHost; entry?: EngineEntryCapability }) {
+  const root = createRoot(ctx.mount, { entry: ctx.entry, runtimeHost: ctx.host });
+  const counter = mountCounter(ctx.mount);
+  const binding = root.bindPlaytest(counter.reader, value => { counter.playtest.command(value); });
+  counter.publish = value => binding.emit(value);
+  counter.present = () => binding.present();
+  function Screen() {
+    const count = useGameStore(counter.reader, state => state.count);
+    usePlaytestPresentation(binding);
+    React.useLayoutEffect(() => { ${send('ctx.host', 'presented: count, committed: true')}; }, [count]);
+    return React.createElement(Text, { x: 0, y: 0, text: 'Space · ' + count });
+  }
+  root.render(React.createElement(Screen));
+  await binding.ready;
+  counter.playtest.ready({ pause: false });
+  ${view}
+  await binding.present();
+  return async () => { binding.dispose(); await root.shutdown(); };
+}`;
   }
   files['/src/start.ts'] = entry;
   return project;
@@ -216,9 +234,9 @@ async function comparePointerRecording(site, output, checkpoints) {
 }
 
 const liveProjects = {
-  counter: { template: 'native-template', source: '/src/Counter.ts', paths: ['/count'] },
-  pointer: { template: 'pointer-template', source: '/src/SavePointer.ts', paths: ['/count', '/x', '/y'] },
-  jump: { template: 'store-template', source: '/src/Player.ts', paths: ['/player', '/jumps', '/jumpHeld', '/score'] },
+  counter: { template: 'counter-template', source: '/src/App.tsx', paths: ['/count'] },
+  pointer: { template: 'pointer-template', source: '/src/App.tsx', paths: ['/count', '/x', '/y'] },
+  jump: { template: 'store-template', source: '/src/App.tsx', paths: ['/player', '/jumps', '/jumpHeld', '/score'] },
 };
 
 async function runOriginal(page, call, site, runtime, checkpoints, target, full, miss) {
@@ -336,7 +354,6 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full,
     assert.equal(after.value, 1);
     checkpoints.retry = retry;
     const mixed = await perform({ kind: 'step', steps: 1,
-      input: [{ action: 'inspect', pressed: true }, { action: 'inspect', pressed: false }],
       pointers: [touch(1, 'down', 0.25), touch(2, 'down', 0.75), touch(1, 'cancel', 0.25), touch(2, 'up', 0.625)] });
     assert.deepEqual(mixed, { count: 2, x: 0.625, y: 0.5 });
   } else {
@@ -358,6 +375,9 @@ async function runOriginal(page, call, site, runtime, checkpoints, target, full,
     assert.equal(released.player.x, rewarded.player.x);
     assert.equal(released.score, 6);
     assert.equal(released.jumps, 1);
+    const tap = await step(1, [{ action: 'right', pressed: true }, { action: 'right', pressed: false }]);
+    assert.equal(tap.player.x, released.player.x + 5);
+    assert.equal((await step(1)).player.x, tap.player.x);
   }
   await assertCurrentRun(call, run);
   await stopAndWait(call, runId, checkpoints);
@@ -401,18 +421,10 @@ async function runCase(browser, editor, preview, runtime, { site, output, counte
       assert.deepEqual(archiveWorkers, []);
       return { runtime, ...proof, checkpoints, archiveWorkers, errors };
     }
-    let project;
-    if (runtime === 'native') {
-      project = JSON.parse(await readFile(path.join(site, 'playtest', 'native-template.json'), 'utf8'));
-    } else {
-      const previous = unwrap(await current()).projectId;
-      await page.locator('#project-menu summary').click();
-      await page.locator('#new-react-project').click();
-      await page.waitForFunction(id => {
-        const workbench = globalThis.__playgroundWorkbench.inspect();
-        return workbench.projectId !== id && !!workbench.project.files['/src/App.tsx'];
-      }, previous);
-      project = await page.evaluate(() => globalThis.__playgroundWorkbench.inspect().project);
+    const project = await nativeFixture(site);
+    if (runtime === 'react') {
+      const starter = JSON.parse(await readFile(path.join(site, 'playtest', 'counter-template.json'), 'utf8'));
+      project.files['/package.json'] = starter.files['/package.json'];
     }
     const previous = unwrap(await current()).projectId;
     await page.locator('#import').setInputFiles({ name: `playtest-live-${runtime}.json`, mimeType: 'application/json',

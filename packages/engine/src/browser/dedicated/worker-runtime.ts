@@ -712,7 +712,9 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
       },
       onLog:(level,message)=>{log(level,[message]);return true;},
       onProject:(value,serialized)=>lease.active&&playtest.event(value,serialized),
-      onPlaytest:(value,serialized,owner)=>lease.active&&playtest.event(value,serialized,owner),
+      // Only these builds call the project driver after a physics solve.
+      onPlaytest:boot.release.runtimeAbi.inputScript === INPUT_SCRIPT_VERSION || boot.release.runtimeAbi.playtest === 1
+        ? (value,serialized,owner)=>lease.active&&playtest.event(value,serialized,owner) : undefined,
       onPlaytestClosed:owner=>playtest.withdraw(owner),
       onSummary:summary=>post({type:'runtime-summary',runtimeSummary:summary}),
     });

@@ -76,7 +76,9 @@ export function storeBrowserPlan(lane, suite, { solver2d, jolt }) {
 
 /** The 2D shell still ships editable starter projects. A template alone cannot authorize recording. */
 export function validateStorePayloads(target, declared, actual) {
-  const templates = ['template', 'native-template', 'pointer-template', 'store-template',
+  assert(!declared['playtest/native-template.json'] && !actual['playtest/native-template.json'],
+    'The native controller fixture must stay out of authored templates');
+  const templates = ['template', 'counter-template', 'jsx-template', 'pointer-template', 'store-template',
     'platform-template', 'scroll-template', 'rigid-body-template', 'joint-template'];
   if (target.profile === 'full-engine-v1') templates.push('jolt-template');
   else assert(!declared['playtest/jolt-template.json'] && !actual['playtest/jolt-template.json'],

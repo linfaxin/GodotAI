@@ -83,7 +83,11 @@ export default class NativePlaytestDriver extends G.Node {
       if (this.priorPhysicsFrame !== undefined && physicsFrame !== this.priorPhysicsFrame + 1)
         throw Error('The native process did not settle exactly one physics frame');
       this.priorPhysicsFrame = physicsFrame;
-      driver.call('_godotai_playtest_settled');
+      // Levels that need floor contact run only their warmup before step zero.
+      if (driver.call('_godotai_playtest_settled') === false && !this.started) {
+        tree.paused = false;
+        return;
+      }
       if (!this.started) {
         this.started = true;
         void this.verify(owner.identity).catch(error => this.finish({ ok: false, reason: String(error) }));

@@ -60,8 +60,8 @@ const sdkSourceHashes = new Set<string>();
 let failure: string | undefined;
 try {
   if (!collectOnly && !args.includes("--skip-package-build")) {
-    await execute("runtime-build", "pnpm", ["--filter", "@godot-js/react", "build"]);
-    await execute("compiler-build", "pnpm", ["--filter", "@godot-js/react-build", "build"]);
+    await execute("runtime-build", "pnpm", ["--filter", "@godot-js/jsb-runtime", "build"]);
+    await execute("compiler-build", "pnpm", ["--filter", "@godot-js/react-build...", "build"]);
   }
   const concurrency = Number(option("--jobs", "1"));
   if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 8) throw new Error("--jobs must be between 1 and 8");

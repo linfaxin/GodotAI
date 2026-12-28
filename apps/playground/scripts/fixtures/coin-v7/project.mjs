@@ -1,9 +1,9 @@
+import { nativeFixture } from '../native-store/project.mjs';
 import { readFile } from 'node:fs/promises';
-import path from 'node:path';
 
 // Use the site's SDK and runtime profile, but supply the entire playable project.
 export async function coinProject(site, { retain = false } = {}) {
-  const { engineProfile, files } = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+  const { engineProfile, files } = await nativeFixture(site);
   const sdk = Object.entries(files).filter(([name]) => name.startsWith('/src/')
     && !['/src/Counter.ts', '/src/mount-counter.ts', '/src/start.ts'].includes(name));
   return {

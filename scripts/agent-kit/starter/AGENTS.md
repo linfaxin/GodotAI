@@ -38,9 +38,9 @@ node "$KIT/tools/play.mjs"
 
 ## 从哪里改
 
-- 入口固定为 `game/src/start.ts` 的 `start`。这里装配场景、HUD 和试玩绑定。场景与碰撞体在 `game/main.tscn`。
-- 在 `game/src/Player.ts` 的 `advance` 中修改规则。例如将水平速度的公共乘数从 300 调到 360 会影响左右两个方向。按需求分别验证两个方向的位移，松开后再推进检查是否停下。
-- 将需要重演的状态放入 Store，同步更新初值和校验。用 `present` 或 HUD 显示状态。新增按键要同步声明操作、按键映射和原生输入。沿用已有控制器和录制协议。
+- 打开 `game/src/App.tsx`，通过 `@godot-js/react/game` 的 `renderGame` 修改动作、tick、断言和 HUD。按住右键走 4 步应从 x = 64 到 84。把 `direction * 300` 改为 `direction * 360` 后应到 88。分别验证左右、同时按下、松开和短按。
+- `game/src/Player.ts` 保存初态和校验，提供运动、区域查询、原生观测与接触恢复。碰撞体在 `game/main.tscn`。保留 `game/src/start.ts` 的场景装配和唯一的 Driver，勿添加第二个物理循环。
+- tick 里用 `read()` 取快照，`writeback` 将落体实测值写回原子树，其他规则通过 `commitChange` 修改状态。不要把这些函数带出回调。计时按物理步，随机数来自本局种子。第 1 步起跳，第 13 步应得 6 分。
 - Godot 绑定采用 snake_case。查看 `$KIT/site/api/declarations/godot/index.d.ts` 核对方法。用下面的命令定位类型错误。类型通过后仍要试玩。
 
 ```bash

@@ -24,9 +24,9 @@
 
 [1game 的新游戏模板](https://github.com/1GameEngine/1game-engine/blob/c48133a8/packages-public/skill/skills/1game-create/assets/new-game-template.tsx)把 Store、帧更新和 JSX 放在同一文件，通过 [renderGame](https://github.com/1GameEngine/1game-engine/blob/c48133a8/packages/engine-worker/src/worker/shim.ts#L96) 绑定。它的[持续移动测试](https://github.com/1GameEngine/1game-engine/blob/c48133a8/packages-public/cli-1gameplay/test/p0-scene-reactive-update.integration.test.ts)还会恢复到同时按住键盘和触点的帧，再改变松开顺序。这两点值得借鉴。GodotAI 需要额外处理 React 提交和原生求解器状态。
 
-- **共用代码进入了游戏工程。** [模板构建](../../apps/playground/scripts/build-frontend.mjs#L30)把 8 个运行时文件共 4,838 行 TypeScript 放入多个模板的 `src`。这是基线源码行数，不代表运行开销。9 个试玩驱动都实现了输入、失焦、物理步、预算、结算五类回调。[Counter](../../apps/playground/playtest-starter/Counter.ts) 加一个动作就要顾及输入映射、契约目录和原生转发。
+- **共用代码进入了游戏工程。** [模板构建](../../apps/playground/scripts/build-frontend.mjs#L30)把 8 个运行时文件共 4,838 行 TypeScript 放入多个模板的 `src`。这是基线源码行数，不代表运行开销。9 个试玩驱动都实现了输入、失焦、物理步、预算、结算五类回调。[Counter](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/Counter.ts) 加一个动作就要顾及输入映射、契约目录和原生转发。
 - **相同意图可得到不同结果。** 在基线控制器的录制模式下，每步持有 right 就将 x 加 1。依次按下 ArrowRight、KeyD，再逐一松开。[直接按动作转发](../../packages/engine/src/playtest/game.ts#L1589)得到 1、2、2、2，[保留物理来源](../../packages/engine/src/playtest/input-lifecycle.ts#L205)得到 1、2、3、3。交换松键顺序结果相同。前者丢失了来源，第二次按下还会多报一次。直接传入拼错的 `rigth` 也能通过类型检查。这是 Node 接口实验，浏览器和原生窗口仍需分别验收。
-- **展示和玩法的生命周期不同。** [React Counter](../../apps/playground/playtest-starter/start-react.ts) 等待首个可见提交，[跳跃关卡](../../apps/playground/playtest-template-store/Player.ts#L119)还需要物理基线。[移动平台](../../apps/playground/playtest-template-platform/MovingPlatform.ts#L132)要恢复角色缓存的接触速度。封装公共调度时要保留这些差异。
+- **展示和玩法的生命周期不同。** [React Counter](https://github.com/linfaxin/GodotAI/blob/e993017a/apps/playground/playtest-starter/start-react.ts) 等待首个可见提交，[跳跃关卡](https://github.com/linfaxin/GodotAI/blob/e993017a/apps/playground/playtest-template-store/Player.ts#L119)还需要物理基线。[移动平台](https://github.com/linfaxin/GodotAI/blob/e993017a/apps/playground/playtest-template-platform/MovingPlatform.ts#L132)要恢复角色缓存的接触速度。封装公共调度时要保留这些差异。
 
 ## 3. 作者实际怎么写
 
@@ -242,7 +242,7 @@ App.tsx   createGameStore(initial) + renderGame(Game, options)
 | 场景 | 实现边界 | 验收重点 |
 | --- | --- | --- |
 | 新建 JSX 项目 | 普通 Store 和 JSX 订阅。默认无检查点接管声明 | 录制、从起点重演、手动步进、分支，展示不影响规则 |
-| [Counter](../../apps/playground/playtest-starter/Counter.ts) | 共用计数函数、动作和断言。React 与 Native 各有展示适配，显式保留原有检查点校验和恢复能力 | 首次按下恰加 1，保持不连加，恢复后提交确认。原生批准模板单独验证 |
+| [Counter](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/Counter.ts) | 共用计数函数、动作和断言。React 与 Native 各有展示适配，显式保留原有检查点校验和恢复能力 | 首次按下恰加 1，保持不连加，恢复后提交确认。原生批准模板单独验证 |
 | [Store Jump](../../apps/playground/playtest-template-store/Player.ts) | 保留 CharacterBody2D、运动查询、种子、奖励计时器、区域效果和原生验证。JSX 订阅 HUD | 对齐跳跃次数、落体、接触、区域、奖励及断言，核对恢复后的地面法线 |
 | [移动平台](../../apps/playground/playtest-template-platform/MovingPlatform.ts) | 保留求解后两次 scope 写回及接触缓存重建。维持 Native 场景，按需叠加 JSX HUD | 平台掉头前后对齐速度、接触体、法线和跳离速度。检查点接管与起点重演得到相同后续 |
 | 刚体、滚动、关节和 3D | 沿用 [刚体写回](../../packages/engine/src/playtest/rigid-body.ts)、[滚动绑定](../../packages/engine/src/playtest/scroll.ts)及各自场景策略 | 解绑或换目标时拒绝过期采样。活动接触、关节等无法完整恢复时走原有重演路径 |
@@ -328,7 +328,7 @@ I1 的 x 来自示例中每步移动 5 像素。第 2 节的独立实验每步�
 ```sh
 pnpm build
 pnpm test:engine
-pnpm --filter @godot-js/react test
+pnpm test:react
 pnpm test:agent-kit
 node --test apps/playground/scripts/project-react-template.test.mjs \
   apps/playground/scripts/full-engine-release.test.mjs \

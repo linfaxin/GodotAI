@@ -22,7 +22,7 @@ if (!existing) {
     { steps: 4 }, { steps: 1, input: [{ action: 'increment', pressed: true }] },
     { steps: 1, input: [{ action: 'increment', pressed: false }] }, ...Array(5).fill({ steps: 120 }),
   ] }));
-  const result = command('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', source);
+  const result = command('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', input, '--out', source);
   assert.equal(result.committedThrough, 606);
 }
 const editor = createStaticServer(site), preview = createStaticServer(site);
