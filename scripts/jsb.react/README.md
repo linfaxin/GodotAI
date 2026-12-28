@@ -25,8 +25,8 @@ save the intent in `onInput`, then schedule it using the physics step in `tick`.
 
 Supply at least one assertion and, unless `pointers: true`, at least one action.
 TypeScript checks callback ownership. Configuration is checked at runtime.
-Calling `random` requires a `seed`, `pointerEvents` requires `pointers: true`,
-and both storage methods require `storage` (an empty object is valid).
+Calling `random` requires a `seed`. Both pointer methods require `pointers: true`.
+Both storage methods require `storage` (an empty object is valid).
 A failed rule aborts the step before its state is published.
 
 The [default counter](../../apps/playground/playtest-starter/App.tsx) uses only
@@ -65,10 +65,18 @@ value before the first input, pass a pure initializer to `createGameStore`,
 such as `storage => ({ count: Number(storage.slot ?? 0) })`. It runs with the
 defaults and again if the host supplies a save at step zero. The shared driver
 ignores mouse and touch events synthesized by Godot. Pointer games require `tick`
-and deliver input on physics steps. Only `tick` receives `pointerEvents()`,
-even when `onInput` handles keys in the same step. Use `readStorage(key)` and
-`writeStorage(key, value)` for recorded saves. A cancelled touch does not
-score. For native results, an assertion's second argument holds the observation
+and deliver input on physics steps. Both pointer methods belong to `tick`,
+even when `onInput` handles keys in the same step.
+
+Use [`activePointers()` for held movement](../../apps/playground/playtest-template-jsx/README.md#按住画面左右移动).
+It returns a read-only snapshot after this tick's events, including contacts
+that have not moved. Each contact has a `device` (`mouse` or `touch`), an `id`
+and normalized canvas coordinates `x` and `y` in [0, 1]. Identify contacts by
+device and ID together. Use `pointerEvents()` for ordered changes, including
+a press and release within one tick. Neither method consumes the events.
+
+Use `readStorage(key)` and `writeStorage(key, value)` for recorded saves.
+A cancelled touch does not score. For native results, an assertion's second argument holds the observation
 for the current step. See the [rigid pair](../../apps/playground/playtest-template-rigid-body/App.tsx).
 Keep scene mounting, observation, and restoration in the template entry.
 
