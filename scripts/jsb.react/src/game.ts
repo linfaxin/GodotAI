@@ -41,16 +41,39 @@ function useGodot() {
   return root.godot;
 }
 
-export function Rect({ x, y, width, height }: { x: number; y: number; width: number; height: number }): React.ReactElement {
-  const { ColorRect, Vector2 } = useGodot();
+function gameColor(color: string | undefined, Color: new (value: string) => object, node: 'Text' | 'Rect') {
+  if (color === undefined) return undefined;
+  if (typeof color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(color)) throw Error(node + '.color expects #RRGGBB');
+  return new Color(color);
+}
+
+export function Rect({ x, y, width, height, color }: {
+  x: number; y: number; width: number; height: number; color?: string;
+}): React.ReactElement {
+  const { ColorRect, Vector2, Color } = useGodot();
   return React.createElement(EngineNode, {
-    ctor: ColorRect, native: { position: new Vector2(x, y), size: new Vector2(width, height) },
+    ctor: ColorRect,
+    native: {
+      position: new Vector2(x, y), size: new Vector2(width, height),
+      color: gameColor(color, Color, 'Rect'),
+    },
   });
 }
 
-export function Text({ x, y, text }: { x: number; y: number; text: string }): React.ReactElement {
-  const { Label, Vector2 } = useGodot();
-  return React.createElement(EngineNode, { ctor: Label, native: { position: new Vector2(x, y), text } });
+export function Text({ x, y, text, color, fontSize }: {
+  x: number; y: number; text: string; color?: string; fontSize?: number;
+}): React.ReactElement {
+  if (fontSize !== undefined && (!Number.isInteger(fontSize) || fontSize < 1 || fontSize > 0x7fffffff))
+    throw Error('Text.fontSize expects an integer in 1..2147483647');
+  const { Label, Vector2, Color } = useGodot();
+  return React.createElement(EngineNode, {
+    ctor: Label,
+    native: {
+      position: new Vector2(x, y), text,
+      'theme_override_colors/font_color': gameColor(color, Color, 'Text'),
+      'theme_override_font_sizes/font_size': fontSize,
+    },
+  });
 }
 
 const keyNames = {
@@ -90,8 +113,11 @@ type Step<S, A extends string> = {
   readonly input: { held(action: A): boolean };
   read(): Snapshot<S>;
   commitChange(reason: string, recipe: (draft: S) => undefined): void;
+  /** Requires a fixed seed in renderGame, e.g. seed: 1. */
   random(name: string): number;
+  /** Requires storage in renderGame. An empty object is valid. */
   readStorage(key: string): unknown;
+  /** Requires storage in renderGame. An empty object is valid. */
   writeStorage(key: string, value: Value | undefined): void;
 };
 type WithEdges<A extends string> = {
@@ -106,6 +132,7 @@ type Tick = {
   readonly delta: number;
   /** Active contacts after this tick's events. Requires pointers: true. */
   activePointers(): readonly Readonly<Pick<Pointer, 'device' | 'id' | 'x' | 'y'>>[];
+  /** Ordered changes for this tick. Requires pointers: true. */
   pointerEvents(): readonly Readonly<Pointer>[];
 };
 type Options<S, M> = {

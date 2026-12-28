@@ -20,17 +20,17 @@ const actions = {
 } as const;
 const key = (action: keyof typeof actions) => actions[action][0].replace(/^(Arrow|Key)/, '');
 
-function Score() {
-  const jumps = useStore(s => s.jumps);
-  const score = useStore(s => s.score);
-  return <>
-    <Text x={24} y={24} text={`${key('left')} / ${key('right')} · Move     ${key('jump')} · Jump`} />
-    <Text x={24} y={48} text={`Jumps ${jumps} · Score ${score}`} />
-    <Text x={472} y={131} text="Jump target" />
-  </>;
-}
+export function createGame(player: Player, targetY: number, checkpointEntries: () => number) {
+  function Score() {
+    const jumps = useStore(s => s.jumps);
+    const score = useStore(s => s.score);
+    return <>
+      <Text x={24} y={24} text={`${key('left')} / ${key('right')} · Move     ${key('jump')} · Jump`} />
+      <Text x={24} y={48} text={`Jumps ${jumps} · Score ${score}`} />
+      <Text x={472} y={targetY - 29} text="Jump target" />
+    </>;
+  }
 
-export function createGame(player: Player, checkpointEntries: () => number) {
   return renderGame(Score, {
     bindStore,
     stateVersion: 'jump-store-v3',
@@ -65,7 +65,7 @@ export function createGame(player: Player, checkpointEntries: () => number) {
       const vertical = jump ? -342 : grounded ? 18 : Math.min(720, player.velocity.y + 1080 * delta);
       player.movePlayer(horizontal * 300, vertical);
       if (player.is_on_floor()) airJumpUsed = false;
-      reachedTarget ||= player.position.y < 160;
+      reachedTarget ||= player.position.y < targetY;
       commitChange('move', draft => {
         Object.assign(draft, { jumps, rng, score, due, entered, reachedTarget, jumpHeld, airJumpUsed });
       });
