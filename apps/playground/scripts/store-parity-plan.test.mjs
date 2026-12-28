@@ -85,19 +85,23 @@ test('Joint replay and solver coverage use distinct executable plans bound to ac
 });
 
 test('2D templates remain editable while preview assets are admitted only on explicitly enabled builds',()=>{
-  const assets = Object.fromEntries(['native-template','template','pointer-template','store-template',
+  const assets = Object.fromEntries(['counter-template','jsx-template','template','pointer-template','store-template',
     'platform-template','rigid-body-template','scroll-template','joint-template'].map(name=>['playtest/'+name+'.json',{bytes:1}]));
   for (const name of ['main.js','playtest-archive.worker.js','playtest-sqlite.wasm']) assets[name] = {bytes:1};
   const profile = 'engine-2d-v1';
   const defaults = {profile,archive:false};
   const playable = {profile,archive:true};
   const preview = {...assets,'preview-playtest.html':{bytes:1},'preview-playtest.js':{bytes:2}};
-  assert.equal(validateStorePayloads(defaults,assets,assets).length,8);
-  assert.equal(validateStorePayloads(playable,preview,preview).length,8);
+  assert.equal(validateStorePayloads(defaults,assets,assets).length,9);
+  assert.equal(validateStorePayloads(playable,preview,preview).length,9);
+  assert.throws(()=>validateStorePayloads(defaults,assets,{...assets,'playtest/native-template.json':{bytes:1}}));
+  const full = {...assets,'playtest/jolt-template.json':{bytes:1}};
+  assert.equal(validateStorePayloads({profile:'full-engine-v1',archive:false},full,full).length,10);
   assert.throws(()=>validateStorePayloads(defaults,preview,preview));
   assert.throws(()=>validateStorePayloads(playable,assets,assets));
   assert.throws(()=>validateStorePayloads(defaults,assets,{...assets,'playtest/jolt-template.json':{bytes:1}}));
-  assert.throws(()=>validateStorePayloads(defaults,assets,{...assets,'playtest/native-template.json':{bytes:2}}));
+  for (const name of ['counter-template','jsx-template'])
+    assert.throws(()=>validateStorePayloads(defaults,assets,{...assets,['playtest/'+name+'.json']:{bytes:2}}));
 });
 
 test('Packed needs complete functional receipts from the same candidate',()=>{

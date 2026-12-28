@@ -1,3 +1,4 @@
+import { nativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
@@ -486,7 +487,7 @@ try {
   const rolling = path.join(out, 'host-rolling.godotrecord');
   const rollingInput = path.join(out, 'rolling-input.json');
   await writeFile(rollingInput, JSON.stringify({ steps: Array.from({ length: 5 }, () => ({ steps: 104 })) }));
-  assert.equal(command('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', rollingInput,
+  assert.equal(command('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', rollingInput,
     '--out', rolling).committedThrough, 520);
   await writeFile(rollingInput, JSON.stringify({ steps: [{ steps: 104 }] }));
   const rolled = command('step', rolling, '--input', rollingInput, '--retain-seconds', '10');
@@ -523,7 +524,7 @@ try {
   await finishHostCapture();
 
   // Completed strict branches can fork both before and after their cut.
-  const counter = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+  const counter = await nativeFixture(site);
   counter.files['/src/Counter.ts'] = counter.files['/src/Counter.ts']
     .replace('version: 1, stateVersion:', "version: 2, archiveProtocol: 9, storeHistoryMode: 'dense', stateVersion:")
     .replace("historyRequirement: 'diagnostic'", 'historyRequirement: { commits: 3 }');

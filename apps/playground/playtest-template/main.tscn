@@ -1,4 +1,4 @@
-[gd_scene load_steps=5 format=3]
+[gd_scene load_steps=6 format=3]
 
 [ext_resource type="Script" path="res://src/Player.ts" id="1"]
 
@@ -8,31 +8,32 @@ size = Vector2(16, 16)
 [sub_resource type="RectangleShape2D" id="floor"]
 size = Vector2(768, 16)
 
+[sub_resource type="RectangleShape2D" id="wall"]
+size = Vector2(16, 360)
+
 [sub_resource type="RectangleShape2D" id="zone"]
 size = Vector2(24, 10)
 
 [node name="PlaytestJump" type="Node2D"]
-
-[node name="Title" type="Label" parent="."]
-offset_left = 24
-offset_top = 24
-text = "Arrow keys · Move     Space · Jump"
 
 [node name="Goal" type="Line2D" parent="."]
 points = PackedVector2Array(24, 160, 616, 160)
 width = 2.0
 default_color = Color(0.38, 0.68, 0.82, 0.55)
 
-[node name="GoalLabel" type="Label" parent="."]
-offset_left = 472
-offset_top = 131
-text = "Jump target"
-
 [node name="Floor" type="StaticBody2D" parent="."]
 position = Vector2(320, 248)
 
 [node name="Collision" type="CollisionShape2D" parent="Floor"]
 shape = SubResource("floor")
+
+[node name="LeftWall" type="CollisionShape2D" parent="Floor"]
+position = Vector2(-328, -68)
+shape = SubResource("wall")
+
+[node name="RightWall" type="CollisionShape2D" parent="Floor"]
+position = Vector2(328, -68)
+shape = SubResource("wall")
 
 [node name="Visible" type="Polygon2D" parent="Floor"]
 polygon = PackedVector2Array(-384, -8, 384, -8, 384, 8, -384, 8)

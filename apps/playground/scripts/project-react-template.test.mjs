@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {buildFrontend} from './build-frontend.mjs';
-import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
 import {newEngineReactProject,defaultProject,demoProject} from '../src/project-templates.ts';
 import {legacyDefaultProject} from './fixtures/legacy-project.mjs';
 import {parseProject,exportProject,projectCompileRequest} from '../src/project-model.ts';
@@ -15,7 +15,7 @@ import {createTypeSnapshot} from './build-shell.mjs';
 import {buildEngineVendor,FULL_ENGINE_MODULE_EXPORTS,runtimeModuleSource} from './full-engine-release.mjs';
 import {ENGINE_SDK_MODULES} from '@godot-js/react/engine-modules';
 import {createSourceSnapshot,createBuildPlan} from '@godot-js/project-tools/build-plan';
-import {createCompilerEnvironment,compileProject} from '@godot-js/project-tools/compiler';
+import {createCompilerEnvironment,compileProject,ProjectLanguageService} from '@godot-js/project-tools/compiler';
 import {generateEngineDeclarations} from '@godot-js/engine/api';
 import {engineApiFixture} from '../../../packages/engine/test/fixtures/engine-api-fixture.mjs';
 
@@ -127,6 +127,30 @@ async function checkReactTemplate(actual){
 test('React Schema4 template passes the shared checked compiler with production renderer modules and generated fixture types',{timeout:45000},()=>checkReactTemplate(false));
 test('React Schema4 template also compiles against actual generated native declarations',{timeout:45000,skip:nativeFiles.length?false:'Native declarations require a matching engine build'},()=>checkReactTemplate(true));
 
+test('Full Direct ships ten App.tsx projects and removes stale controller templates on refresh', {timeout:60000}, async t => {
+ const dist=await mkdtemp(join(tmpdir(),'godot-playtest-'));
+ t.after(()=>rm(dist,{recursive:true,force:true}));
+ const folder=join(dist,'playtest');
+ await mkdir(folder);
+ for(const suffix of ['', '.gz', '.br'])await writeFile(join(folder,'native-template.json'+suffix),'stale');
+ await buildFrontend(dist,undefined,{runtimeProfile:'full-engine-v1',executionModel:'window'});
+ const entries=await readdir(folder);
+ assert(!entries.some(file=>file.startsWith('native-template.')));
+ const names=entries.filter(file=>file.endsWith('template.json'));
+ assert.equal(names.length,10);
+ assert(names.includes('jolt-template.json'));
+ for(const name of names){
+  const game=parseProject(JSON.parse(await readFile(join(folder,name),'utf8')));
+  assert.equal(game.selected,'/src/App.tsx');
+  assert.equal(game.entry,'/src/start.ts');
+  assert.match(game.files['/src/App.tsx'],/from '@godot-js\/react\/game'/);
+  assert.deepEqual(parseProject(exportProject(game)).files,game.files);
+  assert.equal(game.files['/src/Playtest.ts'],undefined);
+  assert.equal(game.files['/src/store.ts'],undefined);
+  assert.deepEqual(Object.keys(game.files).filter(file=>game.files[file].includes('_physics_process(')),['/src/Driver.ts']);
+ }
+});
+
 test('JSX playtest ships a standalone React project opening App.tsx', {timeout:90000}, async t => {
  const dist=await mkdtemp(join(tmpdir(),'godot-jsx-'));
  t.after(()=>rm(dist,{recursive:true,force:true}));
@@ -138,32 +162,102 @@ test('JSX playtest ships a standalone React project opening App.tsx', {timeout:9
  assert.equal(app,await readFile(new URL('../playtest-template-jsx/App.tsx',import.meta.url),'utf8'));
  assert.match(files['/driver.tscn'],/res:\/\/src\/Driver.ts/);
  assert.match(files['/project.godot'],/^window\/stretch\/mode="canvas_items"$/m);
- assert.equal(files['/src/Counter.ts'],undefined);
+ assert(files['/README.md'] && files['/src/Driver.ts'] && files['/src/start.ts']);
+ assert.match(app,/from '@godot-js\/react\/game'/);
  assert.deepEqual(parseProject(exportProject(project)).files,files);
- await t.test('JSX author types and native/browser compiler parity', {
+ const counter=parseProject(JSON.parse(await readFile(join(dist,'playtest/counter-template.json'),'utf8')));
+ const counterApp=counter.files['/src/App.tsx'];
+ assert.equal(counter.selected,'/src/App.tsx');
+ for(const name of ['/driver.tscn','/src/Driver.ts','/src/start.ts'])assert.equal(counter.files[name],files[name]);
+ assert.equal(counterApp,await readFile(new URL('../playtest-starter/App.tsx',import.meta.url),'utf8'));
+ assert.match(counterApp,/from '@godot-js\/react\/game'/);
+ assert.doesNotMatch(counterApp,/from 'godot'|react\/engine|PlaytestController/);
+ assert.deepEqual(parseProject(exportProject(counter)).files,counter.files);
+ const levels = {template:'Player','store-template':'Player','platform-template':'MovingPlatform',
+  'joint-template':'JointRig','scroll-template':'ScrollDemo','pointer-template':'SavePointer','rigid-body-template':'RigidPair'};
+ for(const [name,level] of Object.entries(levels)){
+  const game=parseProject(JSON.parse(await readFile(join(dist,'playtest/'+name+'.json'),'utf8')));
+  assert.equal(game.selected,'/src/App.tsx');
+  if(name!=='pointer-template')assert.match(game.files['/project.godot'],/^window\/stretch\/mode="canvas_items"$/m);
+  assert(game.files['/main.tscn'] && game.files['/src/'+level+'.ts']);
+  for (const path of ['/src/Driver.ts','/driver.tscn'])assert.equal(game.files[path],files[path]);
+  assert.match(game.files['/src/App.tsx'],/from '@godot-js\/react\/game'/);
+  assert.deepEqual(parseProject(exportProject(game)).files,game.files);
+ }
+ for(const name of ['native','jolt'])
+  await assert.rejects(readFile(join(dist,'playtest/'+name+'-template.json')),{code:'ENOENT'});
+ const request=projectCompileRequest(project);
+ await t.test('game SDK types accept all three callback combinations and identify errors in App.tsx',async t=>{
+  // App and its re-export use only the SDK. Test them even on a checkout without native Driver types.
+  const environment=await rendererEnvironment(),languageService=new ProjectLanguageService();
+  t.after(()=>languageService.dispose());
+  async function compile(source){
+   const snapshot=await createSourceSnapshot({'/src/start.ts':files['/src/start.ts'],'/src/App.tsx':source});
+   const plan=await createBuildPlan(snapshot,request.launch);
+   return compileProject({plan,environment,languageService});
+  }
+  const onlyInput=app.replace(/  tick\(.*?  assertions:/s,'  assertions:');
+  const onlyTick=onlyInput.replace('onInput(', 'tick(');
+  assert.doesNotMatch(onlyInput,/tick\(/);
+  assert.doesNotMatch(onlyTick,/onInput\(/);
+  await compile(app);
+  await compile(counterApp);
+  await compile(counterApp.replace('count: number', 'count: number, active: boolean')
+   .replace('count: 0', 'count: 0, active: false')
+   .replace('draft.count += presses', 'draft.count += presses; draft.active = !draft.active'));
+  await reject(counterApp.replace('validateStoreCheckpoint: s', 'validateStoreCheckpoint: async s'),/Promise/);
+  await compile(app.replace('300 * delta','360 * delta').replace("['Space']","['Space', 'KeyJ']").replace('score > 0','score >= 2'));
+  await compile(onlyInput);
+  await compile(onlyTick);
+  const withPointers=source=>source.replace('  bindStore,', '  bindStore, pointers: true,');
+  await compile(withPointers(app).replace('tick({ input,', 'tick({ pointerEvents, input,'));
+  await reject(withPointers(onlyInput),/tick/);
+  await reject(withPointers(app).replace('onInput({ input,', 'onInput({ pointerEvents, input,'),/pointerEvents/);
+  await compile(app.replace('score: number }','score: number, done: boolean, items: number[] }')
+   .replace('score: 0 }','score: 0, done: false, items: [] }')
+   .replace('d.score += n','d.score += n; d.done = true; d.items.push(n)'));
+  async function reject(source,...patterns){
+   await assert.rejects(compile(source),error=>{
+    const messages=error.diagnostics.filter(d=>d.category==='error'&&d.file==='/src/App.tsx').map(d=>d.message).join('\n');
+    for(const pattern of patterns)assert.match(messages,pattern);
+    return true;
+   });
+  }
+  await reject(app.replace('KeyD','KeyJJ'),/KeyJJ/);
+  await reject(app.replace("['Space']",'[]'),/\[\]/);
+  await reject(app.replace("held('right')","held('rigth')"),/rigth/);
+  await reject(onlyInput.replace(/  onInput\(.*?  assertions:/s,'  assertions:'),/onInput.*missing/,/tick.*missing/);
+  await reject(app.replace('const dir =','input.edges; const dir ='),/edges/);
+  await reject(app.replace('tick(', 'async tick('),/Promise/);
+  await reject(app.replace("'move', d =>","'move', async d =>"),/Promise/);
+  await reject(app.replace('import { createGameStore','import { defineGame, createGameStore')
+   .replace('s => s.x','s => s.x = 3').replace('d.score += n','d.points += n'),/defineGame/,/read-only/,/points/);
+ });
+ await t.test('native Driver declarations and matching core and Playground packs load the game SDK', {
   skip:nativeFiles.length?false:'Native declarations require a matching engine build',
  },async()=>{
-  const environment=await rendererEnvironment(true),request=projectCompileRequest(project);
-  async function compile(source){
-   const snapshot=await createSourceSnapshot({...files,'/src/App.tsx':source});
-   const plan=await createBuildPlan(snapshot,request.launch);
-   return compileProject({plan,environment,pack:{maxBytes:64*1024*1024,maxFiles:10000}});
-  }
-  const checked=await compile(app);
+  const environment=await rendererEnvironment(true);
+  const plan=await createBuildPlan(await createSourceSnapshot(files),request.launch);
+  const checked=await compileProject({plan,environment,pack:{maxBytes:64*1024*1024,maxFiles:10000}});
   const browser=await compileEngineProject({...request,files,compilerEnvironment:environment});
   assert.equal(browser.buildKey,checked.buildKey);
   assert.equal(browser.artifactId,checked.artifactId);
   assert.deepEqual(browser.pack,checked.pack);
   assert(checked.index['res://driver.tscn']);
-  await compile(app.replace('createGameStore({ x: 100, score: 0 })',
-   'createGameStore<{x:number,score:number,done:boolean,items:number[]}>({x:100,score:0,done:false,items:[]})')
-   .replace('draft.score += n','draft.score += n; draft.done = true; draft.items.push(n)'));
-  const invalid=app.replace('import { createGameStore','import { defineGame, createGameStore')
-   .replace("held('right')","held('rigth')").replace('s => s.x','s => s.x = 3').replace('draft.score += n','draft.points += n');
-  await assert.rejects(compile(invalid),error=>{
-   const messages=error.diagnostics.filter(d=>d.file==='/src/App.tsx').map(d=>d.message).join('\n');
-   for(const text of ['defineGame','rigth','read-only','points'])assert(messages.includes(text),messages);
-   return true;
-  });
+  assert(checked.index['res://.godot/GodotJS/src/Driver.js']);
+
+  // Evaluate the exact PCK import chain without any global Godot or Node modules.
+  const modules=new Map();
+  function load(path){
+   if(modules.has(path))return modules.get(path).exports;
+   const module={exports:{}};
+   modules.set(path,module);
+   new Function('module','exports','require',readPacked(checked,path))(module,module.exports,load);
+   return module.exports;
+  }
+  assert.equal(typeof load('res://.godot/GodotJS/src/start.js').start,'function');
+  const game=modules.get('res://.godot/GodotJS/node_modules/@godot-js/react/game/index.js');
+  assert(game);
+  assert.equal(game.exports,modules.get('res://.playground/vendor.js').exports.game);
  });
 });

@@ -1,14 +1,20 @@
-import { PackedScene, ResourceLoader, type Node } from 'godot';
-import type { PlaytestEntry } from './Playtest';
-import type SavePointer from './SavePointer';
+import { createGame } from './App';
+import { mountLevel } from './mount';
+import SavePointer, { matchesMarker, validState } from './SavePointer';
 
-export function start({ mount, entry }: { mount: Node; entry?: PlaytestEntry }) {
-  const scene = ResourceLoader.load('res://main.tscn') as PackedScene;
-  const game = scene.instantiate() as unknown as SavePointer;
-  const channel = entry?.bindPlaytest?.(value => { game.playtest.command(value); });
-  if (channel) game.publish = value => channel.emit(value);
-  mount.add_child(game);
-  game.playtest.ready({ pause: !!channel });
-  channel?.ready();
-  return () => channel?.dispose();
+export function start(ctx: Parameters<ReturnType<typeof createGame>>[0]) {
+  return mountLevel<SavePointer>(ctx, level => createGame(level)({
+    ...ctx,
+    scene: {
+      takeover: 'in-place',
+      apply: state => level.showMarker(state),
+      observe: () => level.observe(),
+      validate: validState,
+      rebuild: (state, native) => matchesMarker(state, native.marker),
+      present: (state, native) => {
+        if (!matchesMarker(state, native?.marker)) throw Error('Pointer checkpoint marker differs');
+        level.showMarker(state);
+      },
+    },
+  }));
 }

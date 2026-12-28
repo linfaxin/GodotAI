@@ -1,3 +1,4 @@
+import { importNativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -158,9 +159,8 @@ try {
   await player.goto(origin(editor) + (disableCaptureHistory ? '/?playtestCaptureHistory=0' : '/'));
   await player.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
   assert(await control(player, 'live-share-bar').isHidden());
+  await importNativeFixture(player, site);
   await control(player, 'toggle').click();
-  await control(player, 'native-template').click();
-  await status(player, '模板已打开');
   assert.equal(await control(player, 'retention').inputValue(), '0');
   if (rolling) await control(player, 'retention').selectOption('10');
   await control(player, 'record').click();

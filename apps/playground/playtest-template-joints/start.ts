@@ -1,14 +1,17 @@
-import { PackedScene, ResourceLoader, type Node } from 'godot';
+import { createGame } from './App';
 import type JointRig from './JointRig';
-import type { PlaytestEntry } from './Playtest';
+import { mountLevel } from './mount';
 
-export function start({ mount, entry }: { mount: Node; entry?: PlaytestEntry }) {
-  const scene = ResourceLoader.load('res://main.tscn') as PackedScene;
-  const rig = scene.instantiate() as unknown as JointRig;
-  const channel = entry?.bindPlaytest?.(value => { rig.playtest.command(value); });
-  if (channel) rig.publish = value => channel.emit(value);
-  mount.add_child(rig);
-  rig.playtest.ready({ pause: !!channel });
-  channel?.ready();
-  return () => channel?.dispose();
+export function start(ctx: Parameters<ReturnType<typeof createGame>>[0]) {
+  return mountLevel<JointRig>(ctx, level => createGame(level)({
+    ...ctx,
+    scene: {
+      observe: () => level.sample(),
+      settled: () => level.settled(),
+      validate: state => state.phase === 'ready' || state.phase === 'latched' || state.phase === 'moving',
+      present: (state, native) => level.present(state, native),
+      rebuild: (state, native) => level.rebuild(state, native),
+      takeover: level.activeCheckpoints ? 'rebuild' : undefined,
+    },
+  }));
 }

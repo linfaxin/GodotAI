@@ -35,12 +35,14 @@ try {
   try {
     assert.equal(archive.header.initial.storage.slot, 8);
     assert.equal(archive.frameTarget('original', cut).frame.storage.slot, 13);
-    // Compile a lookalike with a bound save. No project code may run to decide admission.
+    // Compile a lookalike with a second save outside the controlled slot.
+    // Admission must reject its build without executing the project.
     const project = JSON.parse(await readFile(join(site, 'playtest/pointer-template.json')));
-    const source = project.files['/src/SavePointer.ts'];
-    project.files['/src/SavePointer.ts'] = source.replace('{ storage: { slot: 0 } }',
-      '{ storageBinding: { snapshot:()=>({slot:0}), replace:()=>{} } }');
-    assert.notEqual(source, project.files['/src/SavePointer.ts']);
+    const source = project.files['/src/App.tsx'];
+    const call = "writeStorage('slot', count);";
+    assert(source.includes(call));
+    project.files['/src/App.tsx'] = `import { ProjectSettings } from 'godot';\n`
+      + source.replace(call, call + " ProjectSettings.set_setting('playtest/slot', count);");
     const rebound = join(out, 'bound-save.json'), root = new URL(origin(preview));
     await writeFile(rebound, JSON.stringify(project));
     const request = await prepareNodeProject({ project:rebound, release:join(site, 'engine-release.json') });

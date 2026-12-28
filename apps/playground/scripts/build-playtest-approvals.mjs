@@ -15,7 +15,7 @@ export async function buildPlaytestApprovals(directory, target) {
   const { prepareNodeProject } = await import('@godot-js/project-tools/node');
   const { compileProject } = await import('@godot-js/project-tools/compiler');
   const approvals = [];
-  for (const [template, filename] of [['pointer', 'pointer-template.json'], ['counter', 'native-template.json']]) {
+  for (const [template, filename] of [['pointer', 'pointer-template.json'], ['counter', 'counter-template.json']]) {
     const project = path.join(directory, 'playtest', filename);
     const request = await prepareNodeProject({ project, release }, { skipPlaytestOutputs: true });
     const { variant, buildKey, artifactId } = await compileProject({ ...request, artifactSet: execution.artifactSetAbi === 1 });

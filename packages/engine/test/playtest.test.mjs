@@ -238,6 +238,12 @@ test('checkpoint archives enforce frame and replay excerpt byte budgets', async 
   } finally { sqlite.close(); }
 });
 
+test('a pointer surface can be the only input source', () => {
+  const noKeys = { ...contract, actions: [] };
+  assert(validPlaytestContract({ ...noKeys, pointers: true }));
+  assert(!validPlaytestContract(noKeys));
+});
+
 test('playtest contracts accept rotation probes and reject unknown properties', () => {
   const withProbe = property => ({ ...contract, probes: [{ path: '/root/CountAnchor', property }] });
   assert(validPlaytestContract(withProbe('rotation')));

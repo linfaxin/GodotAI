@@ -6,7 +6,7 @@ import { createPlaytestRigidBody2DWriteback } from '../dist/playtest/rigid-body.
 const pose = (x, vx = 0) => ({ x, y: 0, angle: 0, vx, vy: 0, spin: 0, frozen: false });
 const clock = step => ({ physicsFrame: step, iteration: step, rendersBeforeStep: 0 });
 
-function fixture({ afterGather, replaceRoot = false } = {}) {
+function fixture({ afterGather, replaceRoot = false, preview = false } = {}) {
   const store = new ControlledPlaytestStore('rigid-pair-v1', { left: pose(0), right: pose(10), count: 0 });
   const bodies = createPlaytestRigidBody2DWriteback(store);
   const frames = [];
@@ -38,14 +38,46 @@ function fixture({ afterGather, replaceRoot = false } = {}) {
       return true;
     },
   });
-  controller.ready();
-  controller.postStep(clock(0));
-  controller.command({ channel: PLAYTEST_CHANNEL, command: 'record' });
+  controller.ready({ pause: !preview });
+  if (!preview) {
+    controller.postStep(clock(0));
+    controller.command({ channel: PLAYTEST_CHANNEL, command: 'record' });
+  }
   controller.input('launch', true);
-  controller.postStep(clock(0));
+  if (!preview) controller.postStep(clock(0));
   return { bodies, store, controller, native, prepared, receipts, frames, messages,
     assertWritePhase: callback => { assertWritePhase = callback; } };
 }
+
+test('post-solve scenes stop before a preview can advance without a qualified clock', () => {
+  for (const invalid of [undefined, [30, 1, 1], [60, 2, 1], [60, 1, 0.5]]) {
+    const run = fixture({ preview: true });
+    if (invalid) run.controller.postStep(clock(0), ...invalid);
+    run.controller.advance(1 / 60);
+    assert.equal(run.store.step, 0);
+    assert.equal(run.prepared.length, 0);
+    assert.equal(run.receipts.length, 0);
+    assert.equal(run.messages.at(-1).reason, 'unqualified-clock');
+    assert.equal(run.messages.at(-1).through, 0);
+  }
+});
+
+test('losing the settle hook preserves the last solved step and never publishes the pending pose', () => {
+  for (const missing of [false, true]) {
+    const run = fixture();
+    run.controller.advance(1 / 60);
+    run.controller.postStep(clock(1));
+    const confirmed = run.store.value;
+    run.controller.advance(1 / 60);
+    if (missing) run.controller.advance(1 / 60);
+    else run.controller.postStep(clock(2), 60, 2);
+    assert.equal(run.store.value, confirmed);
+    assert.equal(run.store.step, 1);
+    assert.equal(run.frames.length, 1);
+    assert.equal(run.messages.at(-1).through, 1);
+    assert.equal(run.messages.at(-1).reason, missing ? 'controlled-step-unsettled' : 'unqualified-clock');
+  }
+});
 
 test('a root replacement and two solved poses publish once, after observation', async () => {
   const run = fixture({ replaceRoot: true });

@@ -6,6 +6,60 @@ Hooks, context, Suspense and reconciliation; GodotJS supplies native constructor
 methods, signals, resources and engine systems. Adding a Godot class does not
 require a React host schema or a per-class C++ bridge.
 
+## Authoring a game
+
+Start with the [movement and scoring project](../../apps/playground/playtest-template-jsx/README.md).
+Edit [src/App.tsx](../../apps/playground/playtest-template-jsx/App.tsx) and import
+`createGameStore`, `renderGame`, `Rect` and `Text` from `@godot-js/react/game`.
+Keep the project's `start.ts`, `Driver.ts` and `driver.tscn` in place. The host
+calls the exported `start` for each run and supplies the Godot constructors.
+
+Components use `useStore` to read published state. Synchronous rules use `read()`
+and `commitChange(reason, draft => { ... })` during the current callback.
+Define `onInput`, `tick`, or both. When both are present, `onInput` handles
+each batch of edges first. The physics tick sees the updated state and held
+actions. With only `tick`, input arrives on physics steps, including taps that
+begin and end in the same step.
+
+The [default counter](../../apps/playground/playtest-starter/App.tsx) uses only
+`onInput`. It binds Space and the capture sampler's `Gamepad0.Button0` to the
+same action. When the Store contains the whole simulation, supply a synchronous
+`validateStoreCheckpoint(state)` that checks the complete shape before viewing
+or restoring a frame. Omit it if a restore also needs native state. The host
+checks the exact build separately before allowing an isolated trial.
+
+[Store Jump](../../apps/playground/playtest-template-store/App.tsx) uses the
+same entry with a native level. In `tick`, use `schedule(name, step + 12)` and
+`timerDue(name)` for a delayed reward. Set `seed` on the game and draw from
+`random(name)` only when the reward is due. A call to `enqueueNative(name, value)`
+delivers the event to `external(name)` on the next step.
+
+For an immediate native sample, keep the object returned by `read().body`
+and call `writeback(s => s.body, previousBody, sample)` in the same step.
+Replacing the selected object before writeback invalidates that sample.
+Rule methods expire when their callback returns. The project entry connects the
+level's native observations and contact recovery to the shared driver.
+
+The [moving platform](../../apps/playground/playtest-template-platform/App.tsx)
+sets motion during `tick`. Its [entry](../../apps/playground/playtest-template-platform/start.ts)
+samples both bodies after the physics solve. The Store publishes their poses
+together before React draws them. Keep the shared driver in place. Ordinary
+previews can run scenes without controlled stepping. Scenes with post-solve
+writeback require a runtime that provides the settle hook at startup.
+
+The [pointer game](../../apps/playground/playtest-template-pointer/App.tsx)
+uses `actions: {}`, `pointers: true` and `storage: { slot: 0 }`. To display a saved
+value before the first input, pass a pure initializer to `createGameStore`,
+such as `storage => ({ count: Number(storage.slot ?? 0) })`. It runs with the
+defaults and again if the host supplies a save at step zero. The shared driver
+ignores mouse and touch events synthesized by Godot. Pointer games require `tick`
+and deliver input on physics steps. Only `tick` receives `pointerEvents()`,
+even when `onInput` handles keys in the same step. Use `readStorage(key)` and
+`writeStorage(key, value)` for recorded saves. A cancelled touch does not
+score. For native results, an assertion's second argument holds the observation
+for the current step. See the [rigid pair](../../apps/playground/playtest-template-rigid-body/App.tsx).
+Keep scene mounting, observation, and restoration in the template entry.
+
 ## Direct native renderer
 
 ```tsx
@@ -500,9 +554,9 @@ those require the corresponding current-HEAD Godot integration gates.
 
 ## Validation
 
-Run `pnpm --filter @godot-js/react test`. This first rebuilds all strict
-TypeScript sources and both development/production reconciler adapters, then
-runs contract, real-React/mock and native-interface tests. Current-HEAD Godot
+Run `pnpm test:react` from the repository root. This builds the engine and
+project tools before the React SDK, then tests the renderer and compiler.
+Use a GodotJS-enabled editor for native checks. Current-HEAD Godot
 fixtures are under `tests/react/`.
 
 The showcase also exposes Area2D/3D events, 2D rigid bodies and rays, full

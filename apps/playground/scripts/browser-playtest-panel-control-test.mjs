@@ -1,3 +1,4 @@
+import { nativeFixture } from './fixtures/native-store/project.mjs';
 // Exercise the visible controls with the real archive worker and preview.
 // Delay one first-write receipt so the native driver holds its commit barrier.
 import assert from 'node:assert/strict';
@@ -16,7 +17,7 @@ const out = path.resolve(values.out ?? '.artifacts/playtest-panel-control');
 await mkdir(out, { recursive: true });
 const fixture = values.archive ?? path.join(out, 'parent.godotrecord');
 if (!values.archive) {
-  const project = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+  const project = await nativeFixture(site);
   const projectPath = path.join(out, 'counter.json');
   // Each step commits a value and updates the matching KV. Input changes the branch's value.
   project.files['/src/Counter.ts'] = project.files['/src/Counter.ts']
@@ -57,7 +58,7 @@ if (!values.archive) {
 // Keep the ordinary per-step counter intact. Six idle ticks advance the
 // history cutoff to the first commit without adding an input-only frame.
 async function recordIdleCounter(directory) {
-  const project = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+  const project = await nativeFixture(site);
   const source = project.files['/src/Counter.ts']
     .replace("historyRequirement: 'diagnostic'", 'historyRequirement: { commits: 3 }')
     .replace("{ count: 0 });", "{ count: 0 }, undefined, { maxHistoryDuration: 100 });")

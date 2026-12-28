@@ -1,3 +1,4 @@
+import { nativeFixture } from './fixtures/native-store/project.mjs';
 // --backend both cross-checks Web and Native. Add --opfs to a Native run to exercise
 // Chromium file exchange separately, without requiring a Web gameplay engine.
 import assert from 'node:assert/strict';
@@ -23,7 +24,7 @@ const runtimes = backend === 'both' ? ['web', 'native'] : [backend];
 const counts = values.commits ? [Number(values.commits)] : [64, 129, 256];
 assert(counts.every(n => [64, 129, 256].includes(n)), 'Use --commits 64|129|256');
 const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
-const project = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+const project = await nativeFixture(site);
 // Keep the controller embedded in the candidate. Only the game and its scenario change.
 project.files['/src/Counter.ts'] = await readFile(new URL('./fixtures/playtest-store-handoff.ts', import.meta.url), 'utf8');
 await mkdir(output, { recursive: true });

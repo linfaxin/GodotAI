@@ -1,3 +1,4 @@
+import { nativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -10,7 +11,7 @@ const { values } = parseArgs({ options: { site: { type: 'string' }, out: { type:
 const site = path.resolve(values.site ?? defaultTestDirectory());
 const output = path.resolve(values.out ?? '.artifacts/playtest-detailed-history');
 await mkdir(output, { recursive: true });
-const project = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+const project = await nativeFixture(site);
 const key = '/src/Counter.ts';
 project.files[key] = project.files[key]
   .replace('checkpointRetention: true,', "storeHistoryMode: 'detailed', checkpointRetention: true,")

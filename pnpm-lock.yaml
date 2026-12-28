@@ -143,6 +143,9 @@ importers:
         specifier: 0.28.0
         version: 0.28.0
     devDependencies:
+      '@godot-js/engine':
+        specifier: workspace:*
+        version: link:../../packages/engine
       '@types/react':
         specifier: 19.3.0
         version: 19.3.0

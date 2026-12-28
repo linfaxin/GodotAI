@@ -23,7 +23,6 @@ const sourceSite = path.resolve(values['historical-site'] ?? site);
 const output = path.resolve(values.out ?? '.artifacts/playtest-online');
 await mkdir(output, { recursive: true });
 const scratch = await mkdtemp(path.join(tmpdir(), 'playtest-online-'));
-const pointerScript = '/src/SavePointer.ts';
 const listen = server => new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
 const close = server => new Promise(resolve => server.close(resolve));
 const origin = server => 'http://127.0.0.1:' + server.address().port;
@@ -98,7 +97,11 @@ try {
     const input = path.join(scratch, 'input.json');
     sourceFile = path.join(scratch, 'original.godotrecord');
     candidateFile = path.join(scratch, 'candidate.json');
-    project.files[pointerScript] = project.files[pointerScript].replace('saved: state.count > 0', 'saved: state.count >= 3');
+    // Historical release fixtures retain the rules in their own selected file.
+    const pointerScript = project.editor.selected;
+    const source = project.files[pointerScript];
+    project.files[pointerScript] = source.replace('state.count > 0', 'state.count >= 3');
+    assert.notEqual(source, project.files[pointerScript]);
     await writeFile(original, JSON.stringify(project));
     project.files[pointerScript] = project.files[pointerScript].replace('event.x >= 0.5 ? 1 : 2', 'event.x >= 0.5 ? 1 : 3');
     await writeFile(candidateFile, JSON.stringify(project));
@@ -122,8 +125,10 @@ try {
     await listen(historical);
   }
   const originalFiles = JSON.parse(archive.project()).files;
+  const candidateDocument = JSON.parse(await readFile(candidateFile, 'utf8'));
+  const pointerScript = candidateDocument.editor.selected;
   const originalScript = originalFiles[pointerScript] ?? originalFiles['res:/' + pointerScript];
-  const candidateScript = JSON.parse(await readFile(candidateFile, 'utf8')).files[pointerScript];
+  const candidateScript = candidateDocument.files[pointerScript];
   assert(originalScript && candidateScript && originalScript !== candidateScript);
   let bundle;
   try {

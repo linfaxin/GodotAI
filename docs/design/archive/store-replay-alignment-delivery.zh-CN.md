@@ -127,7 +127,7 @@ Chromium 154 的真实归档 Worker、SQLite WASM 和 OPFS 将四个成功样本
 
 ### 5.1 G4　保留严格录制，暂缓自动裁剪
 
-[1game 裁剪](https://github.com/1GameEngine/1game-engine/blob/2b3f78a5/packages/1gamerecord/src/player/replay/prefix-detach.ts#L66-L107)能将新根重建成一条完整状态，并重建 KV。单条完整状态不能保证还能再退 N 笔。GodotAI 现有[计数器](../../../apps/playground/playtest-starter/Counter.ts#L10-L20)和[指针模板](../../../apps/playground/playtest-template-pointer/SavePointer.ts#L13-L20)均为 `diagnostic`，未提供严格项目的收益证据。
+[1game 裁剪](https://github.com/1GameEngine/1game-engine/blob/2b3f78a5/packages/1gamerecord/src/player/replay/prefix-detach.ts#L66-L107)能将新根重建成一条完整状态，并重建 KV。单条完整状态不能保证还能再退 N 笔。GodotAI 现有[计数器](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/Counter.ts#L10-L20)和[指针模板](../../../apps/playground/playtest-template-pointer/SavePointer.ts#L13-L20)均为 `diagnostic`，未提供严格项目的收益证据。
 
 **反例与成本。** 固定 60 Hz，保留目标 600 步，时间窗口 10 秒，要求可退 3 笔。先写满 600 步，再写 960 步。新根没有前驱时，至少须在根内有 4 笔完整状态，第一笔作基线。每步一笔永远不满足。其余两组分别为每 30 步有一次四笔、其他步一笔，以及每步四笔。
 

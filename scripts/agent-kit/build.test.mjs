@@ -32,7 +32,8 @@ async function fixture(t, changeTemplate = () => {}) {
   const template = {
     schemaVersion: 4, runtime: 'engine', engineProfile: release.runtimeProfile,
     launch: { kind: 'script', module: 'res://src/start.ts', export: 'start' },
-    files: { '/project.godot': 'config_version=5\n', '/src/start.ts': 'export function start() {}', '/data.bin': [0, 255] },
+    files: { '/project.godot': 'config_version=5\n', '/src/start.ts': 'export function start() {}', '/src/App.tsx': 'export const app = true;',
+      '/src/Driver.ts': 'export default class Driver {}', '/driver.tscn': '[gd_scene format=3]', '/data.bin': [0, 255] },
   };
   changeTemplate(template);
   files.set('playtest/store-template.json', JSON.stringify(template));
@@ -135,4 +136,9 @@ test('rejects other templates and out-of-tree project paths', async t => {
     await assert.rejects(prepareStarter(site, game), reason);
     await assert.rejects(readFile(path.join(game, '../outside')), { code: 'ENOENT' });
   }
+});
+
+test('a site with the old standalone controller cannot become the game SDK starter', async t => {
+  const { site, game } = await fixture(t, template => { template.files['/src/Playtest.ts'] = 'export {}'; });
+  await assert.rejects(prepareStarter(site, game), /game SDK/);
 });

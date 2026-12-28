@@ -2,7 +2,7 @@
 
 使用 Node.js 24 或更高版本，在已安装 `@godot-js/playtest` 的 npm 项目根目录运行。准备匹配工具包的本地 Full/debug 站点（Worker Direct，GameProbe 与 Input Script ABI 均为 1）和 Playwright Chromium。可用 `npx playwright install chromium` 安装浏览器，或设置 `BROWSER_EXECUTABLE` 指向已有 Chromium。
 
-以下在同一个 POSIX shell 中运行。修改站点目录，保留本次新建的结果目录。Web 录制使用站点内的三个模板，`native-template.json` 也在浏览器运行。
+以下在同一个 POSIX shell 中运行。修改站点目录，保留本次新建的结果目录。Web 录制使用站点内的三个模板。
 
 ```sh
 FULL=/absolute/path/to/full-debug-site
@@ -19,7 +19,7 @@ godotai-playtest help
 
 ```sh
 START="$OUT/start.godotrecord"
-godotai-playtest create "$FULL/playtest/native-template.json" --site "$FULL" --out "$START"
+godotai-playtest create "$FULL/playtest/counter-template.json" --site "$FULL" --out "$START"
 godotai-playtest frame query "$START" --step 0 --field /count
 godotai-playtest frame screenshot "$START" --step 0 --out "$OUT/start.png"
 godotai-playtest frame hit "$START" --step 0 --point 0.02,0.02
@@ -35,7 +35,7 @@ godotai-playtest frame query "$START" --step 2 --field /count
 
 ```sh
 C="$OUT/counter.godotrecord"
-godotai-playtest record "$FULL/playtest/native-template.json" --site "$FULL" --input "$EX/counter.json" --out "$C"
+godotai-playtest record "$FULL/playtest/counter-template.json" --site "$FULL" --input "$EX/counter.json" --out "$C"
 godotai-playtest step "$C" --expect-head 2 --input "$EX/counter.json"
 godotai-playtest frame query "$C" --step 4 --field /count
 ```

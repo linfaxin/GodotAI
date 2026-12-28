@@ -131,40 +131,57 @@ await runStoreCase({ site, out, name:'trial' }, async ({ page, start, control, p
       await status('正在浏览第 3 步');
     }
   }
-  const counter = path.join(out, 'counter.godotrecord');
   const increment = {steps:1, input:[{action:'increment', pressed:true},{action:'increment', pressed:false}]};
   await writeFile(input, JSON.stringify({steps:[increment, increment, increment]}));
-  await recordPlaytest(path.join(site, 'playtest/native-template.json'), { site, input, out:counter, artifactSet });
-  const counterAddress = await open(counter);
-  report.counter = [];
-  for (const step of [0,3]) {
-    const target = await call('read_playtest_frame', { ...counterAddress, step });
-    assert.equal(target.frame.store.count, step);
-    if (step) {
-      // Normal interactive seek can save replay evidence and advance the revision before trial.
-      const sought = await call('seek_playtest_frame', { ...counterAddress, step });
-      assert.equal(sought.parked.frameId, target.frameId);
-    } else {
-      await control('step').fill('0');
-      await press('view');
-      await status('正在浏览第 0 步');
+  // Same contract, modified rule. Even a fully restorable copy cannot inherit built-in approval.
+  const edited = JSON.parse(await readFile(path.join(site, 'playtest/counter-template.json'), 'utf8'));
+  edited.files['/src/App.tsx'] = edited.files['/src/App.tsx'].replace('+= presses', '+= 2 * presses');
+  const copy = path.join(out, 'edited.json'), recording = path.join(out, 'edited.godotrecord');
+  await writeFile(copy, JSON.stringify(edited));
+  await recordPlaytest(copy, { site, input, out:recording, artifactSet });
+  const addressCopy = await open(recording);
+  assert.equal((await call('read_playtest_frame', { ...addressCopy, step:3 })).frame.store.count, 6);
+  await control('step').fill('3');
+  await press('view');
+  await status('正在浏览第 3 步');
+  assert(await control('takeover').isEnabled());
+  assert(await control('trial').isHidden());
+  report.editedTrial = false;
+
+  {
+    const counter = path.join(out, 'counter.godotrecord');
+    await recordPlaytest(path.join(site, 'playtest/counter-template.json'), { site, input, out:counter, artifactSet });
+    const counterAddress = await open(counter);
+    report.counter = [];
+    for (const step of [0,3]) {
+      const target = await call('read_playtest_frame', { ...counterAddress, step });
+      assert.equal(target.frame.store.count, step);
+      if (step) {
+        // Normal interactive seek can save replay evidence and advance the revision before trial.
+        const sought = await call('seek_playtest_frame', { ...counterAddress, step });
+        assert.equal(sought.parked.frameId, target.frameId);
+      } else {
+        await control('step').fill('0');
+        await press('view');
+        await status('正在浏览第 0 步');
+      }
+      const before = await call('list_playtest_branches', { archiveId:counterAddress.archiveId });
+      assert(before.revision);
+      await enterTrial();
+      await canvas.focus();
+      const original = digest(await canvas.screenshot());
+      await page.keyboard.press('Space', { delay:75 });
+      await page.waitForTimeout(250);
+      assert.notEqual(digest(await canvas.screenshot()), original, 'Space should change the displayed counter');
+      await panel();
+      await status('已返回第 ' + step + ' 步');
+      assert.deepEqual(await page.evaluate(() => globalThis.trialWrites), []);
+      assert.deepEqual(await call('list_playtest_branches', { archiveId:counterAddress.archiveId }), before);
+      const restored = await call('read_playtest_frame', { ...counterAddress, step });
+      assert.equal(restored.frameId, target.frameId);
+      assert.equal(restored.frame.store.count, step);
+      report.counter.push({ step, frameId:target.frameId, revision:before.revision });
     }
-    const before = await call('list_playtest_branches', { archiveId:counterAddress.archiveId });
-    assert(before.revision);
-    await enterTrial();
-    await canvas.focus();
-    const original = digest(await canvas.screenshot());
-    await page.keyboard.press('Space', { delay:75 });
-    await page.waitForTimeout(250);
-    assert.notEqual(digest(await canvas.screenshot()), original, 'Space should change the displayed counter');
-    await panel();
-    await status('已返回第 ' + step + ' 步');
-    assert.deepEqual(await page.evaluate(() => globalThis.trialWrites), []);
-    assert.deepEqual(await call('list_playtest_branches', { archiveId:counterAddress.archiveId }), before);
-    const restored = await call('read_playtest_frame', { ...counterAddress, step });
-    assert.equal(restored.frameId, target.frameId);
-    assert.equal(restored.frame.store.count, step);
-    report.counter.push({ step, frameId:target.frameId, revision:before.revision });
   }
   // Only the explicit return button may reopen the archive and restore its frame.
   for (const action of ['stop', 'run']) {

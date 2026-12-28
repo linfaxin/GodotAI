@@ -1,14 +1,20 @@
-import { PackedScene, ResourceLoader, type Node } from 'godot';
-import type { PlaytestEntry } from './Playtest';
-import type ScrollDemo from './ScrollDemo';
+import { startGame } from './App';
+import { mountLevel } from './mount';
+import ScrollDemo, { validState } from './ScrollDemo';
 
-export function start({ mount, entry }: { mount: Node; entry?: PlaytestEntry }) {
-  const scene = ResourceLoader.load('res://main.tscn') as PackedScene;
-  const demo = scene.instantiate() as unknown as ScrollDemo;
-  const channel = entry?.bindPlaytest?.(value => { demo.playtest.command(value); });
-  if (channel) demo.publish = value => channel.emit(value);
-  mount.add_child(demo);
-  demo.playtest.ready({ pause: !!channel });
-  channel?.ready();
-  return () => channel?.dispose();
+export function start(ctx: Parameters<typeof startGame>[0]) {
+  return mountLevel<ScrollDemo>(ctx, level => startGame({
+    ...ctx,
+    scene: {
+      scroll: {
+        effect: 'viewport-scroll',
+        select: state => state[state.active],
+        bindingKey: state => state.active + '-' + state.revision,
+        viewport: level.scrollPort(),
+      },
+      observe: () => ({ offset: level.readOffset() }),
+      validate: validState,
+      present: (state, native) => level.check(state, native),
+    },
+  }));
 }

@@ -1,14 +1,22 @@
-import { PackedScene, ResourceLoader, type Node } from 'godot';
-import type { PlaytestEntry } from './Playtest';
-import type RigidPair from './RigidPair';
+import { createGame } from './App';
+import { mountLevel } from './mount';
+import RigidPair, { validState } from './RigidPair';
 
-export function start({ mount, entry }: { mount: Node; entry?: PlaytestEntry }) {
-  const scene = ResourceLoader.load('res://main.tscn') as PackedScene;
-  const pair = scene.instantiate() as unknown as RigidPair;
-  const channel = entry?.bindPlaytest?.(value => { pair.playtest.command(value); });
-  if (channel) pair.publish = value => channel.emit(value);
-  mount.add_child(pair);
-  pair.playtest.ready({ pause: !!channel });
-  channel?.ready();
-  return () => channel?.dispose();
+export function start(ctx: Parameters<ReturnType<typeof createGame>>[0]) {
+  return mountLevel<RigidPair>(ctx, level => createGame(level)({
+    ...ctx,
+    scene: {
+      writeback(write, state) {
+        const { left, right } = level.sample();
+        write(s => s.left, left);
+        if (state.trackRight) write(s => s.right, right);
+      },
+      observe: () => level.sample(),
+      settled: () => level.settled(),
+      validate: validState,
+      present: (state, native) => level.present(state, native),
+      takeover: 'rebuild',
+      rebuild: (state, native) => level.rebuild(state, native),
+    },
+  }));
 }

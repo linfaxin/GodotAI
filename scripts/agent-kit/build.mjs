@@ -53,6 +53,8 @@ export async function prepareStarter(site, game) {
   const { launch, files } = document;
   if (launch.kind !== 'script' || launch.module !== 'res://src/start.ts' || launch.export !== 'start')
     throw Error('Expected the Store Jump entry res://src/start.ts exporting start');
+  if (!files['/src/App.tsx'] || !files['/src/Driver.ts'] || !files['/driver.tscn'] || files['/src/Playtest.ts'])
+    throw Error('Expected a Store Jump project using the game SDK and shared Driver');
   await mkdir(game);
   for (const [name, content] of Object.entries(files)) {
     const filename = path.resolve(game, '.' + name);

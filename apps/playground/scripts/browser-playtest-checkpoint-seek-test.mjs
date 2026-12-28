@@ -28,7 +28,7 @@ else {
     { steps: 8 }, { steps: 1, input: [{ action: 'increment', pressed: true }] },
     { steps: 1, input: [{ action: 'increment', pressed: false }] }, { steps: 50 },
   ] }));
-  assert.equal(command('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', archive).committedThrough, 60);
+  assert.equal(command('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', input, '--out', archive).committedThrough, 60);
 }
 const damaged = path.join(out, 'mismatch.godotrecord');
 await copyFile(archive, damaged);

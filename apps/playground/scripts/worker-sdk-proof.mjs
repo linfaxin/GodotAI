@@ -87,6 +87,9 @@ export async function proveWorkerSdkBuild(repository,{packages=WORKER_SDK_PACKAG
  }
  if(verifyReactGenerated&&packages.includes('scripts/jsb.react')){
   const {build}=await import('esbuild'),sdk=path.join(repository,'scripts/jsb.react');
+  const {gameRuntimeOutput}=await import(pathToFileURL(path.join(sdk,'scripts/build-game-runtime.mjs')).href);
+  const game=await gameRuntimeOutput(sdk);
+  await compare(game.path,game.contents);
   const performance=await build({absWorkingDir:sdk,entryPoints:[path.join(sdk,'src/internal/performance.ts')],outfile:path.join(sdk,'dist/internal/performance.mjs'),format:'esm',platform:'neutral',target:'es2022',sourcemap:true,write:false});
   for(const output of performance.outputFiles)await compare(output.path,output.contents);
   for(const mode of ['development','production']){

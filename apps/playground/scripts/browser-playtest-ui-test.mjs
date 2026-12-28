@@ -15,11 +15,11 @@ await mkdir(out, { recursive: true });
 const scratch = await mkdtemp(path.join(tmpdir(), 'playtest-ui-'));
 try {
   const project = JSON.parse(await readFile(path.join(site, 'playtest/pointer-template.json')));
-  const file = '/src/SavePointer.ts';
+  const file = '/src/SavePointer.ts', app = '/src/App.tsx';
   const control = `
   private control!: Control;
-  private uiHit: string | null = null;
-  private hits = { plus: 0, overlay: 0 };
+  uiHit: string | null = null;
+  hits = { plus: 0, overlay: 0 };
   private dispatching = false;
 
   private addControl(id: string, parent?: Control) {
@@ -38,7 +38,7 @@ try {
     return node;
   }
 
-  private uiTargets(): PlaytestObject {
+  private uiTargets(): Record<string, { x: number; y: number }> {
     if (!this.control?.is_visible_in_tree()) return {};
     const rect = this.control.get_global_rect();
     const size = this.get_viewport_rect().size;
@@ -46,7 +46,7 @@ try {
       y: (rect.position.y + rect.size.y / 2) / size.y } };
   }
 
-  private dispatch(event: PlaytestPointer) {
+  dispatch(event: { phase: string; x: number; y: number }) {
     if (event.phase !== 'down' && event.phase !== 'up') return;
     const size = this.get_viewport_rect().size;
     const input = new InputEventMouseButton();
@@ -58,14 +58,21 @@ try {
     try { this.get_viewport()!.push_input(input, true); }
     finally { this.dispatching = false; }
   }
+  _ready() {
+    this.control = this.addControl('counter.plus');
+    // OVERLAY
+  }
+
   `;
-  const template = project.files[file].replace('import { Color', 'import { Callable, Control, MouseButton, Color')
-    .replace('  private present(', control + '  private present(')
-    .replace('native: { marker:', 'native: { uiTargets: this.uiTargets(), uiHit: this.uiHit, hits: { ...this.hits }, marker:')
-    .replace('let state = this.store.read();', 'this.uiHit = null;\n      let state = this.store.read();')
-    .replace("if (event.phase === 'cancel') continue;", "if (event.phase === 'cancel') continue;\n        this.dispatch(event);")
-    .replace('this.present(center);', "this.present(center);\n    this.control = this.addControl('counter.plus');\n    // OVERLAY")
-    .replace('_input(event: InputEvent) {', '_input(event: InputEvent) {\n    if (this.dispatching) return;');
+  const template = project.files[file]
+    .replace('import { Color', 'import { Callable, Control, MouseButton, InputEvent, InputEventMouseButton, Color')
+    .replace('  showMarker(', control + '  showMarker(')
+    .replace('return { marker:', 'return { uiTargets: this.uiTargets(), uiHit: this.uiHit, hits: { ...this.hits }, marker:');
+  const rules = project.files[app]
+    .replace('let { count, x, y } = read();', 'level.uiHit = null;\n      let { count, x, y } = read();')
+    .replace("if (event.phase === 'cancel') continue;", "if (event.phase === 'cancel') continue;\n        level.dispatch(event);");
+  assert(template.includes("this.addControl('counter.plus')") && template.includes('uiTargets: this.uiTargets()'));
+  assert(rules.includes('level.uiHit = null;') && rules.includes('level.dispatch(event);'));
   const plus = 'counter.plus';
   const cases = [
     { name: 'hit', actual: plus },
@@ -84,10 +91,12 @@ try {
   const tests = [];
   for (const { name, setup = '', repeat } of cases) {
     let source = template.replace('// OVERLAY', setup);
-    if (name === 'no-effect') source = source.replace('saved + (event.x >= 0.5 ? 1 : 2)', 'saved');
+    let logic = rules;
+    if (name === 'no-effect') logic = logic.replace('saved + (event.x >= 0.5 ? 1 : 2)', 'saved');
     if (name === 'unreported') source = source.replace('uiHit: this.uiHit, ', '');
-    if (name === 'stale') source = source.replace('this.uiHit = null;', '')
-      .replace('this.dispatch(event);', 'if (this.hits.plus) continue;\n        this.dispatch(event);');
+    if (name === 'stale') logic = logic.replace('level.uiHit = null;', '')
+      .replace('level.dispatch(event);', 'if (level.hits.plus) continue;\n        level.dispatch(event);');
+    project.files[app] = logic;
     project.files[file] = source;
     await writeFile(path.join(scratch, name + '.json'), JSON.stringify(project));
     const checks = repeat ? [2, 3].flatMap(at => [

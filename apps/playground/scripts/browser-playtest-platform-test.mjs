@@ -164,11 +164,11 @@ console.log('CLI branch and HEAD append match complete input replay', { cut: tur
 
 // Exercise an actual rebuild refusal while keeping the complete input history usable.
 const template = JSON.parse(await readFile(path.join(site, 'playtest/platform-template.json'), 'utf8'));
-const source = '/src/MovingPlatform.ts';
-const refusal = 'rebuild: state => this.rebuild(state),';
+const source = '/src/start.ts';
+const refusal = 'rebuild: state => level.rebuild(state),';
 assert(template.files[source].includes(refusal));
 template.files[source] = template.files[source].replace(refusal,
-  'rebuild: state => state.platform.vx >= 0 && this.rebuild(state),');
+  'rebuild: state => state.platform.vx >= 0 && level.rebuild(state),');
 const refusingProject = path.join(directory, 'refusing-project.json');
 await writeFile(refusingProject, JSON.stringify(template));
 const refusingArchive = path.join(directory, 'refusing.godotrecord');

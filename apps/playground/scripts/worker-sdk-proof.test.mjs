@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {mkdtemp,mkdir,writeFile,rm,readFile,copyFile,symlink} from 'node:fs/promises';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import ts from 'typescript';
@@ -57,4 +59,26 @@ test('SDK proof freezes and re-emits ordered neutral/Node configs, including imp
  emit();await proveWorkerSdkBuild(repository,{packages:['packages/sdk'],verifyReactGenerated:false});
  await writeFile(path.join(directory,'tsconfig.node.json'),JSON.stringify({...nodeConfig,compilerOptions:{removeComments:false}}));
  await assert.rejects(proveWorkerSdkBuild(repository,{packages:['packages/sdk'],verifyReactGenerated:false}),/E_WORKER_SDK_STALE/);
+});
+
+test('SDK proof rebuilds the private game runtime and detects a single changed byte',async t=>{
+ const repository=await mkdtemp(path.join(tmpdir(),'worker-game-sdk-'));
+ t.after(()=>rm(repository,{recursive:true,force:true}));
+ const name='scripts/jsb.react',sdk=path.join(repository,name),source=path.resolve(import.meta.dirname,'../../..',name);
+ await mkdir(path.join(sdk,'src/internal'),{recursive:true});
+ await mkdir(path.join(sdk,'scripts'));
+ await symlink(path.join(source,'node_modules'),path.join(sdk,'node_modules'),'junction');
+ for(const file of ['build.mjs','scripts/build-game-runtime.mjs'])await copyFile(path.join(source,file),path.join(sdk,file));
+ await writeFile(path.join(sdk,'package.json'),JSON.stringify({type:'commonjs'}));
+ await writeFile(path.join(sdk,'tsconfig.json'),JSON.stringify({compilerOptions:{target:'ES2022',module:'Node16',types:[],rootDir:'src',outDir:'dist',skipLibCheck:true}}));
+ for(const file of ['performance','reconciler-vendor'])await writeFile(path.join(sdk,'src/internal',file+'.ts'),'export const value=1;');
+ await promisify(execFile)(process.execPath,[path.join(sdk,'build.mjs')],{cwd:repository});
+ const options={packages:[name]},proof=await proveWorkerSdkBuild(repository,options);
+ const runtime='scripts/jsb.react/dist/internal/game-runtime.js';
+ assert(proof.sourceInputs[name+'/scripts/build-game-runtime.mjs']);
+ assert(proof.outputs[runtime]);
+ const filename=path.join(repository,runtime),bytes=await readFile(filename);
+ bytes[0]^=1;
+ await writeFile(filename,bytes);
+ await assert.rejects(proveWorkerSdkBuild(repository,options),/E_WORKER_SDK_STALE: scripts\/jsb\.react\/dist\/internal\/game-runtime\.js/);
 });

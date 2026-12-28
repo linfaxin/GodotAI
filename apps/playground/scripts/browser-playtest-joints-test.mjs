@@ -11,7 +11,6 @@ import { createStaticServer } from './serve.mjs';
 const option = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback;
 const jolt = process.argv.includes('--jolt');
 const withoutSolver = process.argv.includes('--without-solver');
-assert(!jolt || !withoutSolver, 'Jolt requires the solver patch');
 const godot = option('--godot');
 const site = path.resolve(option('--site', 'apps/playground/dist'));
 const release = JSON.parse(await readFile(path.join(site, 'engine-release.json'), 'utf8'));
@@ -94,9 +93,16 @@ try {
 
   await page.goto(origin(editor));
   await page.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
-  await panel();
-  await press(jolt ? 'jolt-template' : 'joint-template');
-  await status('模板已打开');
+  if (jolt && withoutSolver) {
+    // Ordinary Full builds ship the editable project without the experimental solver button.
+    await page.locator('#import').setInputFiles(path.join(site, 'playtest/jolt-template.json'));
+    await page.waitForFunction(() => globalThis.__playgroundWorkbench.inspect().project.files['/src/JoltRig.ts']);
+    await panel();
+  } else {
+    await panel();
+    await press(jolt ? 'jolt-template' : 'joint-template');
+    await status('模板已打开');
+  }
   await press('record');
   await status('正在录制。', 90_000);
   await canvas.focus();
@@ -114,6 +120,10 @@ try {
   try {
     const { archive } = recorded;
     assert.equal(archive.schemaVersion, 7);
+    const project = JSON.parse(archive.project());
+    assert.match(project.files['/src/App.tsx'], /@godot-js\/react\/game/);
+    assert(project.files['/src/Driver.ts']);
+    assert.equal(project.files['/src/Playtest.ts'], undefined);
     through = archive.paths().find(timeline => timeline.id === 'original').through;
     const frames = archive.frames('original', 1, Math.min(72, through));
     const latched = frames.find(frame => frame.store.phase === 'latched' && frame.held.length === 0);
@@ -152,16 +162,26 @@ try {
   await step(cut);
   await clearCommands();
   await press('restore');
-  await status('已恢复第 ' + cut + ' 步');
-  assert.equal((await evidence()).restoredFrom, cut);
-  assert((await commands()).some(item => item.command === 'restore-checkpoint'));
-  assert(!(await commands()).some(item => item.command === 'prepare'));
+  const replayFrozen = jolt && withoutSolver;
+  if (replayFrozen) {
+    await status('已核验并停在第 ' + cut + ' 步');
+    assert.equal((await evidence()).restoredFrom, undefined);
+    assert.equal((await commands()).find(item => item.command === 'source')?.first, 1);
+    await clearCommands();
+  } else {
+    await status('已恢复第 ' + cut + ' 步');
+    assert.equal((await evidence()).restoredFrom, cut);
+    assert((await commands()).some(item => item.command === 'restore-checkpoint'));
+    assert(!(await commands()).some(item => item.command === 'prepare'));
+  }
   await press('resume');
-  await status('已核验第 ' + (cut + 1) + '–' + through + ' 步');
+  await status(replayFrozen ? '原记录已核验到末尾' : '已核验第 ' + (cut + 1) + '–' + through + ' 步');
+  assert.equal((await evidence()).step, through);
   const resumed = await commands();
   assert.equal(resumed.find(item => item.command === 'source').first, cut + 1);
   assert(!resumed.some(item => item.command === 'prepare'));
-  check('frozen joint checkpoint restores without replaying the prefix', { from: cut, through });
+  check(replayFrozen ? 'frozen Jolt rig resumes after verifying the input prefix'
+    : 'frozen joint checkpoint restores without replaying the prefix', { from: cut, through });
 
   await panel();
   await step(cut);

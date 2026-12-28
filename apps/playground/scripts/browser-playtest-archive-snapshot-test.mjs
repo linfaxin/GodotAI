@@ -17,7 +17,7 @@ await mkdir(out, {recursive: true});
 const input = path.join(out, 'input.json'), source = path.join(out, 'original.godotrecord'), branched = path.join(out, 'branched.godotrecord');
 const action = pressed => ({action: 'increment', pressed});
 await writeFile(input, JSON.stringify({steps: [{steps: 2, input: [action(true)]}, {steps: 1, input: [action(false)]}, {steps: 1, input: [action(true)]}]}));
-const recorded = command('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input,
+const recorded = command('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', input,
   '--out', source, '--feedback', 'Original ending');
 assert.equal(recorded.committedThrough, 4);
 await writeFile(input, JSON.stringify({steps: [{steps: 1}, {steps: 1, input: [action(true)]}, {steps: 1, input: [action(false)]}]}));

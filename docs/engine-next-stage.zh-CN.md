@@ -4,7 +4,7 @@
 
 ## Agent 独立续改试点
 
-**继续开发**　[Store Jump 交接指南](../examples/store-jump/AGENTS.md)列出了 Kit 摘要与当前构建标识。修改[玩法](../examples/store-jump/game/src/Player.ts)后复跑[五个用例](../examples/store-jump/tests/jump.json)。拿到完整工程可直接运行。仓库只保存相对 Kit 原版有变化的五个文件，避免复制通用运行代码。按 [Kit 说明](../scripts/agent-kit/README.md#解压试玩和继续开发)设置 `KIT` 和 `BROWSER_EXECUTABLE`，再依照交接指南从仓库根目录组装工程。在工程目录执行 `node "$KIT/tools/play.mjs"`。
+**继续开发**　[Store Jump 交接指南](../examples/store-jump/AGENTS.md)列出了 Kit 摘要与当前构建标识。修改[玩法](../examples/store-jump/game/src/App.tsx)后复跑[五个用例](../examples/store-jump/tests/jump.json)。拿到完整工程可直接运行。仓库只保存相对 Kit 原版有变化的五个文件，避免复制通用运行代码。按 [Kit 说明](../scripts/agent-kit/README.md#解压试玩和继续开发)设置 `KIT` 和 `BROWSER_EXECUTABLE`，再依照交接指南从仓库根目录组装工程。在工程目录执行 `node "$KIT/tools/play.mjs"`。
 
 基于 GodotAI `822624b6`，从 Godot `6b1d9928` 源码构建 4.8.stable Full/debug Worker Direct，使用 Linux x86_64、Node 24 和 Playwright 1.57 配套的 Chromium 143.0.7499.4。原版、第一轮、第二轮各自录制、重演。在玩家页关闭录制并用键盘核对角色和左上角计数。
 

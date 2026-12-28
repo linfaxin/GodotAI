@@ -1,3 +1,4 @@
+import { nativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -24,7 +25,7 @@ const checkpointSource = path.join(out, 'checkpoint-source.godotrecord');
 const checkpointClip = path.join(out, 'checkpoint-clip.godotrecord');
 const checkpointInput = path.join(out, 'checkpoint-input.json');
 const checkpointProject = path.join(out, 'checkpoint-project.json');
-const nativeProject = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+const nativeProject = await nativeFixture(site);
 const markerPath = '/root/PlaygroundEngineBootstrap/EvidenceCounter/Marker';
 // This probe follows the same paint path as the visible count, including on restore.
 const countPath = '/root/PlaygroundEngineBootstrap/CountAnchor';

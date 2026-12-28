@@ -1,3 +1,4 @@
+import { importNativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -48,7 +49,7 @@ const invalid = path.join(directory, 'invalid.json');
 const steps = [true, false].map(pressed => ({ steps: 1, input: [{ action: 'increment', pressed }] }));
 await writeFile(input, JSON.stringify({ steps }));
 await writeFile(replacement, JSON.stringify({ steps: [...steps, ...steps] }));
-assert.equal(check('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', original).committedThrough, 2);
+assert.equal(check('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', input, '--out', original).committedThrough, 2);
 assert.equal(check('branch', original, '--step', '2', '--name', 'candidate', '--input', input, '--out', main).committedThrough, 4);
 const retiredId = frameIdAt(main, 4, '--timeline', 'candidate');
 reject('E_PLAYTEST_SWAP_MISSING', 'extract', main, '--dry-run', '--from', '0', '--to', '0', '--out', invalid);
@@ -487,10 +488,8 @@ try {
   const recipientPage = await clipBrowser.newPage();
   const recipient = controls(recipientPage);
   await recipientPage.goto(origin(editorServer));
-  await recipient.get('toggle').click();
-  await recipient.get('native-template').click();
-  await recipient.status('模板已打开');
-  await recipient.get('close').click();
+  await recipientPage.waitForFunction(() => globalThis.godotPlayground?.get_project_context().result.capabilities.play === 'available');
+  await importNativeFixture(recipientPage, site);
   async function receiveClip(file, checkConcurrency = false) {
     await recipient.get('file').setInputFiles(file);
     return recipientPage.evaluate(async checkConcurrency => {

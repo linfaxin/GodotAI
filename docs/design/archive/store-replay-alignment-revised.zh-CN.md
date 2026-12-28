@@ -136,7 +136,7 @@
 
 ### 6.1 G6 与 G2 的场景边界
 
-[Counter](../../../apps/playground/playtest-starter/Counter.ts#L14-L28) 已有纯输入处理。[SavePointer](../../../apps/playground/playtest-template-pointer/SavePointer.ts#L14-L34) 仅在物理步 `advance` 中消费指针并写 KV。因此先验证待输入时无损拒绝。需要成功停录时，再让新版模板在物理步和纯输入帧共用同一段逻辑，确保一次松手只写一次。旧驱动保持原能力。
+[Counter](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/Counter.ts#L14-L28) 已有纯输入处理。[SavePointer](../../../apps/playground/playtest-template-pointer/SavePointer.ts#L14-L34) 仅在物理步 `advance` 中消费指针并写 KV。因此先验证待输入时无损拒绝。需要成功停录时，再让新版模板在物理步和纯输入帧共用同一段逻辑，确保一次松手只写一次。旧驱动保持原能力。
 
 [现有指针测试](../../../apps/playground/scripts/browser-playtest-pointer-test.mjs#L26-L102)覆盖原线 KV 为 3、分支为 4 和旧按压取消。补测真实按住未松开、失焦、多键同动作、节点卸载、触点 ID 复用与换宿主。[输入来源](../../../packages/engine/src/browser/dedicated/worker-input-samples.ts#L11-L58)随宿主变化，当前[接管](../../../packages/engine/src/playtest/game.ts#L2215-L2229)会主动释放指针。只有来源、按压身份、视口和目标都连续且能证明时才允许保留。其他情况恰好取消一次，禁止合成点击。若无法安全取消，则拒绝从该检查点接管。
 

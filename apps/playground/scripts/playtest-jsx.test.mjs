@@ -3,46 +3,51 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import React from 'react';
 import ts from 'typescript';
-import * as engine from '@godot-js/react/engine';
+import { EngineSession } from '@godot-js/react/engine';
+import * as game from '@godot-js/react/game';
 import * as playtest from '@godot-js/engine/playtest/game';
 import { createRuntimeBinding } from '@godot-js/engine/runtime';
 import { createPhysicalInputSource } from '../../../packages/engine/dist/browser/dedicated/worker-input-samples.js';
 import { LIVE_STORE_CHANNEL, MAX_PENDING_INPUTS } from '../../../packages/engine/dist/playtest/live.js';
-import * as store from '../../../packages/engine/dist/playtest/store.js';
 import fixture from '../../../scripts/jsb.react/tests/engine-native-fixture.cjs';
 
 const source = file => readFileSync(new URL('../playtest-template-jsx/' + file, import.meta.url), 'utf8');
 const app = source('App.tsx');
+const counter = source('../playtest-starter/App.tsx');
 const codes = { ArrowLeft: 1, ArrowRight: 2, KeyA: 65, KeyD: 68, KeyJ: 74, Space: 32 };
 
 // Exercise the shipped TSX, React binding, controller and sampler. Only the Godot nodes are simulated.
-function project(appSource = app) {
+function project(appSource = app, scene, controlled = true) {
   const f = fixture(), g = f.godot, events = [], diagnostics = [];
-  let driver, root, frame = 0, immediate = true;
+  let driver, frame = 0;
   g.ColorRect = class ColorRect extends g.Node {
     constructor() { super(); this.properties.size = new g.Vector2(); }
   };
-  g.InputEventKey = class {};
+  g.InputEvent = { DEVICE_ID_EMULATION: -1 };
+  for (const type of ['InputEventKey', 'InputEventMouseButton', 'InputEventMouseMotion', 'InputEventScreenTouch', 'InputEventScreenDrag'])
+    g[type] = class {};
   g.Key = { KEY_LEFT: 1, KEY_RIGHT: 2, KEY_A: 65, KEY_D: 68, KEY_J: 74, KEY_SPACE: 32 };
   g.Node.ProcessMode = { PROCESS_MODE_ALWAYS: 3 };
-  g.Node.prototype.add_to_group = () => {};
-  f.tree.get_node_count_in_group = () => 1;
+  g.Node.prototype.add_to_group = group => assert.equal(group, playtest.PLAYTEST_GROUP);
+  f.tree.get_node_count_in_group = group => {
+    assert.equal(group, playtest.PLAYTEST_GROUP);
+    return 1;
+  };
   g.ResourceLoader = { load: () => ({ instantiate: () => driver = new modules['./Driver'].default() }) };
   Object.assign(g.Engine, { time_scale: 1, physics_ticks_per_second: 60,
     get_physics_frames: () => frame, get_process_frames: () => frame, get_frames_drawn: () => frame });
-  const modules = { react: React, godot: g, './Playtest': playtest, './store': store,
-    '@godot-js/react/engine': { ...engine, createRoot: (_, options) => root = f.setup({ ...options, immediate }) } };
-  for (const file of ['game.ts', 'Driver.ts', 'App.tsx', 'start.ts']) {
+  const modules = { react: React, godot: g, '@godot-js/react/game': game };
+  for (const file of ['Driver.ts', 'App.tsx', 'start.ts']) {
     const { outputText } = ts.transpileModule(file === 'App.tsx' ? appSource : source(file), { fileName: file,
       compilerOptions: { jsx: ts.JsxEmit.React, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
     new Function('exports', 'require', outputText)(modules['./' + file.split('.')[0]] = {}, key => modules[key]);
   }
   const host = createRuntimeBinding({ sessionId: 'jsx', role: 'engine',
-    onDiagnostic: value => diagnostics.push(value), onPlaytest: value => events.push(value) });
+    onDiagnostic: value => diagnostics.push(value), onPlaytest: controlled ? value => events.push(value) : undefined });
   host.beginNativeEpoch('native');
-  const post = () => { frame++; driver._godotai_playtest_settled(); };
-  const tick = (count = 1) => {
-    for (let i = 0; i < count; i++) { driver._physics_process(1 / 60); post(); root.flush(); }
+  const post = () => { frame++; if (controlled) driver._godotai_playtest_settled(); };
+  const tick = (count = 1, solve) => {
+    for (let i = 0; i < count; i++) { driver._physics_process(1 / 60); solve?.(); post(); EngineSession.for(g).pump(); }
   };
   const command = (command, extra = {}) => {
     driver.playtest.command({ channel: playtest.PLAYTEST_CHANNEL, request: events.length + 1, command, ...extra });
@@ -70,32 +75,121 @@ function project(appSource = app) {
   const node = type => f.container.children.find(child => child instanceof type);
   const x = () => node(g.ColorRect).properties.position.x;
   const score = () => node(g.Label).properties.text;
+  async function drain() {
+    for (let i = 0; i < 4; i++) {
+      await host.drainClose();
+      await f.flushDeletes();
+      EngineSession.for(g).pump();
+    }
+  }
   async function start(early = false) {
-    immediate = !early;
     const entry = host.openEntry();
-    const pending = modules['./start'].start({ mount: f.container, entry: entry.capability, host: entry.host });
+    const pending = modules['./start'].start({ godot: g, mount: f.container, entry: entry.capability, host: entry.host, scene });
     if (early) entry.close();
     let done;
     // The host drains native retirements even when startup itself rejects.
-    try { [done] = await Promise.all([pending, f.flushDeletes()]); } finally { entry.finishStartup(done); }
+    try { [done] = await Promise.all([pending, drain()]); }
+    catch (error) { entry.close(); throw error; }
+    finally { entry.finishStartup(done); }
     driver._ready();
+    if (!controlled) return { driver, done, entry };
     post();
     const status = command('describe');
     assert.equal(status.controlled, true);
     assert.equal(status.step, 0);
-    assert.equal(x(), 100);
-    assert.equal(score(), 'Score 0');
+    if (status.contract.stateVersion === 'counter-v1') {
+      assert.equal(score(), 'Hello React + Godot\nSpace · 0');
+    } else {
+      assert.equal(x(), 100);
+      assert.equal(score(), 'Score 0');
+    }
     return { driver, done, entry };
   }
   async function close(entry) {
     entry?.close();
-    for (let i = 0; i < 4; i++) { await host.drainClose(); await f.flushDeletes(); }
+    await drain();
     assert.equal(f.container.children.length, 0);
     assert.equal(host.playtestStatus(), undefined);
+    assert.equal(host.closeProgress().status, 'complete');
     if (driver) assert.equal(f.calls.filter(([method, node]) => method === 'queue_free' && node === driver).length, 1);
   }
-  return { start, close, command, live, post, tick, x, score, record, key, sampler, events, diagnostics };
+  return { godot: g, start, close, command, live, post, tick, x, score, record, key, sampler, events, diagnostics };
 }
+
+test('ordinary previews play native scenes without a post-solve callback', async () => {
+  for (const warmup of [undefined, () => true]) {
+    let shown;
+    const p = project(app, { warmup, observe: () => ({}), settled: state => { shown = state.score; } }, false);
+    const { entry } = await p.start();
+    if (warmup) p.tick();
+    p.key('Space', true); p.key('Space', false); p.tick();
+    assert.equal(p.score(), 'Score 1');
+    assert.equal(shown, 1);
+    await p.close(entry);
+  }
+  const p = project(app, { observe: () => ({}), writeback() {} }, false);
+  await assert.rejects(p.start(), /requires a runtime with a post-solve hook/);
+  await p.close();
+});
+
+test('changing the counter binding updates the hint and the key that increments it', async () => {
+  const p = project(counter.replace("'Space'", "'KeyJ'"), undefined, false);
+  const { entry } = await p.start();
+  p.key('Space', true); p.key('Space', false); p.tick();
+  assert.equal(p.score(), 'Hello React + Godot\nJ · 0');
+  p.key('KeyJ', true); p.key('KeyJ', false); p.tick();
+  assert.equal(p.score(), 'Hello React + Godot\nJ · 1');
+  await p.close(entry);
+});
+
+test('the default Counter merges sampled keyboard and gamepad presses and retains history', async () => {
+  const p = project(counter);
+  const { entry } = await p.start();
+  const status = p.command('describe');
+  assert.equal(status.trial, true);
+  assert.equal(status.checkpointInPlace, true);
+  assert.equal(status.contract.checkpointTakeover, true);
+  assert.equal(status.contract.checkpointRetention, true);
+  assert.equal(status.contract.historyRequirement, 'diagnostic');
+  assert.deepEqual(status.initial.assertions, { counted: false, validCount: true });
+  p.record();
+  const pad = pressed => p.sampler.gamepads([{ index: 0, id: 'pad', connected: true, buttons: [{ pressed }] }]);
+  p.key('Space', true); p.post(); p.tick();
+  p.key('Space', true, true); pad(true); p.tick(3);
+  p.key('Space', false); p.tick(); pad(false); p.tick();
+  assert.equal(p.score(), 'Hello React + Godot\nSpace · 1');
+  pad(true); p.tick(); pad(false); p.tick();
+  assert.equal(p.score(), 'Hello React + Godot\nSpace · 2');
+  const { frame } = p.events.findLast(event => event.kind === 'frame');
+  assert.deepEqual(frame.store, { count: 2 });
+  assert.deepEqual(frame.assertions, { counted: true, validCount: true });
+  assert.equal(p.command('describe').storeHistoryLength, 3);
+  await p.close(entry);
+});
+
+test('viewing requires a complete valid Store checkpoint and is opt-in', async () => {
+  for (const code of [counter, app]) {
+    const p = project(code);
+    const { entry } = await p.start();
+    if (code === app) {
+      const status = p.command('describe');
+      assert.equal(status.trial, undefined);
+      assert.equal(status.contract.checkpointVersion, undefined);
+    }
+    for (const store of [{}, { count: -1 }, { count: 0.5 }, { count: '2' }, { count: 2, extra: 0 }]) {
+      assert.equal(p.command('view-frame', { step: 2, store }).reason, 'view-unavailable');
+    }
+    await p.close(entry);
+  }
+});
+
+test('a Promise cannot authorize a checkpoint at runtime', async () => {
+  const p = project(counter.replace('validateStoreCheckpoint: s =>', 'validateStoreCheckpoint: async s =>'));
+  const { entry } = await p.start();
+  assert.equal(p.command('view-frame', { step: 1, store: { count: 4 } }).reason, 'view-failed');
+  assert.equal(p.score(), 'Hello React + Godot\nSpace · 0');
+  await p.close(entry);
+});
 
 test('JSX starts at zero, merges keys in either release order and isolates restarts', async () => {
   const p = project();
@@ -128,9 +222,48 @@ test('editing only App.tsx changes speed, key bindings and target in the recorde
   for (const [code, pressed, score] of [['Space', true, 1], ['KeyJ', true, 1], ['Space', false, 1], ['KeyJ', false, 1], ['KeyJ', true, 2]]) {
     p.key(code, pressed); p.tick();
     const { frame } = p.events.findLast(event => event.kind === 'frame');
+    assert.equal(p.score(), 'Score ' + score);
     assert.equal(frame.store.score, score);
     assert.equal(frame.assertions.scored, score >= 2);
   }
+  await p.close(entry);
+});
+
+test('a batch of two short taps reaches exactly one callback in each supported configuration', async () => {
+  const inputOnly = app.replace(/  tick\(.*?  assertions:/s, '  assertions:');
+  const tickOnly = inputOnly.replace('onInput(', 'tick(');
+  const input = [true, false, true, false].map(pressed => ({ action: 'add', pressed }));
+  for (const code of [app, inputOnly, tickOnly]) {
+    const p = project(code);
+    const { entry } = await p.start();
+    assert.equal(p.command('record', { manual: true }).kind, 'ack');
+    const result = p.command('capture-step', { advance: { steps: 1, inputOnly: true, inputTimeMs: 0, input } });
+    if (code === tickOnly) {
+      assert.equal(result.reason, 'input-frame-unavailable');
+      p.command('capture-step', { advance: { steps: 1, input } });
+    } else {
+      p.command('capture-step', { advance: { steps: 1 } });
+    }
+    p.tick();
+    const frames = p.events.filter(event => event.kind === 'frame').map(event => event.frame);
+    assert.deepEqual(frames.map(frame => frame.simulationStep ?? frame.step), code === tickOnly ? [1] : [0, 1]);
+    assert.deepEqual(frames[0].input, input);
+    assert.equal(frames[0].store.score, 2);
+    assert.equal(frames.at(-1).store.score, 2);
+    assert.equal(p.score(), 'Score 2');
+    await p.close(entry);
+  }
+});
+
+test('tick sees the staged result of onInput and the held state without receiving the same edges', async () => {
+  const p = project(app.replace('tick({ input, delta, commitChange })', 'tick({ input, delta, commitChange, read })')
+    .replace('const dir =', `if ('edges' in input) throw Error('duplicate edges')
+    if (input.held('add')) commitChange('show', d => { d.x += read().score })
+    const dir =`));
+  const { entry } = await p.start();
+  p.key('Space', true); p.tick(2);
+  assert.equal(p.score(), 'Score 1');
+  assert.equal(p.x(), 102);
   await p.close(entry);
 });
 
@@ -249,14 +382,19 @@ test('an interrupted capture does not leave physical movement stuck', async () =
 
 test('invalid configuration and first render fail without leaking the root or driver', async () => {
   for (const [code, error] of [
+    [counter.replace("'Space'", "'Gamepad0.Button0'"), /Duplicate key.*Gamepad0/],
+    [counter.replace('validateStoreCheckpoint: s =>', 'validateStoreCheckpoint: 1, invalid: s =>'), /validateStoreCheckpoint/],
     [app.replace("'KeyD'", "'KeyJJ'"), /actions.right.*KeyJJ/],
     [app.replace("'KeyD'", "'KeyA'"), /actions.right.*KeyA/],
     [app.replace("['Space']", '[]'), /actions.add/],
+    [counter.replace('  bindStore,', '  bindStore, pointers: true,'), /Pointer input requires tick/],
     [app.replace('x: 100', 'x: NaN'), /finite|number|Store/i],
     [app.replace(/onInput\(.*?assertions:/s, 'assertions:'), /onInput or tick/],
     [app.replace('s.score > 0', '0'), /assertions.scored/],
     [app.replace('function Game() {', 'function Game() { throw Error("render failed");'), /render failed/],
   ]) {
+    assert.notEqual(code, app);
+    assert.notEqual(code, counter);
     const p = project(code);
     await assert.rejects(p.start(), error);
     await p.close();
@@ -268,16 +406,182 @@ test('invalid configuration and first render fail without leaking the root or dr
   await p.close(entry);
 });
 
+test('a saved slot initializes the HUD, assertions and original history without a tick', async () => {
+  let shown;
+  const p = project(app.replace('{ x: 100, score: 0 }', 'save => ({ x: 100, score: Number(save.slot) })')
+    .replace('  bindStore,', '  bindStore, storage: { slot: 0 },'), {
+    apply: state => { shown = state.score; }, observe: () => ({ shown }),
+  });
+  const { entry } = await p.start();
+  assert.equal(p.command('seed-storage', { storage: { slot: 8 } }).kind, 'ack');
+  EngineSession.for(p.godot).pump();
+  const { step, initial, storeHistoryLength } = p.command('describe');
+  assert.equal(step, 0);
+  assert.equal(storeHistoryLength, 1);
+  assert.equal(initial.store.score, 8);
+  assert.equal(initial.native.shown, 8);
+  assert.equal(initial.assertions.scored, true);
+  assert.equal(p.score(), 'Score 8');
+  assert.equal(p.command('record', { compareCommits: true }).kind, 'ack');
+  await p.close(entry);
+});
+
+test('pointer-only input ignores emulated duplicates and saves real mouse and touch releases once', async () => {
+  const p = project(app.replace('  bindStore,', '  bindStore, pointers: true, storage: { slot: 7 },')
+    .replace(/  actions: .*\n/, '  actions: {},\n')
+    .replace(/  onInput\(.*?  assertions:/s, `  tick({ pointerEvents, readStorage, writeStorage, commitChange }) {
+      for (const e of pointerEvents()) {
+        if (e.phase !== 'up') continue;
+        writeStorage('slot', readStorage('slot') + 1);
+        commitChange('tap', d => { d.x = e.x * 100; d.score = readStorage('slot'); });
+      }
+    },
+    assertions:`));
+  const { entry, driver } = await p.start();
+  driver.get_viewport = () => ({ get_visible_rect: () => ({ size: { x: 100, y: 200 } }) });
+  assert.deepEqual(p.command('describe').contract.actions, []);
+  const send = (type, pressed, x, canceled = false, device = 0) => driver._input(Object.assign(new p.godot[type](),
+    { device, pressed, index: 1, position: { x, y: 42 }, button_index: 1, canceled }));
+  send('InputEventScreenTouch', true, 24);
+  send('InputEventScreenTouch', false, 60, true);
+  send('InputEventMouseButton', true, 0);
+  send('InputEventMouseButton', false, 25);
+  send('InputEventScreenTouch', true, 18);
+  send('InputEventMouseButton', true, 18, false, -1n);
+  send('InputEventScreenTouch', false, 156);
+  send('InputEventMouseButton', false, 156, false, -1n);
+  p.tick();
+  assert.equal(p.score(), 'Score 9');
+  assert.equal(p.x(), 100);
+  await p.close(entry);
+});
+
+test('a click reaches tick once, with or without simultaneous key edges', async () => {
+  const p = project(app.replace('  bindStore,', '  bindStore, pointers: true,')
+    .replace('onInput({ input, commitChange }) {', `onInput(scope) {
+      if ('pointerEvents' in scope) throw Error('Pointer events belong to tick');
+      const { input, commitChange } = scope;`)
+    .replace('tick({ input, delta, commitChange }) {', `tick({ input, delta, commitChange, pointerEvents }) {
+      for (const e of pointerEvents()) if (e.phase === 'up') commitChange('click', d => { d.score += 10; });`));
+  const { entry, driver } = await p.start();
+  driver.get_viewport = () => ({ get_visible_rect: () => ({ size: { x: 100, y: 100 } }) });
+  assert.equal(p.command('describe').contract.inputFrames, undefined);
+  const click = () => {
+    for (const pressed of [true, false])
+      driver._input(Object.assign(new p.godot.InputEventMouseButton(), { pressed, position: { x: 42, y: 42 }, button_index: 1 }));
+  };
+  click(); p.tick();
+  assert.equal(p.score(), 'Score 10');
+  click(); p.key('Space', true); p.key('Space', false); p.tick();
+  assert.equal(p.score(), 'Score 21');
+  await p.close(entry);
+});
+
+test('scene restoration requires matching validation, projection and takeover support', async () => {
+  const validate = () => true;
+  for (const scene of [{validate}, {present() {}}, {rebuild() {}},
+    {validate, present() {}, takeover: 'in-place'}]) {
+    const p = project(app, {...scene, observe: () => ({})});
+    await assert.rejects(p.start(), /Incomplete scene checkpoint/);
+    await p.close();
+  }
+});
+
+function fallingBody(tick) {
+  return app.replace('x: 100, score: 0', 'x: 100, score: 0, body: { y: 0 }')
+    .replace("stateVersion: 'runner-v1',", "stateVersion: 'runner-v1', seed: 27931,")
+    .replace('tick({ input, delta, commitChange }) {', `tick(scope) {
+      const { input, delta, commitChange, read, writeback, step } = scope;
+      ${tick}
+    `);
+}
+
+test('only a settled native sample reaches the Store, assertions and HUD', async () => {
+  let y = 0, lateWrite, samples = 0;
+  const p = project(fallingBody('').replace('s.score > 0', 's.body.y > 0')
+    .replace('const score = useStore(s => s.score)', 'const score = useStore(s => s.body.y)'), {
+    observe: () => ({ y }), validate: () => true, present() {},
+    writeback(write) {
+      samples++;
+      lateWrite = write;
+      write(s => s.body, { y });
+    },
+  });
+  const { entry } = await p.start();
+  p.record();
+  p.key('Space', true); p.post();
+  p.tick(1, () => {
+    assert.equal(samples, 0);
+    assert.equal(p.score(), 'Score 0');
+    y = 42;
+  });
+  assert.equal(samples, 1);
+  const { frame } = p.events.find(e => e.kind === 'frame');
+  assert.equal(frame.store.body.y, 42);
+  assert.equal(frame.native.y, 42);
+  assert.equal(frame.assertions.scored, true);
+  assert.equal(p.score(), 'Score 42');
+  assert.throws(() => lateWrite(s => s.body, { y: 0 }), /has ended/);
+  await p.close(entry);
+});
+
+test('asynchronous scene writeback discards the entire pending step', async () => {
+  const p = project(fallingBody(''), {
+    observe: () => ({}), validate: () => true, present() {},
+    async writeback(write) { write(s => s.body, { y: 42 }); },
+  });
+  const { entry } = await p.start();
+  p.record();
+  p.key('Space', true); p.post(); p.tick();
+  assert.equal(p.score(), 'Score 0');
+  assert(!p.events.some(event => event.kind === 'frame'));
+  assert(p.events.some(event => event.kind === 'capture-ended' && event.through === 0));
+  assert.match(p.diagnostics.at(-1).message, /Scene writeback/);
+  await p.close(entry);
+});
+
+test('native samples publish in the current step and signals and timers arrive on the next step', async () => {
+  const p = project(fallingBody(`
+    const body = read().body;
+    writeback(s => s.body, body, { y: body.y + 1 });
+    if (step === 1) {
+      scope.schedule('reward', step + 1);
+      scope.enqueueNative('landed', read().body.y);
+    }
+    const reward = scope.timerDue('reward') ? 1 + scope.random('reward') % 7 : 0;
+    const hits = scope.external('landed');
+    commitChange('reward', d => { d.score += reward; d.x += hits[0] ?? 0; });
+  `));
+  const { entry } = await p.start();
+  p.record();
+  p.key('ArrowLeft', true); p.key('ArrowLeft', false); p.post(); p.tick(3);
+  assert.deepEqual(p.events.filter(e => e.kind === 'frame').map(e => e.frame.store), [
+    { x: 100, score: 0, body: { y: 1 } },
+    { x: 101, score: 6, body: { y: 2 } },
+    { x: 101, score: 6, body: { y: 3 } },
+  ]);
+  await p.close(entry);
+});
+
 test('async callbacks, invalid observations and escaped writes cannot publish a failed frame', async () => {
   for (const code of [
+    fallingBody(`
+      const stale = read().body;
+      commitChange('replace', d => { d.body = { y: 3 }; });
+      writeback(s => s.body, stale, { y: 10 });
+    `),
+    app.replace('function Game()', 'let late; function Game()')
+      .replace('onInput({ input, commitChange }) {', 'onInput({ input, commitChange, schedule }) { late = schedule;')
+      .replace('const dir =', "late('late', 12); const dir ="),
     app.replace('onInput(', 'async onInput('),
     app.replace('tick(', 'async tick('),
-    app.replace("'score', draft", "'score', async draft"),
+    app.replace("'score', d", "'score', async d"),
     app.replace('s.score > 0', 's.score ? 1 : false'),
-    app.replace('function Player()', 'let saved; function Player()')
+    app.replace('function Game()', 'let saved; function Game()')
       .replace('const n =', 'saved = commitChange; const n =')
       .replace('const dir =', "saved('late', d => { d.score++ }); const dir ="),
   ]) {
+    assert.notEqual(code, app);
     const p = project(code);
     const { entry } = await p.start();
     p.record();

@@ -1,12 +1,14 @@
 # GodotAI JSX-first 作者 API V3 实施方案与验收记录
 
+> 此文记录 V3 的设计背景。当前实现与验收见 [V5](jsx-first-author-api-v5.zh-CN.md)。
+
 **首批已实现。** Playground「试玩归档」提供独立的「JSX 移动与计分」模板。作者从 [模板说明](../../apps/playground/playtest-template-jsx/README.md) 和 [App.tsx](../../apps/playground/playtest-template-jsx/App.tsx) 开始。默认工程、SDK 公开接口和其他玩法保持原样。
 
 评审基线为 [GodotAI 822624b6](https://github.com/linfaxin/GodotAI/tree/822624b636f7febea9fa2ee971c232489c8959ad) 与 [1game c48133a8](https://github.com/1GameEngine/1game-engine/tree/c48133a83699891e2fe143f236e36e5a5c780257)。第 5 节保留 V2 原型的评审记录，第 6 节记录 [Godot 4.8](../godot-4.8.zh-CN.md) 的实施与验收结果。
 
 ## 1. 为什么值得做，改到哪里
 
-现在给 [Counter](../../apps/playground/playtest-starter/Counter.ts) 加一个动作，作者要同时理解契约、原生按键和录制映射。React 入口还要协调 Store、挂载和试玩通道。值得重构的是作者写玩法的这段流程。[1game 的示例](https://github.com/1GameEngine/1game-engine/blob/c48133a8/packages-public/skill/skills/1game-create/assets/new-game-template.tsx)把状态、规则和 JSX 放在一起，[多来源输入测试](https://github.com/1GameEngine/1game-engine/blob/c48133a8/packages-public/cli-1gameplay/test/p0-scene-reactive-update.integration.test.ts)也覆盖了同一动作的不同松开顺序。GodotAI 可以沿用这两个做法，保留 React 订阅、Godot 物理步和现有归档。
+现在给 [Counter](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/Counter.ts) 加一个动作，作者要同时理解契约、原生按键和录制映射。React 入口还要协调 Store、挂载和试玩通道。值得重构的是作者写玩法的这段流程。[1game 的示例](https://github.com/1GameEngine/1game-engine/blob/c48133a8/packages-public/skill/skills/1game-create/assets/new-game-template.tsx)把状态、规则和 JSX 放在一起，[多来源输入测试](https://github.com/1GameEngine/1game-engine/blob/c48133a8/packages-public/cli-1gameplay/test/p0-scene-reactive-update.integration.test.ts)也覆盖了同一动作的不同松开顺序。GodotAI 可以沿用这两个做法，保留 React 订阅、Godot 物理步和现有归档。
 
 **作者路径**　在 Playground「试玩归档」打开新模板，默认编辑 `/src/App.tsx`。运行后可见方块和分数，方向键或 A/D 移动，空格加分。只改这个文件就能调速、为加分绑定 J、改目标或拆出 JSX 组件。用同一个工程开始录制，导出后重新打开，从起点重演并核对结果。
 
@@ -82,7 +84,7 @@ export const start = renderGame(Game, {
 
 ### 4.1 首屏与关闭只走一条路径
 
-1. 分配原生节点前完成配置和键表校验。在 `start` 中创建本局 root、控制器及单个 `Driver`，使用 [现有入口](../../apps/playground/playtest-starter/start-react.ts) 的 mount、entry、host 和 `root.bindPlaytest`。驱动入树前注入控制器及键表。一个场景树只能有一个试玩驱动。
+1. 分配原生节点前完成配置和键表校验。在 `start` 中创建本局 root、控制器及单个 `Driver`，使用 [现有入口](https://github.com/linfaxin/GodotAI/blob/e993017a/apps/playground/playtest-starter/start-react.ts) 的 mount、entry、host 和 `root.bindPlaytest`。驱动入树前注入控制器及键表。一个场景树只能有一个试玩驱动。
 2. 在同一个 Screen 组件里先调用 [usePlaytestPresentation(binding)](../../scripts/jsb.react/src/engine.ts#L474)，紧接着在 `useLayoutEffect` 中调用 `playtest.ready({ pause: false })`。首次提交同步建立基线，`start` 在 `binding.ready` 完成后返回清理函数。驱动的结算回调只转发 `postStep`，无需再补一次 ready。[原生验证器](../../scripts/playtest-native-driver.ts#L74) 能在通道就绪后立即结算并读取 `controlled=true, step=0`。单看 ready 仍不能证明画面可见。
 3. 首次渲染出现未捕获错误或运行时错误时，保留原始错误并调用 `root.requestShutdown()`，让启动等待明确结束。取消、异常、重复关闭共用一个清理 Promise。驱动先离树，再调用一次 `queue_free()`。即使移除失败也要执行 [root.close()](../../scripts/jsb.react/src/engine.ts#L1246) 并检查 `complete`。绑定随 root 释放，清理错误不能覆盖最初的失败原因。
 
@@ -128,7 +130,7 @@ export const start = renderGame(Game, {
 
 | 工作 | 实现与验证 |
 | --- | --- |
-| A　作者接口与 React | [game.ts](../../apps/playground/playtest-template-jsx/game.ts) 实现模板内的两个函数。[工程测试](../../apps/playground/scripts/project-react-template.test.mjs) 检查交付文件和入口。独立子测试检查作者类型、错误示例和两条编译路径的一致性，缺少生成的原生声明时明确标记跳过。 |
+| A　作者接口与 React | [game.ts](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-template-jsx/game.ts) 实现模板内的两个函数。[工程测试](../../apps/playground/scripts/project-react-template.test.mjs) 检查交付文件和入口。独立子测试检查作者类型、错误示例和两条编译路径的一致性，缺少生成的原生声明时明确标记跳过。 |
 | B　驱动与输入 | [Driver.ts](../../apps/playground/playtest-template-jsx/Driver.ts) 复用现有控制器。[模板测试](../../apps/playground/scripts/playtest-jsx.test.mjs) 覆盖改速、加键、改目标、双键松开顺序、暂停与停录交接、失焦、异常和重开。 |
 | C　工作台与录制 | [构建脚本](../../apps/playground/scripts/build-frontend.mjs) 生成独立工程。模板的 [project.godot](../../apps/playground/playtest-template-jsx/project.godot) 使用 960×640 逻辑画布和 `canvas_items` 缩放。[浏览器测试](../../apps/playground/scripts/browser-playtest-jsx-test.mjs) 通过真实按键移动和计分，检查方块在 x=900 时仍可见，并验证导出、重新打开及从起点重演。 |
 

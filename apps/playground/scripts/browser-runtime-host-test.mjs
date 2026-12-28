@@ -239,13 +239,17 @@ async function newReactTemplate(){
  cases.push({name:'new-react-project-ui-original',projectId:created.projectId,runId:firstRun,terminal:await stopClean(firstRun)});
  checks.push('The new React project button creates, saves, compiles and runs the unchanged Schema4 template; Stop confirms native exit 0, sealed complete entry/host cleanup and no force');
 
- // Retain the new template's start(ctx), root options, component and Label.
+ // Keep renderGame and its Store. Instrument the native Label behind Text to observe host lifetime.
  // Import an authored observer through the real UI, then use the editor's Find
  // UI and per-key input for one short marker. Bulk insertText/paste/IME is not
  // part of this RuntimeHost acceptance. A ref observes the actual native node.
  const draftMarker='RUNTIME_HOST_REACT_SCHEMA4_DRAFT',marker='RUNTIME_HOST_REACT_SCHEMA4';
- const draftSource=authored['/src/App.tsx'].replace('import { EngineNode }', 'import {EngineNode,useRuntimeHost}')
-  .replace('export default function App({ count }: { count: number }) {',`export default function App({ count }: { count: number }) {
+ const draftSource=authored['/src/App.tsx']
+  .replace(', Text }', ' }')
+  .replace('function App() {',`import {EngineNode,useRuntimeHost} from '@godot-js/react/engine';
+import {Label} from 'godot';
+
+function App() {
   const marker = "RUNTIME_HOST_REACT_SCHEMA4_DRAFT";
   const host = useRuntimeHost();
   const label = React.useRef<Label | null>(null);
@@ -258,7 +262,7 @@ async function newReactTemplate(){
       console.log("RUNTIME_HOST_REACT_SCHEMA4_CLEANUP_CLOSED");
     };
   }, [host]);`)
-  .replace('<EngineNode ctor={Label}', '<EngineNode ctor={Label} ref={label}');
+  .replace(/<Text x=\{0\} y=\{0\} text=\{(.+?)\} \/>/, '<EngineNode ctor={Label} ref={label} native={{ text: $1 }} />');
  assert.notEqual(draftSource,authored['/src/App.tsx']);assert.match(draftSource,/useRuntimeHost\(\)/);assert.match(draftSource,/ref=\{label\}/);
  assert.equal(draftSource.split(draftMarker).length,2,'Only one short marker needs editor input');
  const observerDocument={...structuredClone(original),files:{...authored,'/src/App.tsx':draftSource},editor:{...original.editor,selected:'/src/App.tsx'}};

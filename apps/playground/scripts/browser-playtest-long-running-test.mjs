@@ -30,7 +30,7 @@ await writeFile(input, JSON.stringify({ steps: [
 ] }));
 const capture = path.join(output, 'short.godotrecord');
 const seed = path.join(output, 'late-checkpoint.godotrecord');
-const recorded = cli('record', path.join(site, 'playtest/native-template.json'), '--site', site, '--input', input, '--out', capture);
+const recorded = cli('record', path.join(site, 'playtest/counter-template.json'), '--site', site, '--input', input, '--out', capture);
 const offset = MAX_PLAYTEST_STEPS - recorded.committedThrough - 4;
 const seededThrough = offset + recorded.committedThrough;
 const windowSteps = 600;

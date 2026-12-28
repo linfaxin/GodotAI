@@ -80,7 +80,7 @@ GodotAI 的主要用户是开发游戏的 Agent。本期要验证它能否在交
 node "$KIT/tools/play.mjs"
 ```
 
-[完整试玩](../../scripts/agent-kit/play.mjs)已包含构建一致性检查、用例录制与重演。先看本次 `test/result.json`，再到玩家页用真实按键核对角色和左上角的 Jumps、Score。断言失败也可能打开页面。`native` 来自项目上报，`rewardExists` 只指附加的奖励标签，无法证明[左上角 HUD](../../apps/playground/playtest-starter/start-level.ts)显示正确。`--quick` 只用于预览。
+[完整试玩](../../scripts/agent-kit/play.mjs)已包含构建一致性检查、用例录制与重演。先看本次 `test/result.json`，再到玩家页用真实按键核对角色和左上角的 Jumps、Score。断言失败也可能打开页面。`native` 来自项目上报，`rewardExists` 只指附加的奖励标签，无法证明[左上角 HUD](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/start-level.ts)显示正确。`--quick` 只用于预览。
 
 **没有 Kit 时按现有条件推进。** 在仓库根目录用 Node 24、pnpm 10.11 和锁定依赖构建。只有源码时，以下命令可生成草稿所需的模板。执行者也可直接阅读模板、在副本写补丁，无需专门开发导出功能。
 

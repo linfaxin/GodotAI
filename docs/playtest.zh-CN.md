@@ -4,10 +4,10 @@
 
 试玩归档入口位于 Playground 预览状态栏。Chromium Full/debug Direct 中，已绑定受控玩法 Store 的 Godot 原生项目与 React 项目均可新录制和接管分支。已有归档可以读取，并用匹配的历史运行时核验。
 
-1. 打开「试玩归档 → 打开试玩模板」，开始录制。使用方向键移动，空格键跳跃。也可打开「原生 Store 试玩模板」，按空格增加计数，观察原生 Godot Label 更新。准备期间关闭面板会取消本次录制。录制就绪后，首个试玩键开始推进。
+1. 打开「试玩归档 → 打开试玩模板」，开始录制。使用方向键移动，空格键跳跃。也可选择「新建 React 项目」，按空格增加计数。准备期间关闭面板会取消本次录制。录制就绪后，首个试玩键开始推进。
 2. 离开预览并结束录制。按物理步查看输入、Store、原生观测、玩法断言和已保存的反馈。也可在录制时填写反馈，用「结束录制并标记最后提交步」把它绑定到归档的固定构建和时间线。可导出 `.godotrecord`，或只分享反馈选段。
-3. 在运行资产匹配的站点打开文件，选择时间线和目标步。原生 Store 计数和 Store 试玩模板创建的归档可直接「浏览原画面」，在同一预览中拖动进度或切换时间线。第 0 步显示起始场景。从第 1 步起，可以点「恢复到该步」。继续原输入出现差异时，Playground 会从起点重跑至原记录末尾，并保存两次结果。移动平台模板恢复后可在同一个 Worker 中「从这里继续玩（新分支）」。其他模板和缺少有效检查点的帧会从起点核验到分叉点，重建原生物理现场。也可以直接使用「快进到该步」。
-4. 候选验证要求从起点核验原路径至末尾。可用「快进到该步」，或使用检查点续跑失败后完整重跑的结果。检查点续跑成功时记录实际核验的后缀。保留原归档，打开项目副本并修改代码。选「验证修复」要求原版在末步的目标断言为 `false`，候选为 `true`。选「回归检查」可确认两个版本都保持的目标。连续物理模板可开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。保持范围总是包含第 0 步。
+3. 在运行资产匹配的站点打开文件，选择时间线和目标步。默认 React 计数、指针与存档和 Store 试玩模板创建的归档可直接「浏览原画面」，在同一预览中拖动进度或切换时间线。第 0 步显示起始场景。从第 1 步起，可以点「恢复到该步」。继续原输入出现差异时，Playground 会从起点重跑至原记录末尾，并保存两次结果。移动平台模板恢复后可在同一个 Worker 中「从这里继续玩（新分支）」。其他模板和缺少有效检查点的帧会从起点核验到分叉点，重建原生物理现场。也可以直接使用「快进到该步」。
+4. 候选验证要求从起点核验原路径至末尾。可用「快进到该步」，或使用检查点续跑失败后完整重跑的结果。检查点续跑成功时记录实际核验的后缀。保留原归档，打开项目副本并修改代码。选「验证修复」要求原版在末步的目标断言为 `false`，候选为 `true`。选「回归检查」可确认两个版本都保持的目标。在[双跳关卡](../apps/playground/playtest-template/App.tsx)的 `src/App.tsx` 中开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。保持范围总是包含第 0 步。
 5. 浏览器中断后可从「列出本地录制」恢复。显示的末尾步取自 SQLite 已提交的数据。未正常结束的档仍可查询或重跑到最后确认步。可以删除列表中所选的浏览器本地副本。
 
 普通归档恢复或快进到历史步后，可选「从这里继续（替换独占后续）」并输入新操作。首个新帧与当前时间线独占的旧后续帧和反馈的替换一起提交。如果其他分支引用了这些帧，或所选步位于当前分支继承的前缀，Playground 会保留原路线并新建分支。开始输入前，可以重新打开面板并点击「取消操作」。想明确保留原路线时，可以选「从这里继续玩（新分支）」。
@@ -251,7 +251,7 @@ Full/debug 在 `control_live_playtest` 确认暂停后可用 `probe_stable_live_
 
 ### 用独立预览验证计数、跳跃和指针
 
-Agent 可在 [Live 浏览器脚本](../apps/playground/scripts/browser-playtest-live.mjs) 里调用 `runLiveCases`。使用 Node 24、Chromium 和与当前代码匹配的 Full/debug Worker Direct 站点。将 `SITE` 指向含 `playtest/native-template.json`、`playtest/store-template.json`、`playtest/pointer-template.json` 的站点。引擎需要 `godotjs-web-playtest-v1` 主循环补丁。请在 GodotAI 仓库根目录执行。
+Agent 可在 [Live 浏览器脚本](../apps/playground/scripts/browser-playtest-live.mjs) 里调用 `runLiveCases`。使用 Node 24、Chromium 和与当前代码匹配的 Full/debug Worker Direct 站点。将 `SITE` 指向含 `playtest/counter-template.json`、`playtest/store-template.json`、`playtest/pointer-template.json` 的站点。引擎需要 `godotjs-web-playtest-v1` 主循环补丁。请在 GodotAI 仓库根目录执行。
 
 ```bash
 mkdir -p work
@@ -276,7 +276,7 @@ node apps/playground/scripts/browser-playtest-live.mjs --site "$SITE" --out "$OU
 
 - `counter` 从 0 开始，每次按下并松开逻辑动作 `increment`，核实计数恰好加 1、物理步不变后决定是否继续。目标 0 无需加分。最后验证条件已满足和路径缺失都不推进时钟。
 - `jump` 在实际暂停点按住向右并跳跃，先松开跳跃，再松开向右。核对 `jumpHeld` 在暂停、起跳和松开时依次为 `false`、`true`、`false`。检查第 12、13、14 个物理步的分数依次为 0、6、6，松开后横坐标保持不变。
-- `pointer` 先拒绝半次手势，再按相同操作号重复完整轻触，确认只生效一次。随后混合按键、双指取消和松开。另用相同输入手动录制 `pointer.godotrecord`，逐步比对 Store、存档与指针事件。
+- `pointer` 先拒绝半次手势，再按相同操作号重复完整轻触，确认只生效一次。随后用两根手指同时按下，取消一个触点并松开另一个。另用相同输入手动录制 `pointer.godotrecord`，逐步比对 Store、存档与指针事件。
 
 Live 脚本由 Chromium 自行选择 WebAssembly 编译策略和图形后端。为减少软件绘制开销，测试保留 1280 × 900 的页面布局，将设备像素比设为 0.5。此设置只用于 Live 的状态和输入验证。
 
@@ -292,13 +292,28 @@ Live 脚本由 Chromium 自行选择 WebAssembly 编译策略和图形后端。�
 
 ## 项目接入
 
-Playground 的「新建 React 项目」从受控 Store 计数示例起步。预览中按空格增加计数。修改 `src/Counter.ts` 可改变状态、输入和断言。React 订阅 Store 的场景投影，支持录制的发行构建可浏览和恢复计数检查点。
+Playground 的「新建 React 项目」打开[计数示例](../apps/playground/playtest-starter/App.tsx)，与站点的 `playtest/counter-template.json` 一致。在 `src/App.tsx` 中通过 `@godot-js/react/game` 定义玩法、界面和断言。按空格一次加 1，按住不连加，松开再按变为 2。录制采样还支持 `Gamepad0.Button0`。两个来源重叠时，必须全部松开才能再次计数。若把写入改成 `draft.count += 2 * presses`，按两次应得到 4。
 
-外部项目可从模板的 `src/Playtest.ts` 与 `src/store.ts` 起步。Native 脚本的 `start({ entry })` 调用 `entry?.bindPlaytest?.(handler)`，由控制器处理命令并通过返回的 `emit` 发送事件。完成初次场景投影后调用 `ready()`，结束入口时清理订阅。React 项目用 `root.bindPlaytest(store.reader, handler)` 绑定实际运行的 React root，在可见场景内调用 `usePlaytestPresentation(binding)` 并以 `useGameStore` 订阅。React 首次提交确认投影已就绪。两种入口都在玩法稳定时由控制器声明第 0 步。
+计数器的全部模拟状态都在 Store 中。可选的同步函数 `validateStoreCheckpoint` 在看帧、接管或原地恢复前检查归档数据。增加字段时一并更新校验，依赖原生状态的游戏应省略此选项。隔离试玩还需要宿主批准精确构建。修改玩法后重新录制，仍可浏览和接管，修改版不继承原版的隔离试玩资格。
 
-项目声明状态版本、动作和断言目录。每个固定 60 Hz 逻辑步内，`store.update(draft => …)` 可以执行多次，同一步的作用域写入归入同一个事务。采用 `staged` 驱动时，原生求解前可投影暂存状态，求解后校验观测再发布一次。即使状态值相同，逻辑步也照常产生。计时使用 `schedule`，同步信号与外部结果使用 `enqueue`。延迟回调在排队前捕获 `store.bindEffect('native')`（外部结果用 `'external'`），使回调保留来源阶段。恢复和只读浏览重建场景时产生的信号不进入玩法。重跑重新观测真实原生信号，外部结果使用原归档值。
+[Store Jump](../apps/playground/playtest-template-store/App.tsx) 演示带原生物理的玩法。用 `tick` 处理按键、跳跃、奖励和断言，JSX 从 `actions` 读取按键提示，从 Store 读取跳数和分数。落体移动后当步查询区域并写回，入区信号在下一步可读。保留 `src/start.ts` 中的关卡加载和 `Player.ts` 中的接地恢复。恢复时要核对原生位置、接触和地面法线。带 R 键重开的[交接版](../examples/store-jump/AGENTS.md)有完整的复验流程。
 
-可用 `store.commitChange(reason, recipe)` 给一次写入命名。结算成功后，`store.storeHistory` 保留同一步内各次有效写入的原因、中间状态、逻辑时间和诊断墙钟。`getFrameInfoAt` 按提交下标查询，`dump` 导出整个窗口，`dumpRange` 按下标读取增量切片。若 `pruneEpoch` 变化，消费端需要重新取完整窗口。窗口时长可用 `maxHistoryDuration` 配置，默认 10 秒。
+所有试玩模板都打开 `src/App.tsx`。按玩法选择起点，修改后导出工程并重新导入，确认选中的文件和玩法都保留。在对应的引擎版本上录制新归档，再从第 0 步核验。只改玩法时保留 `src/Driver.ts`、`src/start.ts` 和关卡挂载代码。
+
+| 玩法 | 在 App 中修改 | 复验重点 |
+| --- | --- | --- |
+| [双跳](../apps/playground/playtest-template/README.md) | 开启第二次跳跃 | 角色接地后才确认第 0 步。相同输入首次变化在第二次按下时 |
+| [指针与存档](../apps/playground/playtest-template-pointer/README.md) | 纯指针项目设置 `pointers: true` 和 `actions: {}`，在 `tick` 中用 `pointerEvents()` 按序处理松开，用 `readStorage` 和 `writeStorage` 更新存档 | 同一步的两次松开连续累计，取消触摸不计分，恢复后存档与画面一致 |
+| [滚动](../apps/playground/playtest-template-scroll/README.md) | 修改面板切换规则 | 两个面板分别记住位置，拖动中切换不会修改新面板，看帧时滚轮无效 |
+| [移动平台](../apps/playground/playtest-template-platform/README.md) | 修改跳跃速度 | 反向时角色接触速度和平台新速度可不同，起跳后保持正确方向 |
+| [刚体](../apps/playground/playtest-template-rigid-body/README.md) | 修改推力和右侧刚体的跟踪规则 | 解除跟踪后仍能看见原生位置。接触中重演此前输入，分离后可恢复 |
+| [二维关节](../apps/playground/playtest-template-joints/README.md)与 [Jolt 3D](../apps/playground/playtest-template-jolt/README.md) | 修改释放动作与目标断言 | 普通构建的二维关节在冻结时可直接恢复。运动中和普通 Jolt 构建都需重演。3D 需要 Full 站点 |
+
+`tick` 和 `onInput` 中的读写只在当前同步回调内有效。`commitChange(reason, recipe)` 给写入命名，同一物理步内的写入一起发布。计时使用 `schedule` 和 `timerDue`。需要原生观测的断言可写为 `test: (state, native) => …`。有物理场景时沿用模板的投影、校验和恢复逻辑，避免把仅用于显示的观测当作完整的求解器状态。
+
+### 引擎维护与归档协议
+
+以下内容说明运行时和归档读取器使用的底层契约。控制器、历史窗口与直接的原生绑定由引擎管理。[原生测试工程](../apps/playground/scripts/fixtures/native-store/project.mjs)仅供测试注入、历史和故障验证，未随站点发布。检查历史时按提交下标读取增量，`pruneEpoch` 变化后重新读取整个窗口。
 
 **契约 v1** 的玩法回调读取上次结算的历史，等值提交保留原引用。默认每步 64 笔，`storeHistoryMode: 'detailed'` 为 128 笔。默认归档分别为 v7 和 v8，单帧限 32 KiB。明细无法保留时这两种模式可只保存结算状态，此时 `frame history` 的 `available` 为 `false`。v1 也可选 v9 的 `dense` 模式，单步上限为 256 笔。
 
@@ -349,7 +364,9 @@ v2 中，`draft.players = [...draft.players]` 替换列表，同一位置未改�
 
 Store 试玩模板的状态版本 `store-jump-v2` 会在 `restore.rebuild` 中恢复落体的位置和速度。归档标记已接地时，模板用 Godot 的 `apply_floor_snap()` 重建固定地面接触。恢复时核对接地标记和姿态，随后还会校验归档中的原生速度和地面法线。用当前模板新录制的归档声明 `checkpointTakeover: true`，工作台接管和 CLI 分支都可使用已恢复的检查点。完整归档的工作台快跳默认尝试恢复目标检查点。匹配的检查点可以从非零步直接导出可执行片段。此前的录制继续使用归档中的构建。
 
-「移动平台 Store 模板」演示单个水平往复的 `AnimatableBody2D` 和一个 `CharacterBody2D`。求解后，平台和角色各自回写位置与速度。接触记录包含平台的场景路径、法线和角色缓存的接触速度。平台掉头时，接触缓存仍保留掉头前的速度。检查点用缓存速度和 `apply_floor_snap()` 重建接触，以 Godot 运动查询核对实际接触体，再恢复平台求解后的速度供角色下一步使用。之后由平台位移重新求解速度。可从角色位于平台上的一步直接导出可执行片段，逐步核验随平台位移、掉头和跳离时的速度继承。
+「移动平台 Store 模板」也由 `@godot-js/react/game` 启动。修改[App.tsx](../apps/playground/playtest-template-platform/App.tsx) 中的跳跃速度或行程，按[模板指南](../apps/playground/playtest-template-platform/README.md)重新录制。项目只用共享 Driver 推进。若时钟或物理结算钩子不可用，先检查驱动、60 Hz 和时间尺度，避免在 tick 中提前读取求解结果。
+
+场景使用单个水平往复的 `AnimatableBody2D` 和一个 `CharacterBody2D`。求解后，平台和角色各自回写位置与速度。接触记录包含平台的场景路径、法线和角色缓存的接触速度。平台掉头时，接触缓存仍保留掉头前的速度。检查点用缓存速度和 `apply_floor_snap()` 重建接触，以 Godot 运动查询核对实际接触体，再恢复平台求解后的速度供角色下一步使用。之后由平台位移重新求解速度。可从角色位于平台上的一步直接导出可执行片段，逐步核验随平台位移、掉头和跳离时的速度继承。
 
 提交步的检查点随 Store 帧一起保存计时器顺序、下步待消费事件和按键顺序。启用了确定性随机的项目还保存生成器的当前状态。恢复在新运行中加载检查点，回读 Store、原生属性与断言，等待 Worker 的绘制回执。
 
@@ -668,7 +685,7 @@ node "$cli" frame diff "$answer" --from-timeline early --timeline retry \
 | `early` | 161 → 175 | 黄块向左起跳，平台转向右。第 191 步脚底越过台面，水平边缘相距 106 像素，落空。 |
 | `retry` | 169 → 175 | 黄块和平台都向右。第 199 步落回同一 `Platform`，保持接触至 208 步，一起右移 18 像素。 |
 
-判断是否跳回要看离台、下降和重新接触的过程。第 208 步原线与成功线的运动状态相同。[模板](../apps/playground/playtest-template-platform/MovingPlatform.ts)的 `inheritsVelocity` 只检查腾空且有水平速度，此时落空线为真，成功线为假。
+判断是否跳回要看离台、下降和重新接触的过程。第 208 步原线与成功线的运动状态相同。[模板](../apps/playground/playtest-template-platform/App.tsx)的 `inheritsVelocity` 只检查腾空且有水平速度，此时落空线为真，成功线为假。
 
 **作者试用**需要同版 Playground。为编辑器和预览准备[两个不同的源](../apps/playground/README.md#preview-deployment)。在仓库根目录打开两个终端，分别将 `SITE` 设为同一站点根目录的绝对路径，再各执行一条命令。若 `SITE` 未设置或为空，命令会在启动前停止。
 
@@ -954,7 +971,7 @@ done
 - `2d` 验证默认 2D release 的真实运行，检查站点未启用试玩发布 ABI 或试玩预览宿主，并打开 Pointer 模板确认录制请求被拒绝。
 - `2d-playtest` 验证显式采用 `--playtest` 的 2D release，覆盖固定版本试玩、反馈、原帧复现、候选核验和跨会话回退。默认与显式启用的 2D 候选使用不同的引擎报告和站点目录。
 
-`full` 和 `2d-playtest` 的默认验收都检查 Native、React 和 Pointer 模板，覆盖只读浏览、接管、检查点定位默认关闭和显式开启、录制历史默认开启和显式关闭。另有三组专项可独立执行，使用相应站点和单独的结果目录。
+`full` 和 `2d-playtest` 的默认验收都检查 原生控制器测试工程、React 计数和 Pointer 模板，覆盖只读浏览、接管、检查点定位默认关闭和显式开启、录制历史默认开启和显式关闭。另有三组专项可独立执行，使用相应站点和单独的结果目录。
 
 - `--suite physics` 检查 Store Jump、移动平台、滚动容器和双刚体。无求解器补丁时检查二维关节在冻结时恢复、运动中按原输入重放。启用实验补丁后按引擎构建报告检查对应的二维求解器或 Jolt 恢复。Jolt 仅适用于 Full。模板文件存在不代表具备求解器恢复能力。
 - `--suite performance` 分别在 Native 和 React 运行 1,000 次随机定位，以及 60 Hz、120 Hz 两组各 20 次连续拖动。按页面时钟测到目标帧的绘制回执，实验目标为热定位 P95 ≤50 ms、松手后 P95 ≤100 ms。每次拖动的实际事件频率须在目标的 ±10% 以内。逐次保存输入、松手和绘制时戳，任意间隔超过三个目标周期、页面退到后台或摘要与重算不符均失败。错帧、过期目标发布和浏览中新增 Worker 均须为零。结果目录保存样本、浏览器版本、帧 ID 对照结果和单独采集的截图。运行时应避免并发编译或其他浏览器负载。默认验收中的少量交互仅验证功能。
@@ -1030,7 +1047,7 @@ pnpm --filter @godot-js/playground test:browser:playtest-online \
 
 开启录制后，玩家页在每批帧提交后异步保存最新的待存快照。本机存档不阻塞录制回执。其他页面已更新进度或本机写入失败时，玩家页会提示并停止本次试玩的自动存档，仍可继续录制和导出反馈。作者重放反馈时使用归档内的初始值。
 
-在契约中声明 `pointers: true` 后，项目把 Godot 鼠标与触摸事件映射为 `playtest.pointer({ device, id, phase, x, y })`。坐标按场景视口归一化，`phase` 可选 `down`、`move`、`up` 和 `cancel`。玩法通过 `store.pointerEvents()` 按顺序消费该步事件。脚本的 `steps` 支持同样的 `pointers` 数组。归档记录按住的指针身份与位置，默认接管时先取消旧输入。Playground 的「指针与存档模板」可以从拖拽中途分叉，检验两条路线分别保存的进度。
+在契约中声明 `pointers: true` 后，共享 Driver 忽略 Godot 模拟生成的重复事件，将鼠标与触摸事件映射为 `playtest.pointer({ device, id, phase, x, y })`。坐标按场景视口归一化，`phase` 可选 `down`、`move`、`up` 和 `cancel`。玩法通过 `store.pointerEvents()` 按顺序消费该步事件。脚本的 `steps` 支持同样的 `pointers` 数组。归档记录按住的指针身份与位置，默认接管时先取消旧输入。Playground 的「指针与存档模板」可以从拖拽中途分叉，检验两条路线分别保存的进度。
 
 ### 独立输入帧
 
@@ -1063,7 +1080,7 @@ godotai-playtest step run.godotrecord --ms 12.5 --repeat 2 --dry-run
 ### CLI 首次输入前建档与观察
 
 ```sh
-godotai-playtest create "$FULL/playtest/native-template.json" --site "$FULL" --out start.godotrecord
+godotai-playtest create "$FULL/playtest/counter-template.json" --site "$FULL" --out start.godotrecord
 godotai-playtest frame query start.godotrecord --step 0 --field /count
 godotai-playtest frame screenshot start.godotrecord --step 0 --out start.png
 godotai-playtest frame hit start.godotrecord --step 0 --point 0.02,0.02

@@ -167,7 +167,7 @@ Godot 运行时  /  只读归档      执行输入和采样  /  回查历史事�
 
 [Store Jump 场景](../../../apps/playground/playtest-template-store/main.tscn)中的 `Player/Collision` 与 `FallingBody/Collision` 共用矩形子资源 `actor`。基线解析得到资源声明在第 5 行，两个碰撞节点分别从第 68、55 行开始。直接把资源宽度从 16 改为 24 会同时加宽下落物。[Player.ts](../../../apps/playground/playtest-template-store/Player.ts) 还用下落物的形状查询区域。一次看似局部的改动会触及另一条玩法路径。
 
-1. **绑定快照。** 从本次构建取场景和脚本，记录源修订与内容摘要。在受控模板的[入口](../../../apps/playground/playtest-starter/start-level.ts)创建实例时记录场景资源路径和挂载根实例。只有已登记的根才能作为确定定位的起点。
+1. **绑定快照。** 从本次构建取场景和脚本，记录源修订与内容摘要。在受控模板的[入口](https://github.com/linfaxin/GodotAI/blob/e993017a5ddeb51e82b9f75a1ee505146247c30f/apps/playground/playtest-starter/start-level.ts)创建实例时记录场景资源路径和挂载根实例。只有已登记的根才能作为确定定位的起点。
 2. **解析声明。** 在项目工具中复用 `parseSceneText` 的受支持文本子集，建立场景内节点相对路径、节起始行、`ExtResource` 与 `SubResource` 的引用关系。资源 ID 必须带所属文件。无法解析的文件保留原文，并列出未覆盖范围。
 3. **核实实例。** 在同一运行、同一挂载代次核对相对路径、类型和实例 ID。注册时保留直接子树的声明对应关系，销毁后失效。只有根路径、同名或同类型都不足以认定来源。历史档若没有运行映射，只给静态候选。
 4. **提出改动。** 在源码副本创建独立形状，只替换玩家引用。重新解析并重建。检查玩家宽 24、下落物宽 16，区域触发与原版一致。静态尺寸、原生碰撞结果与外观分开验收。

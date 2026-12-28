@@ -1,5 +1,9 @@
-# Jolt checkpoint playtest
+# Jolt 三维关节与碰撞
 
-Press Space to arm the joint rig. Press Right to release the rigid bodies and send a sphere onto the floor.
+在支持 Jolt 的 Full 构建中开始录制。按空格准备关节，再按右方向键释放刚体。蓝球受到冲量，黄球随关节运动，绿球落向地面。关节在场景中已经连接，空格只切换准备阶段。
 
-With the Full Web debug build, the Store records the phase alongside Jolt's body state, joint impulses and contact manifolds. Restore an active frame in place or export a standalone excerpt at that frame and verify its suffix. A tagged Jolt snapshot requires the same bodies, shapes and constraint topology at restore time.
+从 `src/App.tsx` 修改按键、阶段、冲量、提示和断言。例如把 `level.push(-3.5)` 改为 `level.push(-4.2)`，用同一输入重新录制。第 1 步按空格，第 2 步松开，第 15 步按右方向键，第 16 步松开，运行到第 100 步。第 14 步应为 `latched`，`connected` 为真。第 15 步应为 `moving`，比较两版的 `native.left.y` 和 `native.right.y`。用 `driven` 核对黄球纵向位移是否超过 0.05。
+
+保留共享 Driver 与 `src/start.ts` 中的关卡装配。Store 记录阶段。`src/JoltRig.ts` 从 Godot 读取刚体姿态，按归档中的位置与旋转绘制只读帧。带实验 Jolt 检查点的构建还保存约束和接触信息，恢复时必须匹配刚体、形状与关节拓扑。没有相应求解器快照时，完整归档通过重演原始输入恢复。
+
+交接时附上修改后的工程、固定输入和预期。用匹配的 Full 构建核对准备阶段、运动中的一次恢复和后续重演。

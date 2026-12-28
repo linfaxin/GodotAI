@@ -1,3 +1,4 @@
+import { nativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -22,7 +23,7 @@ const check = (...args) => {
 const digest = async filename => createHash('sha256').update(await readFile(filename)).digest('hex');
 await mkdir(output, { recursive: true });
 
-const project = JSON.parse(await readFile(path.join(site, 'playtest/native-template.json'), 'utf8'));
+const project = await nativeFixture(site);
 project.files['/src/start.ts'] = `import { Button, Control, Vector2, type Node } from 'godot';
 import { mountCounter } from './mount-counter';
 import type { PlaytestEntry, PlaytestObject } from './Playtest';

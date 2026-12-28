@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { PlaytestArchive } from '../../../packages/engine/dist/playtest/archive.js';
 import { playtestDifferences } from '../../../packages/engine/dist/playtest/game.js';
 import { readPlaytestArchive, verifyPlaytestArchive } from '../../../scripts/playtest-archive.mjs';
+import { recordPlaytest } from '../../../scripts/playtest-run.mjs';
 import { launchBrowser } from './browser-harness.mjs';
 import { createStaticServer } from './serve.mjs';
 import { verifyIndependentPlaytest } from './browser-playtest-independent.mjs';
@@ -108,7 +109,9 @@ try {
         }
         if (globalThis.rejectPlaytestRecord && message?.type === 'project-command'
           && message.data?.channel === 'godotai.playtest/1' && message.data.command === 'record') {
-          message = { ...message, data: { ...message.data, command: 'test-rejected-record' } };
+          // Preserve the command identity so the session can authenticate its rejection.
+          // This level cannot roll over because it has no checkpoint retention.
+          message = { ...message, data: { ...message.data, rolling: true } };
         }
         if (message?.type === 'game-probe-request' && message.query?.screenshot) {
           if (globalThis.rejectReplayImage) throw Error('Injected screenshot failure');
@@ -159,11 +162,13 @@ try {
     release();
   });
   async function download(page, name) {
-    const download = page.waitForEvent('download');
-    await page.locator('#playtest-export').click();
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 90_000 }),
+      page.locator('#playtest-export').click(),
+    ]);
     await status(page, /已导出试玩归档/);
     const filename = path.join(out, name);
-    await (await download).saveAs(filename);
+    await download.saveAs(filename);
     return filename;
   }
 
@@ -286,9 +291,21 @@ try {
   assert.equal(originalPath.state, 'complete');
   assert(original.archive.header.recordingRun.runConfigurationHash);
   assert.equal(original.archive.header.contract.assertions.checkpoint, 'checkpoint');
+  assert.equal(original.archive.header.contract.checkpointVersion, undefined);
+  assert.equal(original.archive.header.initial.native.player.grounded, true);
+  assert.deepEqual(original.archive.header.contract.probes, [
+    { path: '/root/PlaygroundEngineBootstrap/PlaytestJump/Player', property: 'position' },
+    { path: '/root/PlaygroundEngineBootstrap/PlaytestJump/FallingBody', property: 'linear_velocity' },
+  ]);
   const originalFrames = original.archive.frames('original', 1, Math.min(128, originalPath.through));
-  const secondJump = originalFrames.filter(frame => frame.input.some(input => input.action === 'jump' && input.pressed))[1];
-  assert(secondJump);
+  const [takeoff, secondJump] = originalFrames.filter(frame => frame.input.some(input => input.action === 'jump' && input.pressed));
+  assert(takeoff && secondJump);
+  assert.equal(takeoff.store.due, takeoff.step + 12);
+  assert.equal(originalFrames.find(frame => frame.store.score > 0).step, takeoff.store.due);
+  assert.equal(originalFrames.at(-1).store.score, 6);
+  assert.equal(originalFrames.at(-1).store.entered, 1);
+  assert.equal(originalFrames.flatMap(frame => frame.effects)
+    .filter(effect => effect.kind === 'native' && effect.name === 'checkpoint-entered').length, 1);
   const target = originalFrames.find(frame => frame.step > 3 && frame.step < secondJump.step && frame.held.includes('right') && frame.store.jumps === 1);
   assert(target);
   assert.equal(originalFrames.at(-1).assertions.reachedTarget, false);
@@ -358,20 +375,28 @@ try {
   const paused = JSON.parse(await page.locator('#playtest-evidence').textContent());
   assert.deepEqual(playtestDifferences(target, paused), []);
   assert.equal(paused.clock.source, 'worker');
-  await pauseArchiveOperation(page, 'frames');
-  await page.locator('#playtest-resume').click();
-  await waitForArchiveOperation(page);
-  await showPanel(page);
-  const snapshot = await readPlaytestArchive(await download(page, 'exported-during-resume.godotrecord'));
+  const snapshot = await readPlaytestArchive(await download(page, 'exported-before-resume.godotrecord'));
   try {
     assert.equal(await page.locator('#preview iframe').count(), 1);
     assert.equal(snapshot.archive.paths().find(path => path.id === 'original').through, originalPath.through);
     assert(!snapshot.archive.observations('original').some(note => note.kind === 'replay-result' && note.data.phase === 'resume'));
   } finally { snapshot.close(); }
+  // A running replay owns the source until it parks. Both UI and host exports must wait.
+  await pauseArchiveOperation(page, 'replay-frames');
+  await page.locator('#playtest-resume').click();
+  await waitForArchiveOperation(page);
+  await showPanel(page);
+  assert(await page.locator('#playtest-export').isDisabled());
+  const busy = await page.evaluate(async () => {
+    const api = globalThis.godotPlayground;
+    const { archiveId } = api.get_playtest_archive().result;
+    return (await api.export_playtest_archive({ archiveId })).error?.code;
+  });
+  assert.equal(busy, 'busy');
   await releaseArchiveOperation(page);
   await status(page, /原记录已核验到末尾/, 60_000);
   assert.equal(await page.locator('#playtest-step').inputValue(), String(originalPath.through));
-  record('export-preserves-active-resume', { matchedThrough: originalPath.through });
+  record('export-preserves-parked-replay-and-rejects-active-resume', { matchedThrough: originalPath.through });
   record('reopen-with-telemetry-and-editor-only-release-update', { matchedThrough: originalPath.through, installedReleaseId: changedRelease.id });
 
   await showPanel(page);
@@ -473,7 +498,7 @@ try {
 
   await page.evaluate(() => { globalThis.rejectPlaytestRecord = true; });
   await page.locator('#playtest-record').click();
-  await status(page, /unsupported-command/, 90_000);
+  await status(page, /rolling-capture-unavailable/, 90_000);
   await page.evaluate(() => { globalThis.rejectPlaytestRecord = false; });
   assert.deepEqual(await page.locator('#playtest-path option').allTextContents(), pathsBeforeRecording);
   record('rejected-record-command-preserves-open-archive');
@@ -503,8 +528,10 @@ try {
     await page.locator('#playtest-compare').click();
     await page.waitForFunction(() => !document.querySelector('#playtest-compare').disabled, null, { timeout: 90_000 });
   }
-  assert(project.files['/src/Player.ts'].includes('allowDoubleJump = false'));
-  project.files['/src/Player.ts'] = project.files['/src/Player.ts'].replace('allowDoubleJump = false', 'allowDoubleJump = true');
+  assert.match(project.files['/src/App.tsx'], /from '@godot-js\/react\/game'/);
+  assert(!project.files['/src/Playtest.ts']);
+  assert(project.files['/src/App.tsx'].includes('allowDoubleJump = false'));
+  project.files['/src/App.tsx'] = project.files['/src/App.tsx'].replace('allowDoubleJump = false', 'allowDoubleJump = true');
   await compare(project);
   await status(page, /候选验证通过/, 90_000);
   const result = JSON.parse(await page.locator('#playtest-evidence').textContent());
@@ -536,6 +563,29 @@ try {
   assert.deepEqual(cliResult.candidate.comparison.firstDifferenceDetail, result.firstDifferenceDetail);
   assert.equal(cliResult.source.sha256, result.source.sha256);
   record('candidate-cli-repair-agrees-with-playground');
+
+  // Three taps per flight: take off, double jump, then try a third jump before landing.
+  {
+    const tap = steps => ({ steps, input: [true, false].map(pressed => ({ action: 'jump', pressed })) });
+    const flight = holdLeft => {
+      const takeoff = tap(10);
+      takeoff.input.push({ action: 'left', pressed: holdLeft });
+      return [takeoff, tap(10), tap(60)];
+    };
+    const input = path.join(out, 'two-flights.json');
+    const file = path.join(out, 'two-flights.godotrecord');
+    await writeFile(input, JSON.stringify({ steps: [...flight(true), ...flight(false)] }));
+    const capture = await recordPlaytest(candidateSource, { site, input, out: file });
+    assert.equal(capture.ok, true);
+    const { archive, close } = await readPlaytestArchive(file, { stateOnly: true });
+    try {
+      const frames = [...archive.frames('original', 1, 80), ...archive.frames('original', 81, 160)];
+      assert(frames.every(f => f.native.player.x >= 8), 'the player must stay visible at the left wall');
+      assert.deepEqual(frames.filter(f => f.input.length).map(f => f.store.jumps), [1, 2, 2, 3, 4, 4]);
+      assert.equal(frames.at(-1).store.score, 6);
+    } finally { close(); }
+    record('candidate-double-jump-resets-on-landing');
+  }
 
   const archiveContext = () => page.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result);
   await page.locator('#playtest-save-candidate').click();
@@ -574,9 +624,9 @@ try {
   }, { ...candidateSourcePosition, assertion: 'reachedTarget', preserveThrough: secondJump.step - 1, mode: 'repair' });
   await page.waitForFunction(() => Boolean(globalThis.releasePlaytestOperation), null, { timeout: 90_000 });
   const revision = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.editorRevision);
-  const playerFile = page.locator('button.file[data-path="/src/Player.ts"]');
-  if (!(await playerFile.isVisible())) await page.locator('button.folder[data-path="/src"]').click();
-  await playerFile.click();
+  const appFile = page.locator('button.file[data-path="/src/App.tsx"]');
+  if (!(await appFile.isVisible())) await page.locator('button.folder[data-path="/src"]').click();
+  await appFile.click();
   await page.locator('#source .monaco-editor').click({ position: { x: 180, y: 80 } });
   await page.keyboard.press('ControlOrMeta+End');
   await page.keyboard.insertText('\n// Edited while saving the candidate evidence.');
@@ -597,10 +647,10 @@ try {
   await showPanel(page);
 
   const initialRegression = structuredClone(project);
-  const starter = initialRegression.files['/src/Player.ts'];
+  const starter = initialRegression.files['/src/App.tsx'];
   assert(starter.includes('score: 0') && starter.includes('let jump = false;'));
-  initialRegression.files['/src/Player.ts'] = starter
-    .replace('score: 0', 'score: 1').replace('let jump = false;', 'if (step === 1) score--;\n    let jump = false;');
+  initialRegression.files['/src/App.tsx'] = starter
+    .replace('score: 0', 'score: 1').replace('let jump = false;', 'if (step === 1) score--;\n      let jump = false;');
   await compare(initialRegression);
   await status(page, /候选验证未通过/, 90_000);
   const initialResult = JSON.parse(await page.locator('#playtest-evidence').textContent());
@@ -616,11 +666,13 @@ try {
   const checkpointStep = originalFrames.find(frame => frame.assertions.checkpoint)?.step;
   assert(checkpointStep);
   const regressionStep = Math.max(checkpointStep, secondJump.step);
-  const checkpointAssertion = 'checkpoint: state.entered > 0';
-  assert(project.files['/src/Player.ts'].includes(checkpointAssertion));
-  // Observe runs before the staged step is published, so Store.step still names the prior step.
-  project.files['/src/Player.ts'] = project.files['/src/Player.ts'].replace(
-    checkpointAssertion, checkpointAssertion + ' && this.store.step + 1 !== ' + regressionStep);
+  // Temporarily falsify only the assertion, leaving the candidate's physics and Store unchanged.
+  const checkpointAssertion = 'state => state.entered > 0';
+  assert(starter.includes(checkpointAssertion) && starter.includes('return renderGame(Score,'));
+  project.files['/src/App.tsx'] = starter
+    .replace('return renderGame(Score,', 'let observedStep = 0;\n  return renderGame(Score,')
+    .replace('let jump = false;', 'observedStep = step;\n      let jump = false;')
+    .replace(checkpointAssertion, checkpointAssertion + ' && observedStep !== ' + regressionStep);
   await compare(project);
   await status(page, /候选验证未通过/, 90_000);
   const regression = JSON.parse(await page.locator('#playtest-evidence').textContent());
@@ -741,6 +793,8 @@ try {
   for (let first = last.step + 1; first <= 1000; first += 32) {
     extended.append('original', Array.from({length: Math.min(32, 1001 - first)}, (_, index) => ({
       ...last, step: first + index, store: { ...last.store, padding },
+      // Only the first padded frame changes the Store. Reusing an empty commit list here is invalid.
+      storeCommits: first + index === last.step + 1 ? [{ reason: 'padding', timestamp: Date.now() }] : [],
     })));
   }
   extended.finish('original', 'complete');
@@ -754,7 +808,7 @@ try {
   record('seeks-prefix-of-large-archive', { through: 1000 });
   await page.evaluate(() => { globalThis.rejectPlaytestEvidence = true; });
   await page.locator('#playtest-seek').click();
-  await status(page, /已核验并停在第 1 步 · 证据未保存/);
+  await status(page, /已核验并停在第 1 步(?: · 仅核对帧末)? · 证据未保存/);
   await page.locator('#playtest-takeover').click();
   await status(page, /分支已就绪/);
   record('seek-remains-playable-when-evidence-write-fails');
@@ -776,11 +830,19 @@ try {
   const movingProject = await readFile(path.join(site, 'playtest/template.json'), 'utf8').then(JSON.parse);
   assert(movingProject.files['/main.tscn'].includes('freeze = true'));
   movingProject.files['/main.tscn'] = movingProject.files['/main.tscn'].replace('freeze = true', 'freeze = false');
-  const startup = 'await binding.ready;';
-  assert(movingProject.files['/src/start.ts'].includes(startup));
-  movingProject.files['/src/start.ts'] = movingProject.files['/src/start.ts'].replace(startup, startup + '\n'
-    + "  if ((globalThis as unknown as { document: { baseURI: string } }).document.baseURI.includes('/preview.html')) {\n"
-    + '    await new Promise<void>(resolve => setTimeout(() => resolve(), 575));\n  }');
+  // Delay the host startup receipt after the shared React binding is ready.
+  const startup = 'export async function start(';
+  const entry = movingProject.files['/src/start.ts'];
+  assert(entry.includes(startup));
+  movingProject.files['/src/start.ts'] = entry.replace(startup, 'async function launch(') + `
+export async function start(ctx: Parameters<typeof launch>[0]) {
+  const close = await launch(ctx);
+  if ((globalThis as unknown as { document: { baseURI: string } }).document.baseURI.includes('/preview.html')) {
+    await new Promise<void>(resolve => setTimeout(() => resolve(), 575));
+  }
+  return close;
+}
+`;
   const previousProject = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
   await page.locator('#import').setInputFiles({ name: 'moving-body.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(movingProject)) });
   await page.waitForFunction(id => globalThis.godotPlayground.get_project_context().result.projectId !== id && !document.querySelector('#run').disabled, previousProject);

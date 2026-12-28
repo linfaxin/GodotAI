@@ -112,7 +112,7 @@ try {
   await page.keyboard.down('ArrowRight');
   await stepAtLeast(4);
   await page.keyboard.press('Space', { delay: 70 });
-  await stepAtLeast(75);
+  await stepAtLeast(150); // Keep moving past the time it takes to reach the right wall.
   await page.keyboard.up('ArrowRight');
   await stepAtLeast(520);
   await page.keyboard.down('ArrowRight');
@@ -143,6 +143,12 @@ try {
       for (let first = 1; first <= through; first += 32)
         frames.push(...archive.frames('original', first, Math.min(first + 31, through)));
       assert(frames.every(frame => frame.checkpoint));
+      assert(frames.every(f => f.native.player.x <= 632), 'the player must stay visible at the right wall');
+      assert(frames[149].store.player.grounded);
+      const crossing = frames.find(frame => frame.native.player.y < 184);
+      assert(crossing, 'a normal jump must cross the goal line');
+      assert.equal(frames.find(frame => frame.assertions.reachedTarget)?.step, crossing.step);
+      assert.equal(frames.at(-1).assertions.reachedTarget, true);
       assert(frames.some(frame => frame.checkpoint.timers.length));
       assert(frames.some(frame => frame.checkpoint.pending.length));
       assert.deepEqual(frames[anchor - 1].checkpoint.heldOrder, ['right', 'left']);
@@ -614,21 +620,20 @@ try {
   // is sensitive to the native floor contact that move_and_slide() cached.
   if (await input('dialog').evaluate(dialog => dialog.open)) await press('close');
   const nativeProject = JSON.parse(await readFile(path.join(site, 'playtest', 'store-template.json'), 'utf8'));
-  const filename = '/src/Player.ts';
-  // Restore the matching legacy presenter too. This fixture predates velocity, grounding
-  // and floor normals in native snapshots, so the current presenter rejects its old shape.
-  nativeProject.files[filename] = nativeProject.files[filename].replace(
-    /      present: \(state, native\) => \{[\s\S]*?\n      \},/,
-    '      present: state => { this.present(state); return this.presentReact(); },');
-  assert(nativeProject.files[filename].includes('present: state => { this.present(state); return this.presentReact(); }'));
+  const entry = '/src/start.ts', filename = '/src/Player.ts';
+  // This deliberately incomplete fixture only projects the pose. It cannot reconstruct contact.
+  assert.match(nativeProject.files[entry], /rebuild: state => player.rebuildBody/);
+  nativeProject.files[entry] = nativeProject.files[entry]
+    .replace("        takeover: 'rebuild',\n", '')
+    .replace('        rebuild: state => player.rebuildBody(state.body),\n', '')
+    .replace('present: (state, native) => player.presentFrame(state, native)', 'present: state => player.present(state)');
+  assert.doesNotMatch(nativeProject.files[entry], /takeover:|rebuild:|presentFrame/);
   for (const [before, after] of [
-    ['      checkpointTakeover: true,\n', ''],
-    ['      rebuild: state => this.rebuildBody(state.body),\n', ''],
-    ['      const floorNormal = body.grounded ? this.body.get_floor_normal() : null;\n', ''],
+    ['    const floorNormal = body.grounded ? this.body.get_floor_normal() : null;\n', ''],
     ['body: { ...body, floorNormal: floorNormal ? { x: floorNormal.x, y: floorNormal.y } : null },', 'body: { x: body.x, y: body.y },'],
-    ['this.body.velocity = new Vector2(0, Math.min(720, previous.body.vy + 980 * delta));',
+    ['this.body.velocity = new Vector2(0, Math.min(720, previous.vy + 980 * delta));',
       `const onFloor = this.body.is_on_floor();
-      this.body.velocity = new Vector2(onFloor ? 70 : 0, onFloor ? 40 : Math.min(720, previous.body.vy + 980 * delta));`],
+    this.body.velocity = new Vector2(onFloor ? 70 : 0, onFloor ? 40 : Math.min(720, previous.vy + 980 * delta));`],
   ]) {
     assert(nativeProject.files[filename].includes(before));
     nativeProject.files[filename] = nativeProject.files[filename].replace(before, after);
