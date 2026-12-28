@@ -29,17 +29,18 @@ echo "$RUN"
 ## 玩法与修改入口
 
 - 从 `game/src/App.tsx` 开始。`@godot-js/react/game` 的 `renderGame` 统一定义动作、tick、HUD 和断言。修改规则后，用新目录重新录制。
-- `game/src/Player.ts` 的 `newRound` 定义初态，`validState` 校验检查点。原生运动、接触恢复与观测在同一文件。地板和左右墙的碰撞体在 `game/main.tscn`。保留 `game/src/start.ts` 的场景装配和唯一的 Driver。
+- `game/src/Player.ts` 的 `newRound` 定义初态，`validState` 校验检查点。原生运动、接触恢复与观测在同一文件。地板和左右墙的碰撞体在 `game/main.tscn`。保留新版 Kit 的 `game/src/start.ts`、`game/src/scene.ts` 和唯一的 Driver。
+- 落体激活后每步调用一次 `drop(previous.body, delta)`，引擎自动暂存姿态。用返回值查询区域并更新 `zoneInside`。下一步从 `checkpointEntries()` 读入区次数。重开优先，本步旧通知不计入新局。
 - 60 Hz 下，平地向右每步 6 像素，向左 5 像素。双键抵消，松一键后另一键生效。空格跳跃，空中水平速度保持每步 5 像素。
 - 每局仅首跳在 12 步后奖励 1–7 分。按 R 回到起点，清零跳数和分数，旧奖励作废。按住 R 仍可移动和起跳。重开时按着空格需松开再按。
 - 保留 `tests/jump.json` 的已有用例。交接时更新下方记录，只交付 `game/`、`tests/` 和本文件。录制可能含源码和存档，留在工程外。
 
 ## 当前版本
 
-- Kit 压缩包 SHA-256 为 `9c3c40db2fae19d1d9a2993fc2f4451046429f58d5c06671843805c2da2b284d`。
-- 5 个用例共 104 项断言，交付版各例的 `capture.artifactId` 均为 `48e9ccfd2cfe902e05aa0553862c69479c6c847b84b63670d7da49287a9c091d`。
+- Kit 压缩包 SHA-256 为 `9fc49eb97fd934106462653c38ee7cd9b69e18badec0ea760b0ade229efd1081`。
+- 5 个用例共 104 项断言，交付版各例的 `capture.artifactId` 均为 `690040675b1aae6a95c95212386e9399edee28600be7475524aff25d966d067d`。
 - `running-jump` 第 11 步仍在目标线下方，第 12 步角色中心越过目标线，`reachedTarget` 变为真。改线高只调 `game/main.tscn` 中 Goal 的 `position.y`，保留水平线的局部 y 为 0。提示和判定在启动时读取该高度。
 - `restart` 第 53 步检查重开复位，第 54 步检查再次起跳。第 52 步玩家是否刚好落地不影响重开，落地时机由 `running-jump` 验证。
 - `restart-timing` 第 25 步得 6 分，第 26 步保持，第 27 步按 R 清零。后续一局第 42 步得 5 分，第 83 步应为 2 跳、5 分。
 - 同一步内按下并松开方向键，仍按一次移动处理。失焦或接管导致的强制释放不算短按。
-- 默认键位保持不变。候选将 `jump` 设为 `['KeyW', 'Space', 'Gamepad0.Button0']` 后，提示显示 W。Chromium 实测 W、空格和模拟手柄按钮依次起跳，最终为 3 跳、6 分，录制重演通过。实体手柄未测。
+- 默认键位保持不变。首轮验收的候选将 `jump` 设为 `['KeyW', 'Space', 'Gamepad0.Button0']` 后，提示显示 W。Chromium 实测 W、空格和模拟手柄按钮依次起跳，最终为 3 跳、6 分，录制重演通过。实体手柄未测。

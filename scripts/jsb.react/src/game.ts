@@ -1,4 +1,5 @@
 import * as React from 'react';
+import type { NativeScene } from './internal/scene';
 import {
   EngineNode, createRoot, getCurrentEngineRoot, useGameStore, usePlaytestPresentation,
   type EngineEntryCapability, type EngineRuntimeHost, type GameStoreReader,
@@ -90,11 +91,8 @@ type Step<S, A extends string> = {
   read(): Snapshot<S>;
   commitChange(reason: string, recipe: (draft: S) => undefined): void;
   random(name: string): number;
-  enqueueNative(name: string, value: Value): void;
   readStorage(key: string): unknown;
   writeStorage(key: string, value: Value | undefined): void;
-  external(name: string): readonly unknown[];
-  writeback<T extends object>(select: (state: Snapshot<S>) => T, expected: T, sample: T): void;
 };
 type WithEdges<A extends string> = {
   readonly input: {
@@ -135,7 +133,6 @@ type Start<S> = (ctx: {
   /** @internal Scene integration supplied by the template entry, never by a rule. */
   scene?: {
     warmup?(): boolean;
-    connect?(enqueue: (name: string, value: Value) => void): void;
     probes?: { path: string; property: 'position' | 'rotation' | 'global_position' | 'linear_velocity' | 'sleeping' }[];
     scroll?: {
       effect: string;
@@ -148,7 +145,6 @@ type Start<S> = (ctx: {
       };
     };
     apply?(state: Snapshot<S>): void;
-    writeback?(write: <T extends object>(select: (state: Snapshot<S>) => T, sample: T) => void, state: Snapshot<S>): undefined;
     settled?(state: Snapshot<S>): void;
     observe(state: Snapshot<S>): State;
     takeover?: 'rebuild' | 'in-place';
@@ -187,7 +183,12 @@ export function renderGame<S extends State, const M extends Actions>(
 ): Start<S> {
   return async function start(ctx) {
     const { bindStore, stateVersion, seed, actions, onInput, tick, assertions, validateStoreCheckpoint, storage, pointers } = options;
-    const { scene } = ctx;
+    const scene: NativeScene<NonNullable<typeof ctx.scene>> | undefined = ctx.scene;
+    const contact = scene?.contact;
+    const motion = scene?.motion;
+    if ((contact || motion) && !tick) throw Error('Native contacts and motion require tick');
+    if (contact && (typeof contact.listen === 'function') === (typeof contact.inside === 'function'))
+      throw Error('Provide exactly one contact source: listen or inside');
     if (scene && validateStoreCheckpoint) throw Error('A native scene must validate its own checkpoints');
     const validate = scene?.validate ?? validateStoreCheckpoint;
     const takeover = validateStoreCheckpoint ? 'in-place' : scene?.takeover;
@@ -223,13 +224,48 @@ export function renderGame<S extends State, const M extends Actions>(
       throw error;
     }
 
+    function objectScope(key: string) {
+      return store.createScope(state => {
+        const target = state[key];
+        if (!Object.hasOwn(state, key) || !target || typeof target !== 'object' || Array.isArray(target))
+          throw Error('Invalid native target: ' + key);
+        return target;
+      });
+    }
+
     type Action = keyof M & string;
     function run(step: number, edges: PlaytestInput[], held: ReadonlySet<string>, delta?: number) {
+      // A native move may already have happened even if the rule catches its error.
+      let motionFailure: Error | undefined;
+      function motionSampler(key: string, check: () => void) {
+        let sampling = false;
+        return function sampleMotion<T extends object>(previous: T, sample: () => T): T {
+          check();
+          if (motionFailure) throw motionFailure;
+          try {
+            if (sampling) throw Error('Reentrant sampling');
+            sampling = true;
+            const scope = objectScope(key);
+            const target = scope.read();
+            if (!target || target !== previous) throw Error('Stale target');
+            const pose = sample();
+            requireSynchronous(pose, 'Sample');
+            if (!pose || typeof pose !== 'object' || Array.isArray(pose)) throw Error('Invalid native sample');
+            if (scope.read() !== target) throw Error('Stale target');
+            scope.writeback(pose, { expectedTarget: target });
+            return pose;
+          } catch (error) {
+            motionFailure ??= Error('Motion ' + key + ': ' + (error instanceof Error ? error.message : 'sampling failed'), { cause: error });
+            throw motionFailure;
+          } finally { sampling = false; }
+        };
+      }
+
       function invoke(name: string, callback: (scope: Step<S, Action>, check: () => void) => undefined) {
         let active = true;
         const check = () => { if (!active) throw Error(name + ' has ended'); };
         try {
-          requireSynchronous(callback({
+          callback({
             input: { held(action) { check(); return held.has(action); } },
             read() { check(); return store.read(); },
             commitChange(reason, recipe) { check(); store.commitChange(reason, recipe); },
@@ -244,25 +280,16 @@ export function renderGame<S extends State, const M extends Actions>(
               if (!storage) throw Error('writeStorage requires storage');
               store.writeStorage(key, value);
             },
-            external(name) { check(); return store.external(name); },
-            enqueueNative(name, value) {
-              check();
-              if (!store.enqueue(name, value, 'native')) throw Error('Native event rejected');
-            },
-            writeback<T extends object>(select: (state: Snapshot<S>) => T, expected: T, sample: T) {
-              check();
-              const scope = store.createScope(select);
-              if (scope.read() !== expected) throw Error('Stale writeback target');
-              scope.writeback(sample, { expectedTarget: expected });
-            },
-          }, check), name);
+          }, check);
         } catch (error) { ruleError(name, error); }
         finally { active = false; }
       }
       const withEdges = (scope: Step<S, Action>) => ({
         ...scope, input: { ...scope.input, edges: edges as (PlaytestInput & { action: Action })[] },
       });
-      if (onInput && edges.length) invoke('onInput', scope => onInput(withEdges(scope)));
+      if (onInput && edges.length) invoke('onInput', scope => {
+        requireSynchronous(onInput(withEdges(scope)), 'onInput');
+      });
       if (delta === undefined) return;
       if (tick) invoke('tick', (scope, check) => {
         const clock: Tick = {
@@ -275,22 +302,38 @@ export function renderGame<S extends State, const M extends Actions>(
             return store.pointerEvents();
           },
         };
-        return onInput ? tick({ ...scope, ...clock }) : tick({ ...withEdges(scope), ...clock });
+        // Only a physical tick can consume contacts or generate a new occupancy edge.
+        const inside = contact?.inside?.(store.read());
+        try {
+          if (contact) contact.count = store.external(contact.name, 'native').length;
+          if (motion) motion.run = motionSampler(motion.key, check);
+          const result = onInput ? tick({ ...scope, ...clock }) : tick({ ...withEdges(scope), ...clock });
+          requireSynchronous(result, 'tick');
+          if (motionFailure) throw motionFailure;
+          if (contact?.inside && !inside && contact.inside(store.read()) && !store.enqueue(contact.name, 1, 'native'))
+            throw Error('Contact rejected: ' + contact.name);
+        } finally {
+          if (contact) contact.count = undefined;
+          if (motion) motion.run = undefined;
+        }
       });
       scroll?.advance();
     }
 
-    // A scene may sample the solver only in the controller's prepared writeback phase.
-    const sample = scene?.writeback;
+    // Solver-driven bodies are sampled together, after prepare and before observation.
+    const sample = scene?.afterSolve;
     function afterSolve() {
-      let active = true;
+      let field = '';
       try {
-        requireSynchronous(sample!((select, value) => {
-          if (!active) throw Error('Scene writeback has ended');
-          store.createScope(select).writeback(value);
-        }, store.read()), 'Scene writeback');
-      } catch (error) { ruleError('Scene writeback', error); }
-      finally { active = false; }
+        const values = sample!(store.read());
+        requireSynchronous(values, 'Scene writeback');
+        if (!values || typeof values !== 'object' || Array.isArray(values)) throw Error('Expected a sample object');
+        for (const [key, value] of Object.entries(values)) {
+          field = ' ' + key;
+          if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid native sample');
+          objectScope(key).writeback(value);
+        }
+      } catch (error) { ruleError('Scene writeback' + field, error); }
     }
 
     let driver: Driver | undefined;
@@ -401,8 +444,8 @@ export function renderGame<S extends State, const M extends Actions>(
         scroll = bindPlaytestScroll<S>({ ...scene.scroll, store, playtest });
         scroll.present(store.read());
       }
-      scene?.connect?.((name, value) => {
-        if (!closing) store.enqueue(name, value, 'native');
+      contact?.listen?.(() => {
+        if (!closing) store.enqueue(contact.name, 1, 'native');
       });
       if (scene?.apply) requireSynchronous(scene.apply(store.read()), 'Initial scene projection');
       binding = root.bindPlaytest(store.reader, value => { playtest.command(value); });

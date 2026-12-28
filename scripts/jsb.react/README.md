@@ -39,14 +39,18 @@ checks the exact build separately before allowing an isolated trial.
 [Store Jump](../../apps/playground/playtest-template-store/App.tsx) uses the
 same entry with a native level. In `tick`, use `schedule(name, step + 12)` and
 `timerDue(name)` for a delayed reward. Set `seed` on the game and draw from
-`random(name)` only when the reward is due. A call to `enqueueNative(name, value)`
-delivers the event to `external(name)` on the next step.
+`random(name)` only when the reward is due.
 
-For an immediate native sample, keep the object returned by `read().body`
-and call `writeback(s => s.body, previousBody, sample)` in the same step.
-Replacing the selected object before writeback invalidates that sample.
-Rule methods expire when their callback returns. The project entry connects the
-level's native observations and contact recovery to the shared driver.
+In Store Jump, call `drop(previous.body, delta)` once per physics tick while
+the body is active. The engine stages the resulting pose immediately. A failed
+sample aborts the step even if the rule catches the error. Use the returned
+pose for `player.inZone(body)` and commit the resulting `zoneInside` flag along
+with the move. On the next physics tick, `checkpointEntries()` counts
+new entries. Read it as often as needed and apply the reward once. Staying
+inside produces no new entry. The [native jump](../../apps/playground/playtest-template/App.tsx)
+uses the same timing with its local `checkpointEntries()` function and a Godot signal.
+Both projects pass the Player node directly to the game. New movement and
+zone queries on Player are available without changing the scene entry.
 
 The [moving platform](../../apps/playground/playtest-template-platform/App.tsx)
 sets motion during `tick`. Its [entry](../../apps/playground/playtest-template-platform/start.ts)

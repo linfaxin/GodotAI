@@ -139,10 +139,13 @@ test('Full Direct ships ten App.tsx projects and removes stale controller templa
  const names=entries.filter(file=>file.endsWith('template.json'));
  assert.equal(names.length,10);
  assert(names.includes('jolt-template.json'));
+ const sceneSource=await readFile(new URL('../../../scripts/jsb.react/src/internal/scene.ts',import.meta.url),'utf8');
+ const bound=new Set(['template.json','store-template.json','platform-template.json','rigid-body-template.json']);
  for(const name of names){
   const game=parseProject(JSON.parse(await readFile(join(folder,name),'utf8')));
   assert.equal(game.selected,'/src/App.tsx');
   assert.equal(game.entry,'/src/start.ts');
+  assert.equal(game.files['/src/scene.ts'],bound.has(name)?sceneSource:undefined);
   assert.match(game.files['/src/App.tsx'],/from '@godot-js\/react\/game'/);
   assert.deepEqual(parseProject(exportProject(game)).files,game.files);
   assert.equal(game.files['/src/Playtest.ts'],undefined);
@@ -196,10 +199,10 @@ test('JSX playtest ships a standalone React project opening App.tsx', {timeout:9
    const plan=await createBuildPlan(snapshot,request.launch);
    return compileProject({plan,environment,languageService});
   }
-  const onlyInput=app.replace(/  tick\(.*?  assertions:/s,'  assertions:');
-  const onlyTick=onlyInput.replace('onInput(', 'tick(');
-  assert.doesNotMatch(onlyInput,/tick\(/);
-  assert.doesNotMatch(onlyTick,/onInput\(/);
+  const onlyInput=app.replace(/\btick\s*\(.*?assertions:/s,'assertions:');
+  const onlyTick=onlyInput.replace(/\bonInput\s*\(/, 'tick(');
+  assert.doesNotMatch(onlyInput,/\btick\s*\(/);
+  assert.doesNotMatch(onlyTick,/\bonInput\s*\(/);
   await compile(app);
   await compile(counterApp);
   await compile(counterApp.replace('count: number', 'count: number, active: boolean')
@@ -209,23 +212,36 @@ test('JSX playtest ships a standalone React project opening App.tsx', {timeout:9
   await compile(app.replace('300 * delta','360 * delta').replace("['Space']","['Space', 'KeyJ']").replace('score > 0','score >= 2'));
   await compile(onlyInput);
   await compile(onlyTick);
+  await reject(app + `
+    declare const scene: NonNullable<Parameters<typeof start>[0]['scene']>;
+    const { connect, writeback, contact, motion, afterSolve } = scene;
+  `,/connect/,/writeback/,/contact/,/motion/,/afterSolve/);
+  const inputArgs=/\bonInput\s*\(\s*\{/;
+  const tickArgs=/\btick\s*\(\s*\{/;
+  function addFields(source,signature,fields){
+   assert.match(source,signature);
+   return source.replace(signature,'$& '+fields+', ');
+  }
+  for(const [source,signature] of [[app,inputArgs],[app,tickArgs],[onlyInput,inputArgs],[onlyTick,tickArgs]]){
+   await reject(addFields(source,signature,'external, enqueueNative, writeback'),/external/,/enqueueNative/,/writeback/);
+  }
   for (const source of [app, onlyTick]) {
-   const timers=source.replace(/tick\(\{ ([^}]+)\}\) \{/,
+   const timers=source.replace(/tick\s*\(\s*\{([^}]+)\}\s*\)\s*\{/,
     "tick({ step, schedule, timerDue, $1}) { if (!timerDue('bonus')) schedule('bonus', step + 12);");
    assert.match(timers,/schedule\('bonus'/);
    await compile(timers);
   }
   for (const source of [app, onlyInput]) {
-   await reject(source.replace('onInput({ input,','onInput({ schedule, timerDue, input,'),/schedule/,/timerDue/);
+   await reject(addFields(source,inputArgs,'schedule, timerDue'),/schedule/,/timerDue/);
   }
   const keys=app.replace("['Space']", "['Space', 'ArrowUp', 'KeyW', 'KeyS', 'Enter']");
   assert.notEqual(keys,app);
   await compile(keys);
   await reject(keys.replace('KeyW','KeyWW'), /KeyWW/);
   const withPointers=source=>source.replace('  bindStore,', '  bindStore, pointers: true,');
-  await compile(withPointers(app).replace('tick({ input,', 'tick({ pointerEvents, input,'));
+  await compile(addFields(withPointers(app),tickArgs,'pointerEvents'));
   await reject(withPointers(onlyInput),/tick/);
-  await reject(withPointers(app).replace('onInput({ input,', 'onInput({ pointerEvents, input,'),/pointerEvents/);
+  await reject(addFields(withPointers(app),inputArgs,'pointerEvents'),/pointerEvents/);
   await compile(app.replace('score: number }','score: number, done: boolean, items: number[] }')
    .replace('score: 0 }','score: 0, done: false, items: [] }')
    .replace('d.score += n','d.score += n; d.done = true; d.items.push(n)'));
@@ -273,4 +289,27 @@ test('JSX playtest ships a standalone React project opening App.tsx', {timeout:9
   assert(game);
   assert.equal(game.exports,modules.get('res://.playground/vendor.js').exports.game);
  });
+});
+
+test('native templates and the handoff overlay compile with their private scene types', {
+ timeout:90000,skip:nativeFiles.length?false:'Native declarations require a matching engine build',
+},async t=>{
+ const dist=await mkdtemp(join(tmpdir(),'godot-scenes-'));
+ t.after(()=>rm(dist,{recursive:true,force:true}));
+ await buildFrontend(dist,undefined,{runtimeProfile:'engine-2d-v1'});
+ const environment=await rendererEnvironment(true),languageService=new ProjectLanguageService();
+ t.after(()=>languageService.dispose());
+ for(const name of ['template','store-template','platform-template','rigid-body-template']){
+  const project=parseProject(JSON.parse(await readFile(join(dist,'playtest',name+'.json'),'utf8')));
+  const {launch}=projectCompileRequest(project);
+  const variants=[project.files];
+  if(name==='store-template')variants.push({...project.files,
+   '/src/App.tsx':await readFile(new URL('../../../examples/store-jump/game/src/App.tsx',import.meta.url),'utf8')});
+  for(const files of variants){
+   const plan=await createBuildPlan(await createSourceSnapshot(files),launch);
+   const result=await compileProject({plan,environment,languageService,pack:{maxBytes:64*1024*1024,maxFiles:10000}});
+   assert.deepEqual(result.diagnostics,[]);
+   assert.equal(readPacked(result,'res://src/scene.ts'),files['/src/scene.ts']);
+  }
+ }
 });

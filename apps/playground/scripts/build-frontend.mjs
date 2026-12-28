@@ -49,12 +49,13 @@ export async function buildFrontend(dist,mainSource,options={}){
   const project=newEngineReactProject(runtimeProfile,{...gameFiles,...mount,...files});
   await fs.writeFile(path.join(dist,'playtest',name+'.json'),JSON.stringify(exportProject(project)));
  }
- await level('template','','Player');
- await level('store-template','-store','Player');
- await level('platform-template','-platform','MovingPlatform');
+ const scene={'/src/scene.ts':'../../../scripts/jsb.react/src/internal/scene.ts'};
+ await level('template','','Player',scene);
+ await level('store-template','-store','Player',scene);
+ await level('platform-template','-platform','MovingPlatform',scene);
  await level('pointer-template','-pointer','SavePointer');
  await level('scroll-template','-scroll','ScrollDemo');
- await level('rigid-body-template','-rigid-body','RigidPair');
+ await level('rigid-body-template','-rigid-body','RigidPair',scene);
  await level('joint-template','-joints','JointRig',{'/src/PhysicsCheckpoint2D.ts':'PhysicsCheckpoint2D.ts'});
  if(runtimeProfile==='full-engine-v1'&&options.executionModel!=='proxy-pthread')
   await level('jolt-template','-jolt','JoltRig');

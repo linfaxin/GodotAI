@@ -30,13 +30,13 @@ function Score() {
   </>;
 }
 
-export function createGame(player: Player) {
+export function createGame(player: Player, checkpointEntries: () => number) {
   return renderGame(Score, {
     bindStore,
     stateVersion: 'jump-store-v3',
     seed,
     actions,
-    tick({ step, delta, input, read, commitChange, schedule, timerDue, random, external }) {
+    tick({ step, delta, input, read, commitChange, schedule, timerDue, random }) {
       let { jumps, rng, score, due, entered, reachedTarget, jumpHeld, airJumpUsed } = read();
       let jump = false;
       const grounded = player.is_on_floor();
@@ -60,7 +60,7 @@ export function createGame(player: Player) {
         score += 1 + rng % 7;
         due = 0;
       }
-      entered += external('checkpoint-entered').length;
+      entered += checkpointEntries();
       const horizontal = Number(input.held('right')) - Number(input.held('left'));
       const vertical = jump ? -342 : grounded ? 18 : Math.min(720, player.velocity.y + 1080 * delta);
       player.movePlayer(horizontal * 300, vertical);
