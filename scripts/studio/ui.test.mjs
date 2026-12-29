@@ -113,7 +113,11 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   const batch=ledger.call(agent,{kind:'claim',opId:randomUUID(),versionId,generation,members:[a,b]}).applied
   const {batchId,epoch}=batch
   ledger.call(service,{kind:'verify',opId:randomUUID(),batchId,epoch,targetActor:agent.actor,
-    verificationId:'test1',targetVersion:'v13',sourceDigest:'5'.repeat(64),report:{ok:true}})
+    verificationId:'test1',targetVersion:'v13',sourceDigest:'5'.repeat(64),report:{ok:true,
+      testChanges:[{name:'ground',at:1,field:'/store/player/vx',before:360,after:420}],
+      items:[{feedbackId:a.feedbackId,revisionId:a.revisionId,mode:'repair',assertion:'won',targetStep:14,
+        assertionValues:{original:false,candidate:true},checks:[{at:12,field:'/store/player/x',before:70,after:71,equals:71}]},
+        {feedbackId:b.feedbackId,revisionId:b.revisionId,mode:'manual',verification:'manual',reason:'核对高度'}]}})
   ledger.call(agent,{kind:'submit',opId:randomUUID(),batchId,epoch,verificationId:'test1'})
   await page.click('#candidate')
   await page.getByRole('button',{name:'试玩',exact:true}).click()
@@ -123,6 +127,8 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.click('#finish')
   await page.click('#candidate')
   const cards=page.locator('#content article')
+  assert.match(await cards.nth(0).innerText(),/第 12 步.*player\/x.*70 → 71/)
+  assert.match(await cards.nth(0).innerText(),/第 14 步.*won.*false → true/)
   await cards.nth(0).locator('textarea').fill('第二跳延长一点')
   const {proposalId,targetVersion,reviewSeq}=status().proposal
   ledger.call(creator,{kind:'rate',opId:randomUUID(),proposalId,targetVersion,generation,reviewSeq,
@@ -139,7 +145,9 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await cards.nth(1).getByText('满意').click()
   await page.waitForSelector('#content article:last-of-type [aria-pressed=true]:text("满意")')
   await page.getByText('采纳整版',{exact:true}).click()
-  await page.getByText('确认采纳整版').click()
+  assert.match(await page.locator('#content').innerText(),/ground.*player\/vx.*360 → 420/)
+  assert.equal(status().versionId,'v12')
+  await page.getByText('接受新预期并采纳整版').click()
   await page.waitForFunction(()=>document.querySelector('#version').textContent==='v13')
   assert.equal(status().versionId,'v13')
   assert.match(await page.locator('#playing').textContent(),/v12/)

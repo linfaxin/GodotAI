@@ -50,7 +50,11 @@ try {
     } else assert(original.includes(reward));
     fs.writeFileSync(app,i?original.replace('Score ','Points '):original.replace('draft.score += reward',reward));
     const request={kind:'verify',batchId,epoch,plan,opId:randomUUID()};
-    const {applied:verified}=await agent(actor,request);
+    const pending=agent(actor,request);
+    await assert.rejects(agent(actor,{...request,opId:randomUUID()}),{code:'busy'});
+    const {applied:verified}=await pending;
+    assert.deepEqual(verified.report.items[0].checks[0],
+      {at:22,field:'/store/score',before:i?12:6,after:12,equals:12});
     assert.equal((await agent(actor,request)).applied.verificationId,verified.verificationId);
     assert.deepEqual(verified.report.regression,{cases:5,checks:104});
     assert.deepEqual(fs.readdirSync(path.join(ctx.home,'scratch')),[]);

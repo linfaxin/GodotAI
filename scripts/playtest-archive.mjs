@@ -12,7 +12,7 @@ import {
 } from '../packages/engine/dist/playtest/archive.js';
 import { readPlaytestFrameHit, readPlaytestHitPoint } from '../packages/engine/dist/playtest/frame-hit.js';
 import { summarizeStoreResults } from '../packages/engine/dist/playtest/store-plan.js';
-import { playtestJSON } from '../packages/engine/dist/playtest/game.js';
+import { playtestJSON, readPlaytestStoreField } from '../packages/engine/dist/playtest/game.js';
 import {
   materializePlaytest, publishPlaytestArtifact, publishPlaytestClip, publishPlaytestCopy, requireNewPlaytestOutput,
   withPlaytestArchiveCopy, writePlaytestArchive,
@@ -26,7 +26,7 @@ import { matchesRootPoint, sceneQuery, verifiedScene } from './playtest-render.m
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
 
-export { publishPlaytestClip };
+export { publishPlaytestClip, readPlaytestStoreField };
 
 const withDryRun = (result, trial) => trial ? { ...result, ...dryRunOutput(trial) } : result;
 

@@ -123,9 +123,9 @@ export class Journal {
       const item=server ?? applied
       for (const r of all)
         if (r.type==='evidence' && r.feedbackId===item.feedbackId &&
-            (r.revisionId!==item.revisionId || item.status==='withdrawn')) s.delete(r.id)
-      if (item.noteId && !item.evidence && item.revisionId===applied.revisionId && item.status!=='withdrawn') {
-        const {feedbackId,revisionId,noteId,text,anchor} = item
+            (r.noteId!==item.noteId || item.status==='withdrawn')) s.delete(r.id)
+      if (item.noteId && !item.evidence && item.noteRevisionId===applied.revisionId && item.status!=='withdrawn') {
+        const {feedbackId,revisionId,noteId,text,anchor} = applied
         s.put({id:noteId,type:'evidence',created:current.created,feedbackId,revisionId,noteId,text,anchor})
       }
     })

@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { bundlePlaytestReplay, readPlaytestArchive, publishPlaytestClip } from '../playtest-archive.mjs';
+import { bundlePlaytestReplay, readPlaytestArchive, publishPlaytestClip, readPlaytestStoreField } from '../playtest-archive.mjs';
 import { check, manifest, hash, atomic, json, difference } from './files.mjs';
 
 const tool = fileURLToPath(new URL('../playtest-archive.mjs', import.meta.url));
@@ -98,8 +98,8 @@ export async function derive(file, item, output, targetStep, signal) {
   check(Number.isSafeInteger(targetStep) && targetStep >= step && step > 0, 'invalid_target_step');
   return publishPlaytestClip(output, db => opened(file, async archive => {
     check(archive.paths().find(p=>p.id===timeline).through >= targetStep, 'missing_prefix');
-    const note = archive.feedbackById(timeline,item.noteId,{frameId,step});
-    check(note.text === item.text, 'wrong_note');
+    // The immutable note holds the text at capture time, not later editorial changes.
+    archive.feedbackById(timeline,item.noteId,{frameId,step});
     return archive.extractClip(db,timeline,Math.max(1,step-180),targetStep,{
       feedbackScope:'single', replayPrefix:true, feedbackTarget:{feedbackId:item.noteId,frameId,step},
     });
@@ -113,11 +113,10 @@ function summary(result, reference) {
   return { cases:tests.length, checks:tests.reduce((n,t)=>n+t.checks.length,0) };
 }
 
-// Keep existing scenarios and their data intact. Extra cases and assertions
-// can then run alongside them in a single pass, and survive the next adoption.
+// Keep inputs and measured fields fixed. A changed expectation needs creator approval.
 function protectTests(base, source, original, input) {
   const suite = root => json(path.join(root,'tests/jump.json')).tests;
-  const next = suite(source);
+  const next = suite(source), changes = [];
   for (const {checks = [], ...scenario} of suite(base)) {
     const current = next.find(t=>t.name===scenario.name);
     const {checks: actual = [], ...candidate} = current ?? {};
@@ -125,10 +124,35 @@ function protectTests(base, source, original, input) {
       const file=path.join('tests',ref);
       return original.files[file]===input.files[file];
     });
-    check(unchanged && isDeepStrictEqual(candidate,scenario) && Array.isArray(actual)
-      && checks.every(c=>actual.some(a=>isDeepStrictEqual(c,a))),
-      'protected_test','必须保留已有用例、输入、存档和断言，可追加检查或新用例。受影响的用例为 '+scenario.name);
+    const message = '必须保留已有用例、输入、存档和检查位置。受影响的用例为 '+scenario.name;
+    check(unchanged && isDeepStrictEqual(candidate,scenario) && Array.isArray(actual),'protected_test',message);
+    for (const {at,field,equals} of checks) {
+      const match = actual.find(c=>c.at===at && c.field===field);
+      check(match && Object.hasOwn(match,'equals'),'protected_test',message);
+      if (!isDeepStrictEqual(equals,match.equals))
+        changes.push({name:scenario.name,at,field,before:equals,after:match.equals});
+    }
   }
+  return changes;
+}
+
+async function checkedValues(task,proof,baseline) {
+  const {mode,checks,targetStep}=task;
+  if (mode==='regression') return checks.map(({at,field,equals})=>{
+    check((at==='last'||at===targetStep) && field?.startsWith('/') && equals!==undefined,'invalid_regression_check');
+    const before=readPlaytestStoreField(proof.original.event.frame,field);
+    const after=readPlaytestStoreField(proof.candidate.event.frame,field);
+    check(isDeepStrictEqual(before,equals) && isDeepStrictEqual(after,equals),'regression_failed',field);
+    return {at:targetStep,field,equals,before,after};
+  });
+  // The repair comparator verified every candidate value against equals.
+  // Recover the original values from the exact input used for this comparison.
+  return opened(baseline,archive=>checks.map(({at,field,equals})=>{
+    const step=at==='last'?targetStep:at;
+    const before=readPlaytestStoreField(archive.frameTarget('original',step).frame,field);
+    check(before!==undefined,'missing_original_field',field);
+    return {at:step,field,equals,before,after:equals};
+  }));
 }
 
 export async function verifyProject({ source, base, site, dir, scratchRoot, members, plan, evidence, signal, baseVersion, checkLease }) {
@@ -142,7 +166,7 @@ export async function verifyProject({ source, base, site, dir, scratchRoot, memb
   try {
     check(Array.isArray(plan.items) && plan.items.length === members.length &&
       members.every(m=>plan.items.filter(i=>i.feedbackId===m.feedbackId && i.revisionId===m.revisionId).length===1), 'incomplete_plan');
-    protectTests(base,source,original,input);
+    report.testChanges = protectTests(base,source,original,input);
     atomic(path.join(dir,'plan.json'),plan);
     const primary = await execute(source,['test','tests/jump.json','--site',site,'--out',path.join(scratch,'tests')]);
     const jump = primary.tests.find(t=>t.name==='jump');
@@ -186,21 +210,10 @@ export async function verifyProject({ source, base, site, dir, scratchRoot, memb
       atomic(path.join(dir,feedbackId+'-report.json'),proof);
       check(proof.ok && proof.verification==='verified' && proof.through===task.targetStep &&
         sameBuild(build,proof.candidate) && proof.candidate.run?.runId, 'mismatched_candidate');
-      // The engine regression comparator checks target assertions, not project-specific values.
-      // Independently protect explicit terminal values on both sides.
-      if (mode==='regression') for (const c of task.checks) {
-        check((c.at==='last'||c.at===task.targetStep) && c.field?.startsWith('/') && Object.hasOwn(c,'equals'), 'invalid_regression_check');
-        for (const result of [proof.original,proof.candidate]) {
-          let value=result.event.frame;
-          for (const segment of c.field.slice(1).split('/')) {
-            const key=segment.replaceAll('~1','/').replaceAll('~0','~');
-            check(value!=null && Object.hasOwn(value,key),'missing_regression_field');
-            value=value[key];
-          }
-          check(isDeepStrictEqual(value,c.equals),'regression_failed',c.field);
-        }
-      }
+      const comparison=proof.candidate.comparison;
       report.items.push({...item, targetStep:task.targetStep,verification:proof.verification,
+        assertion:comparison.assertion,assertionValues:comparison.assertionValues,preserveThrough:comparison.preserveThrough,
+        checks:await checkedValues(task,proof,baseline),
         runId:proof.candidate.run.runId,sourceTimelineSha256:proof.sourceTimelineSha256});
     }
     check(manifest(source).digest===input.digest && manifest(base).digest===original.digest,'changed_source');

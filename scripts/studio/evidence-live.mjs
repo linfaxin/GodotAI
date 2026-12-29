@@ -23,7 +23,7 @@ const lines = createInterface({ input: server.stdout });
 try {
   await Promise.race([once(lines,'line'), once(server,'exit').then(() => {throw Error('startup failed');})]);
   const { items, versionId } = agent('feedback', 'list', '--open');
-  const move = items.find(i => i.text === '地面向右快一点');
+  const move = items.find(i => i.text === '地面向右快一点，空中不变');
   const keep = items.find(i => i.text === '第一跳高度别变');
   const { frame } = agent('feedback', 'show', String(move.number), '--evidence');
   assert(frame.store.player.grounded && frame.store.player.x > 64);
@@ -52,6 +52,10 @@ try {
   }))}));
   const { applied: { report } } = agent('verify','--plan',plan);
   assert.equal(report.items.length, 2);
+  const repair=report.items.find(i=>i.mode==='repair');
+  assert.deepEqual(repair.checks[0],{at:move.anchor.step,field:'/store/player/x',before:frame.store.player.x,after:expected,equals:expected});
+  assert.equal(repair.checks[1].before,apex.equals);
+  assert(report.items.find(i=>i.mode==='regression').checks.every(c=>c.before===c.after));
   assert(report.items.every(i => i.clipDigest && i.evidence && i.verification === 'verified'));
   const { applied } = agent('submit');
   assert.equal(applied.members.length, 2);

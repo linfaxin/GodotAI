@@ -27,11 +27,13 @@ function fixture(t) {
   return {studio,request,save,suite,jump,project,home};
 }
 
-test('imports cannot drop a test, weaken its checks, or change the referenced input',async t=>{
+test('imports cannot drop a test, move a check, or change the referenced input',async t=>{
   const {request,save,suite,jump,home}=fixture(t);
+  suite({...jump,name:'second'});
+  await assert.rejects(request('import',{generation:1}),{code:'missing_tests'});
   for(const change of [
-    ()=>suite({...jump,name:'second'},{...jump,checks:[]}),
-    ()=>suite({...jump,checks:[{...jump.checks[0],equals:99}]}),
+    ()=>suite({...jump,checks:[]}),
+    ()=>suite({...jump,checks:[{...jump.checks[0],at:2}]}),
     ()=>{suite(jump);save('tests/play.json',{steps:[{steps:2}]});}
   ]){
     change();

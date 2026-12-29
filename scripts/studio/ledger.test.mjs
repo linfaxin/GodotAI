@@ -115,9 +115,7 @@ function suite() {
     write(service, 'capture', { ...anchor, mode: 'live', through: 0 });
     const b = claim(item);
     write(service, 'evidence', e);
-    const cursor = call(user, 'status').cursor;
-    write(service, 'evidence', e);
-    assert.equal(call(user, 'status').cursor, cursor);
+    assert.deepEqual(write(service,'evidence',e),show(item).evidence);
     write(service, 'evidence', { ...e, through: 5, digest: 'c'.repeat(64) });
     assert.equal(show(item).evidence.digest, e.digest);
     assert.equal(show(item).head, b.members[0].head);
@@ -133,6 +131,27 @@ function suite() {
     write(user, 'withdraw', guard(updated));
     assert.throws(() => call(agent, 'show', { feedbackId: item.feedbackId }), { code: 'not_found' });
     assert.equal(call(agent, 'list').items.length, 0);
+  });
+
+  test('text changes retain the same immutable note before and after upload, moving the mark detaches it',t=>{
+    const {call,write,create,show}=fixture(t);
+    const first=create({anchor,noteId:id()});
+    const edit=(mark,text)=>write(user,'edit',{...guard(show(first)),anchor:mark,text,revisionId:id(),noteId:id()});
+    const second=edit(anchor,'第一次补充');
+    assert.equal(second.noteId,first.noteId);
+    write(service,'capture',{...anchor,mode:'live',through:0});
+    write(service,'evidence',evidence(first));
+    const third=edit(anchor,'第二次补充');
+    assert.equal(third.evidence.revisionId,first.revisionId);
+    assert.equal(call(agent,'show',{number:1}).text,'第二次补充');
+    const moved=edit({...anchor,step:4},'看下一帧');
+    assert.notEqual(moved.noteId,first.noteId);
+    assert.equal(moved.evidence,null);
+    for(const item of [first,second,third]) {
+      const old=call(user,'show',{feedbackId:first.feedbackId,revisionId:item.revisionId});
+      assert.equal(old.text,item.text);
+      assert.equal(old.evidence.noteId,first.noteId);
+    }
   });
 
   test('stale pages cannot upload after takeover, restart recovery is bounded and independent per recording', async t => {
@@ -183,7 +202,7 @@ function suite() {
     db.close();
   });
 
-  test('one consistent list, stale short-number claim and incremental reads', t => {
+  test('one consistent list, stale short-number claims and a change counter', t => {
     const { call, write, create } = fixture(t);
     const first = create(); create(); create();
     const list = call(agent, 'list', { open:true });
@@ -194,17 +213,8 @@ function suite() {
     assert.equal(call(agent,'show',{number:2}).feedbackId,list.items[1].feedbackId);
     assert.throws(()=>write(agent,'claim',{numbers:[1,2]}),{code:'stale_feedback'});
     assert.throws(()=>write(agent,'claim',{numbers:[4]}),{code:'stale_feedback'});
-    const get = after => call(agent, 'events', { historyId: list.historyId, after, limit: 2 });
-    const r = get(3);
-    assert.deepEqual(r.events.map(e => e.seq), [4, 5]);
-    assert.deepEqual(r, get(3));
-    assert.equal(r.head, 6);
-    assert.equal(get(r.next).events[0].seq, 6);
-    assert.equal(get(6).next, 6);
-    assert.throws(() => get(7), { code: 'reset' });
-    assert.throws(() => call(agent, 'events', { after: 6, historyId: 'other' }), { code: 'reset' });
-    create();
-    assert.equal(get(6).next, 7);
+    assert.ok(call(agent,'status').cursor>list.cursor);
+    assert.throws(()=>call(agent,'events'),{code:'forbidden'});
   });
 
   test('claim all or none, exact expiry, takeover, renewal, revocation and stale verify', t => {
@@ -316,6 +326,32 @@ function suite() {
     const restored=new Ledger(file,config);
     t.after(()=>restored.close());
     assert.equal(restored.call(agent,{kind:'operation',opId:next.opId}).rejected.code,'interrupted');
+  });
+
+  test('only one verification can run per batch and failure releases the slot',t=>{
+    const {create,claim,db,status}=fixture(t);
+    const request={kind:'verify',opId:id(),...lease(claim(create()))};
+    const other={...request,opId:id()};
+    db.call(agent,request,{begin:true});
+    assert.equal(db.call(agent,request,{begin:true}).replayed,true);
+    assert.throws(()=>db.call(agent,other,{begin:true}),{code:'busy'});
+    assert.throws(()=>db.call(agent,request,{error:Error('build failed')}),{code:'verification_failed'});
+    assert.equal(status().batch.verifying,undefined);
+    assert.equal(db.call(agent,other,{begin:true}).outcome,'pending');
+  });
+
+  test('a changed test expectation requires explicit creator adoption for imports and agent proposals',t=>{
+    const {create,claim,verify,submit,write,status}=fixture(t);
+    const report={ok:true,testChanges:[{name:'ground',at:1,field:'/store/player/vx',before:360,after:420}]};
+    const proposed=submit(verify(claim(create()),{report}));
+    assert.throws(()=>write(user,'adopt',review(proposed)),{code:'test_changes_unconfirmed'});
+    assert.equal(status().versionId,'v12');
+    write(user,'reject',review(proposed));
+    const imported=write(service,'import',{generation:9,sourceDigest:'c'.repeat(64),targetVersion:'v14',report});
+    assert.throws(()=>write(user,'adopt',review(imported)),{code:'test_changes_unconfirmed'});
+    assert.throws(()=>write(agent,'adopt',{...review(imported),acceptTestChanges:true}),{code:'forbidden'});
+    write(user,'adopt',{...review(imported),acceptTestChanges:true});
+    assert.equal(status().versionId,'v14');
   });
 
   test('review changes block stale edits and approvals. Parking and restoration block delayed withdrawals', t => {

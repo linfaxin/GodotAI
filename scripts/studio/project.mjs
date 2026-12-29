@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { Ledger } from './ledger.mjs';
 import { check, atomic, json, hash, manifest, directory, copyProject, deliver, difference } from './files.mjs';
 import { preparePlayer, validateEvidence, evidenceFrame, runTool, verifyProject, derive } from './engine.mjs';
@@ -10,7 +9,6 @@ export const creator = { actor:'creator', role:'creator' };
 const internal = { actor:'service', role:'service' };
 const safeId = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_.:@-]{0,191}$/i.test(value);
 export class StudioProject {
-  #renders = new Map();
   #external = {};
   #scratch;
   #abort = new AbortController();
@@ -77,19 +75,13 @@ export class StudioProject {
   }
   async player(versionId, previewBase) {
     const record = this.version(versionId);
-    if (!this.#renders.has(versionId)) {
-      const task = (async()=>{
-        const dir = fs.mkdtempSync(path.join(this.#scratch,'runner-'));
-        const build = await preparePlayer({dir,source:this.source(versionId),site:this.site,previewBase,signal:this.#abort.signal});
-        const expected = record.report?.build;
-        check(!expected || ['buildKey','artifactId','releaseId'].every(k=>build[k]===expected[k]),'stale_build');
-        this.version(versionId);
-        atomic(path.join(this.home,'builds',versionId+'.json'), build);
-        return {dir:path.join(dir,'web'),build};
-      })().catch(error=>{ this.#renders.delete(versionId); throw error; });
-      this.#renders.set(versionId,task);
-    }
-    return this.#renders.get(versionId);
+    const dir = fs.mkdtempSync(path.join(this.#scratch,'runner-'));
+    const build = await preparePlayer({dir,source:this.source(versionId),site:this.site,previewBase,signal:this.#abort.signal});
+    const expected = record.report?.build;
+    check(!expected || ['buildKey','artifactId','releaseId'].every(k=>build[k]===expected[k]),'stale_build');
+    this.version(versionId);
+    atomic(path.join(this.home,'builds',versionId+'.json'), build);
+    return {dir:path.join(dir,'web'),build};
   }
   async upload(file, notes, digest) {
     check(Array.isArray(notes) && notes.length && notes.length<=512,'invalid_notes');
@@ -171,15 +163,6 @@ export class StudioProject {
           return {...saved.applied,replayed:true};
         }
         return act(q);
-      }
-    }
-    if (q.kind==='events') {
-      const until = Date.now()+Math.min(Number(q.timeout)||0,30)*1000;
-      for (;;) {
-        auth();
-        const page = act(q);
-        if (page.events.length || Date.now()>=until) return page;
-        await sleep(200,undefined,{signal:this.#abort.signal});
       }
     }
     if (q.kind==='status') {

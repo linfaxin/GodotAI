@@ -156,7 +156,6 @@ export async function startServer({home,project,site,cli,port=0}) {
 
     async function prepare(versionId) {
       if (players.has(versionId)) return players.get(versionId);
-      studio.version(versionId);
       const pending=(async()=>{
         const origins=new Set([control.origin]);
         const proxy=http.createServer();

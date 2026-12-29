@@ -13,6 +13,25 @@ function impact({proposal,batch}) {
 const ratingName=r=>r==='yes'?'满意':r==='more'?'继续改':'暂不评价'
 const decisionName=d=>({park:'已暂存',reject:'已退回',adopt:'已采纳',rollback:'已回退',invalidated:'已失效'})[d]||'已结束'
 
+function comparisonLine({at,field,before,after},name='') {
+  return para(name+(at==='last'?'末步':'第 '+at+' 步')+' · '+field+'　'+JSON.stringify(before)+' → '+JSON.stringify(after))
+}
+function testChanges(report) {
+  const changes=report.testChanges || []
+  if (!changes.length)return []
+  return [para('回归预期已修改 · '+changes.length+' 项','warn'),
+    note('以下是原预期 → 新预期。验证按新值通过，采纳后后续版本将沿用新值。'),
+    ...changes.map(c=>comparisonLine(c,c.name+' · '))]
+}
+function checkResults(item) {
+  if (!item?.checks?.length)return []
+  const {original,candidate}=item.assertionValues
+  return [note('原版 → 候选 · 每项候选实测值均符合预期'),
+    comparisonLine({at:item.targetStep,field:item.assertion,before:original,after:candidate}),
+    ...item.checks.map(c=>comparisonLine(c)),
+    item.preserveThrough?note('前 '+item.preserveThrough+' 步保持一致'):null]
+}
+
 export function createReviews(app) {
   const localNotes=new Map()
   const sending=new Set()
@@ -169,11 +188,13 @@ export function createReviews(app) {
       return para('#'+item?.number+'　'+item?.text+'\n'+ratingName(p.ratings[id])+' → '+result+(manual?' · 人工验收':''))
     })
     const unchanged=app.items.filter(i=>!p.members.some(m=>m.feedbackId===i.feedbackId)&&['open','clarify','recheck'].includes(i.status))
+    const changed=kind==='adopt' && p.report.testChanges?.length>0
     confirm(title+'？',[
+      ...(changed?testChanges(p.report):[]),
       para(consequence),...items,unchanged.length&&note(unchanged.map(i=>'#'+i.number).join('、')+' 保持开放'),
       details('全部变动路径',s.changedFiles),details('验证和人工检查项',p.report),
-    ],'确认'+title,async()=>{
-      await write({kind,...proposalRef(p)})
+    ],changed?'接受新预期并采纳整版':'确认'+title,async()=>{
+      await write({kind,...proposalRef(p),...(changed && {acceptTestChanges:true})})
       closeModal()
       toast({park:'已搁置，可领取其他待办。',adopt:'已采纳 '+p.targetVersion+'，正在玩的版本保持不变。',reject:'已退回，保留了逐条评价。'}[kind])
     },kind==='reject')
@@ -190,7 +211,7 @@ export function createReviews(app) {
     }
     if (groups.length)content.push(para(groups.join('　')))
     if (p.report.regression) content.push(para('回归通过 '+p.report.regression.cases+' 个用例 · '+p.report.regression.checks+' 项检查','success'))
-    content.push(details('查看全部变动文件',s.changedFiles),details('完整验证依据',p.report))
+    content.push(...testChanges(p.report),details('查看全部变动文件',s.changedFiles),details('完整验证依据',p.report))
     for(const {feedbackId:id} of p.members) {
       const item=getMember(id)
       const verification=p.report.items?.find(v=>v.feedbackId===id)
@@ -211,7 +232,7 @@ export function createReviews(app) {
       }
       const manual=verification?.verification==='manual'
       content.push(el('article','card',para('#'+item?.number+' · '+item?.text),note(manual?'请试玩确认 · '+verification.reason:
-        verification?.mode==='regression'?'已验证保留条件':verification?.mode==='repair'?'已验证修复':'请查看验收依据'),box,tools))
+        verification?.mode==='regression'?'已验证保留条件':verification?.mode==='repair'?'已验证修复':'请查看验收依据'),...checkResults(verification),box,tools))
     }
     const decide=kind=>{
       if (p.members.some(m=>localNotes.has(p.proposalId+':'+m.feedbackId)))throw Error('请先在编辑过的意见下选择评价，保存补充内容。')

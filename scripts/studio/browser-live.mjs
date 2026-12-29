@@ -120,7 +120,25 @@ try {
   await page.reload();
   await page.waitForSelector('#connection.online');
   assert.equal(agent('feedback','list').items.length,6);
-  console.log('complete');
+  // A different browser profile has no local archive. Editing text must not
+  // require the original writer, and the next Agent must still be able to clip it.
+  await page.close();
+  page=await browser.newPage();
+  await page.goto(origin);
+  await page.locator('#studio-access').setInputFiles(accessFile);
+  await page.waitForSelector('#connection.online');
+  await click('feedback');
+  const card=page.locator('[data-feedback-id="'+earliest.feedbackId+'"]');
+  await card.getByText('修改',{exact:true}).click();
+  await page.locator('#content textarea').fill('地面向右快一点，空中不变');
+  await button('确认改写');
+  await card.getByText('地面向右快一点，空中不变',{exact:true}).waitFor();
+  await card.getByText(/现场可读/).waitFor();
+  const edited=agent('feedback','show',String(earliest.number),'--evidence');
+  assert.notEqual(edited.revisionId,earliest.revisionId);
+  assert.equal(edited.evidence.digest,earliest.evidence.digest);
+  assert.equal(edited.frame.frameId,firstFrame.frameId);
+  console.log('Fresh browser kept original evidence after text edit');
 } catch(error) {
   if (page) {
     console.error((await page.locator('body').innerText()).slice(-820));
