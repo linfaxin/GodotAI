@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { bundlePlaytestReplay, readPlaytestArchive, publishPlaytestClip } from '../playtest-archive.mjs';
-import { check, manifest, hash, atomic, copyProject } from './files.mjs';
+import { check, manifest, hash, atomic, json, difference } from './files.mjs';
 
 const tool = fileURLToPath(new URL('../playtest-archive.mjs', import.meta.url));
 export const identity = ({ buildKey, artifactId, releaseId }) => ({ buildKey, artifactId, releaseId });
@@ -113,34 +113,42 @@ function summary(result, reference) {
   return { cases:tests.length, checks:tests.reduce((n,t)=>n+t.checks.length,0) };
 }
 
-export async function verifyProject({ source, base, site, dir, members, plan, evidence, signal, baseVersion, checkLease }) {
+// Keep existing scenarios and their data intact. Extra cases and assertions
+// can then run alongside them in a single pass, and survive the next adoption.
+function protectTests(base, source, original, input) {
+  const suite = root => json(path.join(root,'tests/jump.json')).tests;
+  const next = suite(source);
+  for (const {checks = [], ...scenario} of suite(base)) {
+    const current = next.find(t=>t.name===scenario.name);
+    const {checks: actual = [], ...candidate} = current ?? {};
+    const unchanged = [scenario.input, scenario.storage].filter(Boolean).every(ref=>{
+      const file=path.join('tests',ref);
+      return original.files[file]===input.files[file];
+    });
+    check(unchanged && isDeepStrictEqual(candidate,scenario) && Array.isArray(actual)
+      && checks.every(c=>actual.some(a=>isDeepStrictEqual(c,a))),
+      'protected_test','必须保留已有用例、输入、存档和断言，可追加检查或新用例。受影响的用例为 '+scenario.name);
+  }
+}
+
+export async function verifyProject({ source, base, site, dir, scratchRoot, members, plan, evidence, signal, baseVersion, checkLease }) {
   const input = manifest(source), original = manifest(base);
-  const report = { ok:false, planDigest:hash(JSON.stringify(plan)), sourceDigest:input.digest, baseVersion, items:[] };
+  const report = { ok:false, planDigest:hash(JSON.stringify(plan)), sourceDigest:input.digest, baseVersion, changedFiles:difference(original.files,input.files), items:[] };
   const execute = (cwd,args) => {
     checkLease();
     return runTool(cwd,args,signal);
   };
-  const regression = async (cwd,name) => execute(cwd,['test','tests/jump.json','--site',site,'--out',path.join(dir,name)]);
+  const scratch=fs.mkdtempSync(path.join(scratchRoot,'run-'));
   try {
     check(Array.isArray(plan.items) && plan.items.length === members.length &&
       members.every(m=>plan.items.filter(i=>i.feedbackId===m.feedbackId && i.revisionId===m.revisionId).length===1), 'incomplete_plan');
+    protectTests(base,source,original,input);
     atomic(path.join(dir,'plan.json'),plan);
-    const primary = await regression(source,'tests');
+    const primary = await execute(source,['test','tests/jump.json','--site',site,'--out',path.join(scratch,'tests')]);
     const jump = primary.tests.find(t=>t.name==='jump');
     const build = identity(jump.capture);
     report.build = build;
     report.regression = summary(primary,build);
-    // Freeze previous checks outside the candidate. An edited oracle cannot approve its own regression.
-    const changed = [...new Set([...Object.keys(input.files),...Object.keys(original.files)])]
-      .some(key=>key.startsWith('tests/') && input.files[key]!==original.files[key]);
-    if (changed) {
-      const guard = path.join(dir,'protected');
-      copyProject(source,guard,input.digest);
-      fs.renameSync(path.join(guard,'tests'),path.join(dir,'candidate-tests'));
-      fs.cpSync(path.join(base,'tests'),path.join(guard,'tests'),{recursive:true});
-      manifest(guard);
-      report.protected = summary(await regression(guard,'protected-results'),build);
-    } else report.protected = report.regression;
     for (const member of members) {
       const task = plan.items.find(i=>i.feedbackId===member.feedbackId);
       const {feedbackId,revisionId,mode} = task;
@@ -160,14 +168,14 @@ export async function verifyProject({ source, base, site, dir, members, plan, ev
       if (mode==='repair') args.push('--checks',JSON.stringify(task.checks));
       if (task.steps) {
         // User intent re-recorded on a newer accepted baseline. Keep its new frame identities.
-        const actions = path.join(dir,feedbackId+'.json');
+        const actions = path.join(scratch,feedbackId+'.json');
         atomic(actions,{steps:task.steps});
-        baseline = path.join(dir,feedbackId+'-base.godotrecord');
+        baseline = path.join(scratch,feedbackId+'-base.godotrecord');
         await execute(base,['record','game','--entry','src/start.ts','--site',site,'--input',actions,'--out',baseline]);
         item.baseline='new-recording';
       } else {
         check(member.sourceVersion===baseVersion && member.evidence, 'rerecord_required');
-        baseline = path.join(dir,feedbackId+'.godotrecord');
+        baseline = path.join(scratch,feedbackId+'.godotrecord');
         const clip = await derive(evidence(member),member,baseline,task.targetStep,signal);
         item.clipDigest=clip.timelineSha256;
         item.evidence=member.evidence.digest;
@@ -205,5 +213,5 @@ export async function verifyProject({ source, base, site, dir, members, plan, ev
     error.detail = { ...error.detail, verification:failed?.verification, mismatch:failed?.candidate?.comparison?.checks?.candidate?.mismatched,
       tests:failed?.tests?.filter(t=>!t.ok).map(t=>({name:t.name,error:t.error,checks:t.checks.filter(c=>!c.ok).slice(0,5)})) };
     throw error;
-  } finally { atomic(path.join(dir,'report.json'),report); }
+  } finally { fs.rmSync(scratch,{recursive:true,force:true}); }
 }

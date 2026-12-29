@@ -1,22 +1,24 @@
 # Studio 项目接口
 
-所有时间均为毫秒。项目服务固定一个工程。浏览器通过同源模块 `/api.js` 的命名导出 `call(q)` 发请求并直接取得响应对象，出错抛出 Error（含 code）。在持有归档锁时以命名导出 `bindCapture(runtime)` 获取 grant，命名导出 `upload(file, notes, grant)` 上传归档及其批注，notes 是 [{feedbackId,revisionId,noteId,anchor,text}]，返回 {saved:[noteId,...]}。API 由服务提供。所有写调用都带 opId（UUID），首次发出后不改。字段均为字符串，除明确数值、数组、对象、布尔值和 null。
+时间戳以毫秒表示。事件等待的 timeout 以秒表示。项目服务固定一个工程。浏览器通过同源模块 `/api.js` 的命名导出 `call(q)` 发请求并直接取得响应对象，出错抛出 Error（含 code）。在持有归档锁时以命名导出 `bindCapture(runtime)` 获取 grant，命名导出 `upload(file, notes, grant)` 上传归档及其批注，notes 是 [{feedbackId,revisionId,noteId,anchor,text}]，返回 {saved:[noteId,...]}。API 由服务提供。浏览器端写调用使用 UUID 作为 opId，首次发出后不改。
 
-## 事务接口
+## 项目和事务
 
-`new Ledger(dbFile,{projectId,versionId,sourceDigest})`，同步 `.call({actor,role},q)`。role 取 creator、agent 或 service。关闭用 .close()。在授权后调用。q.kind 如下。
+外部命令见 [使用指南](README.md)。浏览器和 CLI 都经 `StudioProject.call(principal,q)` 鉴权分流。账本只做同步事务。浏览器使用 creator，CLI 使用独立 agent，service 仅供本机服务内部调用。调用方不能自报角色或验证结果。
 
-- status → {projectId,historyId,versionId,generation,cursor,batch,proposal,versions}。versionId 为当前采纳，generation/cursor 数值，versions 为 [{versionId,generation,sourceDigest}] 采纳历史。batch 和 proposal 可为 null。
-- list 传 {page?,open?:boolean}，默认所有。返回 {items,page,cursor,historyId,snapshot}，page 下一页或 null。show 传 {feedbackId} 返回条目。条目为 {feedbackId,number,rev,revisionId,head,status,impact,text,sourceVersion,anchor,noteId,evidence,question?,rating?}。number、rev 数值。status 为 open/claimed/review/parked/withdrawn/resolved/clarify/recheck。impact 为 null 或 {batchId,epoch} 或 {proposalId,reviewSeq}。anchor 为 null 或 {recordingId,runId,captureId,timeline,step,frameId,...}，captureId/step 数值。evidence 为 null 或 {digest,...}。noteId、feedbackId、revisionId 来自客户端 UUID。
-- operation 传 {opId}。events 传 {after,historyId,limit?} 返回 {events,next,head}，无效游标报 reset。每个事件含 seq,kind。
-- 写入成功统一返回 {applied:结果对象,replayed:boolean,stillCurrent:boolean}，applied 对于 add/edit/withdraw/restore/clarify 是条目，claim/renew 是批次，submit/rate 是提案，其余可自定。错误码小写。客户端以最新 status/list 为准。
-- creator add {feedbackId,revisionId,text,sourceVersion,anchor?,noteId?}。edit/withdraw/restore 传 {feedbackId,head,impact}，edit 加 {revisionId,text,anchor?,noteId?}。编辑澄清项即回答。service evidence {feedbackId,revisionId,noteId,anchor,digest}，anchor 为已核对的帧。
-- agent claim {versionId,generation,members:[{feedbackId,head,revisionId}]}，批次 {batchId,epoch,versionId,generation,members,expiresAt,actor}，members 为领取后的条目或含 feedbackId,revisionId,head 的成员。renew/release 传 {batchId,epoch}，clarify 再加 {feedbackId,question}。epoch 数值。service revoke {targetActor}。
-- service verify {batchId,epoch,targetActor,verificationId,targetVersion,sourceDigest,report}，report 为可信验证报告摘要对象。agent submit {batchId,epoch,verificationId}。提案 {proposalId,targetVersion,generation,members,reviewSeq,ratings,report}，ratings 为按 feedbackId 索引的 'yes' 或 'more'。creator rate/adopt/reject/park 传 {proposalId,targetVersion,generation,reviewSeq}，rate 再加 {feedbackId,rating}，rating 可为 null。rollback 传 {generation,targetVersion,targetGeneration,impact}，impact 为当前项目的 null 或 {batchId,epoch} 或 {proposalId,reviewSeq}。
+- `status` 返回 projectId、historyId、versionId、generation、cursor、batch、proposal、versions。项目层补充 projectPath、cli、kitId、changedFiles 和上次检查原目录的 dirty、externalChanges、externalDigest 或 importError。`inspect:true` 才主动重新比对原目录和 importedVersion。
+- `list` 接受可选的 open 布尔值，一次返回全部匹配的 items 和同事务的版本、代次与游标。每个工具仅在服务内存中保留最近一次列表的编号与修订引用。撤权或重启后重列。`show` 传 number 或 feedbackId。创作者可指定 revisionId 查旧修订。Agent 只能查看当前可见修订。
+- `events` 接收 historyId、after、可选的 limit 和 timeout，返回 events、next、head。处理完再保存 next。收到 reset 时重列。
+- 写入使用调用者独立的 opId。相同编号只能重投相同请求。`operation` 查询原结果，outcome 为 unknown、pending、busy、applied 或 rejected。busy 可原样重试，pending 等待确认。applied 记录当时结果，stillCurrent 和 current 帮助判断是否过期。冲突后重读再作决定。
+- `Ledger.call(principal,q,completion)` 的可选第三参只由服务提供。验证和导入先登记 pending，完成时用原请求和服务生成的 action 或 error 一起提交。重启把未完成的验证标为 interrupted 并释放写权。导出和授权使用同一张回执表。
 
-## 仅服务提供的接口
+## 反馈和采纳
 
-- 浏览器 permissions → {agents:[{actor,allowed}]}。authorize {opId,targetActor,allowed:boolean}。export {opId,versionId,generation,destination}，destination 为本机绝对新目录路径，返回 {path}。status 另有 projectPath, cli, dirty, changedFiles，cli 为可复制的 Agent 命令提示，changedFiles 是候选变更路径数组。
+1. 创作者 `add` 提供 feedbackId、revisionId、text、sourceVersion。局部反馈另带 anchor 和 noteId，全局意见不带现场。标识使用小写 UUID，number 为工程内短号。每次实质编辑用新的修订和批注。edit、withdraw、restore、resolve 传原 head 和 impact，resolve 另带 generation。
+2. Agent `claim` 传 numbers。按最近一次列表核对 versionId、generation 及成员的 revisionId 和 head。领取成功后返回 workspace 和批次。CLI 自动为 renew、release、clarify、verify、submit 填写 batchId 和 epoch。clarify 额外指定反馈和 question，释放整批。撤销授权也释放对应批次。
+3. `verify` 的 plan 必须覆盖所有成员，CLI 将短号映射到所领修订。服务校验已采纳工程的用例、数据和断言，在冻结目录运行验证。开始重新验证时旧证明失效。submit 核对当前 verificationId、租约和工作副本摘要。只有验证通过才能生成提案。
+4. 创作者 rate、adopt、reject、park 携带 proposalId、targetVersion、generation 和 reviewSeq。rate 增加 feedbackId、rating（yes、more 或 null）及可选 note。裁决写入 lastReview，原反馈修订及证据保持不变。rollback 要核对 generation、目标版本及其代次和当前 impact。history 可取版本、历史提案和指定反馈的修订。
+5. `permissions` 和 `authorize` 由控制页管理工具访问。import 使用 generation 和刚检查的 externalDigest 生成无反馈成员的待验收提案。export 传 versionId、generation 和绝对路径 destination，仅发布到不存在的目录。发布中断时保留交付意图，完成并登记回执后移除。
 
 ## Studio 浏览器运行接口
 
@@ -27,11 +29,6 @@
 - `await readFrame(mark)` 只读已落盘现场。校正时传入新的 step 并去掉旧 frameId。`await saveNote(mark,noteId,text)` 返回 {...mark,noteId,frameId}，单池串行。`await snapshot()` 返回 {...status,file:File,through,frameId}，副本只对其实际收到的批注有效，服务核对后才确认单条送达。服务端可读 archive.observations('original',0,0) 中 kind 为 studio-recording 的 data，核对 projectId/versionId/recordingId/runId/captureId。
 - `await pause()`、`await resume()` 用于录制暂停和恢复，`focus()` 尝试聚焦预览，`await end()` 停录保留档案，`await close()` 关闭运行及释放 Web Lock。刷新后可单独 `await recoverStudioRecording(mark)` 取得旧档的 status/readFrame/saveNote/snapshot/close，不能恢复旧游戏进程。发件箱负责重试和上传。
 
-### Ledger 联调细则
+### 现场登记
 
-- add 和 edit 允许预提交的 anchor 含 step=0、frameId=null 及额外元数据。anchor=null、noteId=null 代表全局。每次实质编辑分配新 revisionId 和新的局部批注 UUID。edit、withdraw、restore、resolve 的 head 和 impact 必填，head 指向唯一修订和处置，无需额外传 rev 或 status。resolve 另传 generation，用于创作者确认已有基线满足开放项。
-- add/edit/withdraw/restore/clarify/resolve 的成功回执另含 current。operation 传原 opId，返回 outcome='unknown'、'rejected'（另有 rejected.code/message/detail）或 'applied'。outcome='busy' 时允许同键同参重试。stale_feedback、impact_changed、stale_review 需要重读和用户重确认，op_conflict 不可自动换键。所有标识区分大小写。反馈、修订与批注使用小写 UUID。源清单和证据摘要为小写 64 位 SHA-256。
-- rate 可传 note（最多 2048 字）。proposal.notes 以 feedbackId 索引。creator/service 可调用 history 取得 {versions,proposals}，可选反馈 feedbackId 追加 revisions；version 传 versionId 返回 {versionId,parent,sourceDigest,report?}；show 传 feedbackId 和可选 revisionId 可查历史修订。list 可带 limit，翻页时保留筛选或只传 page。
-- service 调用 verify、import 时传受信验证结果 report（成功必须 ok===true）。import 传 targetVersion、sourceDigest、report、generation 和 opId，产生空成员提案。service 调用 exported 传 opId、versionId、generation，登记导出事件。service 的 evidence 可选 through（快照实际末步），同修订多个副本优先保留覆盖范围最大的引用。revoke 释放匹配的活动租约，服务本身负责鉴权并持久化权限。
-- service 仅向授权的创作者控制页开放 capture，内部请求带 projectId、versionId、recordingId、runId、captureId、mode（live 或 recovery）、through、opId。浏览器用 bindCapture(runtime) 在持有归档锁时绑定，每次上传前重查。每份录制独立签发 captureEpoch，重启或恢复后拒绝旧代次。service 登记 evidence 必须附 captureEpoch，恢复仅允许提交已授权前缀。captureEpoch 是并发校验字段，身份授权仍由控制接口处理。
-- service 私有 verification 传 verificationId，取得冻结的目标版本、源清单摘要、批次和报告。
+持有录制锁时通过 bindCapture 绑定工程、版本、运行和录制。每次上传前重查 captureEpoch，服务重启后旧代次失效。恢复仅能提交已确认前缀。服务逐条核对 revisionId、noteId、anchor、文字和归档摘要。仅收到 saved 中对应的 noteId 才完成该条补交。同一修订保留覆盖步数最多的匹配证据。证据到达不会改变反馈处置或打断当前批次。

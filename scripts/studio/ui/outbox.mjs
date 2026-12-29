@@ -83,6 +83,14 @@ export class Journal {
         if (!queue.some(r=>r.id===replaceFailed && r.error)) changed()
         for (const r of queue) s.delete(r.id)
       } else if ((tail?.id ?? null) !== after || queue.some(r=>r.error)) changed()
+      // A request that never left IndexedDB can be replaced locally. Changing
+      // the job ID also prevents an old editor in another tab overwriting it.
+      if (!replaceFailed && kind==='edit' && tail && !tail.started && ['add','edit'].includes(tail.q.kind)) {
+        const {kind,sourceVersion,head,impact}=tail.q
+        s.delete(tail.id)
+        s.add({...job({kind,feedbackId,sourceVersion,head,impact},draft),after:tail.after,sourceVersion:item.sourceVersion})
+        return 'queued'
+      }
       if (kind==='withdraw' && queue.some(r=>r.q.kind==='add' && !r.started)) {
         for (const r of queue) s.delete(r.id)
         return 'cancelled'

@@ -98,7 +98,7 @@ export function createReviews(app) {
     },true)
   }
   async function history() {
-    await app.refresh()
+    await app.refresh(true)
     const s=app.status
     const {proposals}=await call({kind:'history'})
     const content=[note('已采纳 '+s.versionId+' · 第 '+s.generation+' 次记录')]
@@ -109,15 +109,15 @@ export function createReviews(app) {
     if(s.proposal)content.push(action('验收 '+s.proposal.targetVersion,review,'highlight'))
     if (s.dirty) {
       const button=action('验证并导入候选',()=>confirm('导入原目录当前内容？',[
-        para(s.projectPath),note('先冻结工程并验证。通过后会成为待验收候选，原版本保持不变。验证可能需要几分钟。')
+        para(s.projectPath),note('这会使用原目录的完整内容生成候选，可能不包含 Studio 内后续采纳的改动。通过验证后仍需你确认采纳。')
       ],'开始验证',async()=>{
         $('actionError').hidden=false
         $('actionError').textContent='正在验证，请稍候…'
-        await write({kind:'import',generation:s.generation})
+        await write({kind:'import',generation:s.generation,externalDigest:s.externalDigest})
         await review()
       }))
       button.disabled=!!(s.batch||s.proposal||s.importError)
-      content.push(el('article','card',para('原始目录与采纳版有差异','warn'),note(s.projectPath),
+      content.push(el('article','card',para('原目录自上次导入后有变化','warn'),note(s.projectPath),
         s.importError?para(s.importError,'warn'):details('查看差异',s.externalChanges||[]),row(button)))
     }
     for (const version of [...s.versions].reverse()) {
@@ -135,7 +135,7 @@ export function createReviews(app) {
   async function access() {
     const {agents}=await call({kind:'permissions'})
     const cmd=app.status.cli || 'studio status --json'
-    const guide='请用本机 Studio 读取授权待办，核对当前版本、原现场和保留条件。领取一批后在独立目录修改，验证并提请验收。\n工程目录 '+app.status.projectPath+'\n'+cmd
+    const guide='请用本机 Studio 读取授权待办，核对当前版本、原现场和保留条件。领取一批后在独立目录修改，验证并提请验收。\n先给当前工具设置独立的 GODOTAI_AGENT 名称，例如 codex 或 claude。\n工程目录 '+app.status.projectPath+'\n'+cmd
     const copy=action('复制工程指引',async()=>{
       await navigator.clipboard.writeText(guide)
       copy.textContent='已复制'

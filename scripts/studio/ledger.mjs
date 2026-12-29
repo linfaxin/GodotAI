@@ -14,7 +14,7 @@ const READS = {
 const ROLES = {
   creator: ['add', 'edit', 'withdraw', 'restore', 'rate', 'adopt', 'reject', 'park', 'rollback', 'resolve'],
   agent: ['claim', 'renew', 'release', 'clarify', 'submit'],
-  service: ['capture', 'verify', 'revoke', 'evidence', 'exported', 'import', 'trim'],
+  service: ['capture', 'verify', 'revoke', 'evidence', 'exported', 'import'],
 };
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const validDigest = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -77,7 +77,7 @@ const schema = `
 
 export class Ledger {
   #db;
-  #snapshots = new Map();
+  #views = new Map();
   #clock;
   #lease;
   constructor(file, { projectId, versionId, sourceDigest, generation = 1, recover = true,
@@ -97,10 +97,14 @@ export class Ledger {
           this.#run('INSERT INTO versions VALUES (?,?)', versionId, json(initial));
           this.#run('INSERT INTO accepted VALUES (?,?,?)', generation, versionId, json({ generation, versionId, sourceDigest }));
           this.#run('INSERT INTO project VALUES (1,?)', json({ projectId, historyId: randomUUID(), versionId, generation,
-            epoch: 0, batch: null, proposal: null, cursor: 0, floor: 0 }));
+            epoch: 0, batch: null, proposal: null, cursor: 0, importedVersion: versionId }));
         } else {
           check(projectId === p.projectId, 'wrong_project', 'This ledger belongs to a different project');
-          if (recover) this.#run('UPDATE captures SET active=0 WHERE active=1');
+          if (recover) {
+            this.#run('UPDATE captures SET active=0 WHERE active=1');
+            this.#run("UPDATE receipts SET data=json_set(data,'$.pending',0,'$.rejected',json(?)) WHERE json_extract(data,'$.pending')=1",
+              json({code:'interrupted',message:'验证被中断，请核对工程后重新验证'}));
+          }
           if (recover && p.batch) {
             this.#release(p, 'restart');
             this.#save(p);
@@ -113,7 +117,7 @@ export class Ledger {
     }
   }
 
-  close() { this.#snapshots.clear(); this.#db.close(); }
+  close() { this.#views.clear(); this.#db.close(); }
   #run(sql, ...args) { return this.#db.prepare(sql).run(...args); }
   #one(sql, ...args) { return this.#db.prepare(sql).get(...args); }
   #all(sql, ...args) { return this.#db.prepare(sql).all(...args); }
@@ -134,10 +138,14 @@ export class Ledger {
     p.cursor = this.#run('INSERT INTO events(data) VALUES (?)', json({ kind, ...fields, time: this.#clock() })).lastInsertRowid;
   }
 
-  call({ actor, role }, q) {
+  // Only the local service can supply the result of a build or file operation.
+  // Record it against the caller's original request in the same transaction as the change.
+  call({ actor, role }, q, completion) {
     check(validId(actor) && Object.hasOwn(ROLES, role) && q && typeof q.kind === 'string', 'forbidden', 'Expected an authenticated request');
     const read = Object.hasOwn(READS, q.kind);
-    check(read ? READS[q.kind].includes(role) : ROLES[role].includes(q.kind),
+    check(completion ? (role === 'agent' ? q.kind === 'verify' :
+      role === 'creator' && ['import','export','authorize'].includes(q.kind)) :
+      read ? READS[q.kind].includes(role) : ROLES[role].includes(q.kind),
       'forbidden', 'This role cannot perform that operation');
     if (!read || q.kind === 'operation') check(validId(q.opId), 'invalid_op', 'A stable opId is required');
     const result = this.#transaction(() => {
@@ -156,15 +164,28 @@ export class Ledger {
         check(read || key === previous.digest, 'op_conflict', 'Operation ID already used for a different request');
         // Reserve even a temporarily busy operation key. Retrying exactly the
         // same command may now succeed, but changing the payload cannot.
-        if (read || receipt.rejected?.code !== 'busy') return this.#reply(p, q.opId, receipt, true);
+        if (read || (receipt.pending ? completion?.begin : receipt.rejected?.code !== 'busy'))
+          return this.#reply(p, q.opId, receipt, true);
       }
       if (read) return { opId: q.opId, outcome: 'unknown', stillCurrent: false };
+      if (completion?.begin) {
+        if (q.kind==='verify' && p.batch?.actor===actor && p.batch.batchId===q.batchId && p.batch.epoch===q.epoch) {
+          delete p.batch.verificationId;
+          this.#save(p);
+        }
+        this.#run('INSERT OR REPLACE INTO receipts VALUES (?,?,?,?)', actor, q.opId, key, json({role,kind:q.kind,pending:true}));
+        return {outcome:'pending',opId:q.opId,replayed:false};
+      }
       // A failed domain check leaves no partial state but its terminal result
       // must survive reconnect. Infrastructure failures roll back the whole tx.
       this.#db.exec('SAVEPOINT operation');
       let receipt;
       try {
-        const applied = this.#write(p, actor, q);
+        if (completion?.error) {
+          const {code,message,detail}=completion.error;
+          throw new RequestError(code ?? 'verification_failed',message,detail);
+        }
+        const applied = this.#write(p, actor, completion?.action ?? q);
         this.#save(p);
         receipt = { role, kind: q.kind, applied };
       } catch (error) {
@@ -185,6 +206,7 @@ export class Ledger {
   }
 
   #reply(p, opId, receipt, replayed) {
+    if (receipt.pending) return {opId,outcome:'pending',replayed};
     const { kind, applied, rejected } = receipt;
     if (rejected) return { opId, outcome: rejected.code === 'busy' ? 'busy' : 'rejected', rejected, replayed, stillCurrent: false };
     let stillCurrent = true, current;
@@ -203,7 +225,8 @@ export class Ledger {
           applied: member(applied), current: { ...member(current), status: current.status } };
       }
     } else if (['claim', 'renew', 'verify'].includes(kind)) {
-      stillCurrent = p.batch?.batchId === applied.batchId && p.batch.epoch === applied.epoch;
+      stillCurrent = p.batch?.batchId === applied.batchId && p.batch.epoch === applied.epoch
+        && (kind !== 'verify' || p.batch.verificationId === applied.verificationId);
     } else if (['submit', 'rate', 'import'].includes(kind)) {
       stillCurrent = p.proposal?.proposalId === applied.proposalId && p.proposal.reviewSeq === applied.reviewSeq;
     } else if (['adopt', 'rollback'].includes(kind)) {
@@ -237,11 +260,20 @@ export class Ledger {
     const { projectId, versionId, generation, historyId, cursor, batch, proposal } = p;
     switch (q.kind) {
       case 'status':
-        return { projectId, historyId, versionId, generation, cursor, batch, proposal,
+        return { projectId, historyId, versionId, generation, cursor, batch, proposal, importedVersion:p.importedVersion,
           versions: this.#all('SELECT data FROM accepted ORDER BY generation').map(decode) };
-      case 'list': return this.#list(p, actor, role, q);
+      case 'list': {
+        const items = this.#all('SELECT number,data FROM feedback ORDER BY number').map(row => this.#view(p, row))
+          .filter(item => (!q.open || item.status === 'open') && (role !== 'agent' || item.status !== 'withdrawn'));
+        // One read transaction, one compact view per agent. No polling files or page tokens.
+        if (role === 'agent') this.#views.set(actor, { versionId, generation,
+          members: new Map(items.map(i=>[i.number,member(i)])) });
+        return { projectId, historyId, versionId, generation, cursor, items };
+      }
       case 'show': {
-        const item = this.#item(p, q.feedbackId);
+        const id = q.number === undefined ? q.feedbackId : this.#one('SELECT id FROM feedback WHERE number=?',q.number)?.id;
+        check(id, 'not_found', 'Feedback unavailable');
+        const item = this.#item(p, id);
         check(role !== 'agent' || item.status !== 'withdrawn', 'not_found', 'Feedback unavailable');
         if (!q.revisionId || q.revisionId === item.revisionId) return item;
         check(role !== 'agent' && uuid(q.revisionId), 'forbidden', 'Historical revision unavailable');
@@ -261,8 +293,8 @@ export class Ledger {
           proposals: this.#all('SELECT data FROM proposals ORDER BY rowid').map(decode),
           ...(q.feedbackId && { revisions: this.#all('SELECT data FROM revisions WHERE feedback=? ORDER BY rev', q.feedbackId).map(decode) }) };
       case 'events': {
-        check(q.historyId === historyId && integer(q.after) && q.after >= p.floor && q.after <= cursor,
-          'reset', 'Read the complete list before resuming events', { historyId, head: cursor, floor: p.floor });
+        check(q.historyId === historyId && integer(q.after) && q.after <= cursor,
+          'reset', 'Read the complete list before resuming events', { historyId, head: cursor });
         const limit = q.limit ?? 100;
         check(integer(limit) && limit > 0 && limit <= 500);
         const events = this.#all('SELECT seq,data FROM events WHERE seq>? ORDER BY seq LIMIT ?', q.after, limit)
@@ -270,47 +302,6 @@ export class Ledger {
         return { projectId, historyId, events, next: events.at(-1)?.seq ?? q.after, head: cursor };
       }
     }
-  }
-
-  #list(p, actor, role, q) {
-    const now = this.#clock();
-    for (const [id, s] of this.#snapshots) if (s.until <= now) this.#snapshots.delete(id);
-    let snap, start = 0, snapshot;
-    if (q.page != null) {
-      check(typeof q.page === 'string', 'snapshot_expired', 'Restart pagination');
-      const [key, token, extra] = q.page.split(':');
-      snapshot = key;
-      snap = this.#snapshots.get(key);
-      check(extra === undefined && snap && snap.actor === actor && snap.role === role && snap.positions.has(token)
-        && (q.open === undefined || q.open === snap.open) && (q.limit === undefined || q.limit === snap.limit),
-      'snapshot_expired', 'Restart pagination');
-      start = snap.positions.get(token);
-    } else {
-      const limit = q.limit ?? 100;
-      check(integer(limit) && limit > 0 && limit <= 500 && (q.open === undefined || typeof q.open === 'boolean'));
-      const items = this.#all('SELECT number,data FROM feedback ORDER BY number').map(row => this.#view(p, row))
-        .filter(item => (!q.open || item.status === 'open') && (role !== 'agent' || item.status !== 'withdrawn'));
-      snap = { items, actor, role, open: !!q.open, limit, positions: new Map(), tokens: new Map(), until: now + 300_000,
-        versionId: p.versionId, generation: p.generation, cursor: p.cursor };
-      snapshot = randomUUID();
-      if (items.length > limit) {
-        if (this.#snapshots.size >= 64) this.#snapshots.delete(this.#snapshots.keys().next().value);
-        this.#snapshots.set(snapshot, snap);
-      }
-    }
-    const end = start + snap.limit;
-    let page = null;
-    if (end < snap.items.length) {
-      if (!snap.tokens.has(end)) {
-        const token = randomUUID();
-        snap.tokens.set(end, token);
-        snap.positions.set(token, end);
-      }
-      const token = snap.tokens.get(end);
-      page = snapshot + ':' + token;
-    }
-    return { projectId: p.projectId, historyId: p.historyId, snapshot, page,
-      items: structuredClone(snap.items.slice(start, end)), versionId: snap.versionId, generation: snap.generation, cursor: snap.cursor };
   }
 
   #write(p, actor, q) {
@@ -341,24 +332,23 @@ export class Ledger {
       case 'park':
         return this.#decide(p, q);
       case 'rollback': return this.#rollback(p, q);
+      case 'authorize':
+        if (q.allowed) return {actor:q.targetActor,allowed:true};
+        // Revocation also relinquishes the active writer.
       case 'revoke': {
         check(validId(q.targetActor));
-        for (const [id, s] of this.#snapshots) if (s.actor === q.targetActor) this.#snapshots.delete(id);
+        this.#views.delete(q.targetActor);
         if (p.batch?.actor === q.targetActor) this.#release(p, 'revoked');
         this.#event(p, 'revoked', { actor: q.targetActor });
-        return { actor: q.targetActor };
+        return { actor: q.targetActor, allowed:false };
       }
       case 'exported':
         check(integer(q.generation) && validId(q.versionId)
           && this.#one('SELECT generation FROM accepted WHERE generation=? AND version=?', q.generation, q.versionId),
         'version_not_found', 'Export must refer to an accepted version');
         this.#event(p, 'exported', { generation: q.generation, versionId: q.versionId });
-        return { generation: q.generation, versionId: q.versionId };
-      case 'trim':
-        check(integer(q.through) && p.floor <= q.through && q.through <= p.cursor);
-        this.#run('DELETE FROM events WHERE seq<=?', q.through);
-        p.floor = q.through;
-        return { floor: p.floor };
+        return { generation: q.generation, versionId: q.versionId, path:q.destination };
+
     }
   }
 
@@ -405,10 +395,6 @@ export class Ledger {
         item = this.#item(p, feedbackId);
       }
       if (kind === 'withdraw') {
-        // No frozen agent page may return a freshly withdrawn item's evidence.
-        for (const [key, s] of this.#snapshots) {
-          if (s.role === 'agent' && s.items.some(x => x.feedbackId === feedbackId)) this.#snapshots.delete(key);
-        }
         return this.#store(p, item, 'withdrawn', kind);
       }
     }
@@ -488,6 +474,13 @@ export class Ledger {
   }
   #claim(p, actor, q) {
     this.#available(p);
+    if (q.numbers) {
+      const view = this.#views.get(actor);
+      check(view && Array.isArray(q.numbers), 'missing_list', '请先执行 feedback list');
+      const members=q.numbers.map(n=>view.members.get(n));
+      check(members.every(Boolean),'stale_feedback','请核对反馈编号并重新读取列表');
+      q={versionId:view.versionId,generation:view.generation,members};
+    }
     check(q.generation === p.generation && q.versionId === p.versionId, 'stale_base', 'Baseline changed',
       { versionId: p.versionId, generation: p.generation });
     check(Array.isArray(q.members) && q.members.length > 0 && q.members.length <= 500 &&
@@ -495,12 +488,12 @@ export class Ledger {
     const items = q.members.map(m => {
       const item = this.#item(p, m?.feedbackId);
       check(item.status === 'open' && m.head === item.head && m.revisionId === item.revisionId,
-        'stale_feedback', 'Member changed. Read a fresh snapshot.', member(item));
+        'stale_feedback', 'Member changed. Run feedback list again.', member(item));
       return item;
     });
     const batch = p.batch = { batchId: randomUUID(), actor, epoch: ++p.epoch, generation: p.generation,
       versionId: p.versionId, expiresAt: this.#clock() + this.#lease, members: [] };
-    batch.members = items.map(item => member(this.#store(p, item, 'claimed', 'claimed')));
+    batch.members = items.map(item => ({number:item.number,...member(this.#store(p, item, 'claimed', 'claimed'))}));
     this.#event(p, 'claim', impact(p));
     return batch;
   }
@@ -553,13 +546,14 @@ export class Ledger {
         const verified = { verificationId, batchId: b.batchId, epoch: b.epoch, generation: b.generation,
           actor: targetActor, sourceDigest, targetVersion, report, members: b.members };
         this.#run('INSERT INTO verifications VALUES (?,?)', verificationId, json(verified));
+        b.verificationId = verificationId;
         this.#event(p, 'verify', { batchId: b.batchId, verificationId });
         return verified;
       }
       case 'submit': {
         check(validId(q.verificationId));
         const verified = decode(this.#one('SELECT data FROM verifications WHERE id=?', q.verificationId));
-        check(verified && verified.actor === actor && verified.batchId === b.batchId && verified.epoch === b.epoch
+        check(verified && b.verificationId === q.verificationId && verified.actor === actor && verified.batchId === b.batchId && verified.epoch === b.epoch
           && verified.generation === p.generation && isDeepStrictEqual(verified.members, b.members),
         'stale_verification', 'Run verification for this batch and candidate');
         p.batch = null;
@@ -614,7 +608,10 @@ export class Ledger {
     check(version.sourceDigest === slot.sourceDigest && version.parent === p.versionId &&
       version.report?.ok === true && isDeepStrictEqual(version.report, slot.report),
     'verification_failed', 'Proposal no longer matches the verified artifact');
-    if (q.kind === 'adopt') this.#accept(p, version, { proposalId: slot.proposalId });
+    if (q.kind === 'adopt') {
+      if (!slot.batchId) p.importedVersion = version.versionId;
+      this.#accept(p, version, { proposalId: slot.proposalId });
+    }
     this.#finishProposal(p, q.kind);
     return { proposalId: slot.proposalId, versionId: p.versionId, generation: p.generation };
   }
@@ -630,13 +627,8 @@ export class Ledger {
       item.lastReview = { proposalId: slot.proposalId, targetVersion: slot.targetVersion, rating, note, decision };
       if (decision === 'park') this.#store(p, item, 'parked', decision);
       else if (decision === 'adopt' && rating === 'yes') this.#store(p, item, 'resolved', decision);
-      else if (['adopt', 'reject'].includes(decision) && rating === 'more') {
-        // Keep the prior revision's anchor in history. New text cannot pass
-        // as a new note at that old frame.
-        const next = { ...item, previousRevisionId: item.revisionId, rev: item.rev + 1, revisionId: randomUUID(),
-          text: note ?? item.text, anchor: null, noteId: null, evidence: null };
-        this.#store(p, next, 'open', decision, true);
-      } else this.#store(p, item, 'open', decision);
+      // A review changes disposition, not the original text or its evidence.
+      else this.#store(p, item, 'open', decision);
     }
     this.#event(p, decision, { proposalId: slot.proposalId, generation: p.generation });
   }

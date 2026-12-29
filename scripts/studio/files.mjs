@@ -100,7 +100,6 @@ export function deliver({ home, project, source, identity, request, onPhase = ()
   let job = exists(receipt) ? json(receipt) : null;
   if (job) {
     check(job.key === key, 'key_conflict');
-    if (job.done) return { path: dest, replayed: true };
   } else {
     check(!exists(dest), 'exists');
     const nonce = randomUUID();
@@ -126,7 +125,8 @@ export function deliver({ home, project, source, identity, request, onPhase = ()
       && fs.lstatSync(info).isFile() && JSON.stringify(json(info)) === JSON.stringify(job.identity)
       && manifest(path.join(dir, 'project')).digest === job.identity.sourceDigest, 'export_changed');
   }
-  if (exists(stage)) {
+  const replayed=!exists(stage);
+  if (!replayed) {
     check(!exists(dest), 'exists');
     match(stage);
     execFileSync('python3', ['-I', '-c', publish, stage, dest], { stdio: 'pipe', env: { PATH: '/usr/bin:/bin' } });
@@ -135,6 +135,5 @@ export function deliver({ home, project, source, identity, request, onPhase = ()
   check(exists(dest), 'export_missing');
   sync(parent);
   match(dest);
-  atomic(receipt, { ...job, done: true });
-  return { path: dest, replayed: false };
+  return { path: dest, replayed };
 }

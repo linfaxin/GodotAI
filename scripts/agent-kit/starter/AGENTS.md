@@ -4,7 +4,7 @@
 
 ## Studio 连续反馈
 
-在工程根目录运行 `"$KIT/tools/node_modules/.bin/godotai-studio" start --project .`。按终端说明连接创作者页，可在录制中连续打点、补字、批量发送和逐项验收。外部 Agent 用 `"$KIT/tools/node_modules/.bin/godotai-studio" status --agent local` 发起授权，只在领取返回的独立工作目录改动。查看 Kit 根目录的 `STUDIO.md` 了解授权、回放、验证计划和交接。不要把授权文件放进工程。
+在工程根目录运行 `"$KIT/tools/node_modules/.bin/godotai-studio" start --project .`。按终端说明连接创作者页，可在录制中连续打点、补字、批量发送和逐项验收。每个外部客户端设置独立名称，例如 `export GODOTAI_AGENT=codex`。用 `"$KIT/tools/node_modules/.bin/godotai-studio" status` 发起授权，再用 `feedback list --open` 查阅、按实际短号领取（如 `claim 1 2`）。只修改返回的工作目录，验证通过后提交。查看 Kit 根目录的 `STUDIO.md` 了解授权、回放、验证计划和交接。不要把授权文件放进工程。
 
 ## 先验证原版
 

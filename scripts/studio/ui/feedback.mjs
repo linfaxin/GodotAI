@@ -185,7 +185,7 @@ export function createFeedback(app) {
   }
   function modify(item,kind,tail,replacement) {
     const original=tail?.q.text ?? item.text
-    const anchor=tail?.q.anchor ?? item.anchor
+    const anchor=tail ? tail.q.anchor : item.anchor
     const text=textArea(original, item.question?'补充创作要求':'修改反馈')
     const isEdit=kind==='edit'
     const latest=isEdit && player.current()?.mark()

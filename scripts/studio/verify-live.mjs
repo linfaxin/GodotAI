@@ -52,6 +52,9 @@ try {
     const request={kind:'verify',batchId,epoch,plan,opId:randomUUID()};
     const {applied:verified}=await agent(actor,request);
     assert.equal((await agent(actor,request)).applied.verificationId,verified.verificationId);
+    assert.deepEqual(verified.report.regression,{cases:5,checks:104});
+    assert.deepEqual(fs.readdirSync(path.join(ctx.home,'scratch')),[]);
+    assert(!fs.readdirSync(path.join(ctx.home,'jobs'),{recursive:true}).some(f=>f.endsWith('.godotrecord')));
     console.log('Verified',i,verified.report.regression);
     let proposal=(await agent(actor,{kind:'submit',batchId,epoch,verificationId:verified.verificationId})).applied;
     const identity=()=>({proposalId:proposal.proposalId,targetVersion:proposal.targetVersion,generation,reviewSeq:proposal.reviewSeq});
@@ -59,6 +62,7 @@ try {
       rating:member.feedbackId===items[i].feedbackId?'yes':'more'})).applied;
     await user({kind:'adopt',...identity()});
     assert.equal(studio.status().generation,generation+1);
+    assert.equal((await user({kind:'status',inspect:true})).dirty,false);
     studio.close();
     studio=new StudioProject(ctx);
   }

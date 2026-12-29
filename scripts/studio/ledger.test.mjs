@@ -183,28 +183,24 @@ function suite() {
     db.close();
   });
 
-  test('a frozen page group and a bounded event stream leave no hole between list and wait', t => {
-    const { call, write, create, status } = fixture(t);
+  test('one consistent list, stale short-number claim and incremental reads', t => {
+    const { call, write, create } = fixture(t);
     const first = create(); create(); create();
-    const page = call(user, 'list', { limit: 2, open: true });
+    const list = call(agent, 'list', { open:true });
     write(user, 'withdraw', guard(first));
     create(); create();
-    assert.deepEqual(page.items.map(i => i.number), [1, 2]);
-    assert.throws(() => call(agent, 'list', { page: page.page }), { code: 'snapshot_expired' });
-    assert.throws(() => call(user, 'list', { page: page.page, open: false }), { code: 'snapshot_expired' });
-    const last = call(user, 'list', { page: page.page });
-    assert.deepEqual(last.items.map(i => i.number), [3]);
-    assert.equal(last.cursor, 3);
-    const get = after => call(agent, 'events', { historyId: page.historyId, after, limit: 2 });
+    assert.deepEqual(list.items.map(i => i.number), [1,2,3]);
+    assert.equal(list.cursor, 3);
+    assert.equal(call(agent,'show',{number:2}).feedbackId,list.items[1].feedbackId);
+    assert.throws(()=>write(agent,'claim',{numbers:[1,2]}),{code:'stale_feedback'});
+    assert.throws(()=>write(agent,'claim',{numbers:[4]}),{code:'stale_feedback'});
+    const get = after => call(agent, 'events', { historyId: list.historyId, after, limit: 2 });
     const r = get(3);
     assert.deepEqual(r.events.map(e => e.seq), [4, 5]);
     assert.deepEqual(r, get(3));
     assert.equal(r.head, 6);
     assert.equal(get(r.next).events[0].seq, 6);
     assert.equal(get(6).next, 6);
-    write(service, 'trim', { through: 6 });
-    assert.equal(status().cursor, 6);
-    assert.throws(() => get(5), { code: 'reset' });
     assert.throws(() => get(7), { code: 'reset' });
     assert.throws(() => call(agent, 'events', { after: 6, historyId: 'other' }), { code: 'reset' });
     create();
@@ -236,10 +232,10 @@ function suite() {
     assert.equal(takeover.epoch, 2);
     assert.equal(call(agent, 'claim', req).stillCurrent, false);
     assert.throws(() => write(agent, 'release', lease(batch)), { code: 'stale_lease' });
-    const page = call(B, 'list', { limit: 1 }).page;
+    call(B, 'list');
     write(service, 'revoke', { targetActor: 'B' });
     assert.equal(status().batch, null);
-    assert.throws(() => call(B, 'list', { page }), { code: 'snapshot_expired' });
+    assert.throws(() => write(B,'claim',{numbers:[1]}), { code: 'missing_list' });
     assert.throws(() => verify(takeover), { code: 'stale_lease' });
   });
 
@@ -301,6 +297,27 @@ function suite() {
     assert.equal(p.targetVersion, 'v13b');
   });
 
+  test('starting a new verification invalidates the old proof, restart settles the pending receipt', t => {
+    const file=temp(t);
+    const db=new Ledger(file,config);
+    const item=db.call(user,add()).applied;
+    const batch=db.call(agent,{kind:'claim',opId:id(),...base,members:[item]}).applied;
+    const request={kind:'verify',opId:id(),...lease(batch)};
+    const proof={...request,targetActor:agent.actor,verificationId:id(),targetVersion:'v13',
+      report:{ok:true},sourceDigest:'b'.repeat(64)};
+    db.call(agent,request,{begin:true});
+    db.call(agent,request,{action:proof});
+    const next={...request,opId:id()};
+    assert.equal(db.call(agent,next,{begin:true}).outcome,'pending');
+    assert.equal(db.call(agent,{kind:'operation',opId:request.opId}).stillCurrent,false);
+    assert.throws(()=>db.call(agent,{kind:'submit',opId:id(),...lease(batch),verificationId:proof.verificationId}),
+      {code:'stale_verification'});
+    db.close();
+    const restored=new Ledger(file,config);
+    t.after(()=>restored.close());
+    assert.equal(restored.call(agent,{kind:'operation',opId:next.opId}).rejected.code,'interrupted');
+  });
+
   test('review changes block stale edits and approvals. Parking and restoration block delayed withdrawals', t => {
     const { create, claim, write, rate, status, verify, submit, show } = fixture(t);
     const a = create(), b = create(), other = create();
@@ -324,15 +341,21 @@ function suite() {
   test('partial acceptance, old provenance, two rounds, stale rollback and generation ABA', t => {
     const { create, claim, write, call, rate, status, verify, submit, show } = fixture(t);
     const a = create(), b = create({ anchor, noteId: id() }), c = create(), d = create();
+    write(service, 'capture', { ...anchor, mode: 'live', through: 0 });
+    write(service, 'evidence', evidence(b));
     let p = submit(verify(claim(a, b, c)));
     p = rate(rate(p, a, 'yes'), b, 'more', '改成蓝色');
     const accepted = { ...review(p), opId: id() };
     write(user, 'adopt', accepted);
     assert.deepEqual([a, b, c, d].map(i => show(i).status), ['resolved', 'open', 'open', 'open']);
-    assert.equal(show(b).text, '改成蓝色');
-    assert.equal(show(b).rev, 2);
-    assert.equal(show(b).sourceVersion, 'v12');
-    assert.equal(show(b).anchor, null);
+    const handed = call({role:'agent',actor:'B'}, 'show', {feedbackId:b.feedbackId});
+    assert.equal(handed.text, b.text);
+    assert.equal(handed.lastReview.note, '改成蓝色');
+    assert.equal(handed.revisionId, b.revisionId);
+    assert.equal(handed.sourceVersion, 'v12');
+    assert.deepEqual(handed.anchor, anchor);
+    assert.equal(handed.evidence.digest, evidence(b).digest);
+    assert.notEqual(handed.head, b.head);
     assert.deepEqual(call(user, 'show', b).anchor, anchor);
     const rollback = { generation: 10, targetVersion: 'v12', targetGeneration: 9, impact: null };
     const next = claim(show(b));
@@ -356,7 +379,7 @@ function suite() {
     const p = rate(rate(submit(verify(claim(a, b))), a, 'yes'), b, 'more');
     write(user, 'reject', review(p));
     assert.equal(show(a).lastReview.rating, 'yes');
-    assert.equal(show(b).rev, 2);
+    assert.equal(show(b).revisionId, b.revisionId);
     assert.equal(status().generation, 9);
     const change = { generation: 9, sourceDigest: '7'.repeat(64), targetVersion: 'local1', report: { ok: true } };
     assert.throws(() => write(user, 'import', change), { code: 'forbidden' });

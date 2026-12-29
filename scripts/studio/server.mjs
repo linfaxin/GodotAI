@@ -138,19 +138,9 @@ export async function startServer({home,project,site,cli,port=0}) {
       const file=agentFile(home,q.targetActor);
       check(typeof q.allowed==='boolean' && typeof q.opId==='string' && q.opId,'invalid_permission');
       const agent=json(file);
-      const action=hash(q.opId);
-      const journal=path.join(home,'permissions',action);
-      if (fs.existsSync(journal)) {
-        const old=json(journal);
-        check(old.actor===agent.actor && old.allowed===q.allowed,'op_conflict');
-        return {replayed:true,allowed:agent.allowed};
-      }
-      if (!q.allowed) {
-        atomic(file,{...agent,allowed:false,token:token()});
-        studio.ledger.call({actor:'service',role:'service'},{kind:'revoke',targetActor:agent.actor,opId:'revoke:'+action});
-      } else atomic(file,{...agent,allowed:true,token:token()});
-      atomic(journal,{actor:agent.actor,allowed:q.allowed});
-      return {allowed:q.allowed};
+      const past=studio.ledger.call(creator,{kind:'operation',opId:q.opId});
+      if (past.outcome==='unknown') atomic(file,{...agent,allowed:q.allowed,token:token()});
+      return studio.ledger.call(creator,q,{action:q});
     }
     const assets=new Map();
     for (const file of fs.readdirSync(path.join(import.meta.dirname,'ui'))) {
@@ -216,12 +206,6 @@ export async function startServer({home,project,site,cli,port=0}) {
         check(name==='/call','not_found');
         const q=await receive(req);
         switch (q.kind) {
-          case 'operation': {
-            check(typeof q.opId==='string','invalid_op');
-            const file=path.join(home,'permissions',hash(q.opId));
-            if (fs.existsSync(file)) return send(res,200,{outcome:'applied',replayed:true,applied:json(file)});
-            return send(res,200,await studio.call(creator,q));
-          }
           case 'capture': return send(res,200,studio.ledger.call({role:'service',actor:'service'},q));
           case 'player': return send(res,200,await prepare(q.versionId));
           case 'permissions': return send(res,200,{agents:permissions()});

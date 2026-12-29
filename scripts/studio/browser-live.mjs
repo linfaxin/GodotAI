@@ -14,7 +14,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(),'studio-live-'));
 const cli = path.join(kit,'tools/node_modules/.bin/godotai-studio');
 const project = path.join(root,'Store Jump');
 fs.cpSync(path.join(kit,'starter'),project,{recursive:true});
-const opts = ['--project',project,'--state',path.join(root,'state'),'--json'];
+const opts = ['--project',project,'--state',path.join(root,'state'),'--agent','demo','--json'];
 const agent=(...args)=>{
   const result=spawnSync(cli,[...opts,...args],{encoding:'utf8',timeout:180000});
   if(result.status) throw Error(result.stderr);

@@ -19,27 +19,18 @@ function notice(source,text) {
   $('notice').hidden=!next
 }
 let readSequence=0, uiSequence=0
-async function refresh() {
+async function refresh(inspect=false) {
   const seq=++readSequence
-  const status=await call({kind:'status'})
+  const status=await call({kind:'status',inspect})
   if (app.status && (app.status.historyId!==status.historyId || app.status.projectId!==status.projectId))
     throw Error('当前服务的项目身份已经改变，请重新打开 Studio。')
   if (!app.db) app.db=await openJournal(status)
   if (!app.status || status.cursor!==app.cursor) {
-    const items=[]
-    let page=null, snapshot, cursor
-    do {
-      const result=await call({kind:'list',...(page&&{page})})
-      if (result.historyId!==status.historyId || (snapshot && snapshot!==result.snapshot)) throw Error('列表已过期，请重新获取。')
-      items.push(...result.items)
-      page=result.page
-      snapshot=result.snapshot
-      cursor=result.cursor
-    } while(page)
+    const result=await call({kind:'list'})
+    if (result.historyId!==status.historyId) throw Error('服务已切换工程，请重新打开。')
     if (seq!==readSequence) return
-    app.items=items
-    // A mutation while paging should force a fresh status on the next tick.
-    app.cursor=Math.min(status.cursor,cursor)
+    app.items=result.items
+    app.cursor=Math.min(status.cursor,result.cursor)
   }
   if (seq!==readSequence) return
   app.status=status
@@ -107,7 +98,7 @@ async function tick() {
 }
 async function init() {
   try {
-    await refresh()
+    await refresh(true)
     await app.player.recoverLast(app.db)
     addEventListener('online',wake)
     wake()

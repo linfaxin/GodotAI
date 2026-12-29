@@ -61,34 +61,60 @@ try {
   for(const [i,name] of ['first','second'].entries()) {
     assert.throws(()=>agent(name,'status'),/unauthorized/);
     await call({kind:'authorize',targetActor:name,allowed:true});
-    const {generation,versionId,snapshot,items}=agent(name,'feedback','list','--open');
+    const {generation,items}=agent(name,'feedback','list','--open');
     assert.equal(items.length,2-i);
-    const claim=['claim','--snapshot',snapshot,'--base',versionId,'--generation',String(generation),
-      '--items',items.map(m=>m.number+'@'+m.rev).join(','),'--op','claim-1'];
-    const {workspace,applied:{batchId,epoch}}=agent(name,...claim);
+    if (i===1) {
+      assert.equal(items[0].text,'分数改为 Points');
+      assert.equal(items[0].lastReview.note,'请再往左移一些');
+    }
+    const claim=['claim',...items.map(m=>String(m.number)),'--op','claim-1'];
+    const {workspace}=agent(name,...claim);
     assert.equal(agent(name,...claim).workspace,workspace);
     const file=path.join(workspace,'game/src/App.tsx');
     const previous=fs.readFileSync(file,'utf8');
     if (i===1) assert(previous.includes('text="Goal"'));
     fs.writeFileSync(file,i===0?previous.replace('Jump target','Goal'):previous.replace('Score ','Points '));
     const plan=path.join(root,'plan.json');
-    fs.writeFileSync(plan,JSON.stringify({items:items.map(({revisionId,feedbackId})=>({
-      revisionId,feedbackId,mode:'manual',reason:'请核对文字和位置'}))}));
-    const batch=['--batch',batchId,'--epoch',String(epoch)];
-    const job=agent(name,'verify',...batch,'--op','verify-1','--plan',plan);
+    fs.writeFileSync(plan,JSON.stringify({items:items.map(({number})=>({
+      number,mode:'manual',reason:'请核对文字和位置'}))}));
+    agent(name,'renew');
+    const tests=path.join(workspace,'tests/jump.json');
+    const suite=JSON.parse(fs.readFileSync(tests));
+    const jump=suite.tests.find(t=>t.name==='jump');
+    const extra={at:1,field:'/store/jumpHeld',equals:true};
+    if (i===0) {
+      const checks=jump.checks;
+      jump.checks=checks.filter(c=>c.field!=='/store/jumps');
+      fs.writeFileSync(tests,JSON.stringify(suite));
+      assert.throws(()=>agent(name,'verify','--plan',plan),/protected_test/);
+      jump.checks=[...checks,extra];
+      // An until step is itself an assertion. Such cases need no separate checks array.
+      suite.tests.push({name:'wait-for-jump',project:jump.project,entry:jump.entry,
+        steps:[{steps:1,input:[{action:'jump',pressed:true}]},{steps:2,until:{path:'/jumps',equals:1}}]});
+      fs.writeFileSync(tests,JSON.stringify(suite));
+    } else {
+      assert(jump.checks.some(c=>c.field===extra.field && c.at===extra.at && c.equals===true));
+      const correct=fs.readFileSync(file,'utf8');
+      fs.writeFileSync(file,correct.replace('draft.jumps++','draft.jumps+=99'));
+      assert.throws(()=>agent(name,'verify','--plan',plan),/verification_failed/);
+      fs.writeFileSync(file,correct);
+    }
+    assert.throws(()=>agent(name,'submit'),/verification_required/);
+    const job=agent(name,'verify','--op','verify-1','--plan',plan);
     const {verificationId,report}=job.applied;
     assert.equal(report.ok,true);
     assert.equal(agent(name,'operation','show','verify-1').applied.verificationId,verificationId);
-    const candidate=agent(name,'candidate','submit',...batch,'--op','offer-1','--verification',verificationId).applied;
+    const candidate=agent(name,'submit').applied;
     const {proposalId,targetVersion}=candidate;
     const decision={proposalId,targetVersion,generation};
     let reviewSeq=candidate.reviewSeq;
     for(const [idx,m] of items.entries()) {
-      const vote=await call({kind:'rate',...decision,reviewSeq,feedbackId:m.feedbackId,rating:idx===0?'yes':'more'});
+      const vote=await call({kind:'rate',...decision,reviewSeq,feedbackId:m.feedbackId,rating:idx===0?'yes':'more',note:idx===0?'':'请再往左移一些'});
       reviewSeq=vote.applied.reviewSeq;
     }
     assert.equal((await post({kind:'adopt',...decision,reviewSeq:0,opId:randomUUID()})).ok,false);
     await call({kind:'adopt',...decision,reviewSeq});
+    assert.equal((await call({kind:'status',inspect:true})).dirty,false);
     await call({kind:'authorize',targetActor:name,allowed:false});
     assert.throws(()=>agent(name,'status'),/unauthorized/);
     const old=credentials.token;
