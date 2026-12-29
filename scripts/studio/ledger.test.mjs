@@ -410,6 +410,19 @@ function suite() {
     assert.equal(show(item).lastReview.note, '只调整起步');
   });
 
+  test('feedback history reads only its revisions, project history retains versions and proposals', t => {
+    const { create, claim, write, call, verify, submit } = fixture(t);
+    const first = create(), other = create();
+    const edited = write(user, 'edit', { ...guard(first), revisionId: id(), text: '再高一点' });
+    write(user, 'adopt', review(submit(verify(claim(other)))));
+    const history = call(user, 'history', { feedbackId: first.feedbackId });
+    assert.deepEqual(Object.keys(history), ['revisions']);
+    assert.deepEqual(history.revisions.map(r => r.revisionId), [first.revisionId, edited.revisionId]);
+    const project = call(user, 'history');
+    assert.equal(project.proposals.length, 1);
+    assert.equal(project.versions.length, 2);
+  });
+
   test('partial acceptance, old provenance, two rounds, stale rollback and generation ABA', t => {
     const { create, claim, write, call, rate, status, verify, submit, show } = fixture(t);
     const a = create(), b = create({ anchor, noteId: id() }), c = create(), d = create();

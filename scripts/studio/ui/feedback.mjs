@@ -1,5 +1,6 @@
 import {call} from '/api.js'
 import {evidenceTask} from './outbox.mjs'
+import {previousReview} from './reviews.mjs'
 import {$,action,bind,el,row,para,note,textArea,details,clock,explain,modal,closeModal,confirm,toast,problem} from './widgets.mjs'
 const labels={open:'等待读取',claimed:'处理中',review:'待验收',parked:'已搁置',withdrawn:'已撤回',resolved:'已解决',clarify:'待补充',recheck:'待复核'}
 const verbs={add:'新意见',edit:'改写',withdraw:'撤回',restore:'恢复',resolve:'确认解决'}
@@ -290,7 +291,7 @@ export function createFeedback(app) {
     node.dataset.feedbackId=q.feedbackId
     return node
   }
-  function card(item,job) {
+  function card(item,job,canResolve) {
     const {status,sourceVersion,anchor,feedbackId}=item
     const missing=anchor && !item.evidence && status!=='withdrawn' && (!job || job.error)
     const state=item.evidence?'现场可读':!anchor?'全局':status==='withdrawn'?'已停止补交':missing?'需补现场':'现场准备中'
@@ -298,11 +299,7 @@ export function createFeedback(app) {
     node.dataset.feedbackId=feedbackId
     if (item.question) node.append(para(item.question,'warn'))
     if (item.evidence?.anchor?.derived)node.append(note('来自中断录制的已保存副本。'))
-    const review=item.lastReview
-    if (review?.rating || review?.note) {
-      node.append(note('上次评价 · '+review.targetVersion+' · '+(review.rating==='yes'?'满意':review.rating==='more'?'继续改':'暂不评价')))
-      if (review.note)node.append(para(review.note))
-    }
+    node.append(...previousReview(item.lastReview))
     if (missing) node.append(para(job?.error || '本页没有补交任务，可在原录制浏览器重试。','warn'),action('重试取证',async()=>{
       if (job)await app.db.patch(job.id,{error:null,nextAttempt:0,failures:0})
       else await app.db.put(await evidenceTask(item,call))
@@ -318,13 +315,18 @@ export function createFeedback(app) {
       if (item.question)tools.append(action('答复',()=>modify(item,'answer')))
       tools.append(action('修改',()=>modify(item,'edit')),
         action('撤回',()=>modify(item,'withdraw'),'flat'))
-      if (status==='open')tools.append(action('已满足',()=>{
-        const generation=app.status.generation
-        confirm('确认当前版本已满足？',[para(item.text),note('确认后将从待办中移除，仍可从历史恢复。')],'确认解决',async()=>{
-          await app.reviews.write({kind:'resolve',feedbackId,head:item.head,impact:item.impact,generation})
-          closeModal()
-        })
-      },'flat'))
+      if (status==='open') {
+        const resolve=action('已满足',()=>{
+          const {generation,versionId}=app.status
+          confirm('确认已采纳版 '+versionId+' 已满足要求？',[para(item.text),note('确认后将从待办中移除，仍可从历史恢复。')],'确认解决',async()=>{
+            if (player.version()!==versionId)throw Error('试玩版本已变化，请切回已采纳版再确认。')
+            await app.reviews.write({kind:'resolve',feedbackId,head:item.head,impact:item.impact,generation})
+            closeModal()
+          })
+        },'flat')
+        resolve.disabled=!canResolve
+        tools.append(resolve)
+      }
     } else tools.append(action('恢复待办',()=>modify(item,'restore')))
     tools.append(action('历史',async()=>{
       const {revisions}=await call({kind:'history',feedbackId})
@@ -380,7 +382,8 @@ export function createFeedback(app) {
       drafts.delete(d.id)
       previous=''
     }
-    const key=JSON.stringify([filter,items,rows.map(r=>r.type==='draft'?[r.id]:r)])
+    const canResolve=player.version()===app.status.versionId
+    const key=JSON.stringify([filter,canResolve,items,rows.map(r=>r.type==='draft'?[r.id]:r)])
     if (key===previous) {updateSend();return}
     previous=key
     for(const [id,cell] of drafts) if(!local.some(d=>d.id===id)) {
@@ -393,9 +396,11 @@ export function createFeedback(app) {
       for(const d of local)nodes.push(drafts.get(d.id).node)
       for(const chain of queued.values())nodes.push(queuedCard(chain))
     }
+    if (!canResolve && ['all','open'].includes(filter) && received.some(i=>i.status==='open'))
+      nodes.push(para('试玩版本与已采纳版不同。请切回已采纳版后再确认「已满足」。','warn'))
     for(const item of received) {
       const status=finalStates.has(item.status)?'archive':['clarify','review'].includes(item.status)?'review':'open'
-      if (filter==='all'||status===filter)nodes.push(card(item,rows.find(r=>r.type==='evidence'&&r.feedbackId===item.feedbackId)))
+      if (filter==='all'||status===filter)nodes.push(card(item,rows.find(r=>r.type==='evidence'&&r.feedbackId===item.feedbackId),canResolve))
     }
     if (!nodes.length)nodes.push(para(count?'这里暂时没有反馈。':'游戏中点击「标记此刻」，稍后回来填写。\n也可以直接提出全局建议。','empty'))
     // Keep the live textarea node and selection intact when a server poll updates the list.

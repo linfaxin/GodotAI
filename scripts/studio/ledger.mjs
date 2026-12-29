@@ -288,9 +288,12 @@ export class Ledger {
         return verified;
       }
       case 'history':
+        if (q.feedbackId !== undefined) {
+          check(uuid(q.feedbackId), 'invalid_id', 'Expected feedback UUID');
+          return { revisions: this.#all('SELECT data FROM revisions WHERE feedback=? ORDER BY rev', q.feedbackId).map(decode) };
+        }
         return { versions: this.#all('SELECT data FROM accepted ORDER BY generation').map(decode),
-          proposals: this.#all('SELECT data FROM proposals ORDER BY rowid').map(decode),
-          ...(q.feedbackId && { revisions: this.#all('SELECT data FROM revisions WHERE feedback=? ORDER BY rev', q.feedbackId).map(decode) }) };
+          proposals: this.#all('SELECT data FROM proposals ORDER BY rowid').map(decode) };
     }
   }
 

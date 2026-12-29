@@ -5,7 +5,7 @@ import {$,bind,toast,clock,icon,closeModal,confirm,para,note} from './widgets.mj
 const run = (id, visible) => { $(id).hidden=!visible }
 export function createPlayer(app) {
   let main,trial,finished=false,waiting=false,closing=false,uploading,drawerPause,previewPause
-  let loadingRun,nearLimit=false,activeRecovery
+  let nearLimit=false,activeRecovery
   const current = () => trial || (finished ? null : main)
   const status = () => current()?.status()
   const version = () => status()?.versionId || app.status.versionId
@@ -86,8 +86,6 @@ export function createPlayer(app) {
     $('preparing').lastElementChild.textContent='准备试玩 '+versionId+'…'
     paint()
     const target=$(preview?'trial':'stage')
-    const ticket={}
-    loadingRun=ticket
     try {
       if (!preview) await disposeMain()
       else if (current()?.status().recording&&!main.status().paused) {
@@ -104,7 +102,6 @@ export function createPlayer(app) {
           if (state?.error&&state.runId===status()?.runId)app.notice('game',state.error)
         },
       })
-      if (loadingRun!==ticket) {await runtime.close();return}
       if (preview) trial=runtime
       else { main=runtime;finished=false;nearLimit=false }
       if (record) {

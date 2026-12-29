@@ -179,6 +179,56 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.waitForSelector('#mark:visible')
 })
 
+test('a follow-up shows the last review and cannot resolve other feedback against a preview',async t=>{
+  const {page,ledger,items,status}=await fixture(t)
+  const write=(who,kind,data)=>ledger.call(who,{kind,opId:randomUUID(),...data}).applied
+  const [move,other]=['加快地面移动','跳台太难'].map(text=>write(creator,'add',{
+    sourceVersion:'v12',feedbackId:randomUUID(),revisionId:randomUUID(),text}))
+  function propose(targetVersion) {
+    const {versionId,generation}=status()
+    const members=items().filter(i=>i.feedbackId===move.feedbackId)
+    const {batchId,epoch}=write(agent,'claim',{versionId,generation,members})
+    const verificationId=randomUUID()
+    write(service,'verify',{batchId,epoch,targetActor:agent.actor,verificationId,
+      targetVersion,sourceDigest:'5'.repeat(64),report:{ok:true}})
+    return write(agent,'submit',{batchId,epoch,verificationId})
+  }
+  const {proposalId,generation,targetVersion,reviewSeq}=propose('v13')
+  const note='只调起步，保留空中横移速度'
+  const rated=write(creator,'rate',{proposalId,generation,targetVersion,reviewSeq,
+    feedbackId:move.feedbackId,rating:'more',note})
+  write(creator,'adopt',{proposalId,generation,targetVersion,reviewSeq:rated.reviewSeq})
+  propose('v14')
+  await page.click('#candidate')
+  const review=page.locator('#content article')
+  await review.getByText(note,{exact:true}).waitFor()
+  assert.match(await review.innerText(),/上次评价 · v13 · 继续改/)
+  assert.equal(await review.locator('textarea').inputValue(),'')
+  await page.getByText('采纳整版',{exact:true}).click()
+  await review.getByText(note,{exact:true}).waitFor()
+  assert.match(await review.innerText(),/本轮 · 暂不评价/)
+  await page.click('#dismiss')
+  await page.click('#candidate')
+  await page.getByRole('button',{name:'试玩',exact:true}).click()
+  await page.waitForSelector('#trial iframe')
+  await page.click('#feedback')
+  const card=page.locator('[data-feedback-id="'+other.feedbackId+'"]')
+  const resolve=card.getByText('已满足',{exact:true})
+  await page.getByText(/试玩版本与已采纳版不同/).waitFor()
+  assert.equal(await resolve.isDisabled(),true)
+  await page.click('#candidate')
+  await page.getByText('退回',{exact:true}).click()
+  await page.getByText('确认退回重做').click()
+  await page.waitForSelector('#candidate',{state:'hidden'})
+  assert.equal(items().find(i=>i.feedbackId===other.feedbackId).status,'open')
+  assert.equal(await resolve.isDisabled(),true)
+  await page.click('#finish')
+  await resolve.click()
+  assert.match(await page.locator('#heading').innerText(),/已采纳版 v13/)
+  await page.getByText('确认解决',{exact:true}).click()
+  await card.getByText(/已解决/).waitFor()
+})
+
 test('ratings share one sequence and a late response cannot erase newer typing',async t=>{
   const {page,ledger,status}=await fixture(t)
   const {versionId,generation}=status()
