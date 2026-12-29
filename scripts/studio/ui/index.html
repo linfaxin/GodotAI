@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>GodotAI Studio</title>
+  <link rel="stylesheet" href="./studio.css">
+  <link rel="icon" href="./symbol.svg">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><img src="./symbol.svg" alt="" width="30" height="30">GodotAI <span>Studio</span></div>
+    <div class="project"><strong id="title">本机工程</strong> <span id="version"></span></div>
+    <nav>
+      <button id="candidate" class="highlight" hidden>新版可试玩</button>
+      <span id="connection" role="status">正在连接</span>
+      <button id="history" class="flat" data-icon="history">版本</button>
+      <button id="access" class="flat" data-icon="link">外部工具</button>
+    </nav>
+  </header>
+  <div id="notice" class="notice" role="status" hidden></div>
+  <main>
+    <section id="player" aria-label="试玩">
+      <div id="viewport">
+        <div id="stage" hidden></div>
+        <div id="trial" hidden></div>
+        <div id="intro">
+          <div class="launch">
+            <img class="art" src="./jump.svg" alt="">
+            <div class="launch-copy">
+              <div class="overline"><i></i> 本机试玩</div>
+              <h1 id="name">打开工程</h1>
+              <p id="path" class="source"></p>
+              <p id="description">正在核对本机项目与运行环境…</p>
+              <div id="changed" hidden></div>
+              <div class="launch-controls">
+                <button id="record" data-icon="record" class="primary" disabled>录制试玩</button>
+                <button id="play" data-icon="play" disabled>仅试玩</button>
+              </div>
+              <p id="startError" role="alert"></p>
+            </div>
+          </div>
+          <div class="footnote" id="privacy">录制在本机保存操作、游戏状态、工程和存档。仅试玩时可以提交文字建议。<br>请使用常用浏览器。隐身窗口关闭、清理站点数据或更换浏览器可能导致未送达内容丢失。</div>
+        </div>
+        <div id="preparing" hidden role="status"><div class="spinner"></div><span>正在启动游戏…</span></div>
+        <div id="toast" role="status" hidden></div>
+      </div>
+      <footer class="controls">
+        <div id="run" hidden><span id="playing"></span><span id="capture"></span></div>
+        <button id="pause" class="flat" data-icon="pause" hidden>暂停</button>
+        <button id="finish" class="flat" data-icon="stop" hidden>结束本局</button>
+        <span id="totals" class="totals"></span>
+        <button id="mark" data-icon="pin" class="primary" hidden>标记此刻</button>
+        <button id="feedback" data-icon="bubble" aria-expanded="false" aria-controls="drawer">反馈 <span id="count">0</span></button>
+      </footer>
+    </section>
+    <aside id="drawer" aria-label="反馈" hidden>
+      <div class="panel-head"><h2>试玩反馈</h2><button id="return" class="flat" data-icon="close">返回游戏</button></div>
+      <div class="tools">
+        <button id="global" data-icon="plus">全局建议</button>
+        <select id="filter" aria-label="筛选反馈">
+          <option value="all">全部反馈</option>
+          <option value="local">草稿与待同步</option>
+          <option value="open">待处理</option>
+          <option value="review">待我确认</option>
+          <option value="archive">已完成与搁置</option>
+        </select>
+      </div>
+      <div id="editHint" hidden></div>
+      <div id="queue" aria-label="反馈列表"></div>
+      <div class="send-bar">
+        <p id="delivery" role="status"></p>
+        <button id="send" class="primary" data-icon="send" disabled>发送已填写的反馈</button>
+      </div>
+    </aside>
+  </main>
+  <dialog id="modal" aria-labelledby="heading">
+    <div class="panel-head"><h2 id="heading"></h2><button id="dismiss" class="flat" data-icon="close" aria-label="关闭"></button></div>
+    <div id="content"></div>
+    <div id="actionError" role="alert" hidden></div>
+    <div id="actions"></div>
+  </dialog>
+  <noscript>请在 Chromium 中启用 JavaScript 以使用 Studio。</noscript>
+</body>
+</html>

@@ -685,7 +685,7 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
       case 'observations': return archive.observations(request.path, 0, request.step);
       case 'observations-at': return archive.observationsAt(request.timeline, request.step, request.beforeId, request.frameId);
       case 'feedback-at': return archive.feedbackAt(request.path, request.step, request.beforeId, request.frameId);
-      case 'add-feedback': return captureWrites.annotate(() => archive.addFeedback(request.timeline, request.step, request.text, request.frameId));
+      case 'add-feedback': return captureWrites.annotate(() => archive.addFeedback(request.timeline, request.step, request.text, request.frameId, request.feedbackId));
       case 'excerpt': return archive.excerpt(request.selection, async () => { await yieldTask(); check(id); });
       case 'asset': {
         const asset = await archive.asset(request.path);

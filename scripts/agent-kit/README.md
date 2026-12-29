@@ -2,6 +2,10 @@
 
 面向 Linux x86_64 和 Node 24。把 Godot 4.8 Full/debug 站点、编译器、试玩工具和一个可编辑的 Store Jump 工程装在同一个压缩包里。使用者需准备 Chromium 及其系统库。
 
+## Studio 连续反馈
+
+在工程根目录运行 `"$KIT/tools/node_modules/.bin/godotai-studio" start --project .`。按终端说明连接创作者页，可在录制中连续打点、补字、批量发送和逐项验收。外部 Agent 用 `"$KIT/tools/node_modules/.bin/godotai-studio" status --agent local` 发起授权，只在领取返回的独立工作目录改动。查看 Kit 根目录的 `STUDIO.md` 了解授权、回放、验证计划和交接。不要把授权文件放进工程。
+
 ## 生成开发包
 
 在仓库根目录运行。使用项目指定的 pnpm 10.11 和 npm。首次安装与打包需要依赖源或已填充的本地缓存。

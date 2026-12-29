@@ -26,6 +26,8 @@ import { matchesRootPoint, sceneQuery, verifiedScene } from './playtest-render.m
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
 
+export { publishPlaytestClip };
+
 const withDryRun = (result, trial) => trial ? { ...result, ...dryRunOutput(trial) } : result;
 
 export async function readPlaytestArchive(filename, {

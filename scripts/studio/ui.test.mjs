@@ -1,0 +1,289 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { chromium } from '../../apps/playground/node_modules/playwright/index.mjs'
+import { Ledger } from './ledger.mjs'
+
+// Exercise real DOM, keyboard input, IndexedDB, HTTP adapter and project ledger.
+// Stub only the game and transfer at the browser boundary. The Kit's end-to-end
+// run separately checks the engine, archive, filesystem and authentication.
+const runtime = `
+export function startStudioRuntime({container,versionId,projectId,record}){
+  const frame=document.createElement('iframe')
+  frame.src='http://127.0.0.1:9901/game'
+  container.replaceChildren(frame)
+  const state={projectId,versionId,runId:crypto.randomUUID(),received:12,committed:4,recording:record,paused:false,
+    ...(record&&{recordingId:crypto.randomUUID(),captureId:1,archiveId:crypto.randomUUID()})}
+  return {
+    status:()=>({...state}),mark:()=>({...state,step:12,precision:'near',timeline:'original'}),
+    saveNote(mark,noteId){state.committed=12;return {...mark,frameId:'frame12',noteId}},
+    snapshot:()=>({through:12,file:new File(['stub'],'test.godotrecord')}),
+    readFrame:({step})=>({step,frameId:'frame'+step,store:{x:7},assertions:{won:false}}),
+    pause(){state.paused=true},resume(){state.paused=false},end(){state.recording=false},
+    close(){frame.remove()},focus(){frame.focus()}
+  }
+}
+export function recoverStudioRecording(mark){return {status:()=>({...mark,committed:12,recording:false}),close(){}}}
+`
+const controller='http://127.0.0.1:9900'
+const creator={actor:'creator',role:'creator'}
+const service={actor:'service',role:'service'}
+const agent={actor:'test',role:'agent'}
+async function fixture(t) {
+  const errors=[]
+  const ledger=new Ledger(':memory:',{projectId:'store-jump',versionId:'v12',sourceDigest:'3'.repeat(64)})
+  const browser=await chromium.launch({headless:true,executablePath:process.env.BROWSER_EXECUTABLE||'/usr/bin/chromium'})
+  const page=await browser.newPage({viewport:{width:1330,height:830}})
+  page.setDefaultTimeout(15000)
+  page.on('pageerror',err=>errors.push(err.message))
+  const seen=[]
+  const items=()=>ledger.call(creator,{kind:'list'}).items
+  const status=()=>ledger.call(creator,{kind:'status'})
+  t.after(async()=>{
+    await browser.close()
+    ledger.close()
+    assert.deepEqual(errors,[])
+  })
+  let allowed=false
+  await page.route('**/*',async route=>{
+    const req=route.request(),{pathname}=new URL(req.url())
+    const file=pathname==='/'?'index.html':pathname.slice(1)
+    if(pathname==='/game')return route.fulfill({contentType:'text/html',body:'<canvas tabindex="0"></canvas>'})
+    if(pathname==='/runtime.js')return route.fulfill({contentType:'text/javascript',body:runtime})
+    if(pathname==='/instance')return route.fulfill({json:{instance:'i1'}})
+    if(pathname==='/call'||pathname==='/archive'){
+      const send=json=>route.fulfill({json})
+      try {
+        if(pathname==='/archive'){
+          const bytes=req.postDataBuffer()
+          const notes=JSON.parse(bytes.subarray(4,4+bytes.readUInt32BE()))
+          for(const n of notes) ledger.call(service,{kind:'evidence',opId:randomUUID(),...n,digest:'4'.repeat(64),through:12})
+          return send({saved:notes.map(n=>n.noteId)})
+        }
+        const q=JSON.parse(req.postData())
+        seen.push(q)
+        if(q.kind==='player')return send({base:'/example/'})
+        if(q.kind==='permissions')return send({agents:[{actor:'test',allowed}]})
+        if(q.kind==='authorize'){allowed=q.allowed;return send({allowed})}
+        if(q.kind==='status')return send({...status(),projectPath:'/demo/Store Jump',cli:'studio status',changedFiles:['game/src/App.tsx']})
+        return send(ledger.call(q.kind==='capture'?service:creator,q))
+      }catch(e){return route.fulfill({status:400,json:{message:e.message,code:e.code||'invalid'}})}
+    }
+    const contentType=file.endsWith('svg')?'image/svg+xml':file.endsWith('css')?'text/css':file.endsWith('html')?'text/html':'text/javascript'
+    const url=new URL(['api.js','capture.mjs'].includes(file)?file:'ui/'+file,import.meta.url)
+    return route.fulfill({contentType,body:await readFile(url)})
+  })
+  await page.goto(controller)
+  await page.locator('#studio-access').setInputFiles({name:'studio-access.json',mimeType:'application/json',
+    buffer:Buffer.from(JSON.stringify({origin:controller,instance:'i1',token:'mock'}))})
+  await page.waitForSelector('#record:enabled')
+  return {page,ledger,items,status,seen}
+}
+
+test('play, mark twice while moving, one global suggestion, per-note evidence and independent candidate preview',async t=>{
+  const {page,ledger,items,status}=await fixture(t)
+  await page.click('#record')
+  const canvas=page.frameLocator('#stage iframe').locator('canvas')
+  await canvas.click()
+  await page.keyboard.down('ArrowRight')
+  await page.click('#mark')
+  await page.click('#mark')
+  await page.keyboard.up('ArrowRight')
+  assert.equal(await page.evaluate(()=>document.activeElement.tagName),'IFRAME')
+  await page.waitForFunction(()=>document.querySelector('#count').textContent==='2')
+  await page.click('#feedback')
+  await page.getByText('暂停书写').click()
+  await page.locator('.draft textarea').nth(0).fill('跳台太难')
+  await page.locator('.draft textarea').nth(1).fill('第一跳高度别变')
+  await page.click('#global')
+  await page.locator('.draft textarea').nth(2).fill('背景亮一点')
+  await page.keyboard.press('Enter')
+  assert.equal(items().length,0)
+  await page.locator('#send').evaluate(button=>{button.click();button.click()})
+  await page.waitForFunction(()=>document.querySelectorAll('[data-feedback-id]').length===3&&document.querySelector('#queue').innerText.split('现场可读').length===3)
+  assert.equal(items().length,3)
+  const [a,b]=items().filter(v=>v.anchor)
+  assert.notEqual(a.noteId,b.noteId)
+  assert.equal(a.evidence.anchor.frameId,b.evidence.anchor.frameId)
+  assert.equal(items().filter(v=>!v.anchor).length,1)
+  await page.click('#return')
+  await page.waitForFunction(()=>document.querySelector('#capture').textContent.includes('录制中'))
+  const {versionId,generation}=status()
+  const batch=ledger.call(agent,{kind:'claim',opId:randomUUID(),versionId,generation,members:[a,b]}).applied
+  const {batchId,epoch}=batch
+  ledger.call(service,{kind:'verify',opId:randomUUID(),batchId,epoch,targetActor:agent.actor,
+    verificationId:'test1',targetVersion:'v13',sourceDigest:'5'.repeat(64),report:{ok:true}})
+  ledger.call(agent,{kind:'submit',opId:randomUUID(),batchId,epoch,verificationId:'test1'})
+  await page.click('#candidate')
+  await page.getByRole('button',{name:'试玩',exact:true}).click()
+  await page.waitForSelector('#trial iframe')
+  assert.equal(await page.locator('#stage iframe').count(),1)
+  assert.equal(await page.locator('#mark').isVisible(),false)
+  await page.click('#finish')
+  await page.click('#candidate')
+  const cards=page.locator('#content article')
+  await cards.nth(0).locator('textarea').fill('第二跳延长一点')
+  const {proposalId,targetVersion,reviewSeq}=status().proposal
+  ledger.call(creator,{kind:'rate',opId:randomUUID(),proposalId,targetVersion,generation,reviewSeq,
+    feedbackId:b.feedbackId,rating:'more'})
+  await cards.nth(0).getByText('继续改').click()
+  await page.waitForSelector('#actionError:text("另一页")')
+  assert.equal(await cards.nth(0).locator('textarea').inputValue(),'第二跳延长一点')
+  assert.equal(status().proposal.reviewSeq,reviewSeq+1)
+  await page.click('#dismiss')
+  await page.click('#candidate')
+  assert.equal(await cards.nth(0).locator('textarea').inputValue(),'第二跳延长一点')
+  await cards.nth(0).getByText('继续改').click()
+  await page.waitForSelector('#content article:first-of-type [aria-pressed=true]:text("继续改")')
+  await cards.nth(1).getByText('满意').click()
+  await page.waitForSelector('#content article:last-of-type [aria-pressed=true]:text("满意")')
+  await page.getByText('采纳整版',{exact:true}).click()
+  await page.getByText('确认采纳整版').click()
+  await page.waitForFunction(()=>document.querySelector('#version').textContent==='v13')
+  assert.equal(status().versionId,'v13')
+  assert.match(await page.locator('#playing').textContent(),/v12/)
+  assert.equal(items().find(v=>v.feedbackId===b.feedbackId).status,'resolved')
+  assert.equal(items().find(v=>v.feedbackId===a.feedbackId).rev,2)
+  await page.click('#history')
+  await page.getByText('回退到此版').click()
+  await page.getByText('确认回退').click()
+  await page.waitForFunction(()=>document.querySelector('#version').textContent==='v12')
+  assert.equal(status().generation,3)
+  await page.click('#feedback')
+  const card=page.locator('[data-feedback-id="'+a.feedbackId+'"]')
+  await card.getByText('历史').click()
+  await page.getByText('回看此处').click()
+  await page.waitForSelector('#content p:text("第 12 步")')
+  await page.click('#dismiss')
+  await page.click('#return')
+  await page.click('#finish')
+  await page.getByText('结束并保存').click()
+  await page.waitForSelector('#record:visible')
+  assert.equal(await page.locator('#stage iframe').count(),0)
+  await page.click('#record')
+  await page.waitForSelector('#mark:visible')
+})
+
+test('draft survives refresh, no HTML interpretation, controls work on mobile',async t=>{
+  const {page}=await fixture(t)
+  await page.setViewportSize({width:390,height:760})
+  await page.click('#feedback')
+  await page.click('#global')
+  const message='<button id="unsafe">read</button>'
+  await page.locator('textarea').fill(message)
+  await page.waitForFunction(()=>document.querySelector('#totals').textContent.includes('待发 1'))
+  await page.reload()
+  await page.waitForSelector('#record:enabled')
+  await page.click('#feedback')
+  assert.equal(await page.locator('textarea').inputValue(),message)
+  await page.click('#send')
+  await page.waitForSelector('[data-feedback-id]')
+  assert.equal(await page.locator('#unsafe').count(),0)
+  assert.equal(await page.evaluate(()=>document.body.scrollWidth<=innerWidth),true)
+  await page.click('#return')
+  await page.click('#access')
+  await page.getByText('允许访问',{exact:true}).click()
+  await page.getByText('允许访问',{exact:true}).click()
+  await page.waitForSelector('button:text("撤销授权")')
+})
+
+test('IndexedDB queues only one copy, receipt loss is idempotent and a conflicting ancestor blocks withdrawal',async t=>{
+  const {page}=await fixture(t)
+  const result=await page.evaluate(async()=>{
+    const {openJournal,flushJobs}=await import('./outbox.mjs')
+    const {call}=await import('/api.js')
+    const db=await openJournal({projectId:'queue-test',historyId:'separate'})
+    const draft=await db.draft('v12',null,'保留高度')
+    const counts=await Promise.all([db.submit([draft]),db.submit([draft])])
+    const missing=await flushJobs(db,async q=>{await call(q);throw Error('response lost')})
+    const retry=await flushJobs(db,call)
+    const first=(await call({kind:'list'})).items[0]
+    await db.enqueue('edit',first,{text:'offline edit'})
+    const edit=(await db.rows()).at(-1)
+    await db.enqueue('withdraw',first,null,edit.id)
+    await call({kind:'edit',feedbackId:first.feedbackId,head:first.head,impact:null,revisionId:crypto.randomUUID(),opId:crypto.randomUUID(),text:'other tab'})
+    const d2=await db.draft('v12',null,'separate')
+    await db.submit([d2])
+    const report=await flushJobs(db,call)
+    await flushJobs(db,call)
+    const items=(await call({kind:'list'})).items
+    const rows=await db.rows()
+    return {counts,retried:retry.sent,failed:!!missing.transient,conflicts:report.conflicts,items,rows}
+  })
+  assert.deepEqual(result.counts.sort(),[0,1])
+  assert.ok(result.failed)
+  assert.equal(result.retried,1)
+  assert.equal(result.conflicts,1)
+  assert.deepEqual(result.items.map(i=>[i.text,i.status]),[['other tab','open'],['separate','open']])
+  assert.equal(result.rows.length,2)
+  assert.ok(result.rows.some(r=>r.after))
+})
+
+test('partial evidence receipts only retry the missing note and recording a proposal requires switching runs',async t=>{
+  const {page,ledger,items,status}=await fixture(t)
+  const attempts=[]
+  await page.route('**/archive',async route=>{
+    const bytes=route.request().postDataBuffer()
+    const notes=JSON.parse(bytes.subarray(4,4+bytes.readUInt32BE()))
+    attempts.push(notes.map(n=>n.noteId))
+    const [one]=notes
+    ledger.call(service,{kind:'evidence',opId:randomUUID(),...one,digest:'4'.repeat(64),through:12})
+    await route.fulfill({json:{saved:[one.noteId]}})
+  })
+  await page.click('#record')
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.getByText('同处再提').click()
+  const box=page.locator('.draft textarea')
+  await box.first().fill('加快跑动')
+  await box.last().fill('保留高度')
+  await page.click('#send')
+  await page.waitForFunction(()=>document.querySelector('#queue').innerText.split('现场可读').length===3)
+  assert.equal(attempts.length,2)
+  assert.deepEqual(attempts[1],[attempts[0][1]])
+  await page.click('#return')
+  const {versionId,generation}=status()
+  const {batchId,epoch}=ledger.call(agent,{kind:'claim',opId:randomUUID(),versionId,generation,members:items()}).applied
+  ledger.call(service,{kind:'verify',opId:randomUUID(),batchId,epoch,targetActor:agent.actor,
+    verificationId:'test2',targetVersion:'v14',sourceDigest:'6'.repeat(64),report:{ok:true}})
+  ledger.call(agent,{kind:'submit',opId:randomUUID(),batchId,epoch,verificationId:'test2'})
+  await page.click('#candidate')
+  await page.getByText('录制新版').click()
+  assert.match(await page.locator('#playing').textContent(),/v12/)
+  await page.getByText('确认切换并录制').click()
+  await page.waitForFunction(()=>document.querySelector('#playing').textContent.includes('v14'))
+  assert.equal(status().versionId,'v12')
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.waitForSelector('.draft .meta:text("v14")')
+})
+
+test('unknown export survives refresh without an automatic second write, then resumes the identical request',async t=>{
+  const {page}=await fixture(t)
+  const writes=[]
+  await page.route('**/call',async route=>{
+    const q=JSON.parse(route.request().postData())
+    if (q.kind!=='export') return route.fallback()
+    writes.push(q)
+    if (writes.length===1)return route.abort()
+    return route.fulfill({json:{path:q.destination}})
+  })
+  await page.click('#history')
+  await page.getByText('导出工程').click()
+  await page.getByLabel('导出到新目录').fill('/game/delivery')
+  await page.getByText('导出工程').click()
+  await page.waitForSelector('#actionError:visible')
+  await page.reload()
+  await page.waitForSelector('#record:enabled')
+  await page.click('#history')
+  await page.getByText('核对未确认操作',{exact:false}).click()
+  assert.equal(writes.length,1)
+  await page.getByText('核对并继续').click()
+  await page.waitForSelector('#heading:text("导出已确认")')
+  assert.equal(writes.length,2)
+  assert.deepEqual(writes[1],writes[0])
+  await page.click('#dismiss')
+  await page.click('#history')
+  await page.waitForSelector('#content p:text("本机曾导出至 /game/delivery")')
+})

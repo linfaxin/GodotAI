@@ -1,0 +1,375 @@
+import {call} from '/api.js'
+import {$,action,bind,el,row,para,note,textArea,details,clock,explain,modal,closeModal,confirm,toast,problem} from './widgets.mjs'
+const labels={open:'等待读取',claimed:'处理中',review:'待验收',parked:'已搁置',withdrawn:'已撤回',resolved:'已解决',clarify:'待补充',recheck:'待复核'}
+const verbs={add:'新意见',edit:'改写',withdraw:'撤回',restore:'恢复',resolve:'确认解决'}
+const itemLabel=item=>'#'+item.number+' · '+item.sourceVersion
+const position=anchor=>anchor ? (anchor.precision==='selected'?'选定位置 ':'附近 ')+clock(anchor.step/60) : '全局'
+const finalStates=new Set(['withdrawn','resolved','parked','recheck'])
+
+export function createFeedback(app) {
+  const {player}=app
+  const drafts=new Map()
+  const list=$('queue')
+  let previous='',sending=false
+  const show=(feedbackId)=>app.items.find(i=>i.feedbackId===feedbackId)
+  const refresh=async()=>{ await app.refreshUI(); app.wake() }
+  const filled=()=>[...drafts.values()].filter(d=>d.box.value.trim())
+  function updateSend() {
+    const count=filled().length
+    $('send').disabled=sending||!count
+    $('send').hidden=!['all','local'].includes($('filter').value)
+    $('send').lastChild.textContent=count?'发送已填写的 '+count+' 条':'填写后可批量发送'
+  }
+  function prepareDraft(data) {
+    const box=textArea(data.text,'写下希望改变或保留的体验')
+    const cell={data,box,serial:Promise.resolve()}
+    const save=patch=>{
+      const next=cell.serial.then(async()=>{
+        cell.data=await app.db.changeDraft(cell.data,patch)
+        cell.failure=null
+      })
+      cell.serial=next.catch(error=>{
+        cell.failure=error
+        errorLabel.textContent='尚未保存，复制文字后重试。'+explain(error)
+      })
+      return next
+    }
+    const errorLabel=para('','danger')
+    errorLabel.setAttribute('role','alert')
+    box.oninput=()=>{
+      updateSend()
+      void save({text:box.value}).then(()=>{errorLabel.textContent=''}).catch(()=>{})
+    }
+    const meta=el('div','meta')
+    const tools=row()
+    const update=()=>{
+      const {anchor,sourceVersion}=cell.data
+      meta.replaceChildren(el('span','success','草稿'),sourceVersion,el('span','time',position(anchor)))
+      tools.replaceChildren()
+      if (anchor) tools.append(action('查看位置',()=>view(cell.data,async mark=>{
+        await save({anchor:mark})
+        closeModal()
+        update()
+        await refresh()
+      })),action('同处再提',()=>newDraft(anchor,sourceVersion,true)))
+      tools.append(action('放弃',()=>{
+        const discard=async()=>{
+          await cell.serial
+          await app.db.changeDraft(cell.data,null)
+          closeModal()
+          await refresh()
+        }
+        return box.value.trim()?confirm('放弃草稿？',[para(box.value)],'放弃',discard,true):discard()
+      },'flat'))
+    }
+    update()
+    const node=el('article','card draft',meta,box,errorLabel,tools)
+    node.dataset.draftId=data.id
+    return Object.assign(cell,{node})
+  }
+  async function newDraft(anchor,sourceVersion,focus=false,text='') {
+    if (!app.db)throw Error('本机队列未就绪，请稍后再试。')
+    const created=await app.db.draft(sourceVersion,anchor,text)
+    $('filter').value='all'
+    await app.refreshUI()
+    if (focus) {
+      $('drawer').hidden=false
+      $('feedback').setAttribute('aria-expanded','true')
+      render()
+      drafts.get(created.id)?.box.focus()
+    } else toast('已标记 '+clock(anchor.step/60)+' 附近，稍后在反馈中补充。')
+  }
+  // Do not serialize or debounce marks. Two clicks can refer to the same frame.
+  $('mark').addEventListener('mousedown',event=>{
+    if (event.button===0 && $('stage').contains(document.activeElement))event.preventDefault()
+  })
+  $('mark').onclick=()=>{
+    const anchor=player.current()?.mark()
+    if (anchor)void newDraft(anchor,anchor.versionId).catch(e=>app.notice('draft','标记尚未保存。'+explain(e)))
+  }
+  function drawer(visible) {
+    $('drawer').hidden=!visible
+    $('feedback').setAttribute('aria-expanded',String(visible))
+    if (visible) render()
+    else return player.resumeFromDrawer()
+  }
+  bind($('feedback'),()=>drawer($('drawer').hidden))
+  bind($('return'),()=>drawer(false))
+  bind($('global'),()=>newDraft(null,player.version(),true))
+  $('filter').onchange=()=>{ previous='';render() }
+  bind($('send'),async()=>{
+    const selected=filled()
+    sending=true
+    for(const d of selected)d.box.readOnly=true
+    updateSend()
+    try {
+      await Promise.all(selected.map(d=>d.serial))
+      const failed=selected.find(d=>d.failure)
+      if (failed) throw failed.failure
+      const count=await app.db.submit(selected.map(d=>d.data))
+      if (count) toast('已在本机保存 '+count+' 条，正在同步。')
+      await refresh()
+    } finally {
+      for(const d of selected)d.box.readOnly=false
+      sending=false
+      updateSend()
+    }
+  })
+
+  async function view(entry,onSelect) {
+    const anchor=entry.evidence?.anchor || entry.anchor
+    let selection,draw=0
+    const address=para('读取已保存状态…')
+    const state=el('div')
+    const range=el('input')
+    range.type='range'
+    range.setAttribute('aria-label','选择已保存的步骤')
+    range.min=0
+    range.disabled=true
+    const replay=action('重演原输入',async()=>{
+      replay.disabled=true
+      result.textContent='正在核对原输入…'
+      try {
+        const r=await call({kind:'replay',feedbackId:entry.feedbackId,revisionId:entry.revisionId})
+        result.textContent=r.ok?'已重演至第 '+r.through+' 步。':'重演未通过，不能确认现场一致。'
+      } catch(error) { result.textContent=explain(error) }
+      finally { replay.disabled=false }
+    })
+    const result=para('')
+    const use=action('用所选位置',()=>onSelect(selection),'primary')
+    use.disabled=true
+    modal('回看记录 · '+entry.sourceVersion,[
+      note('只读状态记录，时间按 60 步 / 秒估算。这里不展示原始画面。'),address,range,state,result,
+    ],[action('关闭',closeModal),entry.evidence?replay:null,onSelect?use:null].filter(Boolean))
+    async function load(step) {
+      const ticket=++draw
+      use.disabled=true
+      const mark={...anchor,step}
+      if (step!==anchor.step)delete mark.frameId
+      let target,local=true
+      try {
+        try {target=await player.frame(mark)}
+        catch (e) {
+          if (step!==anchor.step || !entry.evidence)throw e
+          target=await call({kind:'inspect',feedbackId:entry.feedbackId,revisionId:entry.revisionId})
+          local=false
+        }
+        if (draw!==ticket)return
+        if (target.step!==step || (mark.frameId && mark.frameId!==target.frameId)) throw Error('原帧身份已变化，请重新核对。')
+        range.max=target.through
+        range.value=step
+        range.disabled=!local
+        selection={...mark,frameId:target.frameId,precision:'selected'}
+        address.textContent='约 '+clock(step/60)+' · 第 '+step+' 步 / '+target.through
+        state.replaceChildren(details('玩法状态',target.store),details('操作与检查',{input:target.input,assertions:target.assertions,native:target.native}))
+        state.firstChild.open=true
+        use.disabled=!local || step===0
+      } catch(error) {
+        if (ticket===draw) {
+          address.textContent='现场暂不可读。'+explain(error)
+          state.replaceChildren()
+        }
+      }
+    }
+    range.onchange=()=>load(range.valueAsNumber)
+    await load(anchor.step)
+  }
+  function impactText(item) {
+    if (!item.impact)return []
+    const slot=item.impact.batchId?app.status.batch:app.status.proposal
+    const affected=(slot?.members||[]).map(m=>{
+      const label={yes:'满意',more:'继续改'}[slot.ratings?.[m.feedbackId]]
+      return '#'+show(m.feedbackId)?.number+(label?' · '+label:'')
+    })
+    return [para('确认后当前'+(item.impact.batchId?'开发批次':'验收提案')+'将作废。已有评价会保留。','warn'),note('影响 '+affected.join('、'))]
+  }
+  function modify(item,kind,tail,replacement) {
+    const original=tail?.q.text ?? item.text
+    const anchor=tail?.q.anchor ?? item.anchor
+    const text=textArea(original, item.question?'补充创作要求':'修改反馈')
+    const isEdit=kind==='edit'
+    const latest=isEdit && player.current()?.mark()
+    const attachment=el('select')
+    attachment.setAttribute('aria-label','反馈现场')
+    const nearby=latest?.step>0 && latest.versionId===item.sourceVersion
+    attachment.add(new Option(replacement?'使用所选位置':anchor?'保留原现场':'保持文字建议','keep'))
+    if (nearby)attachment.add(new Option('附上刚才的录制 · '+position(latest),'current'))
+    if (anchor||replacement)attachment.add(new Option('仅提交文字','remove'))
+    const selected=()=>attachment.value==='current'?latest:attachment.value==='remove'?null:replacement??anchor
+    const execute=async()=>{
+      const draft=isEdit?{text:text.value,anchor:selected()}:null
+      const outcome=await app.db.enqueue(kind,item,draft,tail?.id)
+      closeModal()
+      if (outcome==='cancelled')toast('已取消未发出的反馈。')
+      await refresh()
+    }
+    const title=kind==='edit'&&item.question?'回答开发问题':verbs[kind]
+    const actions=[action('取消',closeModal,'flat')]
+    if (isEdit && item.impact) actions.push(action('另提一条',async()=>{
+      await newDraft(selected(),item.sourceVersion,true,text.value)
+      closeModal()
+    }))
+    actions.push(action('确认'+title,execute,kind==='withdraw'?'danger':'primary'))
+    modal(title+' · '+(item.number?'#'+item.number:'待同步'),[
+      ...impactText(item),item.question&&para(item.question),isEdit?text:para(original),
+      isEdit && attachment.options.length>1 && attachment,
+      replacement&&note('新位置 · '+position(replacement)),
+      kind==='withdraw'&&note('请求送达后，这条意见会从待办中移除。已被读取的内容无法收回。'),
+    ],actions)
+  }
+  function queuedCard(chain) {
+    const failed=chain.find(r=>r.error)
+    const last=chain.find(r=>!chain.some(next=>next.after===r.id))
+    const created=chain.find(r=>r.q.kind==='add')
+    const item=show(last.q.feedbackId) || {feedbackId:last.q.feedbackId,sourceVersion:created?.q.sourceVersion||last.sourceVersion}
+    const q=last.q
+    const prior=chain.find(r=>r.id===last.after)?.q
+    const text=q.text || prior?.text || item.text
+    const node=el('article','card',note((item.number?'#'+item.number+' · ':'')+item.sourceVersion+' · '+verbs[q.kind]+(failed?'需要确认':q.kind==='withdraw'?'待确认':'待同步')),para(text))
+    if (failed) {
+      node.append(para(failed.error,'warn'))
+      node.append(action('核对冲突',async()=>{
+        await app.refresh()
+        const latest=show(item.feedbackId)
+        const keep=async(asNew)=>{
+          if(asNew)await newDraft(q.anchor??prior?.anchor??item.anchor??null,item.sourceVersion,true,text)
+          await app.db.dropConflict(item.feedbackId,failed.id)
+          closeModal()
+          await refresh()
+        }
+        const actions=[action('返回',closeModal),action('放弃本机更改',()=>keep(false),'danger'),action('另存草稿',()=>keep(true))]
+        const canRetry=['edit','withdraw'].includes(q.kind) && ['stale_feedback','impact_changed'].includes(failed.code)
+          && latest && !finalStates.has(latest.status)
+        if (canRetry)actions.push(action('确认'+verbs[q.kind]+'当前意见',async()=>{
+          const draft=q.kind==='edit'?{text,anchor:q.anchor}:null
+          await app.db.enqueue(q.kind,latest,draft,null,failed.id)
+          closeModal()
+          await refresh()
+        },'primary'))
+        modal('意见已经变化',[
+          note('本机未同步内容'),para(text),
+          note('服务当前内容'),para(latest?.text||'未找到这条意见。'),
+          note('原操作不会自动套用到新修订。可以保留成新草稿，或放弃本机排队的这组更改。'),
+          ...(canRetry?impactText(latest):[]),
+        ],actions)
+      }))
+    } else if (q.kind==='add'||q.kind==='edit') {
+      node.append(row(action('修改',()=>modify(item,'edit',last)),action('撤回',()=>modify(item,'withdraw',last))))
+    }
+    node.dataset.feedbackId=q.feedbackId
+    return node
+  }
+  function card(item,job) {
+    const {status,sourceVersion,anchor,feedbackId}=item
+    const state=item.evidence?'现场可读':job?.error?'需补现场':anchor?status==='withdrawn'?'已停止补交':'现场准备中':'全局'
+    const node=el('article','card',el('div','meta',itemLabel(item),el('span',item.evidence?'success':'',labels[status]+' · '+state)),para(item.text))
+    node.dataset.feedbackId=feedbackId
+    if (item.question) node.append(para(item.question,'warn'))
+    if (item.evidence?.anchor?.derived)node.append(note('来自中断录制的已保存副本。'))
+    const review=item.lastReview
+    if (review?.rating || review?.note) {
+      node.append(note('上次评价 · '+review.targetVersion+' · '+(review.rating==='yes'?'满意':review.rating==='more'?'继续改':'暂不评价')))
+      if (review.note)node.append(para(review.note))
+    }
+    if (job?.error && !item.evidence) node.append(para(job.error,'warn'),action('重试取证',async()=>{
+      await app.db.patch(job.id,{error:null,nextAttempt:0,failures:0})
+      await refresh()
+    }))
+    const tools=row()
+    if (anchor) {
+      tools.append(action('回看 '+position(anchor),()=>view(item,!finalStates.has(status)?mark=>modify(item,'edit',null,mark):null)))
+      tools.append(action('同处再提',()=>newDraft(anchor,sourceVersion,true)))
+    }
+    if (status==='review')tools.append(action('验收',app.reviews.review,'highlight'))
+    if (!finalStates.has(status)) {
+      tools.append(action(item.question?'答复':'修改',()=>modify(item,'edit')),
+        action('撤回',()=>modify(item,'withdraw'),'flat'))
+      if (status==='open')tools.append(action('已满足',()=>{
+        const generation=app.status.generation
+        confirm('确认当前版本已满足？',[para(item.text),note('确认后将从待办中移除，仍可从历史恢复。')],'确认解决',async()=>{
+          await app.reviews.write({kind:'resolve',feedbackId,head:item.head,impact:item.impact,generation})
+          closeModal()
+        })
+      },'flat'))
+    } else tools.append(action('恢复待办',()=>modify(item,'restore')))
+    tools.append(action('历史',async()=>{
+      const {revisions}=await call({kind:'history',feedbackId})
+      modal(itemLabel(item),revisions.map(r=>{
+        const node=el('div','card',note('修订 '+r.rev+' · '+position(r.anchor)),para(r.text))
+        if (r.anchor)node.append(row(action('回看此处',async()=>{
+          const old=await call({kind:'show',feedbackId,revisionId:r.revisionId})
+          await view(old)
+        })))
+        return node
+      }))
+    },'flat'))
+    node.append(tools)
+    return node
+  }
+
+  function render() {
+    const {items,rows}=app
+    const filter=$('filter').value
+    const local=rows.filter(r=>r.type==='draft')
+    const queued=new Map()
+    for (const r of rows.filter(r=>r.type==='job')) {
+      if (!queued.has(r.q.feedbackId))queued.set(r.q.feedbackId,[])
+      queued.get(r.q.feedbackId).push(r)
+    }
+    const received=items.filter(i=>!queued.has(i.feedbackId))
+    const written=local.filter(d=>d.text.trim()).length
+    const todo=local.length-written
+    const count=received.length + queued.size + local.length
+    const counts=[[todo,'待补字'],[written,'待发'],[received.length,'已送达'],[queued.size,'待同步']]
+      .filter(([n])=>n).map(([n,label])=>label+' '+n).join(' · ')
+    $('count').textContent=count
+    $('totals').textContent=counts
+    $('delivery').textContent=counts
+    if ($('drawer').hidden)return
+    const editing=player.status()
+    const hint=$('editHint')
+    hint.hidden=!editing || !!editing.paused
+    if (!hint.hidden && hint.dataset.owner!==editing.runId) {
+      hint.dataset.owner=editing.runId
+      hint.replaceChildren('游戏仍在运行。')
+      if (editing.recording)hint.append(action('暂停书写',async()=>{
+        await player.pauseForDrawer()
+        render()
+      },'small'))
+    }
+    // Reload idle drafts edited in a second tab. Preserve an active input until
+    // its write has been acknowledged, even if another tab has just submitted it.
+    for(const d of local) {
+      const existing=drafts.get(d.id)
+      if (!existing || existing.data.token===d.token || existing.failure ||
+          existing.box===document.activeElement || existing.box.value!==existing.data.text) continue
+      drafts.delete(d.id)
+      previous=''
+    }
+    const key=JSON.stringify([filter,items,rows.map(r=>r.type==='draft'?[r.id]:r)])
+    if (key===previous) {updateSend();return}
+    previous=key
+    for(const [id,cell] of drafts) if(!local.some(d=>d.id===id)) {
+      if (cell.failure || cell.box.value!==cell.data.text) local.push(cell.data)
+      else drafts.delete(id)
+    }
+    for(const d of local) if(!drafts.has(d.id))drafts.set(d.id,prepareDraft(d))
+    const nodes=[]
+    if (['all','local'].includes(filter)) {
+      for(const d of local)nodes.push(drafts.get(d.id).node)
+      for(const chain of queued.values())nodes.push(queuedCard(chain))
+    }
+    for(const item of received) {
+      const status=finalStates.has(item.status)?'archive':['clarify','review'].includes(item.status)?'review':'open'
+      if (filter==='all'||status===filter)nodes.push(card(item,rows.find(r=>r.type==='evidence'&&r.feedbackId===item.feedbackId)))
+    }
+    if (!nodes.length)nodes.push(para(count?'这里暂时没有反馈。':'游戏中点击「标记此刻」，稍后回来填写。\n也可以直接提出全局建议。','empty'))
+    // Keep the live textarea node and selection intact when a server poll updates the list.
+    for (let i=0;i<nodes.length;i++) {
+      if(list.children[i]!==nodes[i])list.insertBefore(nodes[i],list.children[i]||null)
+    }
+    while(list.children.length>nodes.length)list.lastChild.remove()
+    updateSend()
+  }
+  return {render}
+}

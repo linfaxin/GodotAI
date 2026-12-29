@@ -1,0 +1,182 @@
+// The local journal is scoped to a single, authenticated project history. Keep game
+// recording persistence separate: a browser transaction cannot commit a server RPC.
+export const uuid = () => crypto.randomUUID()
+const changed = () => { throw Error('另一页已修改这条记录，请刷新核对。原文仍可复制。') }
+export const retryable = error => !error.code || ['busy', 'unavailable', 'timeout', 'offline', 'unauthorized'].includes(error.code)
+const stamp = () => ({id: uuid(), created: Date.now()})
+
+export function openJournal({projectId, historyId}) {
+  const name = 'godotai.studio.' + JSON.stringify([projectId, historyId])
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(name, 1)
+    request.onupgradeneeded = () => request.result.createObjectStore('journal', {keyPath:'id'})
+    request.onerror = () => reject(request.error)
+    request.onsuccess = () => {
+      const db = request.result
+      db.onversionchange = () => db.close()
+      resolve(new Journal(db))
+    }
+  })
+}
+
+export class Journal {
+  constructor(db) { this.db = db }
+
+  // Keep all work within the IDB request callback. Resolve only after commit.
+  async tx(id, fn, mode = 'readwrite') {
+    return new Promise((resolve, reject) => {
+      const txn = this.db.transaction('journal',mode)
+      const store = txn.objectStore('journal')
+      const read = id === null ? store.getAll() : store.get(id)
+      let result
+      read.onsuccess = () => {
+        try { result = fn(read.result, store) }
+        catch (error) { txn.abort(); reject(error) }
+      }
+      txn.oncomplete = () => resolve(result)
+      txn.onabort = () => reject(txn.error || Error('浏览器保存中断'))
+    })
+  }
+  rows() { return this.tx(null, all => all.sort((a,b) => a.created - b.created),'readonly') }
+  get(id) { return this.tx(id, r => r,'readonly') }
+  remove(id) { return this.tx(id,(_,s) => s.delete(id)) }
+  put(row) { return this.tx(row.id,(_,s) => {s.put(row);return row}) }
+  draft(sourceVersion, anchor = null, text = '') {
+    return this.put({...stamp(), type:'draft', sourceVersion, anchor, text, token:uuid()})
+  }
+  changeDraft(draft, value) {
+    const updated = {...draft,...value,token:uuid()}
+    return this.tx(draft.id,(previous,s) => {
+      if (!previous || previous.token !== draft.token) changed()
+      if (!value) s.delete(draft.id)
+      else s.put(updated)
+      return updated
+    })
+  }
+  // A double click or another tab cannot enqueue an already submitted draft.
+  submit(drafts) {
+    return this.tx(null,(all,s) => {
+      const rows = new Map(all.map(v => [v.id,v]))
+      let count = 0
+      for (const draft of drafts) {
+        const d = rows.get(draft.id)
+        if (!d) continue
+        if (d.type !== 'draft' || d.token !== draft.token) changed()
+        if (!d.text.trim()) continue
+        const q = {feedbackId:d.id, sourceVersion:d.sourceVersion, kind:'add'}
+        s.add(job(q,d))
+        s.delete(d.id)
+        rows.delete(d.id)
+        count++
+      }
+      return count
+    })
+  }
+  // An edit of a queued operation depends on the precise previous receipt. Never
+  // infer a server revision from the length of the queue.
+  enqueue(kind, item, draft = null, after = null, replaceFailed = null) {
+    const {feedbackId, head, impact} = item
+    return this.tx(null,(all,s) => {
+      const queue = all.filter(r=>r.type === 'job' && r.q.feedbackId === feedbackId)
+      const tail = queue.find(r=>!queue.some(next=>next.after===r.id))
+      if (replaceFailed) {
+        if (!queue.some(r=>r.id===replaceFailed && r.error)) changed()
+        for (const r of queue) s.delete(r.id)
+      } else if ((tail?.id ?? null) !== after || queue.some(r=>r.error)) changed()
+      if (kind==='withdraw' && queue.some(r=>r.q.kind==='add' && !r.started)) {
+        for (const r of queue) s.delete(r.id)
+        return 'cancelled'
+      }
+      const q = {kind, feedbackId, ...(!after && {head,impact:impact ?? null})}
+      s.add({...job(q,draft), after, sourceVersion:item.sourceVersion})
+      return 'queued'
+    })
+  }
+  begin(id) {
+    return this.tx(id,(r,s)=>{
+      if (!r || r.after || r.error) return
+      if (!r.started) s.put({...r,started:true})
+      return r
+    })
+  }
+  // Commit the receipt and release its successor in one transaction.
+  receipt(id, {applied,current:server}) {
+    return this.tx(null,(all,s)=>{
+      const current = all.find(r=>r.id===id)
+      if (!current) return
+      if (current.q.feedbackId !== applied?.feedbackId ||
+          (current.q.revisionId && current.q.revisionId !== applied.revisionId) ||
+          applied.head == null) throw Error('回执不匹配，正在核对')
+      s.delete(id)
+      const next = all.find(r=>r.after === id)
+      if (next) s.put({...next,after:null,q:{...next.q,head:applied.head,impact:applied.impact ?? null}})
+      // A late acknowledgement may predate a withdrawal or new revision.
+      // Recovery can still attach evidence to a claimed item with the same revision.
+      const item=server ?? applied
+      for (const r of all)
+        if (r.type==='evidence' && r.feedbackId===item.feedbackId &&
+            (r.revisionId!==item.revisionId || item.status==='withdrawn')) s.delete(r.id)
+      if (item.noteId && !item.evidence && item.revisionId===applied.revisionId && item.status!=='withdrawn') {
+        const {feedbackId,revisionId,noteId,text,anchor} = item
+        s.put({id:noteId,type:'evidence',created:current.created,feedbackId,revisionId,noteId,text,anchor})
+      }
+    })
+  }
+  // A stale response cannot recreate evidence already removed in another tab.
+  patch(id,values) {
+    return this.tx(id,(r,s)=>{
+      if (r) s.put({...r,...values})
+    })
+  }
+  dropConflict(itemId, failedId) {
+    return this.tx(null,(all,s)=>{
+      if (!all.some(r=>r.id===failedId && r.error)) changed()
+      for(const row of all)
+        if (row.type==='job' && row.q.feedbackId===itemId) s.delete(row.id)
+    })
+  }
+}
+
+function job(q,draft) {
+  const row=stamp()
+  q.opId=row.id
+  if (draft) {
+    q.revisionId=uuid()
+    q.text=draft.text.trim()
+    if (!q.text) throw Error('请填写反馈内容')
+    if (draft.anchor) Object.assign(q,{anchor:draft.anchor, noteId:uuid()})
+    else if (q.kind === 'edit') Object.assign(q,{anchor:null,noteId:null})
+  }
+  return {...row,type:'job',q,started:false}
+}
+
+export async function flushJobs(db,call) {
+  const rows = await db.rows()
+  const ready = rows.filter(r=>r.type==='job' && !r.after && !r.error)
+  let sent = 0, conflicts = 0, transient
+  // Bound concurrency across independent feedback items.
+  async function drain() {
+    while (ready.length) {
+      const job=await db.begin(ready.shift().id)
+      if (!job) continue
+      try {
+        let result
+        if (job.started) {
+          try { result=await call({kind:'operation',opId:job.id}) }
+          catch (e) { if (e.code!=='not_found') throw e }
+        }
+        // A busy receipt reserves the exact request, but does not apply it.
+        if (!result || result.outcome==='unknown' || result.rejected?.code==='busy') result=await call(job.q)
+        if (result.outcome === 'rejected') throw Object.assign(Error(result.rejected.message),result.rejected)
+        await db.receipt(job.id,result)
+        sent++
+      } catch (error) {
+        if (retryable(error)) { transient=error; return }
+        await db.patch(job.id,{error:error.message,code:error.code})
+        conflicts++
+      }
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(ready.length,4)},drain))
+  return {sent,conflicts,transient}
+}

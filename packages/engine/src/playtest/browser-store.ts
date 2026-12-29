@@ -405,8 +405,8 @@ export class BrowserPlaytestStore {
     return this.request<ReturnType<PlaytestArchive['feedbackAt']>>('feedback-at', { expectedArchiveId, path, step, beforeId, frameId }, signal);
   }
 
-  addFeedback(expectedArchiveId: string, { timeline, step, frameId }: PlaytestFrameSelector, text: string, signal?: AbortSignal) {
-    return this.request<PlaytestFeedback>('add-feedback', { expectedArchiveId, timeline, step, frameId, text }, signal);
+  addFeedback(expectedArchiveId: string, { timeline, step, frameId }: PlaytestFrameSelector, text: string, signal?: AbortSignal, feedbackId?: string) {
+    return this.request<PlaytestFeedback>('add-feedback', { expectedArchiveId, timeline, step, frameId, text, feedbackId }, signal);
   }
 
   excerpt(expectedArchiveId: string, selection: PlaytestExcerptSelection, signal?: AbortSignal) {

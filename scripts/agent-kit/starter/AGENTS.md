@@ -2,6 +2,10 @@
 
 这是可直接修改的游戏工程，使用 TypeScript、GodotJS 和 Godot 4.8 Full/debug。只需要配套的 Linux x86_64 Agent Kit、Node 24 和 Chromium。不要在游戏目录安装依赖。保留一份修改前的工程副本。
 
+## Studio 连续反馈
+
+在工程根目录运行 `"$KIT/tools/node_modules/.bin/godotai-studio" start --project .`。按终端说明连接创作者页，可在录制中连续打点、补字、批量发送和逐项验收。外部 Agent 用 `"$KIT/tools/node_modules/.bin/godotai-studio" status --agent local` 发起授权，只在领取返回的独立工作目录改动。查看 Kit 根目录的 `STUDIO.md` 了解授权、回放、验证计划和交接。不要把授权文件放进工程。
+
 ## 先验证原版
 
 从含有本文件的工程根目录运行。将环境变量 `KIT` 指向已解压的 Kit 绝对路径，`BROWSER_EXECUTABLE` 指向浏览器可执行文件。推荐使用 Kit 配套的 Playwright Chromium Headless Shell，单独安装时请显式指定 `chrome-headless-shell` 的绝对路径。
