@@ -7,7 +7,7 @@ import test from 'node:test';
 import { PlaytestArchive } from '@godot-js/engine/playtest/archive';
 import { createDebugRecorder } from '../src/debug-api.ts';
 import { createPlaygroundApi } from '../src/playground-api.ts';
-import { candidateFeedback, candidatePlan, candidateTarget, readCandidateAdoption } from '../src/playtest-candidate.ts';
+import { candidateEvidenceJSON, candidateFeedback, candidatePlan, candidateTarget, readCandidateAdoption } from '../src/playtest-candidate.ts';
 import { adaptPlaytestDatabase } from '../../../scripts/playtest-sqlite.mjs';
 import { verifyPlaytest } from '../../../scripts/playtest-run.mjs';
 import { readPlaytestArchive, withPlaytestSnapshot } from '../../../scripts/playtest-archive.mjs';
@@ -20,7 +20,22 @@ const header = { buildKey: hash, artifactId: hash, releaseId: hash, descriptorHa
   recordingRun: { runId: 'test', workerId: 'worker', runConfigurationHash: hash },
   sourceRevision: 0, compiled: {}, packs: [hash], initial,
   contract: { version: 1, stateVersion: 'fixture', tickRate: 60, actions: ['right'], assertions: { reached: 'target', saved: 'target' } } };
-const options = { mode: 'repair', assertion: 'reached', preserveThrough: 1 };
+const options = { mode: 'repair', assertion: 'reached', preserveThrough: 1,
+  checks: [{ at: 'last', field: '/store/count', equals: 2 }] };
+test('adoption rechecks the observation limit after adding rollback and keeps the full plan', () => {
+  const rollback = { status: 'ready', archiveId: 'prior', projectSha256: hash };
+  const report = { plan: {checks: [{at: 1, field: '/store/id', equals: 'a'.repeat(64_200)}]},
+    firstDifferenceDetail: {path: '/store/id', beforeFound: true, afterFound: true, before: 'b'.repeat(1_100)} };
+  const initial = candidateEvidenceJSON(report);
+  assert.equal(JSON.parse(initial).firstDifferenceDetail.before.length, 1_100);
+  const saved = JSON.parse(candidateEvidenceJSON({...report, rollback}));
+  assert.deepEqual(saved.plan, report.plan);
+  assert.equal(saved.firstDifferenceDetail.valuesOmitted, true);
+  assert.equal(saved.firstDifferenceDetail.before, undefined);
+  assert.deepEqual(saved.rollback, rollback);
+  assert.throws(() => candidateEvidenceJSON({...report, rollback, extra: 'x'.repeat(1_500)}), /budget/);
+});
+
 function database(t) {
   const sqlite = new DatabaseSync(':memory:');
   t.after(() => sqlite.close());
@@ -59,13 +74,30 @@ test('candidate plan pins feedback text, local and origin addresses, terminal fr
   assert.equal(original.frameId, frameId);
   assert.equal(original.targetStep, 3);
   assert(!JSON.stringify(original).includes('fix count'));
-  for (const change of [{mode: 'regression'}, {preserveThrough: 2}, {assertion: 'saved'}])
+  assert.deepEqual(original.checks, [{ at: 3, field: '/store/count', equals: 2 }]);
+  assert.equal((await plan({...options, checks: original.checks})).planSha256, original.planSha256);
+  for (const change of [{mode: 'regression', checks: undefined}, {preserveThrough: 2}, {assertion: 'saved'},
+    {checks: [{...options.checks[0], equals: 3}]}, {checks: [{...options.checks[0], field: '/storage/slot'}]}])
     assert.notEqual((await plan({...options, ...change})).planSha256, original.planSha256);
   for (let i = 0; i < 64; i++) archive.addFeedback('original', 3, 'another note');
   assert.equal((await plan()).planSha256, original.planSha256);
   archive.updateFeedback('original', 3, 'fix speed', feedbackId, frameId);
   assert.equal(await archive.timelineDigest('original', 3), digest);
   assert.notEqual((await plan()).planSha256, original.planSha256);
+});
+
+test('candidate plan binds the ordered snapshot before hashing and fits one observation', async () => {
+  const build = checks => candidatePlan(header, 'original', 2, undefined, hash, { ...options, checks });
+  const input = [{ at: 0, field: '/store/count', equals: 0 }, { ...options.checks[0] }];
+  const pending = build(input);
+  input[1].equals = 10;
+  input.reverse();
+  const result = await pending;
+  assert.equal(result.checks[1].equals, 2);
+  assert(Object.isFrozen(result.checks) && result.checks.every(Object.isFrozen));
+  assert.notEqual((await build([...result.checks].reverse())).planSha256, result.planSha256);
+  await assert.rejects(build([{ ...options.checks[0], equals: '字'.repeat(22000) }]),
+    { path: '/checks', message: /^\/checks .*64 KiB/ });
 });
 
 test('a nonterminal feedback clip needs an explicit end in the workbench and CLI', async t => {
@@ -120,6 +152,11 @@ test('Agent reports eligibility separately from comparison, validates adoption a
   });
   subscribe(call => trace.push(call));
   const input = {archiveId: 'test', timeline: 'original', ...options};
+  for (const checks of [undefined, [], [{...options.checks[0], field: '/assertions/reached'}]]) {
+    const response = await api.verify_playtest_candidate({...input, checks});
+    assert.equal(response.error.code, 'invalid_input');
+    assert.match(response.error.message, /\/checks/);
+  }
   const report = await api.verify_playtest_candidate(input);
   assert.deepEqual(report.result, result);
   assert.equal(report.canAdopt, false);
@@ -139,7 +176,7 @@ test('suite keeps the previous archive when feedback changes after the verificat
   t.after(() => rm(directory, {recursive: true, force: true}));
   const out = join(directory, 'output'), config = join(directory, 'suite.json');
   await writeFile(config, JSON.stringify({version: 1, project: 'game.json', input: 'input.json',
-    rounds: [{id: 'next', candidate: 'new.json', assertion: 'reached', feedback: 'fix count'}]}));
+    rounds: [{id: 'next', candidate: 'new.json', assertion: 'reached', feedback: 'fix count', checks: options.checks}]}));
   const record = path => {
     const db = new DatabaseSync(path);
     try {
@@ -161,7 +198,8 @@ test('suite keeps the previous archive when feedback changes after the verificat
     addFeedback: (file, {timeline, step, frameId}, text) => writePlaytestArchive(file, archive => ({
       feedback: archive.addFeedback(timeline, step, text, frameId),
     })),
-    async verify(snapshot, {feedbackId, frameId, candidateOutput}) {
+    async verify(snapshot, {feedbackId, frameId, candidateOutput, checks}) {
+      assert.deepEqual(checks, [{ at: 1, field: '/store/count', equals: 2 }]);
       const {archive, close} = await readPlaytestArchive(snapshot, {stateOnly: true});
       try { assert.equal(archive.feedbackById('original', feedbackId, {frameId}).text, 'fix count'); }
       finally { close(); }

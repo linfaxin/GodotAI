@@ -175,6 +175,8 @@ body:has(#playtest-dialog[open].playtest-show-frame) #preview :is(iframe, .previ
 .playtest-heading { justify-content: space-between; }
 .playtest-heading h2 { margin: 0; font-size: 1.05rem; }
 .playtest-controls input[type=number] { width: 7ch; }
+#playtest-checks-label:not([hidden]) { display: flex; align-items: center; gap: .5rem; max-width: 100%; }
+#playtest-checks { min-width: 0; resize: vertical; font: 12px/1.5 monospace; background: var(--bg); color: var(--text); }
 .playtest-controls input[type=file] { max-width: 17rem; }
 #playtest-live-share-bar {
   position: relative;

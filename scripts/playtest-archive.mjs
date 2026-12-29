@@ -21,7 +21,7 @@ import {
   assertNoPlaytestSwap, assertPlaytestDryRunSnapshot, dryRunOutput, finishPlaytestDryRun, hasPlaytestSwap, markPlaytestDryRun,
   playtestSwapPath, readPlaytestDryRun, requireFreshPlaytestDryRun, resolvePlaytestWriteTarget, withPlaytestTargetLock,
 } from './playtest-dry-run.mjs';
-import { parsePlaytestActions, playtestArgumentError, readPlaytestInputJSON } from './playtest-action-script.mjs';
+import { parsePlaytestActions, playtestArgumentError, readCandidateChecks, readPlaytestInputJSON } from './playtest-action-script.mjs';
 import { matchesRootPoint, sceneQuery, verifiedScene } from './playtest-render.mjs';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
@@ -272,7 +272,7 @@ godotai-playtest step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--input
 godotai-playtest dry-run adopt|discard FILE.godotrecord
 godotai-playtest recover FILE.godotrecord --out NEW_FILE.godotrecord
 godotai-playtest verify FILE.godotrecord [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--single] [--restore-from N] [--timeout MS] [--dry-run]
-godotai-playtest verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair] [--feedback-id ID] [--step TARGET]
+godotai-playtest verify FILE.godotrecord --candidate PROJECT --site DIRECTORY --assertion NAME [--entry src/start.ts] [--preserve-through N] [--candidate-mode regression|repair] [--checks JSON_ARRAY] [--feedback-id ID] [--step TARGET]
 godotai-playtest bundle-player FILE --out NEW_DIR --preview-base URL [--site TRUSTED_DIRECTORY] [--include-runtime] [--online-feedback | --initial-only]
     --initial-only includes project source, initial storage and runtime. No historical input or feedback.
 godotai-playtest serve-player (--player DIR --preview DIR | --project PROJECT.json) --inbox DIR --origin URL [--editor-origin URL] [--host HOST] [--port PORT]
@@ -358,7 +358,7 @@ async function executePlaytest(operation, filename, args) {
     timeline: { type: 'string' }, step: { type: 'string' }, 'frame-id': { type: 'string' },
     single: { type: 'boolean' }, 'restore-from': { type: 'string' }, timeout: { type: 'string' }, 'dry-run': { type: 'boolean' },
     candidate: { type: 'string' }, site: { type: 'string' }, entry: { type: 'string' }, godot: { type: 'string' },
-    assertion: { type: 'string' }, 'preserve-through': { type: 'string' }, 'candidate-mode': { type: 'string' }, 'feedback-id': { type: 'string' },
+    assertion: { type: 'string' }, 'preserve-through': { type: 'string' }, 'candidate-mode': { type: 'string' }, checks: { type: 'string' }, 'feedback-id': { type: 'string' },
   } });
   if (values['restore-from'] !== undefined && values.candidate) throw Error('Choose a checkpoint or candidate verification');
   if (values.godot !== undefined && (!values.godot || values.candidate))
@@ -367,12 +367,20 @@ async function executePlaytest(operation, filename, args) {
     values.site || values.entry || values.assertion || values['preserve-through'] !== undefined || values['candidate-mode'] !== undefined
       || values['feedback-id'] !== undefined)
     throw Error('Candidate options require --candidate, --site and --assertion');
+  if (values.checks !== undefined) {
+    try { values.checks = JSON.parse(values.checks); }
+    catch { throw playtestArgumentError('Expected a JSON array for --checks', '/checks'); }
+  }
   return verifyPlaytestArchive(filename, { ...values, dryRun: values['dry-run'], step: integerOption(values, 'step'),
     frameId: values['frame-id'], timeout: timeoutOption(values), preserveThrough: integerOption(values, 'preserve-through'),
     candidateMode: values['candidate-mode'], feedbackId: values['feedback-id'], restoreFrom: integerOption(values, 'restore-from') });
 }
 
 export async function verifyPlaytestArchive(filename, options = {}) {
+  if (!options.candidate && options.checks !== undefined)
+    throw playtestArgumentError('--checks requires --candidate', '/checks');
+  if (options.candidate)
+    options = { ...options, checks: readCandidateChecks(options.candidateMode ?? 'regression', options.checks) };
   if (options.godot === '' || options.godot && options.candidate)
     throw Error('--godot requires an executable and applies to archived replay verification');
   if (options.godot) {

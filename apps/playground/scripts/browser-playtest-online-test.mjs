@@ -240,13 +240,17 @@ try {
   }
   const currentScript = () => author.evaluate(file => globalThis.__playgroundWorkbench.inspect().project.files[file], pointerScript);
   assert.equal(await currentScript(), candidateScript);
+  const checks = ['/store/count', '/storage/slot'].map(field => ({ at: 'last', field, equals: 3 }));
   const verification = await author.evaluate(input => globalThis.godotPlayground.verify_playtest_candidate(input),
-    { ...source, assertion: 'saved', preserveThrough: 0, mode: 'repair' });
+    { ...source, assertion: 'saved', preserveThrough: 0, mode: 'repair', checks });
   assert.equal(verification.ok, true, JSON.stringify(verification));
   const report = verification.result;
   assert.equal(report.outcome, 'verified', JSON.stringify(report));
   assert.equal(verification.evidenceSaved, true);
   assert.equal(verification.canAdopt, true);
+  assert.deepEqual(report.checks.original.mismatched, [0, 1]);
+  assert.deepEqual(report.checks.candidate.mismatched, []);
+  assert(await author.locator('#playtest-save-candidate').isDisabled(), 'the unrelated panel must not offer API adoption');
   assert.equal(verification.canRollback, false, 'the imported player clip has no editable project');
   assert.equal(report.plan.feedback.feedbackId, receipt.feedbackId);
   assert.equal(report.plan.feedback.frameId, receipt.frameId);
@@ -304,8 +308,20 @@ try {
   const restored = await author.evaluate(() => globalThis.godotPlayground.get_project_context().result.projectId);
   assert.notEqual(restored, candidateProject);
   assert.equal(await currentScript(), originalScript);
+  if (!historical && !values.archive) {
+    const badSave = structuredClone(candidateDocument);
+    badSave.files[pointerScript] = candidateScript.replace("writeStorage('slot', count)", "writeStorage('slot', 2)");
+    assert.notEqual(badSave.files[pointerScript], candidateScript);
+    const file = path.join(scratch, 'wrong-save.json');
+    await writeFile(file, JSON.stringify(badSave));
+    const wrong = await verifyPlaytestArchive(portableFile, { candidate: file, site,
+      assertion: 'saved', candidateMode: 'repair', checks, browser });
+    assert.equal(wrong.ok, false);
+    assert.equal(wrong.candidate.comparison.outcome, 'mismatch');
+    assert.deepEqual(wrong.candidate.comparison.checks.candidate.mismatched, [1]);
+  }
   const independent = await verifyPlaytestArchive(portableFile, { candidate: candidateFile, site,
-    assertion: 'saved', candidateMode: 'repair', browser });
+    assertion: 'saved', candidateMode: 'repair', checks, browser });
   assert.equal(independent.candidate?.comparison.outcome, 'verified', JSON.stringify(independent));
   assert.equal(independent.through, receipt.step);
   let projectHistory;

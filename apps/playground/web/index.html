@@ -281,6 +281,7 @@
     <button id="playtest-replay-open" data-playtest-operation type="button">导出这条反馈</button>
     <label>候选断言 <input id="playtest-assertion" type="text" value="reachedTarget" maxlength="80"></label>
     <label>验证方式 <select id="playtest-candidate-mode"><option value="regression">回归检查</option><option value="repair">验证修复</option></select></label>
+    <label id="playtest-checks-label" hidden>修复检查（JSON）<textarea id="playtest-checks" rows="2" cols="44" spellcheck="false" placeholder='[{"at":"last","field":"/store/score","equals":2}]'></textarea></label>
     <label>保护结算状态至第 <input id="playtest-preserve-through" type="number" min="0" value="0"> 步</label>
     <label>验证末步 <input id="playtest-candidate-target" type="number" min="1" placeholder="默认验证到末尾"></label>
     <button id="playtest-compare" data-playtest-operation type="button">验证当前候选</button>

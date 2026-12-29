@@ -1,3 +1,4 @@
+import { readCandidateChecks } from './playtest-action-script.mjs';
 import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -8,13 +9,14 @@ function readSuite(value) {
     || !Array.isArray(value.rounds) || value.rounds.length < 1 || value.rounds.length > 32)
     throw Error('Expected a version 1 playtest suite with project, input and one or more rounds');
   const names = new Set(['baseline']);
-  for (const round of value.rounds) {
+  for (const [index, round] of value.rounds.entries()) {
     if (!round || typeof round.id !== 'string' || !/^[A-Za-z0-9_-]{1,50}$/.test(round.id) || names.has(round.id)
       || !isPath(round.candidate) || !isPath(round.assertion) || !isPath(round.feedback)
       || round.entry !== undefined && !isPath(round.entry)
       || round.mode !== undefined && !['repair', 'regression'].includes(round.mode)
       || round.preserveThrough !== undefined && (!Number.isSafeInteger(round.preserveThrough) || round.preserveThrough < 0))
       throw Error('Invalid playtest round: ' + String(round?.id));
+    round.checks = readCandidateChecks(round.mode ?? 'repair', round.checks, undefined, '/rounds/' + index);
     names.add(round.id);
   }
   return value;
@@ -71,13 +73,14 @@ export async function runPlaytestSuite(filename, { site, out, execute, verify, w
           if (head?.through !== step || archive.frameTarget(timeline, step).frameId !== frameId
             || await archive.timelineDigest(timeline, step) !== sourceTimelineSha256)
             throw Error('Accepted suite version changed after verification');
+          const checks = readCandidateChecks(round.mode ?? 'repair', round.checks, step, '/rounds/' + (rounds.length - 1));
           const { feedback } = await addFeedback(accepted.archive, { timeline, step, frameId }, round.feedback);
           run.feedbackId = feedback.feedbackId;
           run.frameId = feedback.frameId;
           // Verification reads the private snapshot made before the durable feedback write.
           archive.addFeedback(timeline, step, feedback.text, frameId, feedback.feedbackId);
           return verify(snapshot, { site, entry, timeline, step, frameId, candidate: run.candidate,
-            feedbackId: feedback.feedbackId, assertion: round.assertion, candidateMode: round.mode ?? 'repair',
+            feedbackId: feedback.feedbackId, assertion: round.assertion, checks, candidateMode: round.mode ?? 'repair',
             preserveThrough: round.preserveThrough ?? 0, candidateOutput });
         });
         await save(round.id + '-verify', verification);

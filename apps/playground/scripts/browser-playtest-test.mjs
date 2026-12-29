@@ -85,6 +85,7 @@ try {
     await page.addInitScript(() => {
       const post = Worker.prototype.postMessage;
       Worker.prototype.postMessage = function (message, ...transfer) {
+        if (message?.op === 'timeline-digest' && globalThis.digestScans !== undefined) globalThis.digestScans++;
         if (globalThis.rejectPlaytestEvidence && message?.op === 'observe') throw Error('Injected evidence write failure');
         if (globalThis.rejectPlaytestAssets && message?.op === 'put-asset') throw Error('Injected asset write failure');
         if (globalThis.pausePlaytestOperation && message?.op === globalThis.pausePlaytestOperation
@@ -300,6 +301,7 @@ try {
   const originalFrames = original.archive.frames('original', 1, Math.min(128, originalPath.through));
   const [takeoff, secondJump] = originalFrames.filter(frame => frame.input.some(input => input.action === 'jump' && input.pressed));
   assert(takeoff && secondJump);
+  const jumpChecks = [{ at: secondJump.step, field: '/store/jumps', equals: 2 }];
   assert.equal(takeoff.store.due, takeoff.step + 12);
   assert.equal(originalFrames.find(frame => frame.store.score > 0).step, takeoff.store.due);
   assert.equal(originalFrames.at(-1).store.score, 6);
@@ -524,12 +526,14 @@ try {
     await showPanel(page);
     await page.locator('#playtest-path').selectOption('original');
     await page.locator('#playtest-candidate-mode').selectOption('repair');
+    await page.locator('#playtest-checks').fill(JSON.stringify(jumpChecks));
     await page.locator('#playtest-preserve-through').fill(String(secondJump.step - 1));
     await page.locator('#playtest-compare').click();
     await page.waitForFunction(() => !document.querySelector('#playtest-compare').disabled, null, { timeout: 90_000 });
   }
   assert.match(project.files['/src/App.tsx'], /from '@godot-js\/react\/game'/);
   assert(!project.files['/src/Playtest.ts']);
+  assert.match(project.files['/README.md'], /repair[\s\S]*\/store\/jumps/);
   assert(project.files['/src/App.tsx'].includes('allowDoubleJump = false'));
   project.files['/src/App.tsx'] = project.files['/src/App.tsx'].replace('allowDoubleJump = false', 'allowDoubleJump = true');
   await compare(project);
@@ -539,6 +543,9 @@ try {
   assert.equal(result.candidateAssertions.reachedTarget, true);
   assert.deepEqual(result.assertionValues, { step: result.through, original: false, candidate: true });
   assert.equal(result.mode, 'repair');
+  assert.deepEqual(result.plan.checks, jumpChecks);
+  assert.deepEqual(result.checks.original.mismatched, [0]);
+  assert.deepEqual(result.checks.candidate.mismatched, []);
   assert(result.firstDifferenceDetail.path.startsWith('/'));
   assert.notDeepEqual(result.firstDifferenceDetail.before, result.firstDifferenceDetail.after);
   assert.equal(result.source.sha256, result.sourceTimelineSha256);
@@ -556,9 +563,11 @@ try {
   await writeFile(candidateSource, JSON.stringify(project));
   const cliRepair = spawnSync(process.execPath, [new URL('../../../scripts/playtest-archive.mjs', import.meta.url).pathname,
     'verify', firstArchive, '--candidate', candidateSource, '--site', site, '--assertion', 'reachedTarget',
-    '--preserve-through', String(secondJump.step - 1), '--candidate-mode', 'repair'], { encoding: 'utf8', timeout: 120_000 });
+    '--preserve-through', String(secondJump.step - 1), '--candidate-mode', 'repair', '--checks', JSON.stringify(jumpChecks)], { encoding: 'utf8', timeout: 120_000 });
   assert.equal(cliRepair.status, 0, String(cliRepair.error ?? cliRepair.stderr));
   const cliResult = JSON.parse(cliRepair.stdout);
+  assert.deepEqual(cliResult.plan.checks, result.plan.checks);
+  assert.deepEqual(cliResult.candidate.comparison.checks, result.checks);
   assert.deepEqual(cliResult.candidate.comparison.assertionValues, result.assertionValues);
   assert.deepEqual(cliResult.candidate.comparison.firstDifferenceDetail, result.firstDifferenceDetail);
   assert.equal(cliResult.source.sha256, result.source.sha256);
@@ -588,8 +597,23 @@ try {
   }
 
   const archiveContext = () => page.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result);
-  await page.locator('#playtest-save-candidate').click();
+  const saveCandidate = page.locator('#playtest-save-candidate');
+  assert(await saveCandidate.isEnabled());
+  await page.locator('#playtest-checks').fill('[]');
+  assert(await saveCandidate.isDisabled());
+  await page.locator('#playtest-checks').fill(JSON.stringify(jumpChecks));
+  assert(await saveCandidate.isDisabled());
+  await page.evaluate(() => { globalThis.digestScans = 0; });
+  await page.locator('#playtest-compare').click();
+  await page.waitForFunction(() => !document.querySelector('#playtest-save-candidate').disabled, null, {timeout: 90_000});
+  const refreshed = JSON.parse(await page.locator('#playtest-evidence').textContent());
+  assert.notEqual(refreshed.runId, result.runId);
+  record('editing-checks-requires-fresh-verification');
+  await saveCandidate.click();
   await status(page, /已保存候选归档/, 90_000);
+  const scans = await page.evaluate(() => globalThis.digestScans);
+  assert.equal(scans, 2, 'scan once per archive revision, including the candidate-result write');
+  record('adoption-reuses-verified-timeline-digest', { scans });
   const saved = await archiveContext();
   assert.notEqual(saved.archiveId, result.source.archiveId);
   assert.equal(saved.build.buildKey, result.buildKey);
@@ -599,6 +623,9 @@ try {
     const note = savedCandidate.archive.observations('original')[0];
     assert.equal(note.kind, 'saved-candidate');
     assert.deepEqual(note.data.source, result.source);
+    assert.equal(note.data.runId, refreshed.runId);
+    assert.equal(note.data.plan.planSha256, result.plan.planSha256);
+    assert.deepEqual(note.data.plan.checks, jumpChecks);
   } finally { savedCandidate.close(); }
   await page.locator('#playtest-open-source').click();
   await status(page, /已打开本次验证的原归档/);
@@ -621,7 +648,7 @@ try {
   const candidateSourcePosition = { archiveId: sourceContext.archiveId, timeline: 'original' };
   await page.evaluate(input => {
     globalThis.savingCandidate = globalThis.godotPlayground.verify_playtest_candidate(input);
-  }, { ...candidateSourcePosition, assertion: 'reachedTarget', preserveThrough: secondJump.step - 1, mode: 'repair' });
+  }, { ...candidateSourcePosition, assertion: 'reachedTarget', preserveThrough: secondJump.step - 1, mode: 'repair', checks: jumpChecks });
   await page.waitForFunction(() => Boolean(globalThis.releasePlaytestOperation), null, { timeout: 90_000 });
   const revision = await page.evaluate(() => globalThis.godotPlayground.get_project_context().result.editorRevision);
   const appFile = page.locator('button.file[data-path="/src/App.tsx"]');

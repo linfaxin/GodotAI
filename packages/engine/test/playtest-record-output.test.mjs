@@ -17,6 +17,8 @@ import { publishPlaytestArchive, publishPlaytestCopy, publishPlaytestRecording, 
 import { finishPlaytestDryRun, markPlaytestDryRun, readPlaytestDryRun } from '../../../scripts/playtest-dry-run.mjs';
 import { PLAYTEST_STORE_DELTA_VERSION, PlaytestArchive, playtestDigest } from '../dist/playtest/archive.js';
 
+const countChecks = [{ at: 'last', field: '/store/count', equals: 4 }];
+
 async function fixture() {
   const identity = '1'.repeat(64);
   const bytes = Buffer.from('fixture');
@@ -117,7 +119,7 @@ test('project and suite verification reject a content-identical head replacement
   await writeFile(manifest, JSON.stringify({ version: 1, tests: [{ name: 'counter', project: 'game.json', input: 'input.json',
     checks: [{ at: 'last', field: '/store/count', equals: 3 }] }] }));
   await writeFile(suite, JSON.stringify({ version: 1, project: 'game.json', input: 'input.json',
-    rounds: [{ id: 'next', candidate: 'candidate.json', assertion: 'counted', feedback: 'use original frame' }] }));
+    rounds: [{ id: 'next', candidate: 'candidate.json', assertion: 'counted', checks: countChecks, feedback: 'use original frame' }] }));
   const options = {
     site: directory, withSnapshot: withPlaytestSnapshot,
     async execute(operation, filename, args) {
@@ -145,7 +147,7 @@ test('suite refuses feedback or candidate comparison after a content-identical r
   t.after(() => rm(directory, { recursive: true, force: true }));
   const config = path.join(directory, 'suite.json');
   await writeFile(config, JSON.stringify({ version: 1, project: 'game.json', input: 'input.json',
-    rounds: [{ id: 'second', candidate: 'candidate.json', assertion: 'counted', feedback: 'preserve this frame' }] }));
+    rounds: [{ id: 'second', candidate: 'candidate.json', assertion: 'counted', checks: countChecks, feedback: 'preserve this frame' }] }));
   let source, sourceTimelineSha256, originalId, newId;
   const result = await runPlaytestSuite(config, {
     site: directory, out: path.join(directory, 'output'), withSnapshot: withPlaytestSnapshot,
@@ -181,7 +183,7 @@ async function checkSuitePublication(t, replayPasses) {
   const out = path.join(directory, 'output');
   const published = path.join(out, 'candidate.godotrecord');
   await writeFile(config, JSON.stringify({ version: 1, project: 'game.json', input: 'input.json',
-    rounds: [{ id: 'candidate', candidate: 'candidate.json', assertion: 'counted', feedback: 'use original frame' }] }));
+    rounds: [{ id: 'candidate', candidate: 'candidate.json', assertion: 'counted', checks: countChecks, feedback: 'use original frame' }] }));
   let originalHead, candidateHead, replayCount = 0;
   const result = await runPlaytestSuite(config, {
     site: directory, out, withSnapshot: withPlaytestSnapshot,
@@ -208,7 +210,8 @@ async function checkSuitePublication(t, replayPasses) {
       assert.equal(frameId, originalHead);
       return { feedback: archive.addFeedback(timeline, step, text, frameId) };
     }),
-    async verify(snapshot, { timeline, step, frameId, candidateOutput }) {
+    async verify(snapshot, { timeline, step, frameId, candidateOutput, checks }) {
+      assert.deepEqual(checks, [{ ...countChecks[0], at: step }]);
       assert.equal(timeline, 'original');
       assert.equal(step, 3);
       assert.equal(frameId, originalHead);
@@ -235,6 +238,40 @@ async function checkSuitePublication(t, replayPasses) {
   try { assert.equal(reader.archive.frameTarget('original', 3).frameId, candidateHead); }
   finally { reader.close(); }
 }
+
+test('CLI rejects bad repair checks before opening the archive', async () => {
+  const cli = fileURLToPath(new URL('../../../scripts/playtest-archive.mjs', import.meta.url));
+  const candidate = ['--candidate', 'v2', '--site', 'site', '--assertion', 'counted'];
+  const repair = [...candidate, '--candidate-mode', 'repair'];
+  for (const [args, location] of [
+    [repair, '/checks'],
+    [[...repair, '--checks', '{'], '/checks'],
+    [[...candidate, '--checks', '[]'], '/checks'],
+    [['--checks', '[]'], '/checks'],
+    [[...repair, '--checks', JSON.stringify([{ ...countChecks[0], field: '/assertions/counted' }])], '/checks/0/field'],
+  ]) {
+    await assert.rejects(promisify(execFile)(process.execPath, [cli, 'verify', 'missing.godotrecord', ...args]), error => {
+      const result = JSON.parse(error.stderr.trim().split('\n').at(-1));
+      assert.equal(error.code, 2);
+      assert.equal(result.code, 'CLI_BAD_ARGS');
+      assert.equal(result.diagnostics.path, location);
+      assert.equal(result.error.split(location).length, 2, 'report the argument path exactly once');
+      return true;
+    });
+  }
+});
+
+test('invalid repair checks in a later round prevent baseline recording and feedback writes', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-suite-checks-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'suite.json'), out = path.join(directory, 'out');
+  const round = { candidate: 'candidate.json', assertion: 'counted', feedback: 'one more' };
+  await writeFile(file, JSON.stringify({ version: 1, project: 'game.json', input: 'input.json',
+    rounds: [{ ...round, id: 'first', checks: countChecks }, { ...round, id: 'second' }] }));
+  await assert.rejects(runPlaytestSuite(file, { out, execute: assert.fail, addFeedback: assert.fail }),
+    { code: 'CLI_BAD_ARGS', diagnostics: { path: '/rounds/1/checks' }, message: /^\/rounds\/1\/checks: 修复验证需要/ });
+  await assert.rejects(stat(out), { code: 'ENOENT' });
+});
 
 test('suite publishes a replayed candidate', t => checkSuitePublication(t, true));
 test('suite keeps a failed candidate unpublished', t => checkSuitePublication(t, false));

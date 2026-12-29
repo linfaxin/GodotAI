@@ -1,3 +1,5 @@
+import type {CandidateOptions} from './playtest-candidate';
+import {candidateChecks} from '@godot-js/engine/playtest/session';
 import type {LifecycleQuery, WaitLifecycleEvents} from './lifecycle-events.ts';
 import { listOnlinePlaytestFeedback, listOnlinePlaytestReleases, validPlaytestVersion,
   type PlaytestInbox, type PlaytestPublishedProject } from './playtest-online-feedback.ts';
@@ -887,8 +889,7 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
         return archivedEvidence(() => actions.playtestArchive?.()?.truncateBranch(input.archiveId, plan, signal), signal);
       }),
     verify_playtest_candidate: tool('verify_playtest_candidate',
-      async (input: {archiveId: string; timeline: string; assertion: string; preserveThrough: number; mode: 'repair' | 'regression';
-        targetStep?: number; feedbackId?: string; feedbackStep?: number},
+      async (input: {archiveId: string; timeline: string} & CandidateOptions,
         signal?: AbortSignal) => {
         if (!isId(input?.archiveId) || !isId(input.timeline) || !isId(input.assertion) || !isRevision(input.preserveThrough)
           || input.targetStep !== undefined && (!isRevision(input.targetStep) || !input.targetStep)
@@ -896,7 +897,10 @@ export function createPlaygroundApi(recorder: Recorder, actions: Actions) {
           || input.feedbackStep !== undefined && (!input.feedbackId || !isRevision(input.feedbackStep) || !input.feedbackStep)
           || input.mode !== 'repair' && input.mode !== 'regression')
           return fail('invalid_input', '需要归档、时间线、目标断言、保持不变的步数和候选模式');
-        const reply = await archivedEvidence(() => actions.playtestArchive?.()?.verifyCandidate(input.archiveId, input.timeline, input, signal), signal);
+        const reply = await archivedEvidence(() => {
+          const options = { ...input, checks: candidateChecks(input.mode, input.checks, input.targetStep) };
+          return actions.playtestArchive?.()?.verifyCandidate(input.archiveId, input.timeline, options, signal);
+        }, signal);
         // The archived report describes the run. Eligibility can change while the evidence is being written.
         return reply.ok ? {...ok(reply.result.result), ...reply.result.eligibility} : reply;
       }),

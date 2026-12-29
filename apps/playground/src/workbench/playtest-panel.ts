@@ -6,7 +6,7 @@ import { isStrictRolling, PLAYTEST_EXTENSION, PLAYTEST_SCHEMA_VERSION, PlaytestA
 import { MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, PLAYTEST_TRIAL_STATE_VERSION, compatiblePlaytestCandidate, isPlaytestReplayRate, playtestJSON, readPlaytestStoreField, validPlaytestCheckpoint, type PlaytestFrame, type PlaytestStepRequest } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording, PlaytestWriteUnconfirmedError, type PlaytestRecordingResult } from '@godot-js/engine/playtest/recording';
 import { choosePlaytestCheckpoint, createPlaytestRecoveryEvidence, playtestParkedFrame } from '@godot-js/engine/playtest/recovery';
-import { requiresCommitComparison, checkPlaytestWrite, PlaytestCandidateComparison, PlaytestCheckpointRolledBack, PlaytestCommandRejected, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
+import { candidateChecks, requiresCommitComparison, checkPlaytestWrite, PlaytestCandidateComparison, PlaytestCheckpointRolledBack, PlaytestCommandRejected, PlaytestSession, type PlaytestSessionEvent, type PlaytestTransport } from '@godot-js/engine/playtest/session';
 import type { GameProbeInput, GameProbeResult } from '@godot-js/engine/browser/dedicated/worker-runner';
 import type { ArtifactSetManifest } from '@godot-js/engine/artifact-set';
 import { confirmsPlaytestPosition, readPlaytestBaseline, type PlaytestReleaseInputs } from '../playtest-preview-context';
@@ -16,8 +16,8 @@ import { createPlaytestReplayHtml, type PlaytestReplayImage } from './playtest-r
 import { createViewTimeline, lastDueStep, pagedDueStep, viewTimeMs, type ViewState } from './playtest-view-timeline.ts';
 import { comparePlaytestRender } from './playtest-render-comparison';
 import { playtestDigest } from '@godot-js/engine/playtest/archive';
-import { candidateFeedback, candidatePlan, candidateTarget, readCandidateAdoption,
-  type CandidateOptions, type CandidatePlan, type CandidateRollback } from '../playtest-candidate';
+import { candidateEvidenceJSON, candidateFeedback, candidatePlan, candidateTarget, readCandidateAdoption,
+  type CandidateEvidence, type CandidateOptions, type CandidatePlan, type CandidateRollback } from '../playtest-candidate';
 import { parseProject } from '../project-model';
 import { loadTrialBuilds } from '../playtest-trial-build';
 
@@ -311,9 +311,20 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     rollbackArchiveId?: string; inbox?: PlaytestInbox; requireRollback?: boolean };
   let candidateEdit = 0;
   let verifiedCandidate: { build: PlaytestBuildRun; baseline: Awaited<ReturnType<typeof readPlaytestBaseline>>;
-    result: { source: CandidateSource; plan: CandidatePlan; [field: string]: unknown } } | undefined;
+    sourceRevision?: string | null;
+    result: CandidateEvidence & { source: CandidateSource; plan: CandidatePlan } } | undefined;
   const candidateAssertion = get<HTMLInputElement>('playtest-assertion');
   const candidateMode = get<HTMLSelectElement>('playtest-candidate-mode');
+  const checksInput = get<HTMLTextAreaElement>('playtest-checks');
+  candidateMode.addEventListener('input', () => { get('playtest-checks-label').hidden = candidateMode.value !== 'repair'; });
+  function panelChecks(target: number) {
+    if (candidateMode.value !== 'repair') return;
+    if (!checksInput.value.trim()) throw Error('请填写修复检查，例如 [{"at":"last","field":"/store/score","equals":2}]');
+    let checks: unknown;
+    try { checks = JSON.parse(checksInput.value); }
+    catch { throw Error('修复检查需要有效的 JSON 数组'); }
+    return candidateChecks('repair', checks, target);
+  }
   const candidatePreserve = get<HTMLInputElement>('playtest-preserve-through');
   const candidateEnd = get<HTMLInputElement>('playtest-candidate-target');
   const candidateStatus = get<HTMLElement>('playtest-candidate-status');
@@ -324,7 +335,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     candidateStatus.textContent = '验证计划已改变，请重新验证。';
     refreshReplayControls();
   }
-  for (const field of [candidateAssertion, candidateMode, candidatePreserve, candidateEnd, pathControl, feedbackControl])
+  for (const field of [candidateAssertion, candidateMode, checksInput, candidatePreserve, candidateEnd, pathControl, feedbackControl])
     field.addEventListener('input', invalidateCandidate);
   let observationPage: { archiveId: string; path: string; step: number; frameId?: string; payload: Record<string, unknown>;
     items: unknown[]; next: number | null } | undefined;
@@ -341,12 +352,23 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (feedbackPage && feedbackPage.archiveId === summary?.id && feedbackPage.path === pathControl.value)
       return feedbackPage.items[feedbackControl.selectedIndex];
   }
-  function panelCandidate() {
+  function selectedCandidate() {
     const source = verifiedCandidate?.result.source;
     if (!source || source.archiveId !== summary?.id || source.path !== pathControl.value) return;
     const feedback = panelFeedback();
     const feedbackId = feedback ? feedback.feedbackId : summary.header.clip?.feedbackTarget?.feedbackId;
     return source.feedbackId === feedbackId ? verifiedCandidate : undefined;
+  }
+  function panelCandidate() {
+    const candidate = selectedCandidate();
+    if (!candidate) return;
+    const { plan } = candidate.result;
+    if (candidateMode.value !== plan.mode || candidateAssertion.value.trim() !== plan.assertion
+      || candidatePreserve.valueAsNumber !== plan.preserveThrough || candidateEnd.value && candidateEnd.valueAsNumber !== plan.targetStep) return;
+    try {
+      if (plan.mode === 'repair' && playtestJSON(panelChecks(plan.targetStep)) !== playtestJSON(plan.checks)) return;
+    } catch { return; }
+    return candidate;
   }
 
   function refreshCaptureHistory() {
@@ -595,7 +617,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     get<HTMLButtonElement>('playtest-mark-current').disabled = !!pending || !recording;
     get<HTMLButtonElement>('playtest-observations-more').hidden = !observationPage?.next;
     get<HTMLButtonElement>('playtest-save-candidate').disabled = busy || !panelCandidate();
-    for (const field of [candidateAssertion, candidateMode, candidatePreserve, candidateEnd]) field.disabled = busy;
+    for (const field of [candidateAssertion, candidateMode, checksInput, candidatePreserve, candidateEnd]) field.disabled = busy;
     get<HTMLButtonElement>('playtest-inbox-open').disabled = busy || !get<HTMLSelectElement>('playtest-inbox-feedback').value;
     const inboxSelection = get<HTMLSelectElement>('playtest-inbox-feedback').selectedOptions[0];
     get<HTMLButtonElement>('playtest-inbox-restore').disabled = busy || !inboxSelection?.dataset.version;
@@ -844,7 +866,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
             recording?.frame(event.frame, event.commitBarrier, event.commitProgress);
             if (first) refreshLiveShareControls();
           }
-          if (event.kind === 'capture-ended') void recording?.end(event.reason ?? 'capture-ended');
+          if (event.kind === 'capture-ended') void recording?.end(event.reason ?? 'capture-ended', undefined, event.budget);
           if (event.kind === 'frame' || event.kind === 'capture-state-changed'
             || event.kind === 'ack' && (event.command === 'pause-capture' || event.command === 'resume-capture'))
             refreshCaptureObservers();
@@ -1828,12 +1850,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
           current.paths.find(path => path.id === source.path)?.through !== source.digestThrough)
           throw Error('原时间线已改变');
         const target = await readTarget(current, { timeline: source.path, step: source.digestThrough, frameId: source.frameId }, signal);
-        const digest = await storage.timelineDigest(source.path, source.digestThrough);
+        const digest = current.revision && current.revision === candidate.sourceRevision
+          ? plan.sourceTimelineSha256 : await storage.timelineDigest(source.path, source.digestThrough, { expectedArchiveId: source.archiveId });
         const activePlan = await readCandidatePlan(current, source.path, target, digest, {
-          assertion: plan.assertion, preserveThrough: plan.preserveThrough, mode: plan.mode, targetStep: plan.targetStep,
+          assertion: plan.assertion, preserveThrough: plan.preserveThrough, mode: plan.mode, checks: plan.checks, targetStep: plan.targetStep,
           feedbackId: plan.feedback?.feedbackId, feedbackStep: plan.feedback?.step,
         }, signal);
         if (candidate !== verifiedCandidate || activePlan.planSha256 !== plan.planSha256) throw Error('原时间线、反馈或验证计划已改变');
+        candidate.sourceRevision = current.revision;
         signal.throwIfAborted();
         candidate.build.assertCurrent?.();
       } catch (error) {
@@ -1847,11 +1871,18 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const rollback = await checkRollback(input, source, signal);
     if (rollback.status === 'unavailable' && input.requireRollback) throw new PlaytestArchiveError('not_ready', rollback.reason);
     signal.throwIfAborted();
+    let evidence: string;
+    try { evidence = candidateEvidenceJSON({...candidate.result, rollback}); }
+    catch {
+      invalidateCandidate();
+      candidateStatus.textContent = '采纳证据超过 64 KiB，请缩短检查内容后重新验证。';
+      throw new PlaytestArchiveError('not_ready', candidateStatus.textContent);
+    }
     await storage.create(captureHeader(candidate.build, candidate.baseline), candidate.build.project);
     try {
       await storeBuild(storage, candidate.build, signal);
       await assertSource();
-      const saved = await storage.completeBuild(signal, JSON.parse(playtestJSON({...candidate.result, rollback})));
+      const saved = await storage.completeBuild(signal, JSON.parse(evidence));
       // The editor can change while the Worker validates the staged archive.
       try {
         if (candidate !== verifiedCandidate) throw Error('验证计划已改变');
@@ -2152,7 +2183,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     feedbackControl.replaceChildren(...items.map(item => new Option(item.ownerPath + ' · ' + item.text.slice(0, 120))));
     if (preferredId) feedbackControl.selectedIndex = Math.max(0, items.findIndex(item => item.feedbackId === preferredId));
     // Replacing the options does not fire an input event.
-    if (verifiedCandidate && !panelCandidate()) invalidateCandidate();
+    if (verifiedCandidate && !selectedCandidate()) invalidateCandidate();
     return feedbackPage;
   }
 
@@ -3362,11 +3393,10 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     verifiedCandidate = undefined;
     candidateStatus.textContent = '';
     const edit = candidateEdit;
-    const criteria = Object.freeze({ ...options });
-    const { assertion, preserveThrough, mode } = criteria;
     if (!includesBaseline(source, item.id)) throw Error('候选验证需要从第 0 步开始的输入');
-    candidateTarget(source.header, item.through, criteria);
-    const comparison = new PlaytestCandidateComparison(assertion, preserveThrough, mode);
+    candidateTarget(source.header, item.through, options);
+    const criteria = { ...options, checks: candidateChecks(options.mode, options.checks, item.through) };
+    const comparison = new PlaytestCandidateComparison(criteria.assertion, criteria.preserveThrough, criteria.mode, criteria.checks);
     const storage = archive();
     const operation = new AbortController();
     const operationSignal = AbortSignal.any([signal, operation.signal]);
@@ -3374,6 +3404,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let candidateOwner: PlaytestSession | undefined;
     let verifiedSource: PlaytestRunIdentity | undefined;
     let anchor: FrameAnchor | undefined;
+    let sourceRevision: string | null | undefined;
     let originalDigest: string | null = null;
     let plan: CandidatePlan | undefined;
     let declaration: Awaited<ReturnType<typeof readPlaytestBaseline>> | undefined;
@@ -3383,7 +3414,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     try {
       const { start: startCandidate, viewport } = bindings.prepareCandidate();
       const originalFrame = anchor = await readTarget(source, { timeline: item.id, step: item.through }, operationSignal);
-      originalDigest = await storage.timelineDigest(item.id, item.through);
+      sourceRevision = (await storage.summary()).revision;
+      originalDigest = await storage.timelineDigest(item.id, item.through, { expectedArchiveId: source.id });
       plan = await readCandidatePlan(source, item.id, originalFrame, originalDigest, criteria, operationSignal);
       candidateStatus.textContent = describePlan(plan);
       label('正在独立核验原构建…');
@@ -3411,8 +3443,8 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       candidate.assertCurrent?.();
       if (result.kind !== 'parked') throw terminalError(result);
       parked = result.step;
-      if (comparison.report(item.through, parked).outcome === 'insufficient-evidence') throw Error('候选回执不连续');
     } catch (error) {
+      if (!plan && error instanceof Error && 'path' in error && error.path === '/checks') throw error;
       reason = signal.aborted ? 'cancelled' : error instanceof Error ? error.message : String(error);
     } finally {
       operation.abort();
@@ -3430,18 +3462,23 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       ...(anchor?.frameId && { frameId: anchor.frameId }),
       ...(plan?.feedback && { feedbackId: plan.feedback.feedbackId }),
     };
-    let evidenceSaveError: string | undefined;
-    try {
+    const checkSource = async () => {
       const currentSource = await storage.summary();
       if (summary?.id !== source.id || currentSource.id !== source.id
         || currentSource.paths.find(path => path.id === item.id)?.through !== item.through) throw Error('候选验证期间原时间线已改变');
-      const digest = await storage.timelineDigest(item.id, item.through);
-      if (originalDigest !== digest) throw Error('候选验证期间原时间线已改变');
+      // Evidence writes advance the archive revision. Reuse a digest only for the same version.
+      const digest = currentSource.revision && currentSource.revision === sourceRevision
+        ? originalDigest : await storage.timelineDigest(item.id, item.through, { expectedArchiveId: source.id });
+      if (!digest || digest !== originalDigest) throw Error('候选验证期间原时间线已改变');
       if (anchor?.frameId) await readTarget(currentSource, { timeline: item.id, ...anchor }, signal);
       if (plan && anchor && (await readCandidatePlan(currentSource, item.id, anchor, digest, criteria, signal)).planSha256 !== plan.planSha256)
         throw Error('候选验证期间反馈或验证计划已改变');
-      sourceIdentity.sha256 = digest;
-    } catch (error) { evidenceSaveError = String(error); }
+      sourceRevision = currentSource.revision;
+      return digest;
+    };
+    let evidenceSaveError: string | undefined;
+    try { sourceIdentity.sha256 = await checkSource(); }
+    catch (error) { evidenceSaveError = String(error); }
 
     if (!reason && !evidenceSaveError) {
       try { candidate?.assertCurrent?.(); }
@@ -3459,6 +3496,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     };
     if (!evidenceSaveError && !signal.aborted) {
       try {
+        candidateEvidenceJSON(report);
         const notedStep = Math.max(firstVisibleStep(source, item.id), compared.through);
         await storage.note(item.id, notedStep, 'candidate-result', report,
           { expectedArchiveId: source.id, ...(anchor?.step === notedStep && anchor.frameId && { frameId: anchor.frameId }) });
@@ -3468,12 +3506,13 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     let rollback: CandidateRollback = {status: 'unavailable', reason: '尚未验证完整原项目'};
     if (!evidenceSaveError && !signal.aborted && report.outcome === 'verified' && candidate && declaration && anchor?.frameId && plan) {
       try {
+        await checkSource();
         rollback = await inspectCurrentProject(source, sourceIdentity, signal);
         if (candidateEdit !== edit) throw Error('验证计划已改变，请重新验证');
         signal.throwIfAborted();
         candidate.assertCurrent?.();
         // Keep the commit record independent from the caller's mutable tool response.
-        verifiedCandidate = { build: candidate, baseline: declaration, result: structuredClone({...report, plan}) };
+        verifiedCandidate = { build: candidate, baseline: declaration, sourceRevision, result: { ...structuredClone(report), plan } };
       } catch (error) { adoptionError = operationError(error); }
     }
     const eligibility = {
@@ -3486,9 +3525,14 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     if (plan) candidateStatus.textContent = describePlan(plan) + (panelCandidate()
       ? eligibility.canRollback ? ' · 可采纳，原项目可回退' : ' · 可另存候选，回退需要完整原项目'
       : eligibility.canAdopt ? ' · 当前选择与验证计划不符，请重新验证' : ' · 暂不可采纳');
-    const outcomeLabel = report.outcome === 'verified' ? '候选验证通过'
-      : report.outcome === 'mismatch' ? '候选验证未通过' + (compared.failure === 'original-target-already-met' ? ' · 原版已经满足目标' : '')
-      : '候选证据不足' + (reason ? ' · ' + reason : '');
+    const detail = reason ?? (compared.failure === 'original-checks-already-met' ? '原版已满足全部检查'
+      : compared.failure === 'original-target-not-met' ? '原版未达成目标，请使用修复验证'
+      : compared.failure === 'candidate-checks-not-met' ? '候选未满足检查 ' + compared.checks?.candidate.mismatched.join(', ')
+      : compared.failure === 'check-field-missing' ? '检查字段缺失，请查看证据中的 missing 索引'
+      : compared.failure);
+    const outcomeLabel = report.outcome === 'verified'
+      ? '候选验证通过 · ' + (criteria.mode === 'repair' ? '指定状态符合预期' : '既有目标保持通过') + '，画面待核对'
+      : (report.outcome === 'mismatch' ? '候选验证未通过' : '候选证据不足') + (detail ? ' · ' + detail : '');
     label(outcomeLabel + (evidenceSaveError ? ' · 证据未保存' : adoptionError ? ' · ' + adoptionError : ''));
     return {result, eligibility};
   }
@@ -3503,7 +3547,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
     const feedback = panelFeedback();
     const input: CandidateOptions = {
       assertion: candidateAssertion.value.trim(), preserveThrough: candidatePreserve.valueAsNumber,
-      mode: candidateMode.value === 'repair' ? 'repair' : 'regression',
+      mode: candidateMode.value === 'repair' ? 'repair' : 'regression', checks: panelChecks(item.through),
       ...(candidateEnd.value && {targetStep: candidateEnd.valueAsNumber}),
       ...(feedback && {feedbackId: feedback.feedbackId, feedbackStep: feedback.step}),
     };

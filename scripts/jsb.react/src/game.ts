@@ -10,8 +10,10 @@ import type { PlaytestInput } from '@godot-js/engine/playtest/game' with { 'reso
 type Runtime = typeof import('@godot-js/engine/playtest/game', { with: { 'resolution-mode': 'import' } });
 type Scroll = typeof import('@godot-js/engine/playtest/scroll', { with: { 'resolution-mode': 'import' } });
 declare function require(name: './internal/game-runtime.js'): Pick<Scroll, 'bindPlaytestScroll'> & Pick<Runtime,
-  'ControlledPlaytestStore' | 'PlaytestController' | 'PLAYTEST_GROUP' | 'PLAYTEST_TICK_RATE' | 'requireSynchronous'>;
-const { ControlledPlaytestStore, PlaytestController, PLAYTEST_GROUP, PLAYTEST_TICK_RATE, requireSynchronous, bindPlaytestScroll } =
+  'ControlledPlaytestStore' | 'PlaytestController' | 'PLAYTEST_GROUP' | 'PLAYTEST_TICK_RATE' | 'requireSynchronous' |
+  'MAX_PLAYTEST_ACTIONS' | 'MAX_PLAYTEST_ASSERTIONS' | 'validPlaytestIdentifier' | 'validPlaytestAssertionKind'>;
+const { ControlledPlaytestStore, PlaytestController, PLAYTEST_GROUP, PLAYTEST_TICK_RATE, requireSynchronous, bindPlaytestScroll,
+  MAX_PLAYTEST_ACTIONS, MAX_PLAYTEST_ASSERTIONS, validPlaytestIdentifier, validPlaytestAssertionKind } =
   require('./internal/game-runtime.js');
 
 type Value = null | number | boolean | string | Value[] | { [field: string]: Value };
@@ -86,21 +88,52 @@ const keyNames = {
 type Code = keyof typeof keyNames;
 type Actions = Record<string, readonly [Code, ...Code[]]>;
 
-function keyboard(actions: Actions, Key: Record<NonNullable<typeof keyNames[Code]>, number | bigint>) {
+function isRecord(value: unknown) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Keep error text on one line and never coerce arbitrary project values.
+function displayName(value: string) {
+  const short = value.length > 96 ? value.slice(0, 96) + '…' : value;
+  return JSON.stringify(short).slice(1, -1).replace(/[\u007f-\u009f\u2028\u2029]/g,
+    c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+
+function pointerToken(value: string) {
+  return displayName(value).replaceAll('~', '~0').replaceAll('/', '~1');
+}
+
+function checkId(value: unknown, path: string) {
+  if (!validPlaytestIdentifier(value))
+    throw Error('GAME_ID ' + path + ' Use 1–80 characters from A–Z, a–z, 0–9, _, . or -.');
+}
+
+type NativeKeys = Record<NonNullable<typeof keyNames[Code]>, number | bigint>;
+
+function keyboard(actions: Actions, godot: { Key: NativeKeys }) {
   const keys: Record<string, string> = {};
   const native = new Map<number, string>();
+  const sources = new Map<string | number, string>();
   for (const [action, bindings] of Object.entries(actions)) {
-    if (!Array.isArray(bindings) || !bindings.length) throw Error('Missing keys for actions.' + action);
-    for (const code of bindings) {
-      if (typeof code !== 'string' || !Object.hasOwn(keyNames, code)) throw Error('Unknown key in actions.' + action + ': ' + code);
-      if (Object.hasOwn(keys, code)) throw Error('Duplicate key in actions.' + action + ': ' + code);
-      keys[code] = action;
+    const group = '/actions/' + action;
+    if (!Array.isArray(bindings) || !bindings.length)
+      throw Error('GAME_KEY ' + group + ' Bind at least one key, e.g. ["Space"].');
+    for (const [index, code] of bindings.entries()) {
+      const path = group + '/' + index;
+      if (typeof code !== 'string') throw Error('GAME_KEY ' + path + ' Use a key name such as "Space".');
+      if (!Object.hasOwn(keyNames, code))
+        throw Error('GAME_KEY ' + path + ' Unknown key "' + displayName(code) + '". Use a supported key such as Space.');
       const name = keyNames[code as Code];
-      if (name === null) continue;
-      const key = Number(Key[name]);
-      if (!Number.isSafeInteger(key)) throw Error('Missing native key in actions.' + action + ': ' + code);
-      if (native.has(key)) throw Error('Duplicate key in actions.' + action + ': ' + code);
-      native.set(key, action);
+      const value = name === null ? undefined : godot.Key?.[name];
+      const key = typeof value === 'bigint' ? Number(value) : value;
+      if (name !== null && !Number.isSafeInteger(key))
+        throw Error('GAME_KEY ' + path + ' Missing native key ' + code + '. Check the Godot runtime.');
+      const previous = sources.get(key ?? code);
+      if (previous !== undefined)
+        throw Error('GAME_KEY ' + path + ' ' + code + ' conflicts with ' + previous + '. Choose another key.');
+      sources.set(key ?? code, path);
+      keys[code] = action;
+      if (key !== undefined) native.set(key, action);
     }
   }
   return { keys, native };
@@ -210,40 +243,69 @@ export function renderGame<S extends State, const M extends Actions>(
   Scene: React.ComponentType,
   options: Options<S, M> & (InputRules<S, keyof M & string> | TickRules<S, keyof M & string>),
 ): Start<S> {
-  return async function start(ctx) {
+  return function start(ctx) {
+    try { return prepare(ctx); }
+    catch (error) {
+      // QuickJS reports an immediate rejection before the entry can attach its handler.
+      // Yield only on failure so a valid game still mounts synchronously.
+      return Promise.resolve().then(() => { throw error; });
+    }
+  };
+
+  function prepare(ctx: Parameters<Start<S>>[0]) {
+    if (!isRecord(options)) throw Error('GAME_CONFIG "" Pass a game options object to renderGame.');
     const { bindStore, stateVersion, seed, actions, onInput, tick, assertions, validateStoreCheckpoint, storage, pointers } = options;
+    if (!isRecord(actions)) throw Error('GAME_CONFIG /actions Provide an object mapping actions to key lists.');
+    if (!isRecord(assertions)) throw Error('GAME_CONFIG /assertions Provide an object mapping assertion names to rules.');
+    if (storage !== undefined && !isRecord(storage)) throw Error('GAME_STORAGE /storage Provide an object, e.g. {}.');
+    if (pointers !== undefined && pointers !== true) throw Error('GAME_CONFIG /pointers Use true or omit pointers.');
+    if (!bindStore?.[bindingKey]) throw Error('GAME_CONFIG /bindStore Use bindStore from createGameStore.');
+    if (onInput !== undefined && typeof onInput !== 'function') throw Error('GAME_CONFIG /onInput Provide a function.');
+    if (tick !== undefined && typeof tick !== 'function') throw Error('GAME_CONFIG /tick Provide a function.');
+    if (pointers && !tick) throw Error('GAME_CONFIG /tick Pointer input requires tick.');
+    if (!onInput && !tick) throw Error('GAME_CONFIG "" Provide onInput or tick.');
+    if (validateStoreCheckpoint !== undefined && typeof validateStoreCheckpoint !== 'function')
+      throw Error('GAME_CONFIG /validateStoreCheckpoint Provide a function.');
     const scene: NativeScene<NonNullable<typeof ctx.scene>> | undefined = ctx.scene;
     const contact = scene?.contact;
     const motion = scene?.motion;
-    if ((contact || motion) && !tick) throw Error('Native contacts and motion require tick');
+    if ((contact || motion) && !tick) throw Error('GAME_CONFIG /tick Native contacts and motion require tick.');
     if (contact && (typeof contact.listen === 'function') === (typeof contact.inside === 'function'))
-      throw Error('Provide exactly one contact source: listen or inside');
-    if (scene && validateStoreCheckpoint) throw Error('A native scene must validate its own checkpoints');
+      throw Error('GAME_CONFIG /scene/contact Provide exactly one contact source, listen or inside.');
+    if (scene && validateStoreCheckpoint) throw Error('GAME_CONFIG /validateStoreCheckpoint A native scene must validate its own checkpoints.');
     const validate = scene?.validate ?? validateStoreCheckpoint;
     const takeover = validateStoreCheckpoint ? 'in-place' : scene?.takeover;
-    const inPlace = takeover === 'in-place';
     if (scene && (!!scene.validate !== !!scene.present || (scene.rebuild && !scene.validate)
         || (takeover && !scene.rebuild)))
-      throw Error('Incomplete scene checkpoint configuration');
-    if (validateStoreCheckpoint !== undefined && typeof validateStoreCheckpoint !== 'function')
-      throw Error('validateStoreCheckpoint must be a function');
-    const controlled = !!ctx.entry?.bindReactPlaytest;
-    if (!onInput && !tick) throw Error('Provide onInput or tick');
-    if (pointers && !tick) throw Error('Pointer input requires tick');
-    if (onInput !== undefined && typeof onInput !== 'function') throw Error('onInput must be a function');
-    if (tick !== undefined && typeof tick !== 'function') throw Error('tick must be a function');
-    if (!bindStore?.[bindingKey]) throw Error('Use bindStore from createGameStore');
+      throw Error('GAME_CONFIG /scene Pair validate with present before adding rebuild. Takeover requires rebuild.');
     const { initial, context } = bindStore[bindingKey];
     const godot = ctx.godot as {
-      Key: Parameters<typeof keyboard>[1];
+      Key: NativeKeys;
       ResourceLoader: { load(path: string): { instantiate(): Driver | null } | null };
     };
     const actionNames = Object.keys(actions);
-    if (!pointers && !actionNames.length) throw Error('actions must be non-empty unless pointers is true');
     const checks = Object.entries(assertions);
-    if (!checks.length) throw Error('assertions must be non-empty');
-    const { keys, native } = keyboard(actions, godot.Key);
+    for (const [name, check] of checks) {
+      if (!isRecord(check))
+        throw Error('GAME_ASSERTION /assertions/' + pointerToken(name) + ' Provide an object with kind and test.');
+    }
+    if ((!pointers && !actionNames.length) || actionNames.length > MAX_PLAYTEST_ACTIONS)
+      throw Error('GAME_COUNT /actions Provide ' + (pointers ? 0 : 1) + '–' + MAX_PLAYTEST_ACTIONS + ' actions.');
+    if (!checks.length || checks.length > MAX_PLAYTEST_ASSERTIONS)
+      throw Error('GAME_COUNT /assertions Provide 1–' + MAX_PLAYTEST_ASSERTIONS + ' assertions.');
+    checkId(stateVersion, '/stateVersion');
+    for (const name of actionNames) checkId(name, '/actions/' + pointerToken(name));
+    for (const [name] of checks) checkId(name, '/assertions/' + pointerToken(name));
+    for (const [name, check] of checks) {
+      if (!validPlaytestAssertionKind(check.kind))
+        throw Error('GAME_ASSERTION /assertions/' + name + '/kind Use target, checkpoint or invariant.');
+      if (typeof check.test !== 'function')
+        throw Error('GAME_ASSERTION /assertions/' + name + '/test Provide a synchronous function returning a boolean.');
+    }
+    const { keys, native } = keyboard(actions, godot);
     const store = new ControlledPlaytestStore<S>(stateVersion, initial, seed, { storage });
+    const inPlace = takeover === 'in-place';
+    const controlled = !!ctx.entry?.bindReactPlaytest;
     let scroll: ReturnType<typeof bindPlaytestScroll<S>> | undefined;
 
     // Keep the rule name visible when the controller aborts the step.
@@ -474,45 +536,49 @@ export function renderGame<S extends State, const M extends Actions>(
       }
     }
     const cleanup = () => closing ??= close();
-    try {
-      if (scene?.scroll) {
-        scroll = bindPlaytestScroll<S>({ ...scene.scroll, store, playtest });
-        scroll.present(store.read());
+    return mount();
+
+    async function mount() {
+      try {
+        if (scene?.scroll) {
+          scroll = bindPlaytestScroll<S>({ ...scene.scroll, store, playtest });
+          scroll.present(store.read());
+        }
+        contact?.listen?.(() => {
+          if (!closing) store.enqueue(contact.name, 1, 'native');
+        });
+        if (scene?.apply) requireSynchronous(scene.apply(store.read()), 'Initial scene projection');
+        binding = root.bindPlaytest(store.reader, value => { playtest.command(value); });
+        const instance = godot.ResourceLoader.load('res://driver.tscn')?.instantiate();
+        if (!instance) throw Error('Unable to instantiate res://driver.tscn');
+        driver = instance;
+        if (sample && typeof driver._godotai_playtest_settled !== 'function')
+          throw Error('Scene writeback requires a post-solve driver');
+        if (sample && !controlled) throw Error('Scene writeback requires a runtime with a post-solve hook');
+        driver.controlled = controlled;
+        driver.pointers = !!pointers;
+        driver.consumeKeys = !!scene?.scroll;
+        driver.warmup = scene?.warmup;
+        if (scene?.settled) {
+          let step = store.step;
+          driver.settled = () => {
+            if (step === store.step) return;
+            step = store.step;
+            requireSynchronous(scene.settled!(store.value), 'Scene settlement');
+          };
+        }
+        driver.group = PLAYTEST_GROUP;
+        driver.keys = native;
+        driver.playtest = playtest;
+        (ctx.mount as { add_child(child: Driver): void }).add_child(driver);
+        root.render(React.createElement(Screen));
+        await binding.ready;
+        if (failure || ctx.entry?.lifetime.cancelled) throw failure ?? Error('Startup cancelled');
+        return cleanup;
+      } catch (error) {
+        await cleanup().catch(cleanupError => console.error(cleanupError));
+        throw failure ?? error;
       }
-      contact?.listen?.(() => {
-        if (!closing) store.enqueue(contact.name, 1, 'native');
-      });
-      if (scene?.apply) requireSynchronous(scene.apply(store.read()), 'Initial scene projection');
-      binding = root.bindPlaytest(store.reader, value => { playtest.command(value); });
-      const instance = godot.ResourceLoader.load('res://driver.tscn')?.instantiate();
-      if (!instance) throw Error('Unable to instantiate res://driver.tscn');
-      driver = instance;
-      if (sample && typeof driver._godotai_playtest_settled !== 'function')
-        throw Error('Scene writeback requires a post-solve driver');
-      if (sample && !controlled) throw Error('Scene writeback requires a runtime with a post-solve hook');
-      driver.controlled = controlled;
-      driver.pointers = !!pointers;
-      driver.consumeKeys = !!scene?.scroll;
-      driver.warmup = scene?.warmup;
-      if (scene?.settled) {
-        let step = store.step;
-        driver.settled = () => {
-          if (step === store.step) return;
-          step = store.step;
-          requireSynchronous(scene.settled!(store.value), 'Scene settlement');
-        };
-      }
-      driver.group = PLAYTEST_GROUP;
-      driver.keys = native;
-      driver.playtest = playtest;
-      (ctx.mount as { add_child(child: Driver): void }).add_child(driver);
-      root.render(React.createElement(Screen));
-      await binding.ready;
-      if (failure || ctx.entry?.lifetime.cancelled) throw failure ?? Error('Startup cancelled');
-      return cleanup;
-    } catch (error) {
-      await cleanup().catch(cleanupError => console.error(cleanupError));
-      throw failure ?? error;
     }
-  };
+  }
 }

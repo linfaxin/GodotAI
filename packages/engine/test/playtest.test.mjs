@@ -5,7 +5,7 @@ import { PlaytestArchive, playtestExcerptJSON, samePlaytestRuntime } from '../di
 import { compatiblePlaytestCandidate, ControlledPlaytestStore, PLAYTEST_CHANNEL, PlaytestController,
   validPlaytestCheckpoint, validPlaytestContract, validPlaytestFrame } from '../dist/playtest/game.js';
 import { PlaytestRecording } from '../dist/playtest/recording.js';
-import { PlaytestCandidateComparison, PlaytestSession } from '../dist/playtest/session.js';
+import { candidateChecks, PlaytestCandidateComparison, PlaytestSession } from '../dist/playtest/session.js';
 
 const contract = { version: 1, stateVersion: 'fixture-v1', tickRate: 60, actions: ['right', 'left'],
   assertions: { reached: 'target' }, seed: 19, randomAlgorithm: 'xorshift32-v1' };
@@ -113,28 +113,134 @@ test('the preserved prefix includes step zero even if the first settled steps ma
   });
 });
 
-test('repair requires false before and true after while regression can confirm an existing target', () => {
-  const passed = { ...frame(1), assertions: { reached: true } };
-  const failed = { ...passed, assertions: { reached: false } };
-  const compare = (mode, original, candidate = passed) => {
-    const comparison = new PlaytestCandidateComparison('reached', 0, mode);
-    comparison.compareInitial(state(0), state(0));
-    comparison.expect([original]);
-    comparison.receive(candidate);
-    return comparison.report(1, 1);
-  };
-  assert.equal(compare(undefined, passed).outcome, 'verified');
-  const unchanged = compare('repair', passed);
-  assert.equal(unchanged.outcome, 'mismatch');
-  assert.equal(unchanged.failure, 'original-target-already-met');
-  assert.deepEqual(unchanged.assertionValues, { step: 1, original: true, candidate: true });
-  const repaired = compare('repair', failed);
-  assert.equal(repaired.outcome, 'verified');
-  assert.deepEqual(repaired.assertionValues, { step: 1, original: false, candidate: true });
-  assert.deepEqual(repaired.firstDifferenceDetail, {
-    path: '/assertions/reached', beforeFound: true, afterFound: true, before: false, after: true,
-  });
-  assert.equal(compare('repair', failed, failed).failure, 'candidate-target-not-met');
+const scoreChecks = [{ at: 1, field: '/store/score', equals: 2 }, { at: 1, field: '/store/x', equals: 100 }];
+
+test('candidate checks are bounded, immutable and resolved against the original endpoint', () => {
+  const last = { ...scoreChecks[0], at: 'last' };
+  const raw = [last];
+  const copy = candidateChecks('repair', raw);
+  assert(Object.isFrozen(copy) && Object.isFrozen(copy[0]));
+  last.equals = 9;
+  raw.pop();
+  assert.equal(copy[0].at, 'last');
+  const resolved = candidateChecks('repair', copy, 1);
+  assert.deepEqual(resolved, [scoreChecks[0]]);
+  assert.equal(candidateChecks('repair', copy), copy);
+  assert.equal(candidateChecks('repair', resolved, 1), resolved);
+  assert.throws(() => candidateChecks('repair', resolved, 0), { path: '/checks/0/at' });
+  const invalid = Object.freeze([Object.freeze({ ...last, field: '/assertions/scored' })]);
+  assert.throws(() => candidateChecks('repair', invalid, 1), { path: '/checks/0/field' });
+  assert.equal(candidateChecks('regression', undefined), undefined);
+  assert.throws(() => candidateChecks('regression', copy), { path: '/checks' });
+  const full = Array.from({ length: 100 }, (_, at) => ({ ...last, at }));
+  assert.equal(candidateChecks('repair', full, 99).length, 100);
+  for (const bad of [undefined, null, [], {}, [...full, last]])
+    assert.throws(() => candidateChecks('repair', bad), { path: '/checks' });
+  for (const [change, field] of [
+    [{ other: 1 }, 'other'], [{ at: 2 }, 'at'], [{ at: -1 }, 'at'], [{ at: 0.1 }, 'at'],
+    [{ equals: {} }, 'equals'], [{ equals: Infinity }, 'equals'], [{ equals: undefined }, 'equals'],
+    ...['/store', '/assertions/reached', '/store/~2', '/store/' + 'x'.repeat(506)].map(field => [{ field }, 'field']),
+  ]) assert.throws(() => candidateChecks('repair', [{ ...last, ...change }], 1), { path: '/checks/0/' + field });
+  assert.throws(() => candidateChecks('repair', [last, scoreChecks[0]], 1), { path: '/checks/1/field' });
+  assert.throws(() => candidateChecks('repair', [last, last]), { path: '/checks/1/field' });
+  assert.throws(() => candidateChecks('repair', Array(1)), { path: '/checks/0' });
+});
+
+function compareScore(original, candidate, mode = 'repair', checks = mode === 'repair' ? scoreChecks : undefined) {
+  const comparison = new PlaytestCandidateComparison('reached', 0, mode, checks);
+  comparison.compareInitial(state(0), state(0));
+  comparison.expect([original]);
+  comparison.receive(candidate);
+  return comparison.report(1, 1);
+}
+
+test('repair accepts a real score change even if the game target was already true and rejects a relaxed target alone', () => {
+  const scored = (score, reached, x = 100) => ({ ...frame(1), store: { score, x }, assertions: { reached, safe: true } });
+  for (const reached of [true, false]) {
+    const source = scored(1, reached);
+    const fixed = scored(2, true);
+    const result = compareScore(source, fixed);
+    assert.equal(result.outcome, 'verified');
+    assert.deepEqual(result.assertionValues, { step: 1, original: reached, candidate: true });
+    assert.deepEqual(result.checks, { original: { missing: [], mismatched: [0] }, candidate: { missing: [], mismatched: [] } });
+    for (const [score, x, indices] of [[1, 100, [0]], [1, 110, [0, 1]], [2, 110, [1]]]) {
+      const bad = compareScore(source, scored(score, true, x));
+      assert.equal(bad.failure, 'candidate-checks-not-met');
+      assert.deepEqual(bad.checks.candidate.mismatched, indices);
+      assert.equal(bad.passed, false);
+    }
+    assert.equal(compareScore(source, scored(2, false)).failure, 'candidate-target-not-met');
+    assert.equal(compareScore(source, { ...fixed, assertions: { reached: true, safe: false } }).failure, 'non-target-assertion-changed');
+    assert.equal(compareScore(fixed, fixed).failure, 'original-checks-already-met');
+    const regression = compareScore(source, fixed, 'regression');
+    assert.equal(regression.passed, reached);
+    assert.equal(regression.failure, reached ? null : 'original-target-not-met');
+  }
+});
+
+test('repair compares escaped fields, storage and explicit null at archive steps without coercion', () => {
+  const checks = [
+    { at: 0, field: '/store/step', equals: 0 },
+    { at: 1, field: '/native/a~1b~0/0', equals: null },
+    { at: 1, field: '/store/score', equals: 3 },
+    { at: 1, field: '/storage/slot', equals: 3 },
+  ];
+  const source = { ...frame(1), kind: 'input-only', simulationStep: 0,
+    store: { score: 2 }, native: { 'a/b~': [null] }, storage: { slot: 2 } };
+  const fixed = { ...source, store: { score: 3 }, storage: { slot: 3 }, assertions: { reached: true } };
+  const compare = (a, b) => compareScore(a, b, 'repair', checks);
+  assert.equal(compare(source, fixed).passed, true);
+  assert.deepEqual(compare(source, { ...fixed, storage: source.storage }).checks.candidate.mismatched, [3]);
+  assert.deepEqual(compare(source, { ...fixed, store: { score: '3' } }).checks.candidate.mismatched, [2]);
+  const missing = compare({ ...source, native: {} }, { ...fixed, storage: {} });
+  assert.equal(missing.outcome, 'insufficient-evidence');
+  assert.equal(missing.failure, 'check-field-missing');
+  assert.deepEqual(missing.checks.original.missing, [1]);
+  assert.deepEqual(missing.checks.candidate.missing, [3]);
+  for (const [a, b] of [[{ ...source, assertions: {} }, fixed], [source, { ...fixed, assertions: {} }]])
+    assert.equal(compare(a, b).outcome, 'insufficient-evidence');
+});
+
+test('repair reports evidence gaps without treating unreached steps as absent fields or double counting', () => {
+  for (const failure of ['initial-not-compared', 'duplicate-original-frame', 'missing-original-frame',
+    'non-contiguous-candidate', 'target-not-parked', 'incomplete-candidate']) {
+    const comparison = new PlaytestCandidateComparison('reached', 0, 'repair', [{ at: 2, field: '/store/step', equals: 3 }]);
+    if (failure !== 'initial-not-compared') comparison.compareInitial(state(0), state(0));
+    comparison.expect([frame(1)]);
+    comparison.receive(frame(1));
+    if (failure === 'duplicate-original-frame') comparison.expect([frame(1)]);
+    if (failure !== 'missing-original-frame') comparison.expect([frame(2)]);
+    if (failure !== 'incomplete-candidate') comparison.receive({ ...frame(failure === 'non-contiguous-candidate' ? 3 : 2),
+      store: { step: 3 }, assertions: { reached: true } });
+    const report = () => comparison.report(2, failure === 'target-not-parked' ? 1 : 2);
+    const result = report();
+    assert.equal(result.outcome, 'insufficient-evidence', failure);
+    assert.equal(result.failure, failure);
+    assert.deepEqual(result.checks.candidate.missing, []);
+    assert.deepEqual(report(), result);
+  }
+});
+
+test('a v2 parked candidate checks the terminal frame once and omits the large changed value', () => {
+  let listener;
+  const session = new PlaytestSession({
+    subscribe(fn) { listener = fn; return () => {}; }, command() { return false; },
+  }, 'run');
+  const emit = data => listener({ type: 'project', runId: 'run', data: { channel: PLAYTEST_CHANNEL, ...data } });
+  const comparison = new PlaytestCandidateComparison('reached', 0, 'repair', [{ at: 1, field: '/native/won', equals: true }]);
+  session.subscribe(e => { if (e.kind === 'frame') comparison.receive(e.frame); });
+  emit({ kind: 'ready', contract: { ...contract, version: 2, archiveProtocol: 9, storeHistoryMode: 'dense' } });
+  comparison.compareInitial(state(0), state(0));
+  comparison.expect([{ ...frame(1), native: { payload: '', won: false } }]);
+  emit({ kind: 'parked', step: 1, candidateFrame: true, frame: {
+    ...frame(1), native: { payload: 'x'.repeat(600 * 1024), won: true }, assertions: { reached: true },
+  } });
+  const result = comparison.report(1, 1);
+  assert.equal(result.passed, true);
+  assert.deepEqual(result.checks.original.mismatched, [0]);
+  assert.equal(result.firstDifferenceDetail.valuesOmitted, true);
+  assert.deepEqual(comparison.report(1, 1), result);
+  session.close();
 });
 
 test('SQLite preserves committed contiguous frames, nested branch references and recovery state', async () => {
