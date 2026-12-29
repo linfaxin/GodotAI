@@ -202,7 +202,7 @@ export function createPlayer(app) {
   async function delayTask(db,task,error) {
     const failures=(task.failures||0)+1
     const delay=Math.min(30000,1200*2**Math.min(failures,5))
-    const permanent=['archive_too_large','wrong_build','wrong_frame','wrong_recording','wrong_note','evidence_mismatch'].includes(error.code)
+    const permanent=['missing_archive','archive_too_large','wrong_build','wrong_frame','wrong_recording','wrong_note','evidence_mismatch'].includes(error.code)
     const missing=error.code==='missing_note' && failures>=3
     const hint=error.message || '本机服务尚未确认这条批注。'
     await db.patch(task.id,{failures,nextAttempt:Date.now()+delay,error:(permanent||missing)?hint:null})

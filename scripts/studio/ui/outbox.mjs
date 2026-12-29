@@ -47,7 +47,10 @@ export class Journal {
   changeDraft(draft, value) {
     const updated = {...draft,...value,token:uuid()}
     return this.tx(draft.id,(previous,s) => {
-      if (!previous || previous.token !== draft.token) changed()
+      if (!previous || previous.token !== draft.token) {
+        if (!value) return // Discard this tab's copy only.
+        changed()
+      }
       if (!value) s.delete(draft.id)
       else s.put(updated)
       return updated
@@ -57,11 +60,15 @@ export class Journal {
   submit(drafts) {
     return this.tx(null,(all,s) => {
       const rows = new Map(all.map(v => [v.id,v]))
+      const conflicts = []
       let count = 0
       for (const draft of drafts) {
         const d = rows.get(draft.id)
         if (!d) continue
-        if (d.type !== 'draft' || d.token !== draft.token) changed()
+        if (d.type !== 'draft' || d.token !== draft.token) {
+          conflicts.push(d.id)
+          continue
+        }
         if (!d.text.trim()) continue
         const q = {feedbackId:d.id, sourceVersion:d.sourceVersion, kind:'add'}
         s.add(job(q,d))
@@ -69,7 +76,7 @@ export class Journal {
         rows.delete(d.id)
         count++
       }
-      return count
+      return {count,conflicts}
     })
   }
   // An edit of a queued operation depends on the precise previous receipt. Never

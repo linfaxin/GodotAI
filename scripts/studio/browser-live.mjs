@@ -1,6 +1,7 @@
 // Usage: node scripts/studio/browser-live.mjs /path/to/extracted/kit [--five-minutes]
 import { requirePlaytestDependency } from '../playtest-browser-build.mjs';
 import assert from 'node:assert/strict';
+import { opened } from './engine.mjs';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -138,7 +139,26 @@ try {
   assert.notEqual(edited.revisionId,earliest.revisionId);
   assert.equal(edited.evidence.digest,earliest.evidence.digest);
   assert.equal(edited.frame.frameId,firstFrame.frameId);
-  console.log('Fresh browser kept original evidence after text edit');
+  await card.getByText('同处再提',{exact:true}).click();
+  const text='保留起步时的方向';
+  await page.locator('.draft textarea').fill(text);
+  await click('send');
+  const extra=page.locator('[data-feedback-id]').filter({hasText:text});
+  await extra.getByText(/现场可读/).waitFor();
+  const added=agent('feedback','list').items.find(i=>i.text===text);
+  assert.notEqual(added.noteId,earliest.noteId);
+  assert.equal(added.evidence.digest,earliest.evidence.digest);
+  const {frame,clip}=agent('feedback','show',String(added.number),'--evidence','--clip');
+  assert.equal(frame.frameId,firstFrame.frameId);
+  await opened(clip.file,archive=>{
+    assert.equal(archive.feedbackById('original',added.noteId).text,text);
+    assert.throws(()=>archive.feedbackById('original',earliest.noteId),{code:'feedback_unavailable'});
+  });
+  await extra.getByText('撤回',{exact:true}).click();
+  await button('确认撤回');
+  await extra.getByText(/已撤回/).waitFor();
+  assert.equal(agent('feedback','list').items.length,6);
+  console.log('Fresh browser retained the frame and exported an independent single-note clip');
 } catch(error) {
   if (page) {
     console.error((await page.locator('body').innerText()).slice(-820));

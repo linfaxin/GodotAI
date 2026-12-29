@@ -154,6 +154,25 @@ function suite() {
     }
   });
 
+  test('a new note may reuse exactly the confirmed frame, independently of the original feedback', t => {
+    const { create, write, call, show } = fixture(t);
+    const first = create({ anchor, noteId: id() });
+    write(service, 'capture', { ...anchor, mode: 'live', through: 0 });
+    const saved = write(service, 'evidence', evidence(first));
+    const { feedbackId, revisionId } = first;
+    const mark = { ...saved.anchor, source: { feedbackId, revisionId } };
+    assert.throws(() => create({ anchor: { ...mark, step: 4 }, noteId: id() }), { code: 'invalid_anchor' });
+    assert.throws(() => create({ anchor: { ...mark, frameId: 'F4' }, noteId: id() }), { code: 'invalid_anchor' });
+    const next = create({ anchor: mark, noteId: id(), text: '高度别变' });
+    assert.notEqual(first.noteId, next.noteId);
+    assert.deepEqual(next.evidence, saved);
+    write(user, 'withdraw', guard(show(first)));
+    const edited = write(user, 'edit', { ...guard(next), revisionId: id(), text: '第一跳高度别变', anchor: mark, noteId: id() });
+    assert.equal(edited.noteId, next.noteId);
+    assert.deepEqual(call(agent, 'show', { number: next.number }).evidence, saved);
+    assert.deepEqual(call(user, 'show', { feedbackId: next.feedbackId, revisionId: next.revisionId }).evidence, saved);
+  });
+
   test('stale pages cannot upload after takeover, restart recovery is bounded and independent per recording', async t => {
     const file = temp(t);
     let db = new Ledger(file, config);
@@ -372,6 +391,23 @@ function suite() {
     assert.equal(status().proposal.proposalId, urgent.proposalId);
     write(user, 'withdraw', guard(show(other)));
     assert.equal(status().proposal, null);
+  });
+
+  test('parking an unrated follow-up keeps the last creator instructions for another Agent', t => {
+    const { create, claim, write, call, rate, verify, submit, show } = fixture(t);
+    const item = create();
+    const first = rate(submit(verify(claim(item))), item, 'more', '空中速度必须保持不变');
+    write(user, 'adopt', review(first));
+    const after = show(item);
+    const second = submit(verify(claim(after), { targetVersion: 'v14' }));
+    write(user, 'park', review(second));
+    write(user, 'restore', guard(show(item)));
+    const [handed] = call({role:'agent',actor:'B'}, 'list', { open: true }).items;
+    assert.deepEqual(handed.lastReview, after.lastReview);
+    assert.equal(handed.lastReview.note, '空中速度必须保持不变');
+    const third = rate(submit(verify(claim(handed), { targetVersion: 'v15' })), item, null, '只调整起步');
+    write(user, 'reject', review(third));
+    assert.equal(show(item).lastReview.note, '只调整起步');
   });
 
   test('partial acceptance, old provenance, two rounds, stale rollback and generation ABA', t => {

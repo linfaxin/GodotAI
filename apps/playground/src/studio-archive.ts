@@ -210,7 +210,8 @@ export function recordingEvidence(pool: Pool, current: StudioStatus, recording?:
 export async function recoverStudioRecording(mark: StudioMark) {
   const pool = await acquireArchive();
   try {
-    if (!mark.archiveId) throw Error('缺少本机归档地址');
+    if (!mark.archiveId || !(await pool.store.list()).includes(mark.archiveId))
+      throw Object.assign(Error('此浏览器没有原录制，请回原浏览器补交或修改为仅提交文字。'), { code: 'missing_archive' });
     const summary = await pool.store.reopen(mark.archiveId);
     const records = (await pool.store.observations(timeline, 0)).filter(item => item.kind === 'studio-recording');
     const { header } = summary;

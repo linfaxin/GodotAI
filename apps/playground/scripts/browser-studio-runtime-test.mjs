@@ -178,6 +178,7 @@ try {
   await page.evaluate(() => studio.close());
 
   // Reload during capture. The source remains untouched, even when a derived copy gets more notes.
+  await assert.rejects(recover({ ...first, archiveId: 'missing' }), /此浏览器没有原录制/);
   const old = await recover(first);
   assert.equal(old.committed, stopped.status.committed);
   // Looking up a note on the second page must not create a new derived archive.

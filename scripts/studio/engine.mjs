@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { bundlePlaytestReplay, readPlaytestArchive, publishPlaytestClip, readPlaytestStoreField } from '../playtest-archive.mjs';
+import { bundlePlaytestReplay, readPlaytestArchive, withPlaytestSnapshot, publishPlaytestClip, readPlaytestStoreField } from '../playtest-archive.mjs';
 import { check, manifest, hash, atomic, json, difference } from './files.mjs';
 
 const tool = fileURLToPath(new URL('../playtest-archive.mjs', import.meta.url));
@@ -87,7 +87,7 @@ export async function evidenceFrame(file, item) {
   return opened(file, archive => {
     const {frameId,step,timeline} = item.evidence.anchor ?? item.anchor;
     const {frame} = archive.frameTarget(timeline,step,frameId);
-    archive.feedbackById(timeline,item.noteId,{step,frameId});
+    archive.feedbackById(timeline,item.evidence.noteId,{step,frameId});
     return {frameId,step,through:archive.paths().find(p=>p.id===timeline).through,
       store:frame.store,assertions:frame.assertions,input:frame.input ?? [], ...identity(archive.header)};
   });
@@ -96,14 +96,20 @@ export async function evidenceFrame(file, item) {
 export async function derive(file, item, output, targetStep, signal) {
   const {frameId,step,timeline} = item.evidence.anchor ?? item.anchor;
   check(Number.isSafeInteger(targetStep) && targetStep >= step && step > 0, 'invalid_target_step');
-  return publishPlaytestClip(output, db => opened(file, async archive => {
+  const shared = item.noteId !== item.evidence.noteId;
+  const extract = (archive,db) => {
     check(archive.paths().find(p=>p.id===timeline).through >= targetStep, 'missing_prefix');
-    // The immutable note holds the text at capture time, not later editorial changes.
-    archive.feedbackById(timeline,item.noteId,{frameId,step});
+    archive.feedbackById(timeline,item.evidence.noteId,{frameId,step});
+    if (shared) archive.addFeedback(timeline,step,item.text,frameId,item.noteId);
     return archive.extractClip(db,timeline,Math.max(1,step-180),targetStep,{
       feedbackScope:'single', replayPrefix:true, feedbackTarget:{feedbackId:item.noteId,frameId,step},
     });
-  }), temporary => runTool(path.dirname(output),['verify',temporary],signal));
+  };
+  // Only the new note goes into the clip. Never annotate the stored recording.
+  return publishPlaytestClip(output, db => shared
+    ? withPlaytestSnapshot(file, (_,archive) => extract(archive,db))
+    : opened(file, archive => extract(archive,db)),
+    temporary => runTool(path.dirname(output),['verify',temporary],signal));
 }
 
 function summary(result, reference) {

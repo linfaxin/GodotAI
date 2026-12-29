@@ -24,7 +24,10 @@ export function startStudioRuntime({container,versionId,projectId,record}){
     close(){frame.remove()},focus(){frame.focus()}
   }
 }
-export function recoverStudioRecording(mark){return {status:()=>({...mark,committed:12,recording:false}),close(){}}}
+export function recoverStudioRecording(mark){
+  if(mark.recordingId==='missing') throw Object.assign(Error('此浏览器没有原录制'),{code:'missing_archive'})
+  return {status:()=>({...mark,committed:12,recording:false}),close(){}}
+}
 `
 const controller='http://127.0.0.1:9900'
 const creator={actor:'creator',role:'creator'}
@@ -199,6 +202,54 @@ test('draft survives refresh, no HTML interpretation, controls work on mobile',a
   await page.waitForSelector('button:text("撤销授权")')
 })
 
+test('a conflicting draft stays editable without blocking independent feedback or deleting the other copy',async t=>{
+  const {page,items}=await fixture(t)
+  await page.click('#feedback')
+  await page.click('#global')
+  const drafts=page.locator('.draft textarea')
+  const collide=async text=>{
+    await drafts.first().focus()
+    await page.evaluate(async()=>{
+      const {openJournal}=await import('./outbox.mjs')
+      const {call}=await import('/api.js')
+      const db=await openJournal(await call({kind:'status'}))
+      await db.changeDraft((await db.rows()).find(r=>r.type==='draft'),{text:'另一页的版本'})
+    })
+    await drafts.first().fill(text)
+    await page.getByText('另存草稿',{exact:true}).waitFor()
+  }
+  await collide('本页未保存')
+  await page.click('#global')
+  await drafts.nth(1).fill('独立意见')
+  await page.click('#send')
+  await page.locator('#delivery').filter({hasText:'已送达 1'}).waitFor()
+  assert.deepEqual(items().map(i=>i.text),['独立意见'])
+  assert.equal(await drafts.first().inputValue(),'本页未保存')
+  await page.locator('.draft').getByText('放弃',{exact:true}).click()
+  await page.locator('#actions').getByText('放弃',{exact:true}).click()
+  await page.waitForSelector('#modal',{state:'hidden'})
+  assert.equal(await drafts.first().inputValue(),'另一页的版本')
+  await collide('保留本页新意见')
+  await page.getByText('另存草稿',{exact:true}).click()
+  await drafts.nth(1).waitFor()
+  assert.deepEqual(await drafts.evaluateAll(nodes=>nodes.map(n=>n.value)),['另一页的版本','保留本页新意见'])
+})
+
+test('a token change during submission only skips the stale draft',async t=>{
+  const {page}=await fixture(t)
+  const result=await page.evaluate(async()=>{
+    const {openJournal}=await import('./outbox.mjs')
+    const db=await openJournal({projectId:'submit-race',historyId:'separate'})
+    const first=await db.draft('v12',null,'初稿')
+    const second=await db.draft('v12',null,'独立意见')
+    await db.changeDraft(first,{text:'新稿'})
+    const {count,conflicts}=await db.submit([first,second])
+    const rows=await db.rows()
+    return [count,conflicts.length,conflicts[0]===first.id,rows.find(r=>r.type==='draft').text,rows.find(r=>r.type==='job').q.text]
+  })
+  assert.deepEqual(result,[1,1,true,'新稿','独立意见'])
+})
+
 test('IndexedDB queues only one copy, receipt loss is idempotent and a conflicting ancestor blocks withdrawal',async t=>{
   const {page}=await fixture(t)
   const result=await page.evaluate(async()=>{
@@ -226,13 +277,32 @@ test('IndexedDB queues only one copy, receipt loss is idempotent and a conflicti
     const rows=await db.rows()
     return {counts,retried:retry.sent,failed:!!missing.transient,conflicts:report.conflicts,items,rows}
   })
-  assert.deepEqual(result.counts.sort(),[0,1])
+  assert.deepEqual(result.counts.map(r=>r.count).sort(),[0,1])
   assert.ok(result.failed)
   assert.equal(result.retried,1)
   assert.equal(result.conflicts,1)
   assert.deepEqual(result.items.map(i=>[i.text,i.status]),[['other tab','open'],['separate','open']])
   assert.equal(result.rows.length,2)
   assert.ok(result.rows.some(r=>r.after))
+})
+
+test('a missing local recording stops automatic retries and lets the creator send text only',async t=>{
+  const {page,ledger,items}=await fixture(t)
+  const anchor={projectId:'store-jump',versionId:'v12',recordingId:'missing',runId:'old',captureId:1,timeline:'original',step:12}
+  ledger.call(creator,{kind:'add',opId:randomUUID(),feedbackId:randomUUID(),revisionId:randomUUID(),
+    sourceVersion:'v12',text:'原现场未上传',anchor,noteId:randomUUID()})
+  await page.click('#feedback')
+  await page.getByText('同处再提',{exact:true}).click()
+  await page.locator('.draft textarea').fill('提示更明显')
+  await page.click('#send')
+  const card=page.locator('article').filter({hasText:'提示更明显'})
+  await card.getByText('重试取证').waitFor()
+  assert.match(await card.innerText(),/此浏览器没有原录制/)
+  await card.getByText('修改',{exact:true}).click()
+  await page.getByLabel('反馈现场').selectOption('remove')
+  await page.getByText('确认改写',{exact:true}).click()
+  await card.getByText(/全局/).waitFor()
+  assert.equal(items()[1].anchor,null)
 })
 
 test('partial evidence receipts only retry the missing note and recording a proposal requires switching runs',async t=>{

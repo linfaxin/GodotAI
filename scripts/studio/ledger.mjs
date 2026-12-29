@@ -278,7 +278,7 @@ export class Ledger {
         check(role !== 'agent' && uuid(q.revisionId), 'forbidden', 'Historical revision unavailable');
         const old = decode(this.#one('SELECT data FROM revisions WHERE feedback=? AND id=?', q.feedbackId, q.revisionId));
         check(old, 'not_found', 'No such revision');
-        return { ...old, evidence: this.#bestEvidence(old.noteRevisionId ?? null) };
+        return { ...old, evidence: this.#bestEvidence(old.noteRevisionId ?? null) ?? old.evidence };
       }
       case 'version': return this.#version(q.versionId);
       case 'verification': {
@@ -397,9 +397,19 @@ export class Ledger {
     const keep = anchor && item.anchor && sameCapture(anchor, item.anchor)
       && anchor.timeline === item.anchor.timeline && anchor.step === item.anchor.step
       && (!anchor.frameId || anchor.frameId === (item.evidence?.anchor.frameId ?? item.anchor.frameId));
+    // A separate note can reuse a verified frame, never a client-supplied archive.
+    let evidence = null;
+    if (!keep && anchor?.source) {
+      const { revisionId, feedbackId } = anchor.source;
+      check(uuid(revisionId) && uuid(feedbackId), 'invalid_anchor');
+      evidence = this.#bestEvidence(revisionId);
+      check(evidence?.feedbackId === feedbackId && sameCapture(anchor, evidence.anchor)
+        && anchor.timeline === evidence.anchor.timeline && anchor.step === evidence.anchor.step
+        && anchor.frameId === evidence.anchor.frameId, 'invalid_anchor', 'Expected the original verified frame');
+    }
     const { question, ...prior } = item;
     return this.#store(p, { ...prior, rev: item.rev + 1, revisionId: q.revisionId,
-      text: q.text, ...(keep ? {} : { anchor, noteId, noteRevisionId: noteId ? q.revisionId : null, evidence: null })
+      text: q.text, ...(keep ? {} : { anchor, noteId, noteRevisionId: noteId ? q.revisionId : null, evidence })
     }, 'open', true);
   }
 
@@ -611,7 +621,9 @@ export class Ledger {
     for (const item of items) {
       const rating = slot.ratings[item.feedbackId] ?? null;
       const note = slot.notes[item.feedbackId] ?? null;
-      item.lastReview = { proposalId: slot.proposalId, targetVersion: slot.targetVersion, rating, note, decision };
+      if (rating || note) {
+        item.lastReview = { proposalId: slot.proposalId, targetVersion: slot.targetVersion, rating, note, decision };
+      }
       if (decision === 'park') this.#store(p, item, 'parked');
       else if (decision === 'adopt' && rating === 'yes') this.#store(p, item, 'resolved');
       // A review changes disposition, not the original text or its evidence.

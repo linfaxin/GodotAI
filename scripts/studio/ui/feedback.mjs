@@ -4,6 +4,11 @@ const labels={open:'等待读取',claimed:'处理中',review:'待验收',parked:
 const verbs={add:'新意见',edit:'改写',withdraw:'撤回',restore:'恢复',resolve:'确认解决'}
 const itemLabel=item=>'#'+item.number+' · '+item.sourceVersion
 const position=anchor=>anchor ? (anchor.precision==='selected'?'选定位置 ':'附近 ')+clock(anchor.step/60) : '全局'
+function samePlace(item,anchor=item.anchor) {
+  if (!item.evidence || anchor!==item.anchor) return anchor
+  const {feedbackId,revisionId}=item.evidence
+  return {...anchor,frameId:item.evidence.anchor.frameId,source:{feedbackId,revisionId}}
+}
 const finalStates=new Set(['withdrawn','resolved','parked','recheck'])
 
 export function createFeedback(app) {
@@ -13,7 +18,7 @@ export function createFeedback(app) {
   let previous='',sending=false
   const show=(feedbackId)=>app.items.find(i=>i.feedbackId===feedbackId)
   const refresh=async()=>{ await app.refreshUI(); app.wake() }
-  const filled=()=>[...drafts.values()].filter(d=>d.box.value.trim())
+  const filled=()=>[...drafts.values()].filter(d=>!d.failure && d.box.value.trim())
   function updateSend() {
     const count=filled().length
     $('send').disabled=sending||!count
@@ -23,22 +28,36 @@ export function createFeedback(app) {
   function prepareDraft(data) {
     const box=textArea(data.text,'写下希望改变或保留的体验')
     const cell={data,box,serial:Promise.resolve()}
+    const errorLabel=para('','danger')
+    errorLabel.setAttribute('role','alert')
+    cell.fail=error=>{
+      cell.failure=error
+      updateSend()
+      errorLabel.replaceChildren('尚未保存。'+explain(error),action('另存草稿',async()=>{
+        await cell.serial
+        if (!cell.failure)return
+        await app.db.draft(cell.data.sourceVersion,cell.data.anchor,box.value)
+        forget()
+        await refresh()
+      }))
+    }
+    function forget() {
+      drafts.delete(data.id)
+      previous=''
+    }
     const save=patch=>{
       const next=cell.serial.then(async()=>{
         cell.data=await app.db.changeDraft(cell.data,patch)
         cell.failure=null
+        errorLabel.replaceChildren()
+        updateSend()
       })
-      cell.serial=next.catch(error=>{
-        cell.failure=error
-        errorLabel.textContent='尚未保存，复制文字后重试。'+explain(error)
-      })
+      cell.serial=next.catch(cell.fail)
       return next
     }
-    const errorLabel=para('','danger')
-    errorLabel.setAttribute('role','alert')
     box.oninput=()=>{
       updateSend()
-      void save({text:box.value}).then(()=>{errorLabel.textContent=''}).catch(()=>{})
+      void save({text:box.value})
     }
     const meta=el('div','meta')
     const tools=row()
@@ -56,6 +75,7 @@ export function createFeedback(app) {
         const discard=async()=>{
           await cell.serial
           await app.db.changeDraft(cell.data,null)
+          forget()
           closeModal()
           await refresh()
         }
@@ -104,10 +124,11 @@ export function createFeedback(app) {
     updateSend()
     try {
       await Promise.all(selected.map(d=>d.serial))
-      const failed=selected.find(d=>d.failure)
-      if (failed) throw failed.failure
-      const count=await app.db.submit(selected.map(d=>d.data))
-      if (count) toast('已在本机保存 '+count+' 条，正在同步。')
+      const ready=selected.filter(d=>!d.failure)
+      const {count,conflicts}=await app.db.submit(ready.map(d=>d.data))
+      for (const id of conflicts) drafts.get(id)?.fail(Error('另一页已修改这条草稿。'))
+      const skipped=selected.length-ready.length+conflicts.length
+      if (count || skipped)toast((count?'已在本机保存 '+count+' 条，正在同步。':'')+(skipped?skipped+' 条未发送，请核对草稿。':''))
       await refresh()
     } finally {
       for(const d of selected)d.box.readOnly=false
@@ -145,13 +166,14 @@ export function createFeedback(app) {
       const ticket=++draw
       use.disabled=true
       const mark={...anchor,step}
-      if (step!==anchor.step)delete mark.frameId
+      if (step!==anchor.step) {delete mark.frameId;delete mark.source}
       let target,local=true
       try {
         try {target=await player.frame(mark)}
         catch (e) {
-          if (step!==anchor.step || !entry.evidence)throw e
-          target=await call({kind:'inspect',feedbackId:entry.feedbackId,revisionId:entry.revisionId})
+          const source=entry.evidence?entry:anchor.source
+          if (step!==anchor.step || !source)throw e
+          target=await call({kind:'inspect',feedbackId:source.feedbackId,revisionId:source.revisionId})
           local=false
         }
         if (draw!==ticket)return
@@ -206,7 +228,7 @@ export function createFeedback(app) {
     const title=kind==='edit'&&item.question?'回答开发问题':verbs[kind]
     const actions=[action('取消',closeModal,'flat')]
     if (isEdit && item.impact) actions.push(action('另提一条',async()=>{
-      await newDraft(selected(),item.sourceVersion,true,text.value)
+      await newDraft(samePlace(item,selected()),item.sourceVersion,true,text.value)
       closeModal()
     }))
     actions.push(action('确认'+title,execute,kind==='withdraw'?'danger':'primary'))
@@ -278,7 +300,7 @@ export function createFeedback(app) {
     const tools=row()
     if (anchor) {
       tools.append(action('回看 '+position(anchor),()=>view(item,!finalStates.has(status)?mark=>modify(item,'edit',null,mark):null)))
-      tools.append(action('同处再提',()=>newDraft(anchor,sourceVersion,true)))
+      tools.append(action('同处再提',()=>newDraft(samePlace(item),sourceVersion,true)))
     }
     if (status==='review')tools.append(action('验收',app.reviews.review,'highlight'))
     if (!finalStates.has(status)) {

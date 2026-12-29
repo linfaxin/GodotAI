@@ -14,10 +14,10 @@
 
 ## 反馈和采纳
 
-1. 创作者 `add` 提供 feedbackId、revisionId、text、sourceVersion。局部反馈另带 anchor 和 noteId，全局意见不带现场。标识使用小写 UUID，number 为工程内短号。每次编辑生成新修订。同一位置沿用 noteId 和原始 noteRevisionId，文字更新不会触发重传。换帧创建新批注。edit、withdraw、restore、resolve 传原 head 和 impact，resolve 另带 generation。
+1. 创作者 `add` 提供 feedbackId、revisionId、text、sourceVersion。局部反馈另带 anchor 和 noteId，全局意见不带现场。标识使用小写 UUID，number 为工程内短号。每次编辑生成新修订。同一位置沿用 noteId 和原始 noteRevisionId，文字更新不会触发重传。同处新增意见时，anchor.source 可引用已验证现场的 feedbackId 和 revisionId。服务核对录制和帧后复用原 evidence，新意见使用独立 noteId，导出片段时仅在临时副本上写入新批注。换帧创建新批注。edit、withdraw、restore、resolve 传原 head 和 impact，resolve 另带 generation。
 2. Agent `claim` 传 numbers。按最近一次列表核对 versionId、generation 及成员的 revisionId 和 head。领取成功后返回 workspace 和批次。CLI 自动为 renew、release、clarify、verify、submit 填写 batchId 和 epoch。clarify 额外指定反馈和 question，释放整批。撤销授权也释放对应批次。
 3. `verify` 的 plan 必须覆盖所有成员，CLI 将短号映射到所领修订。服务校验已采纳工程的用例、数据和断言，在冻结目录运行验证。同批同时只运行一个验证，重复的同一操作可查回执，其他验证返回 busy。重验时旧证明失效。submit 核对当前 verificationId、租约和工作副本摘要。只有验证通过才能生成提案。
-4. 创作者 rate、adopt、reject、park 携带 proposalId、targetVersion、generation 和 reviewSeq。rate 增加 feedbackId、rating（yes、more 或 null）及可选 note。报告的 items 包含各项检查的步号、字段、原值和验证结果。已有检查改动预期时，testChanges 列出新旧值，采纳须由 creator 明确传 acceptTestChanges=true。裁决写入 lastReview，原反馈修订及证据保持不变。rollback 要核对 generation、目标版本及其代次和当前 impact。history 可取版本、历史提案和指定反馈的修订。
+4. 创作者 rate、adopt、reject、park 携带 proposalId、targetVersion、generation 和 reviewSeq。rate 增加 feedbackId、rating（yes、more 或 null）及可选 note。报告的 items 包含各项检查的步号、字段、原值和验证结果。已有检查改动预期时，testChanges 列出新旧值，采纳须由 creator 明确传 acceptTestChanges=true。有评价或备注时才更新该意见的 lastReview，未评价的处置只进入提案历史，原反馈修订及证据保持不变。rollback 要核对 generation、目标版本及其代次和当前 impact。history 可取版本、历史提案和指定反馈的修订。
 5. `permissions` 和 `authorize` 由控制页管理工具访问。import 使用 generation 和刚检查的 externalDigest 生成无反馈成员的待验收提案。export 传 versionId、generation 和绝对路径 destination，仅发布到不存在的目录。发布中断时保留交付意图，完成并登记回执后移除。
 
 ## Studio 浏览器运行接口
