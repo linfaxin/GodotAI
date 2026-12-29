@@ -63,6 +63,49 @@
 
 `Text` 和 `Rect` 的 `color` 接受 `#RRGGBB` 格式的颜色，例如给方块加上 `color="#38bdf8"`。`Text` 的 `fontSize` 使用 32 位有符号整数范围内的正整数。去掉属性或传入 `undefined` 可恢复主题或节点初值。
 
+## 给角色换图并保持状态条水平
+
+在默认模板副本中导入一张有方向的 `hero.png`，确认路径为 `res://assets/hero.png`。本例要求宽高各不超过 32 像素。只改 `src/App.tsx`，完成以下四处修改后再启动。
+
+**1. 在原导入后追加**
+
+```tsx
+import { EngineNode } from '@godot-js/react/engine'
+import { Node2D, Sprite2D, Vector2, ResourceLoader, Texture2D } from 'godot'
+```
+
+**2. 用下面的内容替换 `function Game() {` 这一行，保留原函数体**
+
+```tsx
+export function start(ctx: Parameters<ReturnType<typeof createGame>>[0]) {
+  const texture = ResourceLoader.load('res://assets/hero.png')
+  if (!(texture instanceof Texture2D) || texture.get_width() > 32 || texture.get_height() > 32)
+    throw Error('Expected a PNG no larger than 32×32 at res://assets/hero.png')
+  return createGame(texture)(ctx)
+}
+
+function Game({ texture }: { texture: Texture2D }) {
+```
+
+**3. 替换原来的单个白色 `Rect`**
+
+```tsx
+<EngineNode ctor={Node2D} native={{ position: new Vector2(x + 20, 172) }}>
+  <EngineNode ctor={Sprite2D} native={{ texture, rotation: Math.PI / 2 }} />
+  <Rect x={-20} y={-26} width={40} height={4} color="#22c55e" />
+</EngineNode>
+```
+
+**4. 替换 `export const start = renderGame(Game, {` 这一行，保留后面的全部配置**
+
+```tsx
+const createGame = (texture: Texture2D) => renderGame(() => <Game texture={texture} />, {
+```
+
+启动时加载一次图片。贴图旋转 90°，上方绿条保持水平。移动到左右边界时，两者都应完整可见。按空格确认显示 `Score 1`，导出工程再导入，确认贴图仍可见。
+
+按下节脚本复验。默认速度 300 时，x 从 100 起步，第 12、24 步均为 160。
+
 ## 精确复验移动步数
 
 用脚本控制按住和松开的步数。准备好已构建的 SDK 和 Chromium，在 GodotAI 仓库根目录运行。将 `SITE` 设为匹配的 Full/debug Direct 本地站点目录，`PROJECT` 设为导出的工程 JSON 路径。

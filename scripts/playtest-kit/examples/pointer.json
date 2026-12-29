@@ -9,8 +9,8 @@
       { "device": "touch", "id": 2, "phase": "move", "x": 0.7, "y": 0.5 }
     ] },
     { "steps": 1, "pointers": [
-      { "device": "touch", "id": 1, "phase": "cancel", "x": 0.3, "y": 0.5 },
-      { "device": "touch", "id": 2, "phase": "cancel", "x": 0.7, "y": 0.5 }
+      { "device": "touch", "id": 2, "phase": "cancel", "x": 0.7, "y": 0.5 },
+      { "device": "touch", "id": 1, "phase": "cancel", "x": 0.3, "y": 0.5 }
     ] },
     { "steps": 1, "pointers": [
       { "device": "mouse", "id": 0, "phase": "down", "x": 0.75, "y": 0.5 },

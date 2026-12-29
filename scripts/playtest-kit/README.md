@@ -68,12 +68,13 @@ godotai-playtest verify "$J"
 ```sh
 P="$OUT/pointer.godotrecord"
 godotai-playtest record "$FULL/playtest/pointer-template.json" --site "$FULL" --input "$EX/pointer.json" --out "$P"
+godotai-playtest frame query "$P" --step 3 --field /x
 godotai-playtest frame query "$P" --step 3 --field /count
 godotai-playtest frame query "$P" --step 4 --field /count
 godotai-playtest verify "$P"
 ```
 
-模板声明 `pointers:true`。坐标是视口比例，拖动时沿用同一设备和指针 ID。第 3 步两指取消，计数仍为 0。第 4 步鼠标在右半区按下并松开，计数为 1。将取消当作松开会导致计数断言失败。
+模板声明 `pointers:true`。坐标是视口比例，拖动时沿用同一设备和指针 ID。第 2 步最后移动的是触点 2，标记停在 x = 0.7。第 3 步先取消触点 2，再取消触点 1。查询 `/x` 应得到 `found: true` 和 `value: 0.7`，计数仍为 0。若 x 变为 0.3，说明取消事件错误地移动了标记，即使计数正确也应检查取消分支。第 4 步鼠标在右半区按下并松开，计数为 1。
 
 ## 换成自己的项目
 
