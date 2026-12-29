@@ -201,7 +201,8 @@ export function createReviews(app) {
   }
   async function review() {
     await app.refresh()
-    const s=app.status,p=s.proposal
+    const s=app.status
+    let p=s.proposal
     if (!p)return history()
     const content=[note('当前采纳 '+s.versionId+' · 逐条评价后决定是否采纳整版。')]
     const groups=[]
@@ -221,11 +222,19 @@ export function createReviews(app) {
       const tools=row()
       for(const rating of ['yes','more',null]) {
         const button=action(ratingName(rating),async()=>{
-          const top=$('content').scrollTop
-          await write({kind:'rate',...proposalRef(p),feedbackId:id,rating,note:box.value})
-          localNotes.delete(key)
-          await review()
-          $('content').scrollTop=top
+          // Every rating advances the same proposal sequence. Keep text inputs live.
+          const controls=$('modal').querySelectorAll('#content button, #actions button')
+          const submitted=box.value
+          for (const control of controls)control.disabled=true
+          try {
+            const result=await write({kind:'rate',...proposalRef(p),feedbackId:id,rating,note:submitted})
+            p=result.applied
+            if (localNotes.get(key)===submitted)localNotes.delete(key)
+            for (const choice of tools.children)choice.setAttribute('aria-pressed',String(choice===button))
+            if (button.isConnected)$('actionError').hidden=true
+          } finally {
+            for (const control of controls)control.disabled=false
+          }
         })
         button.setAttribute('aria-pressed',String((p.ratings[id]??null)===rating))
         tools.append(button)

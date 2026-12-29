@@ -179,6 +179,109 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.waitForSelector('#mark:visible')
 })
 
+test('ratings share one sequence and a late response cannot erase newer typing',async t=>{
+  const {page,ledger,status}=await fixture(t)
+  const {versionId,generation}=status()
+  const write=(who,kind,data)=>ledger.call(who,{kind,opId:randomUUID(),...data}).applied
+  const members=['地面移动','第一跳'].map(text=>write(creator,'add',{
+    sourceVersion:versionId,feedbackId:randomUUID(),revisionId:randomUUID(),text}))
+  const {batchId,epoch}=write(agent,'claim',{versionId,generation,members})
+  const proof=write(service,'verify',{batchId,epoch,targetActor:agent.actor,verificationId:randomUUID(),
+    targetVersion:'v13',sourceDigest:'5'.repeat(64),report:{ok:true}})
+  write(agent,'submit',{batchId,epoch,verificationId:proof.verificationId})
+  await page.click('#candidate')
+  const cards=page.locator('#content article')
+  const box=cards.first().locator('textarea')
+  const first=cards.first().getByText('继续改')
+  const second=cards.last().getByText('满意')
+  const adopt=page.getByText('采纳整版',{exact:true})
+  const gate=Promise.withResolvers()
+  await page.route('**/call',async route=>{
+    if (route.request().postDataJSON().kind==='rate')await gate.promise
+    await route.fallback()
+  })
+  await box.fill('加速')
+  await first.click()
+  try {
+    assert.equal(await second.isDisabled(),true)
+    assert.equal(await adopt.isDisabled(),true)
+    await box.fill('加速，空中不变')
+  } finally {gate.resolve()}
+  await second.click()
+  await page.waitForSelector('#content article:last-of-type [aria-pressed=true]:text("满意")')
+  const proposal=status().proposal
+  assert.equal(proposal.reviewSeq,2)
+  assert.equal(proposal.notes[members[0].feedbackId],'加速')
+  assert.equal(proposal.ratings[members[1].feedbackId],'yes')
+  assert.equal(await box.inputValue(),'加速，空中不变')
+  await adopt.click()
+  await page.waitForSelector('#actionError:text("保存补充内容")')
+  await first.click()
+  await adopt.click()
+  await page.getByText('确认采纳整版').waitFor()
+  assert.equal(status().proposal.notes[members[0].feedbackId],'加速，空中不变')
+})
+
+test('a short answer hands the full request and clarification to a different agent',async t=>{
+  const {page,ledger,status}=await fixture(t)
+  const {versionId,generation}=status()
+  const feedbackId=randomUUID()
+  const text='第二跳加高一点，第一跳高度别动'
+  const question='第二跳加高一成还是两成？'
+  const item=ledger.call(creator,{kind:'add',opId:randomUUID(),sourceVersion:versionId,
+    feedbackId,revisionId:randomUUID(),text}).applied
+  const {batchId,epoch}=ledger.call(agent,{kind:'claim',opId:randomUUID(),versionId,generation,members:[item]}).applied
+  ledger.call(agent,{kind:'clarify',opId:randomUUID(),batchId,epoch,feedbackId,question})
+  await page.click('#feedback')
+  await page.getByText('答复',{exact:true}).click()
+  const content=page.locator('#content')
+  assert.ok((await content.innerText()).includes(text))
+  assert.ok((await content.innerText()).includes(question))
+  assert.equal(await content.locator('textarea').inputValue(),'')
+  await content.locator('textarea').fill('一成')
+  await page.getByText('确认回答开发问题').click()
+  await page.getByText(/等待读取/).waitFor()
+  const [answer]=ledger.call({role:'agent',actor:'next'},{kind:'list',open:true}).items
+  assert.equal(answer.text,text+'\n开发问题：'+question+'\n答复：一成')
+  assert.equal(answer.feedbackId,feedbackId)
+  assert.equal(answer.question,undefined)
+})
+
+test('restoring an edited note retries its original recording revision and preserves the new text',async t=>{
+  const {page,items}=await fixture(t)
+  const attempts=[]
+  await page.route('**/archive',async route=>{
+    const bytes=route.request().postDataBuffer()
+    const [note]=JSON.parse(bytes.subarray(4,4+bytes.readUInt32BE()))
+    attempts.push(note)
+    if (attempts.length===1)return route.fulfill({status:400,json:{code:'wrong_frame',message:'现场未送达'}})
+    await route.fallback()
+  })
+  await page.click('#record')
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.locator('.draft textarea').fill('落地提示')
+  await page.click('#send')
+  const card=page.locator('[data-feedback-id]')
+  await card.getByText('重试取证').waitFor()
+  await card.getByText('修改',{exact:true}).click()
+  await page.locator('#content textarea').fill('提前显示落地提示')
+  await page.getByText('确认改写').click()
+  await card.getByText('提前显示落地提示',{exact:true}).waitFor()
+  await card.getByText('重试取证').waitFor()
+  await card.getByText('撤回',{exact:true}).click()
+  await page.getByText('确认撤回').click()
+  await card.getByText('恢复待办').click()
+  await page.getByText('确认恢复').click()
+  await card.getByText(/现场可读/).waitFor()
+  assert.equal(attempts.length,2)
+  assert.deepEqual(attempts[1],attempts[0])
+  const [current]=items()
+  assert.notEqual(current.revisionId,current.noteRevisionId)
+  assert.equal(current.text,'提前显示落地提示')
+  assert.equal(current.evidence.revisionId,current.noteRevisionId)
+})
+
 test('draft survives refresh, no HTML interpretation, controls work on mobile',async t=>{
   const {page}=await fixture(t)
   await page.setViewportSize({width:390,height:760})

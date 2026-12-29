@@ -115,7 +115,7 @@ export class Journal {
     })
   }
   // Commit the receipt and release its successor in one transaction.
-  receipt(id, {applied,current:server}) {
+  receipt(id, {applied,current:server}, task) {
     return this.tx(null,(all,s)=>{
       const current = all.find(r=>r.id===id)
       if (!current) return
@@ -131,10 +131,7 @@ export class Journal {
       for (const r of all)
         if (r.type==='evidence' && r.feedbackId===item.feedbackId &&
             (r.noteId!==item.noteId || item.status==='withdrawn')) s.delete(r.id)
-      if (item.noteId && !item.evidence && item.noteRevisionId===applied.revisionId && item.status!=='withdrawn') {
-        const {feedbackId,revisionId,noteId,text,anchor} = applied
-        s.put({id:noteId,type:'evidence',created:current.created,feedbackId,revisionId,noteId,text,anchor})
-      }
+      if (task) s.put(task)
     })
   }
   // A stale response cannot recreate evidence already removed in another tab.
@@ -150,6 +147,13 @@ export class Journal {
         if (row.type==='job' && row.q.feedbackId===itemId) s.delete(row.id)
     })
   }
+}
+
+// An edited opinion still needs the original recording note and its exact text.
+export async function evidenceTask(item,call,created=Date.now()) {
+  const {feedbackId,noteId,noteRevisionId:revisionId}=item
+  const source=revisionId===item.revisionId?item:await call({kind:'show',feedbackId,revisionId})
+  return {id:noteId,type:'evidence',created,feedbackId,revisionId,noteId,text:source.text,anchor:source.anchor}
 }
 
 function job(q,draft) {
@@ -183,7 +187,11 @@ export async function flushJobs(db,call) {
         // A busy receipt reserves the exact request, but does not apply it.
         if (!result || result.outcome==='unknown' || result.rejected?.code==='busy') result=await call(job.q)
         if (result.outcome === 'rejected') throw Object.assign(Error(result.rejected.message),result.rejected)
-        await db.receipt(job.id,result)
+        const {applied,current=applied}=result
+        const needsNote=current.noteId && current.noteId===applied.noteId && !current.evidence &&
+          current.status!=='withdrawn' && (job.q.kind==='restore' || current.noteRevisionId===applied.revisionId)
+        const task=needsNote?await evidenceTask(applied,call,job.created):null
+        await db.receipt(job.id,result,task)
         sent++
       } catch (error) {
         if (retryable(error)) { transient=error; return }

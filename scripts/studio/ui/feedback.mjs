@@ -1,4 +1,5 @@
 import {call} from '/api.js'
+import {evidenceTask} from './outbox.mjs'
 import {$,action,bind,el,row,para,note,textArea,details,clock,explain,modal,closeModal,confirm,toast,problem} from './widgets.mjs'
 const labels={open:'等待读取',claimed:'处理中',review:'待验收',parked:'已搁置',withdrawn:'已撤回',resolved:'已解决',clarify:'待补充',recheck:'待复核'}
 const verbs={add:'新意见',edit:'改写',withdraw:'撤回',restore:'恢复',resolve:'确认解决'}
@@ -208,8 +209,9 @@ export function createFeedback(app) {
   function modify(item,kind,tail,replacement) {
     const original=tail?.q.text ?? item.text
     const anchor=tail ? tail.q.anchor : item.anchor
-    const text=textArea(original, item.question?'补充创作要求':'修改反馈')
-    const isEdit=kind==='edit'
+    const answering=kind==='answer'
+    const text=answering?textArea('','填写答复'):textArea(original,'修改反馈')
+    const isEdit=answering || kind==='edit'
     const latest=isEdit && player.current()?.mark()
     const attachment=el('select')
     attachment.setAttribute('aria-label','反馈现场')
@@ -219,13 +221,19 @@ export function createFeedback(app) {
     if (anchor||replacement)attachment.add(new Option('仅提交文字','remove'))
     const selected=()=>attachment.value==='current'?latest:attachment.value==='remove'?null:replacement??anchor
     const execute=async()=>{
-      const draft=isEdit?{text:text.value,anchor:selected()}:null
-      const outcome=await app.db.enqueue(kind,item,draft,tail?.id)
+      let body=text.value.trim()
+      if (answering) {
+        if (!body)throw Error('请填写答复。')
+        body=original+'\n开发问题：'+item.question+'\n答复：'+body
+        if (body.length>text.maxLength)throw Error('合并后超过 2048 字，请缩短答复或用「修改」改写完整要求。')
+      }
+      const draft=isEdit?{text:body,anchor:selected()}:null
+      const outcome=await app.db.enqueue(isEdit?'edit':kind,item,draft,tail?.id)
       closeModal()
       if (outcome==='cancelled')toast('已取消未发出的反馈。')
       await refresh()
     }
-    const title=kind==='edit'&&item.question?'回答开发问题':verbs[kind]
+    const title=answering?'回答开发问题':verbs[kind]
     const actions=[action('取消',closeModal,'flat')]
     if (isEdit && item.impact) actions.push(action('另提一条',async()=>{
       await newDraft(samePlace(item,selected()),item.sourceVersion,true,text.value)
@@ -233,7 +241,8 @@ export function createFeedback(app) {
     }))
     actions.push(action('确认'+title,execute,kind==='withdraw'?'danger':'primary'))
     modal(title+' · '+(item.number?'#'+item.number:'待同步'),[
-      ...impactText(item),item.question&&para(item.question),isEdit?text:para(original),
+      ...impactText(item),answering&&para(original),item.question&&para(item.question,'warn'),
+      answering&&note('原要求、问题和答复会合并成一条意见。'),isEdit?text:para(original),
       isEdit && attachment.options.length>1 && attachment,
       replacement&&note('新位置 · '+position(replacement)),
       kind==='withdraw'&&note('请求送达后，这条意见会从待办中移除。已被读取的内容无法收回。'),
@@ -283,7 +292,8 @@ export function createFeedback(app) {
   }
   function card(item,job) {
     const {status,sourceVersion,anchor,feedbackId}=item
-    const state=item.evidence?'现场可读':job?.error?'需补现场':anchor?status==='withdrawn'?'已停止补交':'现场准备中':'全局'
+    const missing=anchor && !item.evidence && status!=='withdrawn' && (!job || job.error)
+    const state=item.evidence?'现场可读':!anchor?'全局':status==='withdrawn'?'已停止补交':missing?'需补现场':'现场准备中'
     const node=el('article','card',el('div','meta',itemLabel(item),el('span',item.evidence?'success':'',labels[status]+' · '+state)),para(item.text))
     node.dataset.feedbackId=feedbackId
     if (item.question) node.append(para(item.question,'warn'))
@@ -293,8 +303,9 @@ export function createFeedback(app) {
       node.append(note('上次评价 · '+review.targetVersion+' · '+(review.rating==='yes'?'满意':review.rating==='more'?'继续改':'暂不评价')))
       if (review.note)node.append(para(review.note))
     }
-    if (job?.error && !item.evidence) node.append(para(job.error,'warn'),action('重试取证',async()=>{
-      await app.db.patch(job.id,{error:null,nextAttempt:0,failures:0})
+    if (missing) node.append(para(job?.error || '本页没有补交任务，可在原录制浏览器重试。','warn'),action('重试取证',async()=>{
+      if (job)await app.db.patch(job.id,{error:null,nextAttempt:0,failures:0})
+      else await app.db.put(await evidenceTask(item,call))
       await refresh()
     }))
     const tools=row()
@@ -304,7 +315,8 @@ export function createFeedback(app) {
     }
     if (status==='review')tools.append(action('验收',app.reviews.review,'highlight'))
     if (!finalStates.has(status)) {
-      tools.append(action(item.question?'答复':'修改',()=>modify(item,'edit')),
+      if (item.question)tools.append(action('答复',()=>modify(item,'answer')))
+      tools.append(action('修改',()=>modify(item,'edit')),
         action('撤回',()=>modify(item,'withdraw'),'flat'))
       if (status==='open')tools.append(action('已满足',()=>{
         const generation=app.status.generation
