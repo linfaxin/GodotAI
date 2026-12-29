@@ -11,6 +11,8 @@ import {parseProject,exportProject,projectCompileRequest} from '../src/project-m
 import {createProjectStorage} from '../src/project-storage.ts';
 import {projectRuntimeDependencies} from '../src/project-runtime-dependencies.ts';
 import {compileEngineProject} from '../src/engine-project.ts';
+import {importProjectAssets} from '../src/project-asset-import.ts';
+import {BINARY_RESOURCE_TARGET_ABI,createBrowserResourceConverters,encodeRgbaPng} from '@godot-js/project-tools/resource-converters';
 import {database} from './project-storage-fixture.mjs';
 import {createTypeSnapshot} from './build-shell.mjs';
 import {buildEngineVendor,FULL_ENGINE_MODULE_EXPORTS,runtimeModuleSource} from './full-engine-release.mjs';
@@ -278,6 +280,41 @@ test('JSX playtest ships a standalone React project opening App.tsx', {timeout:9
   await reject(app.replace("'move', d =>","'move', async d =>"),/Promise/);
   await reject(app.replace('import { createGameStore','import { defineGame, createGameStore')
    .replace('s => s.x','s => s.x = 3').replace('d.score += n','d.points += n'),/defineGame/,/read-only/,/points/);
+ });
+ const heroPath='/assets/hero.png';
+ const section=files['/README.md'].split(/^## /m).find(s=>s.includes('ResourceLoader.load('));
+ assert(section,'Missing texture example in the JSX README');
+ const edits=[...section.matchAll(/```tsx\r?\n([\s\S]*?)\r?\n```/g)].map(m=>m[1]);
+ assert.equal(edits.length,4);
+ const [imports,game,sprite,start]=edits;
+ assert.equal(game.match(/ResourceLoader\.load\(\s*['"]([^'"]+)['"]/)?.[1],'res:/'+heroPath,
+  'The README must load the imported hero texture');
+ await t.test('the four README edits compile and pack the hero texture after project reimport', {
+  skip:nativeFiles.length?false:'Native declarations require a matching engine build',
+ },async()=>{
+  const copy=parseProject(exportProject(project));
+  let code=app;
+  for(const [before,after] of [
+   ['type State',imports+'\n\ntype State'],
+   ['function Game() {',game],
+   ['<Rect x={x} y={160} width={24} height={24} />',sprite],
+   ['export const start = renderGame(Game, {',start],
+  ]){
+   assert.equal(code.split(before).length,2,'Expected one edit point: '+before);
+   code=code.replace(before,()=>after);
+  }
+  copy.files['/src/App.tsx']=code;
+  const png=encodeRgbaPng({width:32,height:32,rgba:new Uint8Array(32*32*4).fill(255)});
+  importProjectAssets(copy,[[heroPath,[...png]]]);
+  const restored=parseProject(JSON.parse(JSON.stringify(exportProject(copy))));
+  const artifact=await compileEngineProject({
+   ...projectCompileRequest(restored),files:restored.files,compilerEnvironment:await rendererEnvironment(true),
+   resourceConverters:createBrowserResourceConverters(),
+   resourceTarget:{resourceAbi:BINARY_RESOURCE_TARGET_ABI,features:{engine:'fixture'}},
+  });
+  assert.match(readPacked(artifact,'res:/'+heroPath+'.import'),/\.ctex/);
+  assert.equal(files['/src/App.tsx'],app);
+  assert(!files[heroPath]);
  });
  await t.test('native Driver declarations and matching core and Playground packs load the game SDK', {
   skip:nativeFiles.length?false:'Native declarations require a matching engine build',
