@@ -1,10 +1,12 @@
-import { isPlaytestFeedbackId, playtestDigest, type PlaytestFeedback, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
+import { isPlaytestFeedbackId, playtestDigest, playtestObservationJSON, type PlaytestFeedback, type PlaytestHeader } from '@godot-js/engine/playtest/archive';
 import { playtestJSON } from '@godot-js/engine/playtest/game';
+import { candidateChecks, type PlaytestCandidateCheck, type PlaytestCandidateComparison } from '@godot-js/engine/playtest/session';
 
 export type CandidateOptions = Readonly<{
   assertion: string;
   mode: 'repair' | 'regression';
   preserveThrough: number;
+  checks?: readonly PlaytestCandidateCheck[];
   targetStep?: number;
   feedbackId?: string;
   feedbackStep?: number;
@@ -13,6 +15,23 @@ export type CandidateOptions = Readonly<{
 export type CandidateRollback =
   | { status: 'ready'; archiveId: string; projectSha256: string; version?: string }
   | { status: 'unavailable'; reason: string };
+
+export type CandidateEvidence = {
+  firstDifferenceDetail: ReturnType<PlaytestCandidateComparison['report']>['firstDifferenceDetail'];
+  [field: string]: unknown;
+};
+
+// Adoption adds rollback data, so the saved record can be larger than the initial result.
+export function candidateEvidenceJSON(report: CandidateEvidence) {
+  try { return playtestObservationJSON(report); }
+  catch (error) {
+    const detail = report.firstDifferenceDetail;
+    if (!detail || detail.valuesOmitted) throw error;
+    const { path, beforeFound, afterFound } = detail;
+    report.firstDifferenceDetail = { path, beforeFound, afterFound, valuesOmitted: true };
+    return playtestObservationJSON(report);
+  }
+}
 
 type Build = Pick<PlaytestHeader, 'buildKey' | 'artifactId' | 'releaseId'>;
 type Page<T> = { items: T[]; next: number | null };
@@ -39,7 +58,7 @@ export async function readCandidateAdoption(read: ReadPage<{kind: string; data: 
   const item = await uniqueItem(read, item => item.kind === 'saved-candidate' || item.kind === 'accepted-version');
   if (!item) return;
   const data = item.kind === 'accepted-version' ? (item.data as {report?: unknown})?.report : item.data;
-  const report = data as Build & Partial<CandidateOptions> & {outcome?: string; passed?: boolean; runId?: string;
+  const report = data as Build & Partial<Omit<CandidateOptions, 'checks'>> & {outcome?: string; passed?: boolean; runId?: string;
     rollback?: CandidateRollback; plan?: CandidatePlan; source?: Build & {
     archiveId: string; path: string; sha256: string; digestThrough: number; frameId?: string; feedbackId?: string; sourceTimeline?: string;
   }};
@@ -93,9 +112,11 @@ export async function candidatePlan(header: PlaytestHeader, localTimeline: strin
   if (feedback?.feedbackId !== feedbackId || feedback && (feedback.step !== (target?.step ?? options.feedbackStep ?? targetStep)
     || target && feedback.frameId !== target.frameId || feedback.step === targetStep && feedback.frameId !== frameId))
     throw Error('反馈与核验帧不匹配');
+  const checks = candidateChecks(options.mode, options.checks, targetStep);
   const plan = {
     schema: 'godotai.playtest.candidate-plan/1' as const,
     assertion: options.assertion, mode: options.mode, preserveThrough: options.preserveThrough,
+    ...(checks && { checks }),
     targetStep, ...(frameId && {frameId}), ...(feedback && {feedback}),
     sourceTimeline: header.clip?.timeline ?? header.derivedFrom?.timeline ?? localTimeline,
     localTimeline, sourceTimelineSha256, ...(archiveId && {archiveId}),
@@ -103,7 +124,14 @@ export async function candidatePlan(header: PlaytestHeader, localTimeline: strin
     recordingRunId: header.recordingRun.runId,
   };
   const planSha256 = await playtestDigest(new TextEncoder().encode(playtestJSON(plan)));
-  return Object.freeze({...plan, planSha256});
+  const signedPlan = Object.freeze({...plan, planSha256});
+  try { playtestObservationJSON(signedPlan); }
+  catch (cause) {
+    if (!checks) throw cause;
+    const detail = '验证计划超过 64 KiB，请缩短检查值或减少检查项。';
+    throw Object.assign(Error('/checks ' + detail, { cause }), { path: '/checks', detail });
+  }
+  return signedPlan;
 }
 
 export type CandidatePlan = Awaited<ReturnType<typeof candidatePlan>>;

@@ -6,7 +6,7 @@ import type { PlaytestHeader, PlaytestSiteDocument } from '@godot-js/engine/play
 import type { PlaytestFrame, PlaytestState, PlaytestStepRequest } from '@godot-js/engine/playtest/game';
 import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
 import { playtestCondition, playtestStepHasAction } from '@godot-js/engine/playtest/game';
-import { playtestStepOutcome, PlaytestCandidateComparison, PlaytestCommandRejected, PlaytestSession, requiresCommitComparison, type PlaytestCandidateMode, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
+import { playtestStepOutcome, PlaytestCandidateComparison, PlaytestCommandRejected, PlaytestSession, requiresCommitComparison, type PlaytestCandidateCheck, type PlaytestCandidateMode, type PlaytestSessionEvent } from '@godot-js/engine/playtest/session';
 import { prepareArchivedPlaytest, prepareBrowserArtifact } from '@godot-js/project-tools/browser';
 import { readPlaytestBaseline } from './playtest-preview-context';
 
@@ -143,7 +143,7 @@ const playtestCLI = {
     const recent: string[] = [];
     const unsubscribe = runner.subscribe(event => {
       if (event.type === 'log') recent.push(event.text.slice(0, 1024));
-      if (event.type === 'exit') recent.push(JSON.stringify(event.report).slice(0, 2048));
+      if (event.type === 'exit') recent.push((event.report.diagnostic?.message ?? JSON.stringify(event.report)).slice(0, 2048));
       if (recent.length > 12) recent.shift();
     });
     try {
@@ -189,8 +189,8 @@ const playtestCLI = {
         if (manualStep?.captureId === captureId && recorder === capture)
           manualStep.last = event.frame;
       }
-      if (event.kind === 'run-exited' || event.kind === 'capture-ended' && event.captureId === captureId)
-        void capture.end(event.reason ?? event.kind);
+      if (event.kind === 'run-exited' || event.kind === 'capture-ended' && captureId !== undefined && event.captureId === captureId)
+        void capture.end(event.reason ?? event.kind, undefined, event.budget);
     });
     void capture.result.then(unsubscribe);
     try {
@@ -224,7 +224,14 @@ const playtestCLI = {
     // Both requests go through the same control port. Do not await the probe here.
     position.draw = first && !advance.until
       ? firstScene(first, from + advance.steps).catch(() => undefined) : undefined;
-    const receipt = await session.captureStep(advance, script);
+    const receipt = await session.captureStep(advance, script).catch(error => {
+      // The correlated rejection can reach the CLI before capture-ended. Preserve
+      // the controller's failure before the outer script finalizes the recording.
+      if (error instanceof PlaytestCommandRejected && error.budget && recorder === capture && manualStep === position
+        && error.budget.step === capture.receivedThrough + 1)
+        void capture.end(error.message, undefined, error.budget);
+      throw error;
+    });
     if (capture.stopping || recorder !== capture || manualStep !== position) return;
     const outcome = playtestStepOutcome(advance, from, receipt.step, position.last);
     position.step = receipt.step;
@@ -284,7 +291,7 @@ const playtestCLI = {
     firstScene?: FirstScene;
     history?: string;
     save?: boolean;
-    candidate?: { assertion: string; preserveThrough: number; mode: PlaytestCandidateMode; initial: PlaytestState };
+    candidate?: { assertion: string; preserveThrough: number; mode: PlaytestCandidateMode; checks?: readonly PlaytestCandidateCheck[]; initial: PlaytestState };
   }) {
     const plan = options.candidate;
     const compareCommits = !plan && (write?.compareCommits === true
@@ -293,7 +300,7 @@ const playtestCLI = {
     const flush = async () => {
       if (frames.length) await commitFrames(frames.splice(0));
     };
-    const comparison = plan && new PlaytestCandidateComparison(plan.assertion, plan.preserveThrough, plan.mode);
+    const comparison = plan && new PlaytestCandidateComparison(plan.assertion, plan.preserveThrough, plan.mode, plan.checks);
     if (plan && comparison) comparison.compareInitial(header.initial, plan.initial);
     const operation = new AbortController();
     const signal = AbortSignal.any([operation.signal, AbortSignal.timeout(options.timeout)]);

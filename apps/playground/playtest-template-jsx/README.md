@@ -29,7 +29,15 @@
 
 在 `renderGame` 中为 `random(name)` 配置固定种子，如 `seed: 1`，取值为 1 到 4294967295 的整数。使用 `readStorage` 和 `writeStorage` 前传入初始存档，如 `storage: {}`。
 
-至少提供一项断言。每个动作至少绑定一个键，同一个键只能绑定一次。键盘支持 ArrowLeft、ArrowRight、ArrowUp、ArrowDown、KeyA、KeyD、KeyW、KeyS、KeyJ、KeyR、Space 和 Enter。录制采样还支持 Gamepad0.Button0、Gamepad0.Button13、Gamepad0.Button14 和 Gamepad0.Button15。纯指针项目可设置 `actions: {}`。计算复杂时可把纯函数提取到 `src/sim.ts`，由 App 调用。保留 `src/start.ts` 的单行转发和现有驱动。
+提供 1–32 项断言和 1–32 个动作。每个动作至少绑定一个键，同一个键只能绑定一次。键盘支持 ArrowLeft、ArrowRight、ArrowUp、ArrowDown、KeyA、KeyD、KeyW、KeyS、KeyJ、KeyR、Space 和 Enter。录制采样还支持 Gamepad0.Button0、Gamepad0.Button13、Gamepad0.Button14 和 Gamepad0.Button15。纯指针项目可设置 `actions: {}`。计算复杂时可把纯函数提取到 `src/sim.ts`，由 App 调用。保留 `src/start.ts` 的单行转发和现有驱动。
+
+## 定位启动错误
+
+`stateVersion`、动作名和断言名只用英文字母、数字、下划线、点和连字符，长度为 1–80。界面文字仍可用中文。断言的 `kind` 取 `target`、`checkpoint` 或 `invariant`，并提供同步返回布尔值的 `test` 函数。
+
+启动失败时，在预览或 CLI 查看首个错误码和路径。遇到 `GAME_ID /actions/加分` 时，把动作名改为 `add`，同步修改 `onInput` 中的动作引用。遇到 `GAME_KEY /actions/right/1` 时，检查 `right` 绑定的第二个键。若键冲突，提示还会指出原绑定的位置。
+
+配置校验在执行 Store 初始化函数、挂载 React 根和创建 Driver 之前完成。改正后重新运行。指针开关只可省略或写成 `pointers: true`，开启后须提供 `tick`，可把 `actions` 留空。存档用对象，空存档写成 `storage: {}`。未声明随机种子就调用 `random` 等问题会在规则执行时报告。
 
 ## 按住画面左右移动
 

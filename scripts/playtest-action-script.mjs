@@ -1,10 +1,20 @@
 import { readFile } from 'node:fs/promises';
+import { candidateChecks } from '../packages/engine/dist/playtest/session.js';
 import {
   MAX_PLAYTEST_STEPS, PLAYTEST_CONDITION_FIELDS, PLAYTEST_STEP_FIELDS, validPlaytestStep,
 } from '../packages/engine/dist/playtest/game.js';
 
 export function playtestArgumentError(message, path = '') {
   return Object.assign(Error(path ? path + ': ' + message : message), { code: 'CLI_BAD_ARGS', diagnostics: { path } });
+}
+
+export function candidateArgumentError(error, prefix = '') {
+  return error.path && error.detail ? playtestArgumentError(error.detail, prefix + error.path) : error;
+}
+
+export function readCandidateChecks(mode, checks, targetStep, prefix = '') {
+  try { return candidateChecks(mode, checks, targetStep); }
+  catch (error) { throw candidateArgumentError(error, prefix); }
 }
 
 export async function readPlaytestInputJSON(filename) {

@@ -10,7 +10,8 @@ export async function gameRuntimeOutput(sdk) {
       resolveDir: sdk,
       contents: `export {
         ControlledPlaytestStore, PlaytestController, PLAYTEST_GROUP,
-        PLAYTEST_TICK_RATE, requireSynchronous
+        PLAYTEST_TICK_RATE, requireSynchronous, MAX_PLAYTEST_ACTIONS, MAX_PLAYTEST_ASSERTIONS,
+        validPlaytestIdentifier, validPlaytestAssertionKind
       } from '@godot-js/engine/playtest/game';
       export { bindPlaytestScroll } from '@godot-js/engine/playtest/scroll';`,
     },

@@ -2,7 +2,15 @@
 
 Record a jump with Space, release it, then press Space again about ten physics steps later while airborne. The arrow keys move the player. On the first jump the yellow body falls through the checkpoint. The score increases twelve steps after takeoff.
 
-Save the original recording. In `src/App.tsx`, change `allowDoubleJump` from `false` to `true` and run candidate verification against the same inputs. Choose `reachedTarget` and preserve the prefix through the step just before the second press. The first difference should occur at that press. The HUD should show two jumps and the player should reach the target line. The checkpoint and reward should match the original run.
+Save the original recording and find the step of the second jump press in its input history. In `src/App.tsx`, change `allowDoubleJump` from `false` to `true`. Verify the same inputs in **Repair** (`repair`) mode with the `reachedTarget` assertion. Preserve through the step just before the second press.
+
+For a second press at step 14, preserve through 13 and paste this into the repair checks field. Replace 14 with the actual step from your recording.
+
+```json
+[{"at":14,"field":"/store/jumps","equals":2}]
+```
+
+The first difference should occur at that press. Check the preview to confirm that the HUD shows two jumps and the player reaches the target line. The checkpoint and reward should match the original run.
 
 With double jump enabled, landing restores one air jump. Repeat the two presses after landing. The HUD should show four jumps, with the same score as after the first pair.
 

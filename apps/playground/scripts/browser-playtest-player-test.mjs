@@ -305,7 +305,7 @@ try {
       const opened = await api.open_playtest_archive({ file: input.files[0] });
       if (!opened.ok) return opened;
       return api.verify_playtest_candidate({ archiveId: opened.result.archiveId, timeline: 'original', ...comparison });
-    }, { assertion: round.assertion, mode: evidence.candidate.comparison.mode,
+    }, { assertion: round.assertion, mode: evidence.candidate.comparison.mode, checks: evidence.plan.checks,
       preserveThrough: evidence.candidate.comparison.preserveThrough });
     assert.equal(verified.ok, true, JSON.stringify(verified));
     candidate = verified.result;

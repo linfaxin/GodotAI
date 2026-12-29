@@ -27,11 +27,24 @@ begin and end in the same step. Only `tick` has `schedule` and `timerDue`.
 Input-only frames never advance timers. For a delayed reaction to an edge,
 save the intent in `onInput`, then schedule it using the physics step in `tick`.
 
-Supply at least one assertion and, unless `pointers: true`, at least one action.
-TypeScript checks callback ownership. Configuration is checked at runtime.
-Calling `random` requires a `seed`. Both pointer methods require `pointers: true`.
-Both storage methods require `storage` (an empty object is valid).
-A failed rule aborts the step before its state is published.
+Use 1–32 assertions and 1–32 actions. With `pointers: true` and a `tick`
+callback, you can use `actions: {}`. Otherwise omit `pointers`. The
+`stateVersion`, action names and assertion names must match
+`^[A-Za-z0-9_.-]{1,80}$`. Display text can use any language. Each action
+needs a nonempty list of keys. Bind each key once. Each assertion supplies a
+`kind` (`target`, `checkpoint` or `invariant`) and a synchronous `test`
+function that returns a boolean.
+
+The exported `start` checks these options before running the Store initializer
+or mounting the React root and Driver. Read the first error's code and JSON
+Pointer in the preview or CLI. For example, `GAME_KEY /actions/fire/0` points
+to the first key in `fire`. A conflict also names the original binding.
+Fix the indicated option and start a new run. A failed runtime stays closed.
+
+Calling `random` requires an integer `seed` from 1 to 4294967295. Both pointer
+methods require `pointers: true`. Both storage methods require a `storage`
+object (an empty object is valid). These calls and assertion return values are
+checked during execution. A failed rule aborts the step before publication.
 
 The [default counter](../../apps/playground/playtest-starter/App.tsx) uses only
 `onInput`. It binds Space and the capture sampler's `Gamepad0.Button0` to the

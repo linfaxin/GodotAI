@@ -477,11 +477,11 @@ test('an interrupted capture does not leave physical movement stuck', async () =
 
 test('invalid configuration and first render fail without leaking the root or driver', async () => {
   for (const [code, error] of [
-    [counter.replace("'Space'", "'Gamepad0.Button0'"), /Duplicate key.*Gamepad0/],
+    [counter.replace("'Space'", "'Gamepad0.Button0'"), /GAME_KEY \/actions\/increment\/1 .*Gamepad0.*\/actions\/increment\/0/],
     [counter.replace('validateStoreCheckpoint: s =>', 'validateStoreCheckpoint: 1, invalid: s =>'), /validateStoreCheckpoint/],
-    [app.replace("'KeyD'", "'KeyJJ'"), /actions.right.*KeyJJ/],
-    [app.replace("'KeyD'", "'KeyA'"), /actions.right.*KeyA/],
-    [app.replace("['Space']", '[]'), /actions.add/],
+    [app.replace("'KeyD'", "'KeyJJ'"), /GAME_KEY \/actions\/right\/1 .*KeyJJ/],
+    [app.replace("'KeyD'", "'KeyA'"), /GAME_KEY \/actions\/right\/1 .*KeyA.*\/actions\/left\/1/],
+    [app.replace("['Space']", '[]'), /GAME_KEY \/actions\/add /],
     [counter.replace('  bindStore,', '  bindStore, pointers: true,'), /Pointer input requires tick/],
     [app.replace('x: 100', 'x: NaN'), /finite|number|Store/i],
     [app.replace(/onInput\(.*?assertions:/s, 'assertions:'), /onInput or tick/],
@@ -685,11 +685,14 @@ test('only script handoff keeps a restored contact moving without a new press', 
 });
 
 test('scene restoration requires matching validation, projection and takeover support', async () => {
+  const conflict = project(app, {contact: {listen() {}, inside() {}}, observe: () => ({})});
+  await assert.rejects(conflict.start(), /GAME_CONFIG \/scene\/contact .*listen.*inside/);
+  await conflict.close();
   const validate = () => true;
   for (const scene of [{validate}, {present() {}}, {rebuild() {}},
     {validate, present() {}, takeover: 'in-place'}]) {
     const p = project(app, {...scene, observe: () => ({})});
-    await assert.rejects(p.start(), /Incomplete scene checkpoint/);
+    await assert.rejects(p.start(), /GAME_CONFIG \/scene .*validate.*present.*rebuild/);
     await p.close();
   }
 });
@@ -1079,8 +1082,8 @@ for (const [method, call, reason] of [
 
 test('startup rejects empty assertions and empty actions without pointers', async () => {
   for (const [code, reason] of [
-    [app.replace(/actions: .*/, 'actions: {},'), /actions must be non-empty/],
-    [app.replace(/assertions: \{.*?\n  \},/s, 'assertions: {},'), /assertions must be non-empty/],
+    [app.replace(/actions: .*/, 'actions: {},'), /GAME_COUNT \/actions /],
+    [app.replace(/assertions: \{.*?\n  \},/s, 'assertions: {},'), /GAME_COUNT \/assertions /],
   ]) {
     assert.notEqual(code, app);
     const p = project(code);

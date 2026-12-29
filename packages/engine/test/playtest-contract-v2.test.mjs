@@ -185,6 +185,7 @@ test('v2 admits 8192 small commits in one step and refuses 8193 before publishin
   await assert.rejects(done);
   assert.equal(overflow.observed.some(e => e.kind === 'frame'), false);
   assert.equal(overflow.observed.at(-1).reason, 'frame-capacity');
+  assert.equal(overflow.observed.at(-1).budget, undefined);
 });
 
 test('v2 rejects a byte-trimmed checkpoint before installation but can replay the complete frame and take over', async t => {

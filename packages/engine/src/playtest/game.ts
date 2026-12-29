@@ -153,6 +153,26 @@ export function playtestCondition(store: PlaytestObject, until: PlaytestConditio
 
 export type PlaytestClock = { physicsFrame: number; iteration: number; rendersBeforeStep: number; source?: 'worker' };
 export type PlaytestEffect = { kind: 'timer' | 'random' | 'native' | 'external'; name: string; value: PlaytestValue };
+export const MAX_PLAYTEST_EFFECTS = 64;
+export type PlaytestRecordingBudget = {
+  step: number;
+  simulationStep: number;
+  actual: number;
+  limit: number;
+} & (
+  | { kind: 'effects'; storeCommit: 'aborted'; counts: Record<PlaytestEffect['kind'], number> }
+  | { kind: 'frameBytes'; storeCommit: 'aborted' | 'committed' }
+);
+
+class EffectBudgetError extends Error {
+  readonly counts = { random: 0, timer: 0, native: 0, external: 0 };
+  readonly actual: number;
+  constructor(events: readonly PlaytestEffect[]) {
+    super('Controlled effects exceed budget');
+    this.actual = events.length;
+    for (const event of events) this.counts[event.kind]++;
+  }
+}
 export interface PlaytestCheckpoint {
   rng?: number;
   timers: [string, number][];
@@ -424,6 +444,16 @@ function isObject(value: unknown): value is PlaytestObject {
 }
 
 const idPattern = /^[A-Za-z0-9_.-]{1,80}$/;
+export const MAX_PLAYTEST_ACTIONS = 32;
+export const MAX_PLAYTEST_ASSERTIONS = 32;
+export function validPlaytestIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && idPattern.test(value);
+}
+
+export function validPlaytestAssertionKind(value: unknown): value is PlaytestContract['assertions'][string] {
+  return value === 'target' || value === 'checkpoint' || value === 'invariant';
+}
+
 function validRandomState(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 0xffffffff;
 }
@@ -431,14 +461,13 @@ function validRandomState(value: unknown): value is number {
 export function validPlaytestContract(value: unknown): value is PlaytestContract {
   if (!isObject(value)) return false;
   return (value.version === 1 || value.version === 2 && value.archiveProtocol === 9 && value.storeHistoryMode === 'dense')
-    && value.tickRate === PLAYTEST_TICK_RATE && typeof value.stateVersion === 'string'
-    && idPattern.test(value.stateVersion) && Array.isArray(value.actions) && value.actions.length <= 32
+    && value.tickRate === PLAYTEST_TICK_RATE && validPlaytestIdentifier(value.stateVersion)
+    && Array.isArray(value.actions) && value.actions.length <= MAX_PLAYTEST_ACTIONS
     && (value.actions.length > 0 || value.pointers === true)
     && new Set(value.actions).size === value.actions.length
-    && value.actions.every(action => typeof action === 'string' && idPattern.test(action))
-    && isObject(value.assertions) && Object.keys(value.assertions).length > 0 && Object.keys(value.assertions).length <= 32
-      && Object.entries(value.assertions).every(([name, rule]) => idPattern.test(name)
-        && (rule === 'target' || rule === 'checkpoint' || rule === 'invariant'))
+    && value.actions.every(validPlaytestIdentifier)
+    && isObject(value.assertions) && Object.keys(value.assertions).length > 0 && Object.keys(value.assertions).length <= MAX_PLAYTEST_ASSERTIONS
+      && Object.entries(value.assertions).every(([name, rule]) => validPlaytestIdentifier(name) && validPlaytestAssertionKind(rule))
     && (!Object.hasOwn(value, 'seed') && !Object.hasOwn(value, 'randomAlgorithm')
       || validRandomState(value.seed) && value.randomAlgorithm === 'xorshift32-v1')
     && (value.storage === undefined || value.storage === true)
@@ -533,7 +562,7 @@ export function validPlaytestFrame(value: unknown, contract: PlaytestContract, s
       && frame.inputEvidence.held.every(s => s.action !== undefined ? frame.held.includes(s.action)
         : frame.pointers?.some(p => p.device === s.device && p.id === s.pointerId)))
     && validClock(frame.clock) && validStoreCommits(frame, contract) && Array.isArray(frame.effects)
-      && frame.effects.length <= 64 && frame.effects.every(effect => isObject(effect)
+      && frame.effects.length <= MAX_PLAYTEST_EFFECTS && frame.effects.every(effect => isObject(effect)
         && ['timer', 'random', 'native', 'external'].includes(effect.kind) && typeof effect.name === 'string'
         && idPattern.test(effect.name) && effect.value !== undefined
         && (effect.name !== pointerEffect || contract.pointers !== true || effect.kind === 'external' && validPlaytestPointer(effect.value, contract.version === 2))
@@ -645,14 +674,16 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
 
   constructor(stateVersion: string, initial: State | ((storage: Readonly<PlaytestObject>) => State), seed?: number,
     options?: { storage?: PlaytestObject; scopedStorage?: true; storageBinding?: PlaytestStorageBinding; maxHistoryDuration?: number; recordOperations?: boolean }) {
-    if (!idPattern.test(stateVersion) || seed !== undefined && !validRandomState(seed))
-      throw Error('Invalid controlled store identity');
+    if (!validPlaytestIdentifier(stateVersion)) throw Error('Invalid controlled store identity');
+    if (seed !== undefined && !validRandomState(seed))
+      throw Error('GAME_SEED /seed Use an integer from 1 to 4294967295.');
     const binding = options?.storageBinding;
     if (binding && options?.storage !== undefined) throw Error('Playtest storage already has a host binding');
     this.scopedStorage = options?.scopedStorage === true;
     this.#recordOperations = options?.recordOperations === true;
     const storage = binding ? binding.snapshot() : options?.storage ?? (this.scopedStorage ? {} : undefined);
-    if ((binding || storage !== undefined) && !this.validStorage(storage)) throw Error('Invalid playtest storage');
+    if ((binding || storage !== undefined) && !this.validStorage(storage))
+      throw Error('GAME_STORAGE /storage Use JSON data with up to 64 valid keys and 8192 UTF-8 bytes.');
     this.#storageBinding = binding;
     this.#storage = storage && clone(storage);
     this.stateVersion = stateVersion;
@@ -1303,7 +1334,7 @@ export class ControlledPlaytestStore<State extends PlaytestObject> {
     if (!draft || !draft.written && !allowNoop) throw Error('Controlled store step did not commit');
     if (draft.preparing || draft.writingBack) throw Error('Controlled Store step cannot prepare during a write');
     if (draft.failure) throw draft.failure.error;
-    if (draft.events.length > 64) throw Error('Controlled effects exceed budget');
+    if (draft.events.length > MAX_PLAYTEST_EFFECTS) throw new EffectBudgetError(draft.events);
     // v2 carries gameplay identity through native writeback and settlement.
     return draft.prepared ??= this.#version === 2 || draft.replacement ? draft.value : snapshotStore(draft.value as State, this.#value);
   }
@@ -2795,7 +2826,13 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
       requireSynchronous(staged.apply?.(prepared), 'Native step application');
       // Ordinary previews can play without the debug post-solve hook.
       if (!this.configured) this.finishStep(pending);
-    } catch (error) { this.failStep('controlled-step-invalid', error); }
+    } catch (error) { this.failStep('controlled-step-invalid', error, this.effectBudget(error, pending)); }
+  }
+
+  private effectBudget(error: unknown, pending: PendingStep): PlaytestRecordingBudget | undefined {
+    if (this.mode !== 'record' || !(error instanceof EffectBudgetError)) return;
+    return { kind: 'effects', step: pending.step, simulationStep: pending.simulationStep, storeCommit: 'aborted',
+      limit: MAX_PLAYTEST_EFFECTS, actual: error.actual, counts: error.counts };
   }
 
   private sampledInputTime() {
@@ -2868,6 +2905,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     const pending: PendingStep = storageOnly ? { step: this.step + 1, simulationStep: this.game.store.step, inputTimeMs: this.inputTimeMs, deltaMs: 0,
       input: [], held: new Set(this.held), consumedInput: 0 } : this.prepareInput(this.game.store.step, source);
     let frame: PlaytestFrame;
+    let budget: PlaytestRecordingBudget | undefined;
     try {
       this.game.store.begin(pending.simulationStep, source?.effects, writes ?? this.takeStorageChanges(), true, storageOnly);
       if (!storageOnly) {
@@ -2883,9 +2921,15 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
         input: pending.input, held: [...pending.held].sort(), ...state, ...(pending.inputEvidence && {inputEvidence: pending.inputEvidence}), clock, effects: this.game.store.preparedEffects(),
         ...(storageOnly && { storageOnly: true }), nativeSource: 'project',
         ...(this.game.contract.checkpointVersion === 1 ? { checkpoint: this.game.store.checkpoint(pending.held) } : {}) };
-      if (!validPlaytestFrame(frame, this.game.contract, pending.step) ||
-        !this.activeLiveOperation && playtestBytes(playtestJSON(frame)) > playtestFrameBudget(this.game.contract))
-        throw Error('Invalid input frame');
+      if (!validPlaytestFrame(frame, this.game.contract, pending.step)) throw Error('Invalid input frame');
+      if (!this.activeLiveOperation) {
+        const actual = playtestBytes(playtestJSON(frame)), limit = playtestFrameBudget(this.game.contract);
+        if (actual > limit) {
+          if (this.mode === 'record' && !writes) budget = { kind: 'frameBytes', actual, limit,
+            step: pending.step, simulationStep: pending.simulationStep, storeCommit: 'aborted' };
+          throw Error('Invalid input frame');
+        }
+      }
       this.addFrameHistory(frame, true);
       const retainedTransfer = this.transfer;
       this.finishStep(pending, state.native);
@@ -2900,7 +2944,7 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     } catch (error) {
       this.game.store.abort(error);
       if (source) this.fail('controlled-input-invalid');
-      else if (!writes) this.failStep('controlled-input-invalid', error);
+      else if (!writes) this.failStep('controlled-input-invalid', error, budget ?? this.effectBudget(error, pending));
       return false;
     }
     this.publishFrame(frame);
@@ -2940,20 +2984,20 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     } finally { this.settling = false; }
   }
 
-  private failStep(reason: string, error?: unknown) {
+  private failStep(reason: string, error?: unknown, budget?: PlaytestRecordingBudget) {
     this.pendingStep = undefined;
     this.game.store.abort(error ?? Error(reason));
     if (this.activeLiveOperation) this.completeLive('failed', reason === 'unqualified-clock' ? 'unqualified_clock' : 'project_step_failed');
     if (this.mode === 'replay' || this.mode === 'buffering') { this.fail(reason); return; }
-    if (!this.game.staged) { this.interruptCapture(reason, true); return; }
+    if (!this.game.staged) { this.interruptCapture(reason, true, budget); return; }
     this.closeCommitBarrier();
     this.mode = 'failed';
     this.streamFailed = true;
-    this.rejectCaptureStep(reason);
+    this.rejectCaptureStep(reason, budget);
     this.flushStorageWrite(reason);
     this.settleCapturePause(reason);
     try { this.game.pause(true); }
-    finally { this.emit('capture-ended', { through: this.settled, reason }); }
+    finally { this.emit('capture-ended', { through: this.settled, reason, ...(budget && { budget }) }); }
   }
 
   /** Called by Godot after each physics solve, including a paused iteration. */
@@ -3042,20 +3086,24 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     }
     if (this.mode === 'live' || this.streamFailed && (this.mode === 'record' || this.mode === 'branch')) return;
     const dense = this.game.contract.storeHistoryMode === 'dense' && (this.mode === 'record' || this.mode === 'branch');
-    let frameFits = false;
+    let actual: number | undefined;
+    const limit = playtestFrameBudget(this.game.contract);
     try {
       let valid = (!dense || frame.storeCommits !== undefined) && validPlaytestFrame(frame, this.game.contract, this.step);
       if (!dense && !valid && frame.storeCommits !== undefined) {
         delete frame.storeCommits;
         valid = validPlaytestFrame(frame, this.game.contract, this.step);
       }
-      frameFits = valid && playtestBytes(playtestJSON(frame)) <= playtestFrameBudget(this.game.contract);
+      if (valid) actual = playtestBytes(playtestJSON(frame));
     }
     catch { /* The live step remains committed when its evidence cannot be encoded. */ }
-    if (!frameFits) {
+    if (actual === undefined || actual > limit) {
+      const budget: PlaytestRecordingBudget | undefined = this.mode === 'record' && actual !== undefined
+        ? { kind: 'frameBytes', actual, limit, step: frame.step, simulationStep: playtestSimulationStep(frame), storeCommit: 'committed' }
+        : undefined;
       if (this.mode === 'replay') this.fail('frame-capacity');
       else this.interruptCapture(this.game.contract.version === 2 && this.game.store.hasJournalGap
-        ? 'store-history-gap' : 'frame-capacity', dense);
+        ? 'store-history-gap' : 'frame-capacity', dense, budget);
       return;
     }
     // The terminal candidate frame already travels in parked. Sending it twice
@@ -3155,16 +3203,18 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     this.game.store.closeCaptureStorage();
   }
 
-  private interruptCapture(reason: string, contractFailed = false) {
+  private interruptCapture(reason: string, contractFailed = false, budget?: PlaytestRecordingBudget) {
     if (this.waitingCommit && !contractFailed) this.game.pause(false);
     this.closeCommitBarrier();
-    if (this.manualCapture) this.endManualCapture(reason, contractFailed);
-    else if (this.captureStep) this.rejectCaptureStep(reason);
+    if (this.manualCapture) this.endManualCapture(reason, contractFailed, budget);
+    else if (this.captureStep) this.rejectCaptureStep(reason, budget);
     this.flushStorageWrite(reason);
     this.settleCapturePause(reason);
     this.mode = contractFailed ? 'failed' : 'live';
     this.streamFailed = true;
-    this.emit('capture-ended', { through: this.step - 1, reason });
+    // An input-only frame can fail before an unstaged controller advances this.step.
+    const through = (budget?.step ?? this.step) - 1;
+    this.emit('capture-ended', { through, reason, ...(budget && { budget }) });
   }
 
   private settleCapturePause(reason?: string) {
@@ -3181,19 +3231,20 @@ export class PlaytestController<State extends PlaytestObject = PlaytestObject> {
     this.emit('ack', { ...address, capturePaused: true });
   }
 
-  private endManualCapture(reason: string, paused: boolean) {
-    this.rejectCaptureStep(reason);
+  private endManualCapture(reason: string, paused: boolean, budget?: PlaytestRecordingBudget) {
+    this.rejectCaptureStep(reason, budget);
     this.manualCapture = false;
     this.transfer = false;
     this.inputs = Array.from(this.held, action => ({ action, pressed: false }));
     this.game.pause(paused);
   }
 
-  private rejectCaptureStep(reason: string) {
+  private rejectCaptureStep(reason: string, budget?: PlaytestRecordingBudget) {
     const pending = this.captureStep;
     this.captureStep = undefined;
     this.setPhysicsDelta();
     this.storageChanges = [];
-    if (pending) this.emit('rejected', { command: pending.command, request: pending.request, step: this.settled, reason });
+    if (pending) this.emit('rejected', { command: pending.command, request: pending.request, step: this.settled, reason,
+      ...(budget && pending.command === 'capture-step' && { budget }) });
   }
 }

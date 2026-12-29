@@ -7,7 +7,7 @@
 1. 打开「试玩归档 → 打开试玩模板」，开始录制。使用方向键移动，空格键跳跃。也可选择「新建 React 项目」，按空格增加计数。准备期间关闭面板会取消本次录制。录制就绪后，首个试玩键开始推进。
 2. 离开预览并结束录制。按物理步查看输入、Store、原生观测、玩法断言和已保存的反馈。也可在录制时填写反馈，用「结束录制并标记最后提交步」把它绑定到归档的固定构建和时间线。可导出 `.godotrecord`，或只分享反馈选段。
 3. 在运行资产匹配的站点打开文件，选择时间线和目标步。默认 React 计数、指针与存档和 Store 试玩模板创建的归档可直接「浏览原画面」，在同一预览中拖动进度或切换时间线。第 0 步显示起始场景。从第 1 步起，可以点「恢复到该步」。继续原输入出现差异时，Playground 会从起点重跑至原记录末尾，并保存两次结果。移动平台模板恢复后可在同一个 Worker 中「从这里继续玩（新分支）」。其他模板和缺少有效检查点的帧会从起点核验到分叉点，重建原生物理现场。也可以直接使用「快进到该步」。
-4. 候选验证要求从起点核验原路径至末尾。可用「快进到该步」，或使用检查点续跑失败后完整重跑的结果。检查点续跑成功时记录实际核验的后缀。保留原归档，打开项目副本并修改代码。选「验证修复」要求原版在末步的目标断言为 `false`，候选为 `true`。选「回归检查」可确认两个版本都保持的目标。在[双跳关卡](../apps/playground/playtest-template/App.tsx)的 `src/App.tsx` 中开启 `allowDoubleJump`，要求 `reachedTarget` 通过，并填写第二次跳跃前应保持一致的步数。保持范围总是包含第 0 步。
+4. 候选验证要求从起点核验原路径至末尾。可用「快进到该步」，或使用检查点续跑失败后完整重跑的结果。检查点续跑成功时记录实际核验的后缀。保留原归档，打开项目副本并修改代码。选「验证修复」时，在修复检查框输入固定的 JSON 数组，要求原版至少一项未达标、候选全部达标且末步目标为真。选「回归检查」时，两版的末步目标都须为真。在[双跳关卡](../apps/playground/playtest-template/App.tsx)的 `src/App.tsx` 中开启 `allowDoubleJump`，要求 `reachedTarget` 通过，若第二次按下发生在第 15 步，保护至第 14 步并填写 `[{"at":15,"field":"/store/jumps","equals":2}]`。按实际录制替换步号。保持范围总是包含第 0 步。
 5. 浏览器中断后可从「列出本地录制」恢复。显示的末尾步取自 SQLite 已提交的数据。未正常结束的档仍可查询或重跑到最后确认步。可以删除列表中所选的浏览器本地副本。
 
 普通归档恢复或快进到历史步后，可选「从这里继续（替换独占后续）」并输入新操作。首个新帧与当前时间线独占的旧后续帧和反馈的替换一起提交。如果其他分支引用了这些帧，或所选步位于当前分支继承的前缀，Playground 会保留原路线并新建分支。开始输入前，可以重新打开面板并点击「取消操作」。想明确保留原路线时，可以选「从这里继续玩（新分支）」。
@@ -548,7 +548,20 @@ node scripts/playtest-archive.mjs verify run.godotrecord \
   --assertion counted --preserve-through 0 --candidate-mode regression
 ```
 
-验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。`--candidate-mode` 默认使用 `regression`，使用 `repair` 时还要求原版在末步未满足目标。结果包含归档时间线摘要、两次运行和构建身份、目标断言在原版和候选的值，以及首处差异的位置。`source.digestThrough` 标明摘要覆盖的末步，重跑提前停止时取运行回执中的末步。差异值过大时，报告保留位置并以 `valuesOmitted` 标明原值和候选值已省略。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。命令在录制前检查反馈编码后的 64 KiB 上限。录制输出需要使用新文件名。
+验证原记录只需完整归档，命令会在独立 Chromium 中运行匹配构建。传入 `--candidate` 时，先核验完整原路径，再对候选执行相同输入。`--candidate-mode` 默认为 `regression`，只验证已有目标、保护范围和非目标断言，不能传 `--checks`。两种模式都保护初态和 `--preserve-through` 指定的前缀，逐步核对其他断言。
+
+要验证 JSX 模板中“一次按键改为加两分”，保留原版的 `scored`（得分大于零），用一次空格的完整录制执行下列命令。
+
+```sh
+node scripts/playtest-archive.mjs verify original.godotrecord \
+  --candidate candidate.project.json --site /path/to/full-debug-site \
+  --assertion scored --candidate-mode repair \
+  --checks '[{"at":"last","field":"/store/score","equals":2},{"at":"last","field":"/store/x","equals":100}]'
+```
+
+`repair` 必须给出 1–100 项独立检查。每项只含 `at`、`field`、`equals`。`at` 是归档步号（0 为初态，包含纯输入帧）或 `"last"`（原档末步）。`field` 是 `/store/`、`/native/` 或 `/storage/` 下最长 512 个 UTF-16 代码单元的 JSON Pointer，同一步不能重复同一路径。期望值仅限字符串、有限数字、布尔值或 null，严格比较。若任一侧缺少该字段，结果为 `insufficient-evidence`。原版至少一项不符、候选全部符合且末步目标为真，才算指定状态修复通过。例如原版得 1 分时，`scored` 已为真，仍可以验证加到 2 分的修改。用 `candidate.comparison.checks` 中的 `original` 与 `candidate` 查看 `missing` 和 `mismatched` 的零基索引。检查 `/storage/slot` 能证明该帧的存档值，持久化还应重新打开游戏验证。HUD 和实际操作效果需核对玩家画面。
+
+结果包含归档时间线摘要、两次运行和构建身份、目标断言在原版和候选的值，以及首处差异的位置。`source.digestThrough` 标明摘要覆盖的末步，重跑提前停止时取运行回执中的末步。工作台保存验证结果和另存候选时，单条证据各限 64 KiB。差异值过大时，报告尽量保留位置并以 `valuesOmitted` 标明原值和候选值已省略。检查项不会被删减。追加回退信息后仍可能超限，此时请缩短检查值并重新验证。断言失败或证据不足时命令以非零状态退出。`--feedback` 把反馈绑定到录制的末步，可用 `bundle-replay` 导出。命令在录制前检查反馈编码后的 64 KiB 上限。录制输出需要使用新文件名。
 
 以下分支和续录示例使用独立的多帧样例，执行前按实际线头调整 `--expect-head` 和起点。使用 `branch` 从现有归档续录。命令用归档内的运行资产，优先为声明了 `checkpointTakeover` 的项目恢复指定检查点。项目未声明该能力、检查点不可用或传入 `--replay-prefix` 时，命令从起点逐步核验到分叉点。默认从活动时间线的最后已提交步分叉，也可用 `--timeline` 和 `--step` 指定父路径与步号。省略 `--name` 时生成分支 ID，结果中的 `timeline` 可传给 `verify`。
 
@@ -758,6 +771,8 @@ CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。�
 ```sh
 pnpm --filter @godot-js/engine test
 node apps/playground/scripts/browser-playtest-test.mjs --site /path/to/full-debug-site --out /path/to/evidence
+# 使用新目录验证启动错误、键盘与手动超限、两轮修复和撤销上一轮修改的反例
+node apps/playground/scripts/browser-playtest-author-test.mjs --site /path/to/full-debug-site --out /path/to/author-evidence
 node apps/playground/scripts/browser-playtest-store-test.mjs --site /path/to/full-debug-site --out /path/to/store-evidence
 node apps/playground/scripts/browser-playtest-panel-control-test.mjs --refresh --site /path/to/full-debug-site --out /path/to/panel-control
 node apps/playground/scripts/browser-playtest-panel-control-test.mjs --refresh --strict --site /path/to/full-debug-site --out /path/to/panel-strict
@@ -788,22 +803,42 @@ node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/ev
 浏览器验收覆盖真实按键、跨站点打开、核验续跑、分支接管和离线独立执行，并检查候选的中间断言回归、缺失运行资产和大归档的早期跳转。更多范围与边界见 [试玩归档设计](design/playtest-record.zh-CN.md)。
 
 
+### 浏览器录制超限后如何恢复
+
+普通录制或手动步进失败时先看 `reason`。控制器能确认超限时会附带 `budget`，其中 `step` 是尝试写入的归档步，`simulationStep` 是物理步。`effects` 的 `counts` 列出随机、计时器、原生和外部效果数，例如 64 次随机加一次到期计时器会超过每步 64 项的上限。`frameBytes` 的 `actual` 和 `limit` 是该检测点的 UTF-8 字节数。
+
+`storeCommit=aborted` 表示草稿取消，`committed` 表示玩法状态已生效。不要在当前局重发计分输入。Worker 可能补充时钟字段，已确认的步进仍可能在入队或写库时失败。若没有明细，不推断发生了回滚。CLI 的 `committedThrough` 是归档头，`confirmedThrough` 是录制器已确认的写入，`publishedThrough` 是发布位置。写入失败还应查看 `sourceReason`。保留原档，重新打开并核对路径和帧身份，从最后可复现的确认点另开录制。
+
 ### 多轮项目回归
 
-将 `suite.json` 与固定输入脚本一起保存在项目中。项目和输入路径相对于配置文件解析。
+以双跳关卡为例，将站点的 `playtest/template.json` 复制为 `baseline.project.json`，再复制一份为 `candidate.project.json`。只在候选项目的 `/src/App.tsx` 中将 `allowDoubleJump` 从 `false` 改为 `true`。
+
+将以下输入保存为 `double-jump.json`。每段只在第一步按下并释放跳跃键，因此两次输入分别落在第 1 步和第 15 步。
+
+```json
+{
+  "steps": [
+    {"steps":14,"input":[{"action":"jump","pressed":true},{"action":"jump","pressed":false}]},
+    {"steps":60,"input":[{"action":"jump","pressed":true},{"action":"jump","pressed":false}]}
+  ]
+}
+```
+
+将以下配置保存为同目录下的 `suite.json`。项目和输入路径相对于配置文件解析。前 14 步应保持不变，第 15 步检查跳跃次数是否达到 2，末步检查是否越过高度标线。
 
 ```json
 {
   "version": 1,
   "project": "baseline.project.json",
-  "input": "input.json",
+  "input": "double-jump.json",
   "rounds": [
     {
       "id": "double-jump",
       "candidate": "candidate.project.json",
       "assertion": "reachedTarget",
       "feedback": "第二次起跳仍未越过高度标线。",
-      "preserveThrough": 14
+      "preserveThrough": 14,
+      "checks": [{"at":15,"field":"/store/jumps","equals":2}]
     }
   ]
 }
@@ -813,9 +848,9 @@ node apps/playground/scripts/browser-playtest-replay-test.mjs --file /path/to/ev
 node scripts/playtest-archive.mjs suite suite.json --site /path/to/full-debug-site --out regression-run
 ```
 
-每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选归档来自通过核验的同一次运行，独立重跑通过后才发布归档并写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode})`，核验所选归档和调用时的编辑器修订。验证结论在写入归档前确定。写入期间若修改项目，结论仍对应原先核验的构建，采纳需要重新验证当前修订。
+套件默认用 `repair`，每轮单独填写 `checks`。想保留上一轮的得分，就在下一轮的位置检查旁再次列出得分。`mode: "regression"` 仅验证既有目标，不传检查数组。每轮把反馈和帧 ID 保存到上一版归档，先在旧构建重现固定输入，再验证候选的目标断言和应保持的前缀。候选归档来自通过核验的同一次运行，独立重跑通过后才发布归档并写入 `result.json` 的 `versions`。失败时命令返回非零状态，`accepted` 仍指向最后一个通过的归档。可用历史版本的归档打开原项目或运行对应构建。在 Playground 中，Agent 可调用 `verify_playtest_candidate({archiveId, timeline, assertion, preserveThrough, mode, checks})`，核验所选归档和调用时的编辑器修订。验证结论在写入归档前确定。写入期间若修改项目，结论仍对应原先核验的构建，采纳需要重新验证当前修订。
 
-宿主可传入 `feedbackId`、`feedbackStep` 与 `targetStep` 固定反馈和本次验证末步。选择的末步必须对应当前归档的时间线末尾。CLI 的 `verify` 可传 `--feedback-id`，非末步反馈还要传末帧的 `--step` 或 `--frame-id`。可用核验片段将原反馈步作为独立时间线的末步。回执中的 `plan.planSha256` 标识验证计划，`verification`、`evidenceSaved`、`canAdopt`、`adopted`、`canRollback` 分别报告核验结论、证据保存、采纳资格、是否已采纳及回退能力。
+宿主可传入 `feedbackId`、`feedbackStep` 与 `targetStep` 固定反馈和本次验证末步。选择的末步必须对应当前归档的时间线末尾。CLI 的 `verify` 可传 `--feedback-id`，非末步反馈还要传末帧的 `--step` 或 `--frame-id`。可用核验片段将原反馈步作为独立时间线的末步。工具返回 `ok` 时还需检查 `result.outcome` 和 `result.passed`。`result.plan.planSha256` 绑定按原档末步解析的检查数组和验证计划，`verification`、`evidenceSaved`、`canAdopt`、`adopted`、`canRollback` 分别报告核验结论、证据保存、采纳资格、是否已采纳及回退能力。
 
 验证通过后，调用 `adopt_playtest_candidate({archiveId, artifactId, runId})`，分别传入原归档 ID 与验证回执中的候选产物 ID、运行 ID。可以同时提交 `planSha256` 绑定刚核验的计划，要求原项目可回退时传 `requireRollback: true`，并用 `rollbackArchiveId` 或 `inbox` 提供一种来源。采纳会重新比对原时间线的末步与摘要，并返回可打开的候选归档 ID。调用 `rollback_playtest_candidate({archiveId, rollbackArchiveId})` 时，`archiveId` 是采纳回执中的候选归档 ID。若验证来源是在线反馈片段，需要先用 `open_playtest_archive({file})` 导入同一构建的完整原档并取得 `rollbackArchiveId`。先导入完整原档，再打开反馈和采纳候选，能在同一工作台完成回退。
 

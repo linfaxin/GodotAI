@@ -1650,12 +1650,12 @@ test('candidate evidence fits in both archives when the first changed Store valu
   try {
     const archive = PlaytestArchive.create(adapt(sqlite), header);
     const candidateArchive = PlaytestArchive.create(adapt(saved), header);
-    const original = frame(1, { text: 'a'.repeat(32_400) });
-    const candidate = { ...frame(1, { text: 'b'.repeat(32_400) }), assertions: { reached: true } };
+    const original = frame(1, { text: 'a'.repeat(32_400), value: 1 });
+    const candidate = { ...frame(1, { text: 'b'.repeat(32_400), value: 2 }), assertions: { reached: true } };
     archive.append('original', [original]);
     candidateArchive.append('original', [candidate]);
 
-    const comparison = new PlaytestCandidateComparison('reached', 0, 'repair');
+    const comparison = new PlaytestCandidateComparison('reached', 0, 'repair', [{ at: 1, field: '/store/value', equals: 2 }]);
     comparison.compareInitial(header.initial, header.initial);
     comparison.expect([original]);
     comparison.receive(candidate);

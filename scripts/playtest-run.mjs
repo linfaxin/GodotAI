@@ -14,7 +14,7 @@ import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
 import { resolveBrowserExecutable } from './test/browser-launch.mjs';
-import { playtestArgumentError, playtestClickTarget, readPlaytestActions, readPlaytestInputJSON, validatePreparedInput,
+import { candidateArgumentError, playtestArgumentError, playtestClickTarget, readCandidateChecks, readPlaytestActions, readPlaytestInputJSON, validatePreparedInput,
   validPlaytestLocator } from './playtest-action-script.mjs';
 import { stepSceneQuery, verifiedScene } from './playtest-render.mjs';
 import {
@@ -418,7 +418,11 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
     const report = { ok: reason === 'complete', out: output, schemaVersion: archive.schemaVersion, buildKey: header.buildKey,
       artifactId: header.artifactId, releaseId: header.releaseId, run: header.recordingRun, reason, committedThrough, firstMissing,
       ...(reason === 'state-condition-not-met' && diagnostics && { diagnostics }),
-      ...(capture && { acceptedThrough: capture.acceptedThrough }),
+      ...(capture && { acceptedThrough: capture.acceptedThrough, confirmedThrough: capture.confirmedThrough,
+        publishedThrough: capture.publishedThrough }),
+      ...(capture?.budget && { budget: capture.budget }),
+      ...(capture?.observedHead !== undefined && { observedHead: capture.observedHead }),
+      ...(capture?.publicationError && { publicationError: capture.publicationError }),
       ...(capture?.observedThrough !== undefined && { observedThrough: capture.observedThrough }),
       ...(interrupted && { signal: signal.reason.signal }),
       ...(capture?.sourceReason && { sourceReason: capture.sourceReason }),
@@ -769,7 +773,7 @@ export async function stepPlaytest(source, { timeline: requestedTimeline, from, 
 }
 
 export async function verifyPlaytest(archive, preview, { timeline: requestedTimeline, step, frameId, single, timeout = 90_000,
-  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', feedbackId, browser, restoreFrom, candidateOutput,
+  candidate, site, entry, assertion, preserveThrough = 0, candidateMode = 'regression', checks, feedbackId, browser, restoreFrom, candidateOutput,
   screenshot, hit, hitField, render, expectedRevision, expectedFrame, signal }) {
   const { header } = archive;
   const timeline = archive.resolveTimeline(requestedTimeline);
@@ -789,6 +793,7 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
     if (!receipt.ok || receipt.timeline !== requestedTimeline || receipt.step !== step || receipt.frameId !== frameId)
       throw Error('Frame position changed before replay');
   }
+  if (!candidate && checks !== undefined) throw playtestArgumentError('Checks require a candidate', '/checks');
   if (candidate && replayStart) throw Error('Candidate verification requires a complete playtest prefix');
   if (candidate && (through !== track.through || archive.header.contract.assertions[assertion] !== 'target'
     || !Number.isSafeInteger(preserveThrough) || preserveThrough < 0 || preserveThrough > through))
@@ -798,13 +803,16 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
   let plan;
   if (candidate) {
     const criteria = { assertion, preserveThrough, mode: candidateMode, feedbackId,
+      checks: readCandidateChecks(candidateMode, checks, through),
       feedbackStep: feedbackId ? archive.feedbackById(timeline, feedbackId).step : undefined,
       targetStep: step ?? (frameId ? through : undefined) };
     const id = candidateTarget(header, through, criteria);
     const target = archive.frameTarget(timeline, through, frameId);
     const feedbackStep = header.clip?.feedbackTarget?.step ?? criteria.feedbackStep ?? through;
     const note = id && await candidateFeedback(cursor => archive.feedbackAt(timeline, feedbackStep, cursor), id);
-    plan = await candidatePlan(header, timeline, through, target.frameId, await archive.timelineDigest(timeline, through), criteria, note);
+    const digest = await archive.timelineDigest(timeline, through);
+    try { plan = await candidatePlan(header, timeline, through, target.frameId, digest, criteria, note); }
+    catch (error) { throw candidateArgumentError(error); }
   }
   const firstDraw = render?.screenshot === true;
   const retained = firstDraw ? archive.frameTarget(timeline, through, frameId) : retainedPlaytestSource(archive, timeline, through, true);
@@ -930,7 +938,7 @@ export async function verifyPlaytest(archive, preview, { timeline: requestedTime
   if (!candidate) return report;
   const build = await readBuild(candidate, site, entry, !!candidateOutput);
   const compared = await execute(site, { ...build, header: { ...build.header, contract: header.contract }, initialStorage: header.initial.storage }, {
-    candidate: { assertion, preserveThrough, mode: candidateMode }, output: candidateOutput,
+    candidate: { assertion: plan.assertion, preserveThrough: plan.preserveThrough, mode: plan.mode, checks: plan.checks }, output: candidateOutput,
   });
   return { ...report, ok: compared.comparison?.passed === true, candidate: compared,
     verification: compared.comparison?.outcome ?? 'insufficient-evidence',

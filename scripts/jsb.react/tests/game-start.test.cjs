@@ -66,3 +66,65 @@ test('a native scene requiring writeback rejects a missing post-solve method bef
   await f.flushDeletes();
   assert.equal(driver.alive, false);
 });
+
+test('invalid author options fail before initialization, React registration or Driver creation', async () => {
+  const f = fixture();
+  const ctx = { godot: f.godot, mount: f.container };
+  const calls = [];
+  const { bindStore } = createGameStore(() => { calls.push('init'); return { score: 0 }; });
+  const rule = { kind: 'target', test: () => true };
+  const options = { bindStore, stateVersion: 'runner', actions: { jump: ['Space'] }, tick() {}, assertions: { scored: rule } };
+  f.godot.Key = { KEY_SPACE: 32n, KEY_ENTER: 32 };
+  f.godot.ResourceLoader = { load() { calls.push('driver'); return null; } };
+  const session = require('@godot-js/react/engine').EngineSession.for(f.godot);
+  const register = session.register.bind(session);
+  session.register = root => { calls.push('root'); register(root); };
+  const invalid = { toString() { calls.push('coerced'); return 'jump'; } };
+  const many = value => Object.fromEntries(Array.from({ length: 33 }, (_, i) => ['a' + i, value]));
+  const cases = [
+    [null, /^GAME_CONFIG "" /],
+    [[], /^GAME_CONFIG "" /],
+    [{ actions: [['Space']] }, /^GAME_CONFIG \/actions /],
+    [{ assertions: [rule] }, /^GAME_CONFIG \/assertions /],
+    [{ storage: null }, /^GAME_STORAGE \/storage /],
+    [{ storage: [] }, /^GAME_STORAGE \/storage /],
+    [{ storage: { private: '分'.repeat(2800) } }, /^GAME_STORAGE \/storage /],
+    [{ pointers: 'false', actions: {} }, /^GAME_CONFIG \/pointers /],
+    [{ pointers: false }, /^GAME_CONFIG \/pointers /],
+    [{ seed: 0 }, /^GAME_SEED \/seed /],
+    [{ seed: 4294967296 }, /^GAME_SEED \/seed /],
+    [{ actions: many(['Space']) }, /^GAME_COUNT \/actions /],
+    [{ assertions: many(rule) }, /^GAME_COUNT \/assertions /],
+    ...[undefined, null, 42, invalid, 'x'.repeat(81)].map(stateVersion => [{ stateVersion }, /^GAME_ID \/stateVersion /]),
+    [{ actions: { '跳/跃~\n': ['Space'] } }, /^GAME_ID \/actions\/跳~1跃~0\\n /],
+    [{ assertions: { 得分: rule } }, /^GAME_ID \/assertions\/得分 /],
+    [{ assertions: { scored: null } }, /^GAME_ASSERTION \/assertions\/scored /],
+    [{ assertions: { scored: [] } }, /^GAME_ASSERTION \/assertions\/scored /],
+    [{ assertions: { scored: { ...rule, kind: ['target'] } } }, /^GAME_ASSERTION \/assertions\/scored\/kind /],
+    [{ assertions: { scored: { ...rule, test: null } } }, /^GAME_ASSERTION \/assertions\/scored\/test /],
+    [{ actions: { jump: [invalid] } }, /^GAME_KEY \/actions\/jump\/0 /],
+    [{ actions: { jump: ['Space'], fire: ['Space'] } }, /^GAME_KEY \/actions\/fire\/0 .*\/actions\/jump\/0/],
+    [{ actions: { jump: ['Space', 'Enter'] } }, /^GAME_KEY \/actions\/jump\/1 .*\/actions\/jump\/0/],
+    [{ actions: { jump: ['KeyA'] } }, /^GAME_KEY \/actions\/jump\/0 .*KeyA/],
+  ];
+  for (const [change, expected] of cases) {
+    const config = !change || Array.isArray(change) ? change : { ...options, ...change };
+    await assert.rejects(renderGame(() => null, config)(ctx), error => {
+      assert.match(error.message, expected);
+      assert.doesNotMatch(error.message, /[\r\n]|分{12}/);
+      return true;
+    });
+    assert.deepEqual(calls, []);
+    assert.equal(f.container.children.length, 0);
+  }
+  // The same mount accepts a corrected project. Neither input mode needs a keyboard.
+  Object.defineProperty(f.godot, 'Key', { get() { throw Error('unexpected keyboard access'); } });
+  f.godot.ResourceLoader = { load: () => ({ instantiate() { calls.push('driver'); return new f.Node(); } }) };
+  for (const input of [{ actions: { fire: ['Gamepad0.Button0'] } }, { actions: {}, pointers: true }]) {
+    const close = await renderGame(() => null, { ...options, ...input, storage: {}, seed: 4294967295 })(ctx);
+    assert.deepEqual(calls.splice(0), ['init', 'root', 'driver']);
+    await close();
+    await f.flushDeletes();
+    assert.equal(f.container.children.length, 0);
+  }
+});

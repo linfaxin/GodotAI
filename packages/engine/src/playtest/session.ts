@@ -1,9 +1,9 @@
 import { isProjectData } from '../browser/protocol.js';
 import { CAPTURE_FRAME_BYTES, frameChecksum, splitCaptureFrame } from './capture-frame-parts.js';
 import { CHECKPOINT_HISTORY_CHUNK_CHARS, CheckpointHistory, MAX_CHECKPOINT_HISTORY_INLINE_BYTES } from './store-history.js';
-import { retainedCommits, checkpointHistoryError, playtestSimulationStep, MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON,
+import { retainedCommits, checkpointHistoryError, playtestSimulationStep, MAX_PLAYTEST_STEPS, PLAYTEST_CHANNEL, playtestBytes, playtestDifferences, playtestJSON, readPlaytestStoreField,
   playtestCondition, playtestStepHasAction, requiresCommitComparison, validPlaytestCheckpoint, validPlaytestContract, validPlaytestStep,
-  type PlaytestStepRequest,
+  MAX_PLAYTEST_EFFECTS, playtestFrameBudget, type PlaytestRecordingBudget, type PlaytestStepRequest,
   type PlaytestCaptureStatus, type PlaytestContract, type PlaytestFrame, type PlaytestState, type PlaytestValue } from './game.js';
 export { requiresCommitComparison };
 import type { PlaytestHeader } from './archive.js';
@@ -33,6 +33,7 @@ export interface PlaytestSessionEvent {
   captureId?: number;
   request?: number;
   reason?: string;
+  budget?: PlaytestRecordingBudget;
   step?: number;
   frame?: PlaytestFrame;
   candidateFrame?: true;
@@ -82,6 +83,61 @@ type SourceOptions = {
 
 export type PlaytestCandidateMode = 'regression' | 'repair';
 
+export type PlaytestCandidateCheck = Readonly<{
+  at: number | 'last';
+  field: string;
+  equals: string | number | boolean | null;
+}>;
+
+function invalidCheck(path: string, detail: string): never {
+  throw Object.assign(Error(path + ' ' + detail), { path, detail });
+}
+
+// Only trust immutable snapshots made here. Worker messages and caller-frozen arrays still need validation.
+const checkedLists = new WeakSet<readonly PlaytestCandidateCheck[]>();
+
+/** Take an owned snapshot before awaiting a source. Resolve "last" against that source, never the candidate. */
+export function candidateChecks(mode: PlaytestCandidateMode, checks: unknown, targetStep?: number): readonly PlaytestCandidateCheck[] | undefined {
+  if (mode === 'regression') {
+    if (checks !== undefined) invalidCheck('/checks', '回归模式不接受修复条件');
+    return;
+  }
+  if (mode !== 'repair') invalidCheck('/mode', '验证模式无效');
+  if (targetStep !== undefined && (!Number.isSafeInteger(targetStep) || targetStep < 0))
+    invalidCheck('/targetStep', '验证末步必须是非负安全整数');
+  if (!Array.isArray(checks) || !checks.length || checks.length > 100) invalidCheck('/checks', '修复验证需要 1 至 100 个检查项');
+  if (checkedLists.has(checks) && (targetStep === undefined || checks.every(check => check.at !== 'last' && check.at <= targetStep)))
+    return checks;
+  const seen = new Set<string>();
+  const result: PlaytestCandidateCheck[] = [];
+  for (let i = 0; i < checks.length; i++) {
+    const path = '/checks/' + i;
+    const check = checks[i];
+    if (!Object.hasOwn(checks, i) || !check || typeof check !== 'object' || Array.isArray(check))
+      invalidCheck(path, '需要含 at、field 和 equals 的对象');
+    for (const key of Object.keys(check)) {
+      if (key !== 'at' && key !== 'field' && key !== 'equals')
+        invalidCheck(path + '/' + key.replaceAll('~', '~0').replaceAll('/', '~1'), '未知检查参数');
+    }
+    const { at, field, equals } = check;
+    if (!Object.hasOwn(check, 'at') || at !== 'last' && (!Number.isSafeInteger(at) || at < 0 || targetStep !== undefined && at > targetStep))
+      invalidCheck(path + '/at', '请输入从 0 到验证末步的整数或 last');
+    if (!Object.hasOwn(check, 'field') || typeof field !== 'string' || field.length > 512
+      || !/^\/(store|native|storage)\//.test(field) || /~(?![01])/.test(field))
+      invalidCheck(path + '/field', '需要 /store/、/native/ 或 /storage/ 下最长 512 字符的 JSON Pointer');
+    if (!Object.hasOwn(check, 'equals') || equals !== null && typeof equals !== 'boolean'
+      && typeof equals !== 'string' && !Number.isFinite(equals))
+      invalidCheck(path + '/equals', '仅接受有限数字、字符串、布尔值或 null');
+    const step = at === 'last' && targetStep !== undefined ? targetStep : at;
+    const key = step + field;
+    if (seen.has(key)) invalidCheck(path + '/field', '同一步的检查路径重复');
+    seen.add(key);
+    result.push(Object.freeze({ at: step, field, equals }));
+  }
+  checkedLists.add(result);
+  return Object.freeze(result);
+}
+
 const initialFields = ['store', 'native', 'assertions', 'storage', 'pointers'] as const;
 const MAX_CANDIDATE_DIFFERENCE_BYTES = 16 * 1024;
 type ComparedState = PlaytestState & Partial<Pick<PlaytestFrame, 'input' | 'held' | 'effects'>>;
@@ -97,8 +153,13 @@ interface CandidateDifference {
 
 export class PlaytestCandidateComparison {
   private readonly expected = new Map<number, PlaytestFrame>();
+  private readonly byStep = new Map<number, { check: PlaytestCandidateCheck; index: number }[]>();
+  private readonly results = {
+    original: { missing: [] as number[], mismatched: [] as number[] },
+    candidate: { missing: [] as number[], mismatched: [] as number[] },
+  };
   private initialCompared = false;
-  private gap = false;
+  private gap?: { failure: 'duplicate-original-frame' | 'missing-original-frame' | 'non-contiguous-candidate'; step: number };
   private last?: PlaytestFrame;
   private lastOriginal?: PlaytestFrame;
   private firstDifference: number | null = null;
@@ -107,7 +168,14 @@ export class PlaytestCandidateComparison {
   private firstAssertionMismatch: { step: number; names: string[]; values: Record<string, { expected: unknown; actual: unknown }> } | null = null;
 
   constructor(private readonly assertion: string, private readonly preserveThrough: number,
-    private readonly mode: PlaytestCandidateMode = 'regression') {}
+    private readonly mode: PlaytestCandidateMode = 'regression', checks?: readonly PlaytestCandidateCheck[]) {
+    candidateChecks(mode, checks)?.forEach((check, index) => {
+      if (check.at === 'last') invalidCheck('/checks/' + index + '/at', '请按原版末步解析 last');
+      const group = this.byStep.get(check.at) ?? [];
+      group.push({ check, index });
+      this.byStep.set(check.at, group);
+    });
+  }
 
   get through() { return this.last?.step ?? 0; }
 
@@ -119,12 +187,25 @@ export class PlaytestCandidateComparison {
   }
 
   expect(frames: readonly PlaytestFrame[]) {
-    for (const frame of frames) this.expected.set(frame.step, frame);
+    for (const frame of frames) {
+      if (frame.step <= this.through || this.expected.has(frame.step)) {
+        this.gap ??= { failure: 'duplicate-original-frame', step: frame.step };
+        continue;
+      }
+      this.expected.set(frame.step, frame);
+    }
   }
 
   receive(frame: PlaytestFrame) {
     const original = this.expected.get(frame.step);
-    if (!original || frame.step !== this.through + 1) { this.gap = true; return; }
+    if (frame.step !== this.through + 1) {
+      this.gap ??= { failure: 'non-contiguous-candidate', step: this.through + 1 };
+      return;
+    }
+    if (!original) {
+      this.gap ??= { failure: 'missing-original-frame', step: frame.step };
+      return;
+    }
     this.compareState(frame.step, original, frame,
       this.firstDifference === null ? playtestDifferences(original, frame) : []);
     this.expected.delete(frame.step);
@@ -134,6 +215,17 @@ export class PlaytestCandidateComparison {
 
   private compareState(step: number, original: ComparedState, candidate: ComparedState,
     differences: readonly string[]) {
+    const group = this.byStep.get(step);
+    if (group) {
+      for (const { check, index } of group) {
+        for (const side of ['original', 'candidate'] as const) {
+          const value = readPlaytestStoreField<unknown>(side === 'original' ? original : candidate, check.field);
+          if (value === undefined) this.results[side].missing.push(index);
+          else if (value !== check.equals) this.results[side].mismatched.push(index);
+        }
+      }
+      this.byStep.delete(step);
+    }
     if (this.firstDifference === null && differences.length) {
       const field = differences[0] as keyof ComparedState;
       this.firstDifference = step;
@@ -157,21 +249,37 @@ export class PlaytestCandidateComparison {
     }
   }
 
+  private missingEvidence(target: number, parked: number | undefined, original: unknown, candidate: unknown) {
+    if (this.gap) return this.gap.failure;
+    if (this.mode === 'repair' && !this.initialCompared) return 'initial-not-compared';
+    if (!this.last || this.through !== target) return 'incomplete-candidate';
+    if (parked !== target) return 'target-not-parked';
+    if (typeof original !== 'boolean') return 'original-target-unavailable';
+    if (typeof candidate !== 'boolean') return 'candidate-target-unavailable';
+    if (this.byStep.size) return 'check-step-unavailable';
+    if (this.results.original.missing.length || this.results.candidate.missing.length) return 'check-field-missing';
+    return null;
+  }
+
+  private mismatch(original: unknown, candidate: unknown) {
+    if (this.firstDifference !== null && this.firstDifference <= this.preserveThrough) return 'preserved-prefix-changed';
+    if (this.firstAssertionMismatch) return 'non-target-assertion-changed';
+    if (candidate !== true) return 'candidate-target-not-met';
+    if (this.mode === 'regression') return original === true ? null : 'original-target-not-met';
+    if (!this.results.original.mismatched.length) return 'original-checks-already-met';
+    return this.results.candidate.mismatched.length ? 'candidate-checks-not-met' : null;
+  }
+
   report(target: number, parked: number | undefined) {
-    const complete = !this.gap && this.through === target && parked === target && !!this.last;
     const original = this.lastOriginal?.assertions[this.assertion] ?? null;
     const candidate = this.last?.assertions[this.assertion] ?? null;
-    let failure: 'original-target-already-met' | 'original-target-unavailable' | 'candidate-target-not-met'
-      | 'non-target-assertion-changed' | 'preserved-prefix-changed' | null = null;
-    if (complete) {
-      if (this.mode === 'repair' && original !== false) failure = original === true ? 'original-target-already-met' : 'original-target-unavailable';
-      else if (candidate !== true) failure = 'candidate-target-not-met';
-      else if (this.firstAssertionMismatch) failure = 'non-target-assertion-changed';
-      else if (this.firstDifference !== null && this.firstDifference <= this.preserveThrough) failure = 'preserved-prefix-changed';
-    }
-    const passed = complete && failure === null;
-    const outcome = !complete ? 'insufficient-evidence' : passed ? 'verified' : 'mismatch';
+    const missing = this.missingEvidence(target, parked, original, candidate);
+    const failure = missing ?? this.mismatch(original, candidate);
+    const passed = failure === null;
+    const outcome = missing ? 'insufficient-evidence' : passed ? 'verified' : 'mismatch';
     return { outcome, passed, mode: this.mode, failure, through: this.through, assertion: this.assertion, preserveThrough: this.preserveThrough,
+      ...(this.gap && { gapStep: this.gap.step }),
+      ...(this.mode === 'repair' && { checks: structuredClone(this.results) }),
       assertionValues: { step: this.last?.step ?? null, original, candidate },
       firstDifference: this.firstDifference, firstDifferenceFields: this.firstDifferenceFields, firstDifferenceDetail: this.firstDifferenceDetail,
       firstAssertionMismatch: this.firstAssertionMismatch, candidateAssertions: this.last?.assertions ?? null } as const;
@@ -186,7 +294,37 @@ export class PlaytestCheckpointRolledBack extends Error {
 
 /** Only a correlated negative reply establishes that a command was refused.
  * A timeout, a transport error or a stale acknowledgement leaves its outcome unknown. */
-export class PlaytestCommandRejected extends Error {}
+export class PlaytestCommandRejected extends Error {
+  constructor(message: string, readonly budget?: PlaytestRecordingBudget) { super(message); }
+}
+
+// Only a terminal recording failure can carry controller measurements. In particular,
+// ordinary step refusals must not cause the CLI to end an otherwise usable capture.
+function recordingBudget(message: PlaytestSessionEvent, contract?: PlaytestContract): PlaytestRecordingBudget | undefined {
+  const { budget, reason } = message;
+  if (!budget || typeof budget !== 'object' || Array.isArray(budget)
+    || message.kind !== 'capture-ended' && !(message.kind === 'rejected' && message.command === 'capture-step')) return;
+  const { kind, step, simulationStep, storeCommit, actual, limit } = budget;
+  if (!Number.isSafeInteger(step) || step < 1 || !Number.isSafeInteger(simulationStep) || simulationStep < 0
+    || simulationStep > step || !Number.isSafeInteger(actual) || !Number.isSafeInteger(limit) || actual <= limit
+    || contract && !contract.inputFrames && simulationStep !== step
+    || reason === 'controlled-step-invalid' && simulationStep === 0
+    || reason === 'controlled-input-invalid' && simulationStep === step) return;
+  // A manual refusal reports the last settled step. A terminal receipt reports
+  // the preceding frame even if the controller has already committed this one.
+  if (message.kind === 'capture-ended' ? message.through !== undefined && message.through !== step - 1
+    : message.step !== undefined && message.step !== (storeCommit === 'committed' ? step : step - 1)) return;
+  if (kind === 'frameBytes' && limit === playtestFrameBudget(contract) &&
+    (storeCommit === 'aborted' && reason === 'controlled-input-invalid'
+      || storeCommit === 'committed' && (reason === 'frame-capacity' || reason === 'store-history-gap')))
+    return { kind, step, simulationStep, storeCommit, actual, limit };
+  if (kind !== 'effects' || limit !== MAX_PLAYTEST_EFFECTS || storeCommit !== 'aborted'
+    || reason !== 'controlled-step-invalid' && reason !== 'controlled-input-invalid' || !budget.counts) return;
+  const { random, timer, native, external } = budget.counts;
+  if (![random, timer, native, external].every(n => Number.isSafeInteger(n) && n >= 0)
+    || random + timer + native + external !== actual) return;
+  return { kind, step, simulationStep, storeCommit, actual, limit, counts: { random, timer, native, external } };
+}
 
 /** Check the first live declaration before seeding private storage. */
 export function checkPlaytestWrite(driver: PlaytestSessionEvent,
@@ -226,8 +364,13 @@ export class PlaytestSession {
     this.unbind = runner.subscribe(event => {
       if (this.cancelled || (event.type === 'exit' ? event.report?.runId : event.runId) !== runId) return;
       if (event.type === 'exit' || event.type === 'state' && event.state === 'exited') return this.runExited();
-      const message = event.data as PlaytestSessionEvent | null;
+      let message = event.data as PlaytestSessionEvent | null;
       if (event.type !== 'project' || message?.channel !== PLAYTEST_CHANNEL || typeof message.kind !== 'string') return;
+      if (message.budget !== undefined) {
+        const { budget: _discard, ...fields } = message;
+        const budget = recordingBudget(message, this.contract);
+        message = budget ? { ...fields, budget } : fields;
+      }
       if (message.kind === 'ready' && !this.acceptContract(message)) return this.abortTransport();
       if (message.kind === 'frame' && this.captureRequest !== undefined) return this.abortTransport();
       if (['source-needed', 'parked', 'replay-ended', 'replay-progress'].includes(message.kind)
@@ -371,7 +514,7 @@ export class PlaytestSession {
             reject(Error('incompatible-contract'));
             return false;
           }
-          reject(new PlaytestCommandRejected(message.reason ?? 'playtest-command-rejected'));
+          reject(new PlaytestCommandRejected(message.reason ?? 'playtest-command-rejected', message.budget));
           return true;
         }
         if (payload.manual === true && message.manual !== true || capture && payload.manual !== true && message.manual === true

@@ -1,10 +1,11 @@
-import type { PlaytestContract, PlaytestFrame } from './game.js';
+import type { PlaytestContract, PlaytestFrame, PlaytestRecordingBudget } from './game.js';
 import { freezePlaytestData, playtestBytes, playtestJSON } from './playtest-data.js';
 import { CAPTURE_FRAME_BYTES, CAPTURE_STAGING_BYTES, CaptureCapacityError, splitCaptureFrame } from './capture-transfer.js';
 import { MAX_PLAYTEST_APPEND_FRAMES, PlaytestHeadChangedError } from './archive.js';
 
 export interface PlaytestRecordingResult {
   reason: string;
+  budget?: PlaytestRecordingBudget;
   acceptedThrough: number;
   /** Contiguous confirmed prefix; never the head observed from a different writer. */
   committedThrough: number;
@@ -106,10 +107,11 @@ export class PlaytestRecording {
     this.flush();
   }
 
-  end(reason = 'complete', error?: string): Promise<PlaytestRecordingResult> {
+  end(reason = 'complete', error?: string, budget?: PlaytestRecordingBudget): Promise<PlaytestRecordingResult> {
     if (!this.terminal) {
       this.terminal = { reason, firstMissing: reason === 'complete' ? null : this.acceptedThrough + 1,
-        ...(error === undefined ? {} : { error }) };
+        ...(error === undefined ? {} : { error }),
+        ...(budget?.step === this.acceptedThrough + 1 && { budget }) };
       for (const waiter of this.writeWaiters) waiter.resolve(false);
       this.writeWaiters.clear();
       try { this.stopSource?.(); } catch { /* The durable queue still needs to drain. */ }
@@ -185,9 +187,10 @@ export class PlaytestRecording {
   }
 
   private failWrite(reason: string, error: unknown) {
-    const sourceReason = this.terminal?.reason;
+    const { reason: sourceReason, budget } = this.terminal ?? {};
     this.end(reason);
     this.terminal = { reason, firstMissing: this.committedThrough + 1, error: String(error),
+      ...(budget && { budget }),
       ...(this.observedHead !== undefined && { observedHead: this.observedHead }),
       ...(sourceReason && sourceReason !== 'complete' ? { sourceReason } : {}) };
     for (const item of this.queue) this.bytes -= item.bytes;
