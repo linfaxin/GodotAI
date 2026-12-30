@@ -13,6 +13,18 @@ echo "$OUT"
 godotai-playtest help
 ```
 
+## 复用同一版本的运行资产
+
+默认创建可独立转交的压缩归档。重复录制可在 `create` 或 `record` 上加 `--shared-engine`。缓存根目录由 `GODOTAI_ENGINE_CACHE` 指定，默认是用户主目录的 `.cache/godotai/engine`。以下例子在同一个终端创建共享归档并导出可移交的完整副本。
+
+```sh
+godotai-playtest record "$FULL/playtest/counter-template.json" --site "$FULL" --input "$EX/counter.json" --shared-engine --out "$OUT/local.godotrecord"
+godotai-playtest repack "$OUT/local.godotrecord" --mode portable --out "$OUT/deliver.godotrecord"
+godotai-playtest verify "$OUT/deliver.godotrecord"
+```
+
+反向转换用 `--mode shared` 并指定新的输出文件。缓存缺失时用同一构建的完整副本重新填充。分支、推进和迁移保留原存储模式。跨机交付时使用完整档。异常退出后保留源档和同名 WAL，在缓存可用时运行 `godotai-playtest recover run.godotrecord --out recovered.godotrecord`。它会保留已提交的帧并补齐运行资产。项目发布仅接受已停止写入且无需本地缓存或日志的完整源档。
+
 ## 首次输入前观察
 
 `create` 只保存受控初态，目标文件必须是新文件。以下命令创建独立归档，读取第 0 步，再从该位置提交示例输入。计数从 0 变为 1，输入包含按下和松开两步。

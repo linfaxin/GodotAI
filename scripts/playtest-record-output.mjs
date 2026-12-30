@@ -191,10 +191,10 @@ export async function writePlaytestArchive(filename, update) {
 export async function recoverPlaytestRecording(source, destination) {
   const output = path.resolve(destination);
   const result = await publishPlaytestCopy(source, output, async archive => {
-    await archive.validatePortable();
+    await archive.repackEngine('portable');
     return { schemaVersion: archive.schemaVersion, paths: archive.paths() };
   });
   const original = result.paths.find(timeline => timeline.id === 'original');
-  return { ok: true, out: output, ...result, reason: original.state === 'recording' ? 'unfinalized-recording' : original.state,
+  return { ok: true, out: output, standalone: true, ...result, reason: original.state === 'recording' ? 'unfinalized-recording' : original.state,
     committedThrough: original.through, firstMissing: original.state === 'complete' ? null : original.through + 1 };
 }

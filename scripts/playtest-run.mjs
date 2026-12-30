@@ -164,8 +164,8 @@ async function readBuild(project, site, entry, captureSource = false, artifactSe
   return { source, header: { compiled, packs: [compiled.packSha256] }, loadPack: () => pack };
 }
 
-async function writeRuntime(archive, site, target) {
-  const add = async (name, sha256) => archive.addAsset({ path: name, sha256, bytes: await readFile(path.join(site, name)) });
+async function writeRuntime(archive, site, target, shared) {
+  const add = async (name, sha256) => archive.addAsset({ path: name, sha256, bytes: await readFile(path.join(site, name)) }, shared);
   const release = JSON.parse(await readFile(path.join(site, 'engine-release.json'), 'utf8'));
   const manifest = JSON.parse(await readFile(path.join(site, 'manifest.json'), 'utf8'));
   await add('engine-release.json', target.descriptorSha256);
@@ -181,9 +181,9 @@ function recordingHeader(build, { target, contract, initial, identity, releaseCo
     ...(storeHistoryDurationMs !== undefined && { storeHistoryDurationMs }) };
 }
 
-async function storeRecordingBuild(archive, build, site, { target }) {
+async function storeRecordingBuild(archive, build, site, { target }, shared = false) {
   archive.setProject(build.source);
-  await writeRuntime(archive, site, target);
+  await writeRuntime(archive, site, target, shared);
   for (const sha256 of build.header.packs)
     await archive.addAsset({ path: 'packs/' + sha256 + '.pck', sha256, bytes: build.loadPack(sha256) });
 }
@@ -276,7 +276,7 @@ export async function runRecordingScript(page, script, tickRate, signal, archive
   return { reason: 'complete' };
 }
 
-async function recordWithGodot(build, site, { godot, script, initialStorage, output, feedbackNote, signal }) {
+async function recordWithGodot(build, site, { godot, script, initialStorage, output, feedbackNote, signal, sharedEngine }) {
   if (script.kind !== 'manual' || script.steps.some(item => item.click !== undefined))
     throw Error('Native recording requires a controlled steps script');
   const [descriptor, manifest] = await Promise.all([
@@ -296,14 +296,15 @@ async function recordWithGodot(build, site, { godot, script, initialStorage, out
     let report;
     await publishPlaytestArchive(output, async database => {
       const archive = PlaytestArchive.create(database, header);
-      await storeRecordingBuild(archive, build, site, { target });
+      await storeRecordingBuild(archive, build, site, { target }, sharedEngine);
+      await archive.validateExecution({ assetsAlreadyVerified: true });
       const committedThrough = await capture(frames => archive.append('original', frames));
       const { reason } = run;
       const ok = reason === 'complete';
       const { frameId } = archive.frameTarget('original', committedThrough);
       archive.finish('original', reason);
       if (feedbackNote) archive.addObservation('original', committedThrough, 'feedback', feedbackNote);
-      report = { ok, out: output, schemaVersion: archive.schemaVersion, standalone: true, execution: run.execution,
+      report = { ok, out: output, schemaVersion: archive.schemaVersion, standalone: !sharedEngine, execution: run.execution,
         buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId, run: identity, committedThrough, frameId,
         acceptedThrough: committedThrough, reason, ...(run.diagnostics && { diagnostics: run.diagnostics }), firstMissing: ok ? null : committedThrough + 1 };
       if (!ok) archive.addObservation('original', committedThrough, 'recording-result', report);
@@ -320,7 +321,7 @@ async function readInitialStorage(storage) {
   return initial;
 }
 
-export async function createPlaytest(project, { site, entry, storage, out }) {
+export async function createPlaytest(project, { site, entry, storage, out, sharedEngine = false }) {
   const output = path.resolve(out);
   await requireNewPlaytestOutput(output);
   const initialStorage = await readInitialStorage(storage);
@@ -331,18 +332,18 @@ export async function createPlaytest(project, { site, entry, storage, out }) {
   let report;
   await publishPlaytestArchive(output, async database => {
     const archive = PlaytestArchive.create(database, header);
-    await storeRecordingBuild(archive, build, site, run);
+    await storeRecordingBuild(archive, build, site, run, sharedEngine);
     archive.finish('original', 'complete');
     await archive.validatePortable({ assetsAlreadyVerified: true });
     const { timeline, step, frameId } = archive.frameTarget('original', 0);
-    report = { ok: true, out: output, schemaVersion: archive.schemaVersion, standalone: true, timeline, step, frameId,
+    report = { ok: true, out: output, schemaVersion: archive.schemaVersion, standalone: !sharedEngine, timeline, step, frameId,
       buildKey: header.buildKey, artifactId: header.artifactId, releaseId: header.releaseId,
       sourceTimelineSha256: await archive.timelineDigest(timeline, step) };
   });
   return report;
 }
 
-export async function recordPlaytest(project, { site, entry, input, script: preparedInput, out, feedback, storage, godot, artifactSet = false }) {
+export async function recordPlaytest(project, { site, entry, input, script: preparedInput, out, feedback, storage, godot, artifactSet = false, sharedEngine = false }) {
   const output = path.resolve(out);
   const feedbackNote = feedback ? { text: feedback } : undefined;
   if (feedbackNote) playtestObservationJSON(feedbackNote);
@@ -359,7 +360,7 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
     signal.throwIfAborted();
     const build = await readBuild(project, site, entry, true, !godot && artifactSet);
     signal.throwIfAborted();
-    if (godot) return await recordWithGodot(build, site, { godot, script, initialStorage, output, feedbackNote, signal });
+    if (godot) return await recordWithGodot(build, site, { godot, script, initialStorage, output, feedbackNote, signal, sharedEngine });
     let capture, diagnostics;
     let failure;
     let termination = 'complete';
@@ -369,7 +370,7 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
         const start = recordingStart(script, run.initial.store);
         if (start.empty) return start.empty;
         outputSession = await publishPlaytestRecording(output, recordingHeader(build, run),
-          archive => storeRecordingBuild(archive, build, site, run), signal);
+          archive => storeRecordingBuild(archive, build, site, run, sharedEngine), signal);
         try {
           signal.throwIfAborted();
           await interruptible(page.exposeBinding('commitPlaytestFrames', ({ frame }, frames) => {
@@ -441,7 +442,7 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
     }
     try {
       outputSession.close();
-      report.standalone = true;
+      report.standalone = !sharedEngine;
     } catch (error) {
       if (settledRecording(report.reason)) { report.ok = false; report.reason = 'recording-unconfirmed'; }
       report.standalone = false;
