@@ -447,7 +447,7 @@ test('large Store histories can replay from a hidden checkpoint past 36,000 acro
   await replay(child, 'child', end + 3, end + 1);
 });
 
-test('archive Worker validates hidden IDs on reopen, keeps the active tail and binds recovery to a revision', async t => {
+for (const shared of [false, true]) test(`archive Worker binds audits and recovery to a revision (shared=${shared})`, async t => {
   const sql = new DatabaseSync(':memory:');
   t.after(() => sql.close());
   const db = adaptPlaytestDatabase(sql);
@@ -456,9 +456,17 @@ test('archive Worker validates hidden IDs on reopen, keeps the active tail and b
   a.finish(original, 'complete');
   const anchor = a.frameTarget(original, 128);
   a.setExportedPlayhead(anchor);
+  const engine = await a.asset('engine.wasm');
+  if (shared) db.exec("UPDATE assets SET encoding='shared', bytes=x'' WHERE path='engine.wasm'");
   const name = '/' + crypto.randomUUID() + '.godotrecord';
   const old = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
-  const directory = { values: () => [], getDirectoryHandle: async () => directory };
+  let cacheReads = 0, packReads = 0;
+  const directory = { values: () => [], getDirectoryHandle: async () => directory,
+    async getFileHandle(hash) {
+      assert.equal(hash, engine.sha256);
+      cacheReads++;
+      return { getFile: async () => new Blob([engine.bytes]) };
+    } };
   Object.defineProperty(globalThis, 'navigator', { value: { storage: { getDirectory: async () => directory } }, configurable: true });
   t.after(() => {
     if (old) Object.defineProperty(globalThis, 'navigator', old);
@@ -473,7 +481,11 @@ test('archive Worker validates hidden IDs on reopen, keeps the active tail and b
     }
     exec(query) { if (typeof query === 'string') sql.exec(query); else db.exec(query.sql, ...query.bind); }
     selectValue(query) { return Object.values(db.one(query))[0]; }
-    selectObject(query, args = []) { return db.one(query, ...args); }
+    selectObject(query, args = []) {
+      const row = db.one(query, ...args);
+      if (row?.bytes && row.path.startsWith('packs/')) packReads++;
+      return row;
+    }
     selectObjects(query, args = []) { return db.all(query, ...args); }
   }
   function connect() {
@@ -501,6 +513,9 @@ test('archive Worker validates hidden IDs on reopen, keeps the active tail and b
   const selected = await store.reopenFullArchive(name, a.header, at);
   assert.equal(selected.target.frameId, at.frameId);
   assert.equal(audit.mock.callCount(), 1, 'selecting a frame on the same revision does not rescan the recording');
+  await store.requireExecution(name);
+  assert.equal(packReads, 1);
+  assert.equal(cacheReads, shared ? 3 : 0);
   assert.equal(await store.recoveryFor(name, at, undefined, summary.revision), undefined);
   assert.equal((await store.recoveryFor(name, at, undefined, summary.revision, true)).frameId, at.frameId);
   await assert.rejects(store.recoveryFor(name, at, undefined, crypto.randomUUID(), true), /revision/);

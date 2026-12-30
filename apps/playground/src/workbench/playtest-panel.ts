@@ -150,12 +150,12 @@ async function fetchBytes(url: URL, signal?: AbortSignal) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
-async function storeBuild(store: BrowserPlaytestStore, build: PlaytestBuildRun, signal: AbortSignal, retainAssets = false) {
+async function storeBuild(store: BrowserPlaytestStore, build: PlaytestBuildRun, signal: AbortSignal, retainAssets = false, sharedEngine = false) {
   const root = new URL(build.releaseRoot);
   const get = (name: string) => fetchBytes(new URL(name, root), signal);
   let retained: PlaytestAssetBlob[] | undefined = retainAssets ? [] : undefined;
   const save = async (asset: PlaytestAsset) => {
-    await store.putAsset(asset);
+    await store.putAsset(asset, sharedEngine && !asset.path.startsWith('packs/'));
     if (retained) {
       try { retained.push({ path: asset.path, sha256: asset.sha256, blob: new Blob([asset.bytes as Uint8Array<ArrayBuffer>]) }); }
       catch { retained = undefined; }
@@ -237,7 +237,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
   const captureHistoryStep = get<HTMLInputElement>('playtest-capture-history-step');
   const captureHistoryStatus = get('playtest-capture-history-status');
   const captureHistoryData = get('playtest-capture-history-data');
-  const operations = Array.from(dialog.querySelectorAll<HTMLButtonElement>('[data-playtest-operation]'));
+  const operations = Array.from(dialog.querySelectorAll<HTMLButtonElement | HTMLInputElement>('[data-playtest-operation]'));
   let store: BrowserPlaytestStore | undefined;
   let summary: PlaytestArchiveSummary | undefined;
   let active: PlaytestRun | undefined;
@@ -1535,7 +1535,7 @@ export function createPlaytestPanel(bindings: PlaytestBindings) {
       await storage.create(header, run.project);
       staged = storage;
       label('正在保存匹配的构建和运行资产…');
-      const assets = await storeBuild(storage, run, signal, true);
+      const assets = await storeBuild(storage, run, signal, true, get<HTMLInputElement>('playtest-shared-engine').checked);
       signal.throwIfAborted();
       const document = await storage.completeBuild(signal);
       staged = undefined;

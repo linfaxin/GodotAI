@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -145,8 +145,22 @@ try {
     feedbackServer?.emit('close');
     feedbackServer = server;
   };
-  if (projectMode) await configureProject();
-  else feedbackServer = await createPlaytestFeedbackServer({ ...config, playerDir: bundle.player, previewDir: sourceSite });
+  if (projectMode) {
+    // A published source is served byte-for-byte. It must not depend on a journal or the server's cache.
+    const staging = path.join(scratch, 'staging.godotrecord');
+    await copyFile(sourceFile, staging);
+    await writeFile(project, JSON.stringify({ version: 1, releases: [{ ...releases[0], archive: staging }] }));
+    const db = new DatabaseSync(staging);
+    try {
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+      db.prepare('UPDATE archive_revision SET token=?').run(randomUUID());
+      assert.ok((await stat(staging + '-wal')).size);
+      await assert.rejects(createPlaytestFeedbackServer({ ...config, project }), /use recover/i);
+      db.exec("PRAGMA journal_mode=DELETE; UPDATE assets SET encoding='shared', bytes=x'' WHERE path='manifest.json'");
+      await assert.rejects(createPlaytestFeedbackServer({ ...config, project }), /repack --mode portable/);
+    } finally { db.close(); }
+    await configureProject();
+  } else feedbackServer = await createPlaytestFeedbackServer({ ...config, playerDir: bundle.player, previewDir: sourceSite });
   player.on('request', (request, response) => feedbackServer.listeners('request')[0](request, response));
   const inboxUrl = origin(player) + '/api/feedback';
   const firstPlayer = origin(player) + (projectMode ? '/versions/r1/' : '/');

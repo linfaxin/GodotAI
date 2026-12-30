@@ -331,9 +331,6 @@ try {
   senderPage.on('download', recordDownload);
   const host = await senderPage.evaluate(async ({ input, wrongFrameId }) => {
     const api = globalThis.godotPlayground;
-    const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle('godotai-playtest-exports', { create: true });
-    const list = async () => (await Array.fromAsync(directory.keys())).sort();
-    const initialExports = await list();
     const missing = await api.export_playtest_feedback_clip({ ...input, feedbackId: 'missing' });
     const wrongFrame = await api.export_playtest_feedback_clip({ ...input, frameId: wrongFrameId });
     const abort = new AbortController();
@@ -345,15 +342,13 @@ try {
     const reply = await exporting;
     if (!reply.ok) throw Error(JSON.stringify(reply.error));
     const { file, ...receipt } = reply.result;
-    const exportsAfter = await list();
     return { receipt, filename: file.name, isFile: file instanceof File, size: file.size, url: URL.createObjectURL(file),
-      initialExports, exportsAfter, errors: [missing.error?.code, wrongFrame.error?.code, aborted.error?.code, busy.error?.code] };
+      errors: [missing.error?.code, wrongFrame.error?.code, aborted.error?.code, busy.error?.code] };
   }, { input: hostInput, wrongFrameId: startId });
   senderPage.off('download', recordDownload);
   assert.equal(downloads.length, 0);
   assert.equal(host.isFile, true);
   assert.equal(host.filename, 'playtest-2-5.godotrecord');
-  assert.deepEqual(host.initialExports, host.exportsAfter);
   assert.deepEqual(host.errors, ['not_found', 'not_found', 'cancelled', 'busy']);
   assert.match(host.receipt.updatedAt, /Z$/);
   assert.deepEqual(host.receipt, {
@@ -513,7 +508,10 @@ try {
   assert.equal(receipt.replayPrefix, false);
   assert.deepEqual(receipt.feedback, host.receipt.feedback);
   assert.deepEqual(receipt.range, host.receipt.range);
-  assert.deepEqual(receipt.parked, {step: 4, frameId: feedbackFrame.frameId});
+  const assertParked = (result, step, frameId) => {
+    assert.deepEqual(result.parked, { step, frameId, runId: result.verification.run.runId });
+  };
+  assertParked(receipt, 4, feedbackFrame.frameId);
   assert.equal(receipt.verification.outcome, 'suffix-verified');
   assert.equal(receipt.verification.verifiedThrough, 4);
   assert.equal(receipt.verification.restoredFrom, 2);
@@ -564,7 +562,7 @@ try {
   assert.equal(prefixReplay.ok, true, JSON.stringify(prefixReplay));
   assert.equal(prefixReplay.result.replayPrefix, true);
   assert.deepEqual(prefixReplay.result.feedback, receipt.feedback);
-  assert.deepEqual(prefixReplay.result.parked, receipt.parked);
+  assertParked(prefixReplay.result, 4, feedbackFrame.frameId);
   assert.equal(prefixReplay.result.verification.outcome, 'verified');
   assert.equal(prefixReplay.result.verification.restoredFrom, undefined);
   // Rebuilding the picker must keep the verified note even when a newer note sorts first.
@@ -625,7 +623,7 @@ try {
     {file: document.getElementById('playtest-file').files[0], startAt}), startAt);
   const defaultCapture = await receiveCapture();
   assert.equal(defaultCapture.ok, true, JSON.stringify(defaultCapture));
-  assert.deepEqual(defaultCapture.result.parked, {step: 2, frameId: startId});
+  assertParked(defaultCapture.result, 2, startId);
   const capturePreview = await capturePage.locator('#preview iframe').elementHandle();
   assert.equal((await receiveCapture({frameId: feedbackFrame.frameId})).error?.code, 'not_found');
   assert.equal(await capturePage.evaluate(() => globalThis.godotPlayground.get_playtest_archive().result.archiveId), defaultCapture.result.archiveId);
@@ -638,7 +636,7 @@ try {
   assert.equal(openedCapture.recordingRunId, capture.receipt.recordingRunId);
   assert.equal(openedCapture.timeline, 'candidate');
   assert.deepEqual(openedCapture.range, {first: 2, last: 3});
-  assert.deepEqual(openedCapture.parked, {step: 3, frameId: captureEndId});
+  assertParked(openedCapture, 3, captureEndId);
   assert.equal(openedCapture.verification.outcome, 'suffix-verified');
   assert.equal(openedCapture.verification.verifiedThrough, 3);
   await capturing.get('toggle').click();

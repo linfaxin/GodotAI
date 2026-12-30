@@ -2,7 +2,7 @@
 
 > 当前项目还没发布，不需要考虑向上兼容。开发和验收使用当前构建及匹配的运行资产。下文关于旧归档的说明仅描述已有行为，不承诺跨版本可用。
 
-试玩归档入口位于 Playground 预览状态栏。Chromium Full/debug Direct 中，已绑定受控玩法 Store 的 Godot 原生项目与 React 项目均可新录制和接管分支。已有归档可以读取，并用匹配的历史运行时核验。
+试玩归档入口位于 Playground 预览状态栏。Chromium Full/debug Direct 中，已绑定受控玩法 Store 的 Godot 原生项目与 React 项目均可新录制和接管分支。符合当前存储布局的已有归档可以读取，并用匹配的历史运行时核验。
 
 1. 打开「试玩归档 → 打开试玩模板」，开始录制。使用方向键移动，空格键跳跃。也可选择「新建 React 项目」，按空格增加计数。准备期间关闭面板会取消本次录制。录制就绪后，首个试玩键开始推进。
 2. 离开预览并结束录制。按物理步查看输入、Store、原生观测、玩法断言和已保存的反馈。也可在录制时填写反馈，用「结束录制并标记最后提交步」把它绑定到归档的固定构建和时间线。可导出 `.godotrecord`，或只分享反馈选段。
@@ -17,6 +17,24 @@
 有稳定 ID 的反馈可用「复制反馈分享链接」。将链接和包含该反馈的完整归档或可执行片段一起交给接收方。接收方打开链接后，如果已有匹配的本地副本，Playground 会核对录制身份、来源时间线、帧 ID 和反馈 ID，快进到原帧并打开指定反馈。需要选择文件时，在面板中选取 `.godotrecord` 并点击「打开」。如果当前归档和链接提示的副本均不可用，而且浏览器保存了多个匹配副本，面板会请接收方选择共享的文件。导入文件匹配失败，或目标帧和反馈已失效时，Playground 会保留当前归档和预览。
 
 想让 Agent 复现一次失败、尝试不同按法并交回可复演的分支，见[让 AI 试玩移动平台](#让-ai-试玩移动平台)。
+
+## 控制录制归档大小
+
+默认把运行资产逐项压缩到归档中。若多次录制同一发行版，Playground 可在开始录制前勾选「共享本地引擎」。每份本地录制仍有工程快照、PCK、帧、反馈和分支。录制所需的公共运行文件保存在同源浏览器存储中。下载归档或独立片段时会先校验、补齐这些资产。清理站点数据前请先下载要保留的归档。浏览器与 CLI 缓存相互独立。导入完整档会打开一份新副本，不会修复之前缺少缓存的录制。
+
+CLI 在 `create` 或 `record` 上加 `--shared-engine` 启用共享。用 `repack` 生成新文件，不覆盖原档。先准备一个已用当前代码生成的 `run.godotrecord`，再执行以下命令。
+
+```sh
+export GODOTAI_ENGINE_CACHE="$HOME/.cache/godotai/engine"
+node scripts/playtest-archive.mjs repack run.godotrecord --mode shared --out local.godotrecord
+node scripts/playtest-archive.mjs inspect local.godotrecord
+node scripts/playtest-archive.mjs repack local.godotrecord --mode portable --out deliver.godotrecord
+node scripts/playtest-archive.mjs verify deliver.godotrecord
+```
+
+`inspect` 的 `sharedEngine` 表示是否依赖共享缓存。资产的 `byteLength` 是解码长度，`storedBytes` 是归档中的 BLOB 长度。共享模式下，运行资产依赖创建时的本机缓存，换机或交给浏览器前先导出 `portable`。缓存丢失仍可查询帧，可用同一构建的完整归档再执行一次共享转换补齐缓存。早期三列资产表与当前结构不同，需使用匹配工具读取或重新录制。详见[录制归档存储实施方案](design/playtest-archive-storage-implementation.zh-CN.md)。
+
+CLI 默认缓存目录为 `~/.cache/godotai/engine`。分支、推进和 `migrate` 保留原档的资产存储方式。离线帧查询无需缓存，执行和交付则要校验运行文件。单个资产上限 110 MiB，最多 2,048 项，全部资产的原始长度之和与归档文件本身分别受 320 MiB 限制。压缩和共享都不能绕过解码总量检查。
 
 ## 从回看进入续玩
 
@@ -750,9 +768,9 @@ node scripts/playtest-archive.mjs frame plan run.godotrecord --plan-file plan.js
 
 新归档记录 UTC 格式的 `updatedAt`。写入帧、切换或维护分支、编辑反馈等操作在提交事务时更新它。`inspect`、工作台归档摘要和回放选段可读取该值。导出回放页面沿用源归档的时间，裁剪为独立可执行归档时记录新文件的时间。旧归档在首次成功写入前可以没有该字段。
 
-CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。录制开始后遇到容量限制、运行错误或 `SIGINT` / `SIGTERM` 时，命令尝试写完已接纳的连续帧，保留可读取的归档并报告 `reason`、`committedThrough` 和 `firstMissing`。`committedThrough` 以 SQLite 实际提交的末步为准。录制失败时命令以非零状态退出，仍可对已保存区间查询和核验。`standalone` 表示命令退出时归档是否已整理为独立文件。并发读取阻止整理时，已提交的录制仍可用，回执会报告 `exportError`，也可用 `recover` 生成独立文件。
+CLI 在录制前校验项目、引擎和运行资产，再创建输出文件。录制开始后遇到容量限制、运行错误或 `SIGINT` / `SIGTERM` 时，命令尝试写完已接纳的连续帧，保留可读取的归档并报告 `reason`、`committedThrough` 和 `firstMissing`。`committedThrough` 以 SQLite 实际提交的末步为准。录制失败时命令以非零状态退出，仍可对已保存区间查询和核验。`standalone: true` 表示不再依赖同名 WAL 或本机引擎缓存。启用 `--shared-engine` 的录制成功时仍会返回 `standalone: false`。并发读取阻止整理时，已提交的录制仍可用，回执会报告 `exportError`，也可用 `recover` 生成独立文件。
 
-进程被强制结束时，将输出文件和同名的 `-wal` 文件保留在一起。CLI 可以读取其中已提交的前缀。使用 `node scripts/playtest-archive.mjs recover run.godotrecord --out recovered.godotrecord` 导出可从其他环境或浏览器打开的独立文件。恢复命令保留原文件，输出需要使用新文件名。若原记录未能写入结束原因，回执显示 `unfinalized-recording`。
+进程被强制结束时，将输出文件和同名的 `-wal` 文件保留在一起。CLI 可以读取其中已提交的前缀。使用 `node scripts/playtest-archive.mjs recover run.godotrecord --out recovered.godotrecord` 导出可从其他环境或浏览器打开的独立文件。恢复命令合并已提交的日志并补齐共享运行资产，保留原文件，输出需要使用新文件名。请在原缓存可用的环境执行。缓存缺失或损坏时不会发布不完整的副本。若原记录未能写入结束原因，回执显示 `unfinalized-recording`。
 
 分支和首帧在同一事务落盘。首帧写入回执丢失时，Playground 重开原归档并核对是否已提交，无法确认时报告写入状态未知，避免重新创建用户已删除的分支。
 
@@ -896,7 +914,7 @@ Agent 可通过 `list_online_playtest_feedback({origin, authorToken, before})` �
 
 ### 管理同一个项目的多个试玩版本
 
-为每个固定构建保留玩家包、对应的预览发行版和私有完整归档。归档里的工程快照供作者恢复项目。由「采纳并保存候选」导出的归档还携带关联的反馈 ID 和核验摘要。
+为每个固定构建保留玩家包、对应的预览发行版和私有完整归档。发布前停止写入源档。遇到非空 `-wal` 或 `-journal` 时先执行 `recover`，共享源档用 `repack --mode portable` 转换，清单的 `archive` 指向新文件。服务按摘要原样下发，不会代为转换。归档里的工程快照供作者恢复项目。由「采纳并保存候选」导出的归档还携带关联的反馈 ID 和核验摘要。
 
 ```json
 {

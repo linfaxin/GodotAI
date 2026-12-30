@@ -12,9 +12,9 @@ export const frame = (step, store = playing(step).store) => ({ ...playing(step),
   clock: { physicsFrame: step, iteration: step, rendersBeforeStep: step }, checkpoint: { timers: [], pending: [], heldOrder: [] },
   extension: { step, owner: 'fixture' } });
 
-export async function createPortableFixture(db, version, options = {}) {
+export async function createPortableFixture(db, version, options = {}, content = 'fixture') {
   const encode = new TextEncoder();
-  const asset = encode.encode('fixture');
+  const asset = encode.encode(content);
   const assetHash = await playtestDigest(asset);
   const payload = { sha256: assetHash, bytes: asset.length };
   const release = encode.encode(JSON.stringify({ id: hash, engine: {

@@ -2,7 +2,7 @@ import { nativeFixture } from './fixtures/native-store/project.mjs';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -258,6 +258,28 @@ if (godot) {
   const native = path.join(output, 'large-native.godotrecord');
   check('record', largeProject, '--site', site, '--input', largeInput, '--out', native, '--godot', godot);
   assert.equal(check('verify', native).through, 1);
+
+  // Many tiny runtime files fit physically. The Native writer must enforce the same item cap as verify.
+  const staged = await mkdtemp(path.join(output, 'native-budget-'));
+  try {
+    await cp(site, staged, { recursive: true });
+    const manifest = JSON.parse(await readFile(path.join(staged, 'manifest.json'), 'utf8'));
+    const { archive, close } = await readPlaytestArchive(native, { stateOnly: true });
+    const count = archive.assetEntries().length;
+    close();
+    const receipt = { bytes: 1, sha256: createHash('sha256').update('x').digest('hex') };
+    for (let i = count; i < 2049; i++) {
+      const name = 'test-' + i;
+      manifest.runtime.assets[name] = manifest.payloads[name] = receipt;
+      await writeFile(path.join(staged, name), 'x');
+    }
+    await writeFile(path.join(staged, 'manifest.json'), JSON.stringify(manifest));
+    const rejected = path.join(output, 'over-budget.godotrecord');
+    const result = run('record', largeProject, '--site', staged, '--input', largeInput, '--out', rejected, '--godot', godot);
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(JSON.parse(result.stderr).code, 'invalid_archive');
+    await assert.rejects(stat(rejected), { code: 'ENOENT' });
+  } finally { await rm(staged, { recursive: true, force: true }); }
 }
 
 // The untouched Counter template is shared with the Live test. Keep one idle frame before the branch.
