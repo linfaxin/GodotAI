@@ -445,7 +445,8 @@ test('IndexedDB queues only one copy, receipt loss is idempotent and a conflicti
   assert.ok(result.rows.some(r=>r.after))
 })
 
-test('saving a conflicting text-only edit as a new draft keeps the recording detached',async t=>{
+for (const choice of ['keep','remove'])
+test(`saving a conflicting edit as a new draft respects the recording choice: ${choice}`,async t=>{
   const {page,ledger,items}=await fixture(t)
   await page.click('#record')
   await page.click('#mark')
@@ -453,9 +454,12 @@ test('saving a conflicting text-only edit as a new draft keeps the recording det
   await page.locator('.draft textarea').fill('跳台太难')
   await page.click('#send')
   await page.getByText(/现场可读/).waitFor()
+  await page.reload()
+  await page.waitForSelector('#record:enabled')
+  await page.click('#feedback')
   await page.getByText('修改',{exact:true}).click()
   await page.locator('#content textarea').fill('所有跳台都降低一点')
-  await page.getByLabel('反馈现场').selectOption('remove')
+  await page.getByLabel('反馈现场').selectOption(choice)
   const [original]=ledger.call(agent,{kind:'list',open:true}).items
   ledger.call(agent,{kind:'claim',opId:randomUUID(),numbers:[original.number]})
   await page.getByText('确认改写',{exact:true}).click()
@@ -464,8 +468,12 @@ test('saving a conflicting text-only edit as a new draft keeps the recording det
   assert.equal(await page.locator('.draft textarea').inputValue(),'所有跳台都降低一点')
   await page.click('#send')
   await page.locator('#delivery').filter({hasText:'已送达 2'}).waitFor()
-  assert.ok(items()[0].anchor)
-  assert.equal(items()[1].anchor,null)
+  const [claimed,saved]=items()
+  assert.deepEqual(claimed.evidence,original.evidence)
+  if (choice==='keep') {
+    assert.deepEqual(saved.evidence,original.evidence)
+    assert.notEqual(saved.noteId,original.noteId)
+  } else assert.equal(saved.anchor,null)
 })
 
 test('a missing local recording stops automatic retries and lets the creator send text only',async t=>{

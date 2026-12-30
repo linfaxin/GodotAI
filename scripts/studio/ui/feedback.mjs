@@ -6,10 +6,10 @@ const labels={open:'等待读取',claimed:'处理中',review:'待验收',parked:
 const verbs={add:'新意见',edit:'改写',withdraw:'撤回',restore:'恢复',resolve:'确认解决'}
 const itemLabel=item=>'#'+item.number+' · '+item.sourceVersion
 const position=anchor=>anchor ? (anchor.precision==='selected'?'选定位置 ':'附近 ')+clock(anchor.step/60) : '全局'
-function samePlace(item,anchor=item.anchor) {
-  if (!item.evidence || anchor!==item.anchor) return anchor
-  const {feedbackId,revisionId}=item.evidence
-  return {...anchor,frameId:item.evidence.anchor.frameId,source:{feedbackId,revisionId}}
+function samePlace({anchor,evidence}) {
+  if (!evidence) return anchor
+  const {feedbackId,revisionId}=evidence
+  return {...anchor,frameId:evidence.anchor.frameId,source:{feedbackId,revisionId}}
 }
 const finalStates=new Set(['withdrawn','resolved','parked','recheck'])
 
@@ -209,7 +209,7 @@ export function createFeedback(app) {
   }
   function modify(item,kind,tail,replacement) {
     const original=tail?.q.text ?? item.text
-    const anchor=tail ? tail.q.anchor : item.anchor
+    const anchor=tail ? tail.q.anchor : samePlace(item)
     const answering=kind==='answer'
     const text=answering?textArea('','填写答复'):textArea(original,'修改反馈')
     const isEdit=answering || kind==='edit'
@@ -237,7 +237,7 @@ export function createFeedback(app) {
     const title=answering?'回答开发问题':verbs[kind]
     const actions=[action('取消',closeModal,'flat')]
     if (isEdit && item.impact) actions.push(action('另提一条',async()=>{
-      await newDraft(samePlace(item,selected()),item.sourceVersion,true,text.value)
+      await newDraft(selected(),item.sourceVersion,true,text.value)
       closeModal()
     }))
     actions.push(action('确认'+title,execute,kind==='withdraw'?'danger':'primary'))
