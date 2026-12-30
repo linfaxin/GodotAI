@@ -2,7 +2,7 @@
 
 [上一阶段产品方案](studio-feedback-v3.zh-CN.md) · [现有实现与放行条件](studio-implementation.zh-CN.md) · [操作指南](../../scripts/studio/README.md) · [现行接口](../../scripts/studio/contract.md)
 
-**状态　建议开工，尚未实施。** 以 `275b19a5` 为基线。V4 是产品迭代编号，工程、归档和协议不需要增加版本号。
+**状态　此稿已由 [V4.1 评审修订方案](studio-creator-experience-v4.1.zh-CN.md) 取代，保留作对照。** 以 `275b19a5` 为基线。V4 是产品迭代编号，工程、归档和协议不需要增加版本号。
 
 下一阶段要让创作者和新接手的 Agent 各自能回答三个问题。
 
