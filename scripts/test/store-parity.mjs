@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { inflateSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -62,9 +63,10 @@ async function checkArchiveMismatch({ archive, cli, consumer, isolated, run }) {
   await copyFile(archive, copy);
   const database = new DatabaseSync(copy);
   try {
-    const manifest = JSON.parse(Buffer.from(database.prepare('SELECT bytes FROM assets WHERE path = ?').get('manifest.json').bytes));
+    const asset = database.prepare('SELECT encoding,bytes FROM assets WHERE path = ?').get('manifest.json');
+    const manifest = JSON.parse(Buffer.from(asset.encoding === 'zlib' ? inflateSync(asset.bytes) : asset.bytes));
     const changed = Buffer.from(JSON.stringify({ ...manifest, runtimeProfile: 'engine-2d-v1' }));
-    database.prepare('UPDATE assets SET sha256 = ?, bytes = ? WHERE path = ?').run(digest(changed), changed, 'manifest.json');
+    database.prepare('UPDATE assets SET sha256 = ?, encoding = ?, raw_size = ?, bytes = ? WHERE path = ?').run(digest(changed), 'raw', changed.length, changed, 'manifest.json');
   } finally {
     database.close();
   }

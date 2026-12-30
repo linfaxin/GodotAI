@@ -17,7 +17,7 @@
 
 交付一个有独立格式版本的单文件试玩归档。创作者可以打开归档查看原来发生了什么，Agent 可以从匹配构建重跑输入并检查结果，第三方工具可以脱离 Playground 读取记录并调用匹配的预览宿主。文件扩展名与公开接口名称随首版一起确定。
 
-**SQLite 单文件**默认写入 v1 完整帧。Playground 和 CLI 可选择写入 v2 增量 Store。v2 在每条路径的首个自有帧保存全量 Store，后续选择较小的路径补丁或全量状态，每个锚点后最多写入七个增量帧。原生观测、输入、断言和检查点随帧保存。读端恢复完整帧，时间线摘要基于逻辑数据。浏览器录制在独立 Worker 中使用 SQLite WASM 和 OPFS 同步访问句柄池持久化，Node 使用同一归档编解码器。导出生成已提交数据的独立一致副本。 [SQLite 浏览器持久化](https://sqlite.org/wasm/doc/trunk/persistence.md) · [1Game 容器与写入边界](https://github.com/1GameEngine/1game-engine/blob/9bc1f8876f55f63e3594654bfdac7fd383778316/packages-public/cli-1gameplay/README.md)
+当前写入端按玩法契约选择归档版本，采用[逐项压缩与可选引擎共享](playtest-archive-storage-implementation.zh-CN.md)。每条路径的首个自有帧保存全量 Store，后续选择路径补丁或全量状态，每个锚点后最多写入七个增量帧。原生观测、输入、断言和检查点随帧保存。读端恢复完整帧，时间线摘要基于逻辑数据。浏览器录制在独立 Worker 中使用 SQLite WASM 和 OPFS 同步访问句柄池持久化，Node 使用同一归档编解码器。导出生成已提交数据的独立一致副本。 [SQLite 浏览器持久化](https://sqlite.org/wasm/doc/trunk/persistence.md) · [1Game 容器与写入边界](https://github.com/1GameEngine/1game-engine/blob/9bc1f8876f55f63e3594654bfdac7fd383778316/packages-public/cli-1gameplay/README.md)
 
 旧 v2 归档中的长增量链仍可读取，续录使用新的锚点上限。创建分支时，首帧与分支归属在同一事务提交。追加在事务内读取该路径已提交的尾部，写入遇到失败时可用同一批帧重试。运行 Worker 接收完整帧。
 

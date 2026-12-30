@@ -131,9 +131,15 @@ async function readPublication({ version, player, preview, source }, assetCache)
     && playtestJSON(header.contract) === playtestJSON(launch.onlineFeedback.contract);
   let checkpoint;
   if (source) {
+    // Published source bytes are pinned verbatim. A loose journal may hold newer commits.
+    for (const ext of ['-wal', '-journal']) {
+      const info = await stat(source + ext).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (info?.size) throw Error('Source has a SQLite journal. Stop writing and use recover before publication.');
+    }
     const file = await readAsset(path.dirname(source), path.basename(source));
     const adoption = await openFeedback(file.bytes, async archive => {
       if (archive.header.clip || !matches(archive.header)) throw Error('Version archive differs from the published build');
+      if (archive.sharedEngine) throw Error('Source requires the local engine cache. Use repack --mode portable before publication.');
       await archive.validatePortable();
       const project = JSON.parse(archive.project());
       if (project.schemaVersion !== 4 || !project.files || typeof project.files !== 'object')

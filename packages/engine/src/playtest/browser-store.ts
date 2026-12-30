@@ -461,7 +461,7 @@ export class BrowserPlaytestStore {
     return this.request<void>('require-execution', { expectedArchiveId }, signal);
   }
 
-  putAsset(asset: PlaytestAsset) { return this.request<void>('put-asset', { asset }); }
+  putAsset(asset: PlaytestAsset, shared = false) { return this.request<void>('put-asset', { asset, shared }); }
 
   asset(path: string, signal?: AbortSignal) { return this.request<PlaytestAsset>('asset', { path }, signal); }
 

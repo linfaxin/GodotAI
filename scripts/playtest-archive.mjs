@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchive, playtestDigest, playtestExcerptJSON,
-  playtestRuntimeAssets,
 } from '../packages/engine/dist/playtest/archive.js';
 import { readPlaytestFrameHit, readPlaytestHitPoint } from '../packages/engine/dist/playtest/frame-hit.js';
 import { summarizeStoreResults } from '../packages/engine/dist/playtest/store-plan.js';
@@ -161,7 +160,7 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
   const { releaseId, candidateId, descriptorHash, buildKey, artifactId, sourceRevision, artifactSet, packs, compiled } = archive.header;
   let start, startAsset;
   if (initialOnly) {
-    await archive.validatePortable();
+    await archive.validateRecording();
     const project = JSON.parse(archive.project());
     if (!project.files || typeof project.files !== 'object' || Array.isArray(project.files) || !Object.keys(project.files).length)
       throw Error('独立启动包需要原始工程快照');
@@ -174,6 +173,8 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
   }
   const { releaseRoot: _originalRoot, ...releaseContext } = compiled.releaseContext ?? {};
   const { generation: _originalGeneration, ...manifest } = compiled;
+  // External previews skip validateExecution. Site approval also reads packs before bundling.
+  if (!includeRuntime || site) await archive.validatePackReceipts();
   let continuation;
   if (site) {
     const { approvePlayerContinuation } = await import('./playtest-player-approval.mjs');
@@ -188,6 +189,20 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
   try {
     const player = path.join(directory, 'player');
     await mkdir(path.join(player, 'packs'), { recursive: true });
+    const packNames = new Set(packs.map(sha => 'packs/' + sha + '.pck'));
+    if (includeRuntime) {
+      // Write the verified bytes once, excluding unrelated assets such as screenshots.
+      const preview = path.join(directory, 'preview');
+      await archive.validateExecution({ async onAsset({ path: name, bytes }, engineMode) {
+        if (engineMode) {
+          const target = path.join(preview, name);
+          await mkdir(path.dirname(target), { recursive: true });
+          await writeFile(target, bytes);
+        } else if (packNames.has(name)) await writeFile(path.join(player, name), bytes);
+      } });
+    } else {
+      for (const name of packNames) await writeFile(path.join(player, name), (await archive.asset(name)).bytes);
+    }
     const html = playerCapture ? 'scripts/playtest-player.html' : 'scripts/playtest-bundle.html';
     await copyFile(new URL(html, application), path.join(player, 'index.html'));
     await writeFile(path.join(player, 'launch.json'), JSON.stringify(launch));
@@ -198,25 +213,6 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
       const sqlite = path.dirname(requirePlaytestDependency.resolve('@sqlite.org/sqlite-wasm'));
       await copyFile(path.join(sqlite, 'sqlite3.wasm'), path.join(player, 'playtest-sqlite.wasm'));
       await writeFile(path.join(player, 'playtest-archive.worker.js'), await buildPlaytestBrowserEntry('playtest-archive.worker'));
-    }
-    for (const sha of packs) {
-      const name = 'packs/' + sha + '.pck';
-      await writeFile(path.join(player, name), (await archive.asset(name)).bytes);
-    }
-    if (includeRuntime) {
-      const preview = path.join(directory, 'preview');
-      const descriptor = await archive.asset('engine-release.json');
-      const site = await archive.asset('manifest.json');
-      const decode = new TextDecoder();
-      const runtime = playtestRuntimeAssets(JSON.parse(decode.decode(descriptor.bytes)), JSON.parse(decode.decode(site.bytes)));
-      await mkdir(preview);
-      await writeFile(path.join(preview, descriptor.path), descriptor.bytes);
-      await writeFile(path.join(preview, site.path), site.bytes);
-      for (const { path: name } of runtime) {
-        const target = path.join(preview, name);
-        await mkdir(path.dirname(target), { recursive: true });
-        await writeFile(target, (await archive.asset(name)).bytes);
-      }
     }
     return { directory, player: path.join(directory, 'player'), previewBase: root.href,
       ...(startAsset && { startAsset, includesProjectAndInitialStorage: true }),
@@ -231,6 +227,10 @@ export async function bundlePlaytestReplay(archive, { out, timeline: requestedTi
 const usage = `GodotAI Playtest · Node.js 24+
 Browser recording requires a matching playtest-enabled Worker Direct site and Playwright Chromium.
 The packaged examples use Full/debug.
+create and record embed compressed assets by default. --shared-engine keeps runtime files in GODOTAI_ENGINE_CACHE
+(default ~/.cache/godotai/engine). All game packs remain embedded. Use repack --mode portable for delivery.
+recover copies committed WAL data and embeds shared assets. Keep the original cache available until export succeeds.
+migrate preserves storage mode. serve-player --project requires closed, portable source archives.
 create saves the controlled baseline before input. Use frame query, screenshot or hit at --step 0.
 Uncached initial observations need a view-frame presenter. A successful create does not guarantee GUI support.
 See @godot-js/playtest/README.md and examples/{counter,jump,pointer}.json in the installed package.
@@ -265,8 +265,9 @@ godotai-playtest branches FILE checkout --timeline ID --out NEW_FILE.godotrecord
 godotai-playtest branches FILE delete --timeline ID [--out NEW_FILE.godotrecord]
 godotai-playtest branches FILE truncate --timeline ID --step N [--out NEW_FILE.godotrecord]
 godotai-playtest extract FILE (--from N | --from-frame-id ID) (--to N | --to-frame-id ID) --out NEW_FILE.html|NEW_FILE.json|NEW_FILE.godotrecord [--timeline ID] [--dry-run] [--replay-prefix] [--timeout MS] [--godot EXECUTABLE]
-godotai-playtest create PROJECT --site DIRECTORY --out FILE.godotrecord [--entry src/start.ts] [--storage SAVE.json]
-godotai-playtest record PROJECT --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--godot EXECUTABLE] [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json]
+godotai-playtest create PROJECT [--shared-engine] --site DIRECTORY --out FILE.godotrecord [--entry src/start.ts] [--storage SAVE.json]
+godotai-playtest repack FILE --mode portable|shared --out NEW_FILE.godotrecord
+godotai-playtest record PROJECT [--shared-engine] --site DIRECTORY --input SCRIPT.json --out FILE.godotrecord [--godot EXECUTABLE] [--entry src/start.ts] [--feedback TEXT] [--storage SAVE.json]
 godotai-playtest branch FILE --input SCRIPT.json --out NEW_FILE.godotrecord [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--step N] [--frame-id ID] [--name ID] [--retain-seconds 0|10|30|60] [--timeout MS]
 godotai-playtest step FILE (--input SCRIPT.json | --ms MS [--repeat N]) [--input-handoff script] [--godot EXECUTABLE] [--timeline ID] [--from N] [--frame-id ID] [--expect-head N] [--retain-seconds 0|10|30|60] [--timeout MS] [--dry-run] [--replay-prefix] [--check-render [--render-props PROPS.json]]
   --input-handoff script continues held actions and pointers from a nonzero frame for manual branch or step scripts.
@@ -306,23 +307,23 @@ function retentionOption(values) {
 async function executePlaytest(operation, filename, args) {
   if (operation === 'create') {
     const { values } = parseArgs({ args, options: {
-      site: { type: 'string' }, entry: { type: 'string' }, storage: { type: 'string' }, out: { type: 'string' },
+      'shared-engine': { type: 'boolean' }, site: { type: 'string' }, entry: { type: 'string' }, storage: { type: 'string' }, out: { type: 'string' },
     } });
     if (!values.site || !values.out?.endsWith('.godotrecord'))
       throw playtestArgumentError('create requires --site and --out FILE.godotrecord');
     const { createPlaytest } = await import('./playtest-run.mjs');
-    return createPlaytest(filename, values);
+    return createPlaytest(filename, { ...values, sharedEngine: values['shared-engine'] });
   }
   if (operation === 'record') {
     const { values } = parseArgs({ args, options: {
-      site: { type: 'string' }, entry: { type: 'string' }, input: { type: 'string' },
+      'shared-engine': { type: 'boolean' }, site: { type: 'string' }, entry: { type: 'string' }, input: { type: 'string' },
       out: { type: 'string' }, feedback: { type: 'string' }, storage: { type: 'string' }, godot: { type: 'string' },
     } });
     if (!values.site || !values.input || !values.out?.endsWith('.godotrecord'))
       throw playtestArgumentError('record requires --site, --input and --out FILE.godotrecord');
     if (values.godot === '') throw playtestArgumentError('--godot requires an executable');
     const { recordPlaytest } = await import('./playtest-run.mjs');
-    return recordPlaytest(filename, values);
+    return recordPlaytest(filename, { ...values, sharedEngine: values['shared-engine'] });
   }
   if (operation === 'branch') {
     const { values } = parseArgs({ args, options: {
@@ -718,6 +719,22 @@ const addFeedbackToFrame = (source, { timeline, step, frameId }, text) => playte
   ['--timeline', timeline, '--step', String(step), '--frame-id', frameId, '--text=' + text]);
 
 async function main([operation, filename, ...args]) {
+  if (operation === 'repack' && filename) {
+    const { values: { mode, out } } = parseArgs({ args, options: { mode: { type: 'string' }, out: { type: 'string' } } });
+    if (!['portable', 'shared'].includes(mode) || !out?.endsWith('.godotrecord'))
+      throw playtestArgumentError('repack requires --mode portable|shared and --out NEW_FILE.godotrecord');
+    assertNoPlaytestSwap(filename);
+    const result = await publishPlaytestCopy(filename, out, async archive => {
+      await archive.repackEngine(mode);
+      return { ok: true, out, mode, standalone: !archive.sharedEngine, revision: archive.revision };
+    }, undefined, async temporary => {
+      // The conversion audited the timeline. Reopen only to verify the stored assets.
+      const opened = await readPlaytestArchive(temporary, { stateOnly: true });
+      try { await opened.archive.validateExecution(); } finally { opened.close(); }
+    });
+    console.log(JSON.stringify({ ...result, bytes: (await stat(out)).size }));
+    return;
+  }
   if (operation === 'serve-player') {
     const { values } = parseArgs({ args: [filename, ...args].filter(value => value !== undefined), options: {
       player: { type: 'string' }, preview: { type: 'string' }, project: { type: 'string' }, inbox: { type: 'string' }, origin: { type: 'string' },
@@ -891,7 +908,7 @@ async function main([operation, filename, ...args]) {
     let result;
     if (operation === 'inspect') {
       const updatedAt = archive.updatedAt;
-      result = { schemaVersion: archive.schemaVersion, revision: archive.revision, header: archive.header, paths: archive.branchState().branches, assets: archive.assetEntries(),
+      result = { schemaVersion: archive.schemaVersion, revision: archive.revision, header: archive.header, paths: archive.branchState().branches, assets: archive.assetEntries(), sharedEngine: archive.sharedEngine,
         ...(updatedAt !== undefined && { updatedAt }) };
     }
     else if (operation === 'frames') result = archive.frames(timeline, Number(from), Number(to ?? from));

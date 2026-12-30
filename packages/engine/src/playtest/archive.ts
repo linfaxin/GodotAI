@@ -1,3 +1,5 @@
+import { encodeAsset, inflateAsset, type PlaytestEngineCache } from './archive-assets.js';
+export type { PlaytestEngineCache } from './archive-assets.js';
 import { summarizeStoreResults, storeTaskIds, type StorePlanOptions } from './store-plan.js';
 export { rebasePlaytestPosition, type PlaytestPathSnapshot } from './frame-selection.js';
 export { correlateStoreResults, type StorePlanOptions } from './store-plan.js';
@@ -206,6 +208,7 @@ export interface PlaytestWriteFence {
 }
 
 export interface PlaytestDatabase {
+  engineCache?: PlaytestEngineCache;
   exec(sql: string, ...bindings: PlaytestSQLValue[]): void;
   one(sql: string, ...bindings: PlaytestSQLValue[]): Record<string, unknown> | undefined;
   all(sql: string, ...bindings: PlaytestSQLValue[]): Record<string, unknown>[];
@@ -343,6 +346,10 @@ export interface PlaytestAsset {
   sha256: string;
   bytes: Uint8Array;
 }
+
+type EngineMode = 'shared' | 'portable';
+// Game packs and other non-engine assets never have a switchable storage mode.
+type AssetVisitor = (asset: PlaytestAsset, engineMode?: EngineMode) => Promise<void>;
 
 export interface PlaytestAssetBlob extends Pick<PlaytestAsset, 'path' | 'sha256'> {
   blob: Blob;
@@ -503,6 +510,28 @@ export function playtestRuntimeAssets(release: PlaytestReleaseDocument, site: Pl
 export function playtestAssetName(path: unknown): path is string {
   return typeof path === 'string' && path.length <= 512
     && path.split('/').every(part => /^[A-Za-z0-9_.-]+$/.test(part) && part !== '.' && part !== '..');
+}
+
+const assetColumns = 'path,sha256,raw_size,encoding,length(bytes) AS stored,typeof(bytes) AS kind';
+
+function assetReceipt(row: Record<string, unknown>) {
+  const { path, sha256, raw_size: byteLength, encoding, stored: storedBytes } = row;
+  if (!playtestAssetName(path) || typeof sha256 !== 'string' || !digestPattern.test(sha256)
+    || typeof byteLength !== 'number' || !Number.isSafeInteger(byteLength) || byteLength < 1 || byteLength > PLAYTEST_ASSET_BYTES
+    || row.kind !== 'blob' || typeof storedBytes !== 'number'
+    || !(encoding === 'raw' && storedBytes === byteLength || encoding === 'shared' && storedBytes === 0
+      || encoding === 'zlib' && storedBytes > 0 && storedBytes < byteLength))
+    throw new PlaytestArchiveError('corrupt_asset', 'Invalid playtest asset receipt ' + path);
+  if (encoding === 'shared' && path.startsWith('packs/'))
+    throw new PlaytestArchiveError('invalid_archive', 'Game packs must be embedded');
+  return { path, sha256, byteLength, encoding, storedBytes };
+}
+
+function requireAsset(entries: ReadonlyMap<string, ReturnType<typeof assetReceipt>>, path: string, digest: string, bytes?: number) {
+  const entry = entries.get(path);
+  if (!entry) throw new PlaytestArchiveError('missing_asset', 'Missing required playtest asset ' + path);
+  if (entry.sha256 !== digest || bytes !== undefined && entry.byteLength !== bytes)
+    throw new PlaytestArchiveError('corrupt_asset', 'Playtest asset receipt differs for ' + path);
 }
 
 export async function playtestDigest(bytes: Uint8Array): Promise<string> {
@@ -807,7 +836,8 @@ export class PlaytestArchive {
         PRAGMA user_version=${schemaVersion};
         CREATE TABLE header (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
         CREATE TABLE initial_project (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
-        CREATE TABLE assets (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes BLOB NOT NULL);
+        CREATE TABLE assets (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, raw_size INTEGER NOT NULL,
+          encoding TEXT NOT NULL, bytes BLOB NOT NULL);
         CREATE TABLE paths (id TEXT PRIMARY KEY, parent TEXT REFERENCES paths(id), cut INTEGER NOT NULL,
           state TEXT NOT NULL, through INTEGER NOT NULL, CHECK(cut>=0 AND through>=cut));
         CREATE TABLE frames (path TEXT NOT NULL REFERENCES paths(id), step INTEGER NOT NULL, json TEXT NOT NULL,
@@ -839,7 +869,7 @@ export class PlaytestArchive {
     const frameColumns = db.all('PRAGMA table_info(frames)').map(column => column.name).join(' ');
     const storeDeltas = version !== legacyFullVersion && (version !== PLAYTEST_OPTIONAL_RETENTION_VERSION || frameColumns !== fullFrames);
     for (const [name, columns] of Object.entries({
-      header: 'id json', initial_project: 'id json', assets: 'path sha256 bytes',
+      header: 'id json', initial_project: 'id json', assets: 'path sha256 raw_size encoding bytes',
       paths: 'id parent cut state through', frames: storeDeltas ? fullFrames + ' store_kind store_json' : fullFrames,
       observations: 'id path step kind json',
       ...(version >= PLAYTEST_BRANCH_RETENTION_VERSION && { path_retention: 'path first' }),
@@ -954,11 +984,11 @@ export class PlaytestArchive {
     return { historyGaps };
   }
 
-  /** Verify the source, all committed frames, and the assets included in a complete portable archive. */
+  /** Check records and execution in this environment. Standalone exports must also have no shared assets. */
   async validatePortable({ check = () => {}, assetsAlreadyVerified = false, onAsset, yieldPage = () => {} }: {
     check?: () => void;
     assetsAlreadyVerified?: boolean;
-    onAsset?: (asset: PlaytestAsset) => Promise<void>;
+    onAsset?: AssetVisitor;
     yieldPage?: () => void | Promise<void>;
   } = {}) {
     await this.validateRecording({ check, yieldPage });
@@ -988,31 +1018,41 @@ export class PlaytestArchive {
     await this.auditFrames({ check, yieldPage });
   }
 
-  /** Verify assets required to execute the recorded build independently of the editable source and frame data. */
-  async validateExecution({ check = () => {}, assetsAlreadyVerified = false, onAsset, assetReader, yieldPage = () => {} }: {
-    check?: () => void;
-    assetsAlreadyVerified?: boolean;
-    onAsset?: (asset: PlaytestAsset) => Promise<void>;
-    assetReader?: (path: string) => Promise<PlaytestAsset>;
-    yieldPage?: () => void | Promise<void>;
-  } = {}) {
-    const { compiled, artifactSet, artifactId, buildKey, releaseId, descriptorHash, candidateId, packs } = this.header;
+  /** Check the archive budget and declared packs without loading the local engine cache. */
+  async validatePackReceipts() {
+    const { compiled, artifactSet, artifactId, buildKey, releaseId, packs } = this.header;
     if (compiled.buildKey !== buildKey || compiled.artifactId !== artifactId || compiled.engineReleaseId !== releaseId
       || (artifactSet ? artifactSet.artifactSetId !== artifactId : compiled.packSha256 !== packs[0] || packs.length !== 1))
       throw new PlaytestArchiveError('invalid_identity', 'Playtest build identity differs');
     const assets = this.assetEntries();
-    if (assets.length > 2048 || assets.some(asset => !playtestAssetName(asset.path) || !digestPattern.test(asset.sha256)
-      || !Number.isSafeInteger(asset.byteLength) || asset.byteLength < 1 || asset.byteLength > PLAYTEST_ASSET_BYTES))
+    if (assets.length > 2048 || assets.reduce((sum, asset) => sum + asset.byteLength, 0) > MAX_PLAYTEST_FILE_BYTES)
       throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest asset table');
     const entries = new Map(assets.map(entry => [entry.path, entry]));
-    const requireAsset = (path: string, digest: string, bytes?: number) => {
-      const entry = entries.get(path);
-      if (!entry) throw new PlaytestArchiveError('missing_asset', 'Missing required playtest asset ' + path);
-      if (entry.sha256 !== digest || bytes !== undefined && entry.byteLength !== bytes)
-        throw new PlaytestArchiveError('corrupt_asset', 'Playtest asset receipt differs for ' + path);
-    };
+    if (artifactSet) {
+      const { artifactSetId, ...identity } = artifactSet as unknown as ArtifactSetManifest;
+      if (!identity.bootstrap || !Array.isArray(identity.resources) || await createArtifactSetIdentity(identity) !== artifactSetId)
+        throw new PlaytestArchiveError('invalid_identity', 'Playtest artifact set identity differs');
+      const packReceipts = [identity.bootstrap, ...identity.resources];
+      if (packReceipts.length !== packs.length || new Set(packReceipts.map(pack => pack?.sha256)).size !== packs.length
+        || packReceipts.some(pack => !pack || !packs.includes(pack.sha256) || !Number.isSafeInteger(pack.bytes) || pack.bytes < 1))
+        throw new PlaytestArchiveError('invalid_identity', 'Playtest artifact set pack closure differs');
+      for (const pack of packReceipts) requireAsset(entries, 'packs/' + pack.sha256 + '.pck', pack.sha256, pack.bytes);
+    } else requireAsset(entries, 'packs/' + packs[0] + '.pck', packs[0]);
+    return entries;
+  }
+
+  /** Verify assets required to execute the recorded build independently of the editable source and frame data. */
+  async validateExecution({ check = () => {}, assetsAlreadyVerified = false, onAsset, assetReader, yieldPage = () => {} }: {
+    check?: () => void;
+    assetsAlreadyVerified?: boolean;
+    onAsset?: AssetVisitor;
+    assetReader?: (path: string) => Promise<PlaytestAsset>;
+    yieldPage?: () => void | Promise<void>;
+  } = {}) {
+    const { releaseId, descriptorHash, candidateId } = this.header;
+    const entries = await this.validatePackReceipts();
     const readAsset = async (path: string) => {
-      if (!assetReader) return assetsAlreadyVerified ? this.readAsset(path) : this.asset(path);
+      if (!assetReader) return this.readAsset(path, assetsAlreadyVerified);
       const asset = await assetReader(path);
       const entry = entries.get(path);
       if (!entry || asset.path !== path || asset.sha256 !== entry.sha256 || asset.bytes.byteLength !== entry.byteLength)
@@ -1022,8 +1062,8 @@ export class PlaytestArchive {
       return asset;
     };
     check();
-    requireAsset('engine-release.json', descriptorHash);
-    requireAsset('manifest.json', candidateId);
+    requireAsset(entries, 'engine-release.json', descriptorHash);
+    requireAsset(entries, 'manifest.json', candidateId);
     const releaseAsset = await readAsset('engine-release.json');
     check();
     const manifestAsset = await readAsset('manifest.json');
@@ -1034,28 +1074,23 @@ export class PlaytestArchive {
     } catch { throw new PlaytestArchiveError('invalid_archive', 'Invalid playtest release documents'); }
     if (release?.id !== releaseId || site?.engineReleaseId !== releaseId)
       throw new PlaytestArchiveError('invalid_identity', 'Playtest release identity differs');
-    for (const entry of playtestRuntimeAssets(release, site)) requireAsset(entry.path, entry.sha256, entry.bytes);
-    if (artifactSet) {
-      const { artifactSetId, ...identity } = artifactSet as unknown as ArtifactSetManifest;
-      if (!identity.bootstrap || !Array.isArray(identity.resources) || await createArtifactSetIdentity(identity) !== artifactSetId)
-        throw new PlaytestArchiveError('invalid_identity', 'Playtest artifact set identity differs');
-      const packReceipts = [identity.bootstrap, ...identity.resources];
-      if (packReceipts.length !== packs.length || new Set(packReceipts.map(pack => pack?.sha256)).size !== packs.length
-        || packReceipts.some(pack => !pack || !packs.includes(pack.sha256) || !Number.isSafeInteger(pack.bytes) || pack.bytes < 1))
-        throw new PlaytestArchiveError('invalid_identity', 'Playtest artifact set pack closure differs');
-      for (const pack of packReceipts) requireAsset('packs/' + pack.sha256 + '.pck', pack.sha256, pack.bytes);
-    } else requireAsset('packs/' + packs[0] + '.pck', packs[0]);
+    const runtime = playtestRuntimeAssets(release, site);
+    const engine = new Set(['manifest.json', 'engine-release.json', ...runtime.map(entry => entry.path)]);
+    const isEngine = (path: string) => engine.has(path) && !path.startsWith('packs/');
+    for (const asset of entries.values()) {
+      if (asset.encoding === 'shared' && !isEngine(asset.path))
+        throw new PlaytestArchiveError('invalid_archive', 'Only engine assets may be shared');
+    }
+    for (const entry of runtime) requireAsset(entries, entry.path, entry.sha256, entry.bytes);
 
-    if (!assetsAlreadyVerified || onAsset) {
-      await onAsset?.(releaseAsset);
-      await onAsset?.(manifestAsset);
-      for (const { path } of assets) {
-        if (path === releaseAsset.path || path === manifestAsset.path) continue;
-        check();
-        const asset = await readAsset(path);
-        await onAsset?.(asset);
-        await yieldPage();
-      }
+    for (const { path, encoding } of entries.values()) {
+      // Only external bytes can change independently of a verified database.
+      if (assetsAlreadyVerified && !onAsset && encoding !== 'shared') continue;
+      check();
+      const asset = path === releaseAsset.path ? releaseAsset : path === manifestAsset.path ? manifestAsset : await readAsset(path);
+      const mode = encoding === 'shared' ? 'shared' : 'portable';
+      await onAsset?.(asset, isEngine(path) ? mode : undefined);
+      await yieldPage();
     }
     check();
   }
@@ -3211,31 +3246,65 @@ export class PlaytestArchive {
     }, fence);
   }
 
-  async addAsset(asset: PlaytestAsset) {
-    if (!playtestAssetName(asset.path) || !digestPattern.test(asset.sha256) || asset.bytes.byteLength > PLAYTEST_ASSET_BYTES
-      || await playtestDigest(asset.bytes) !== asset.sha256) throw Error('Invalid playtest asset ' + asset.path);
-    this.db.exec('INSERT INTO assets VALUES (?,?,?)', asset.path, asset.sha256, asset.bytes);
+  private async encodeVerifiedAsset({ path, sha256, bytes }: PlaytestAsset, shared: boolean) {
+    if (!shared) return encodeAsset(bytes);
+    if (!this.db.engineCache || path.startsWith('packs/')) throw Error('Cannot share playtest asset ' + path);
+    await this.db.engineCache.put(sha256, bytes);
+    return { encoding: 'shared', bytes: new Uint8Array() };
+  }
+
+  async addAsset(asset: PlaytestAsset, shared = false) {
+    const { path, sha256 } = asset;
+    if (!playtestAssetName(path) || !digestPattern.test(sha256) || !(asset.bytes instanceof Uint8Array)
+      || !asset.bytes.length || asset.bytes.length > PLAYTEST_ASSET_BYTES) throw Error('Invalid playtest asset ' + path);
+    const bytes = new Uint8Array(asset.bytes);
+    if (await playtestDigest(bytes) !== sha256) throw Error('Invalid playtest asset ' + path);
+    const stored = await this.encodeVerifiedAsset({ path, sha256, bytes }, shared === true);
+    this.db.exec('INSERT INTO assets VALUES (?,?,?,?,?)', path, sha256, bytes.length, stored.encoding, stored.bytes);
+  }
+
+  get sharedEngine() { return !!this.db.one("SELECT 1 FROM assets WHERE encoding='shared' LIMIT 1"); }
+
+  /** Validate and convert an unpublished copy in one pass. Discard it on failure. */
+  async repackEngine(mode: EngineMode, { check, yieldPage }: { check?: () => void; yieldPage?: () => void | Promise<void> } = {}) {
+    await this.validatePortable({ check, yieldPage, onAsset: async (asset, current) => {
+      if (!current || current === mode) return;
+      const stored = await this.encodeVerifiedAsset(asset, mode === 'shared');
+      this.db.exec('UPDATE assets SET encoding=?,bytes=? WHERE path=? AND sha256=?',
+        stored.encoding, stored.bytes, asset.path, asset.sha256);
+    } });
+    if (mode === 'shared') this.db.exec('VACUUM');
+    if (this.sharedEngine !== (mode === 'shared'))
+      throw new PlaytestArchiveError('invalid_archive', 'Unexpected engine storage mode after conversion');
   }
 
   assetEntries() {
-    return this.db.all('SELECT path,sha256,length(bytes) AS byteLength FROM assets ORDER BY path LIMIT 2049')
-      .map(row => ({ path: String(row.path), sha256: String(row.sha256), byteLength: Number(row.byteLength) }));
+    return this.db.all(`SELECT ${assetColumns} FROM assets ORDER BY path LIMIT 2049`).map(assetReceipt);
   }
 
-  private readAsset(path: string): PlaytestAsset {
+  private async readAsset(path: string, verified: boolean): Promise<PlaytestAsset> {
     if (!playtestAssetName(path)) throw Error('Invalid playtest asset path');
-    const row = this.db.one('SELECT sha256,bytes FROM assets WHERE path=? AND length(bytes)<=?', path, PLAYTEST_ASSET_BYTES);
+    const row = this.db.one(`SELECT ${assetColumns},bytes FROM assets WHERE path=? AND length(bytes)<=?`, path, PLAYTEST_ASSET_BYTES);
     if (!row) throw new PlaytestArchiveError('missing_asset', 'Missing or oversized playtest asset ' + path);
-    if (!(row.bytes instanceof Uint8Array) || typeof row.sha256 !== 'string' || !digestPattern.test(row.sha256))
+    const { sha256, byteLength: size, encoding } = assetReceipt(row);
+    if (!(row.bytes instanceof Uint8Array))
       throw new PlaytestArchiveError('corrupt_asset', 'Invalid playtest asset ' + path);
-    return { path, sha256: row.sha256, bytes: row.bytes };
+    let bytes = row.bytes;
+    if (encoding === 'shared') {
+      if (!this.db.engineCache) throw new PlaytestArchiveError('missing_asset', 'Missing shared engine for ' + path);
+      bytes = await this.db.engineCache.get(sha256, size);
+    } else if (encoding === 'zlib') {
+      try { bytes = await inflateAsset(bytes, size); }
+      catch { throw new PlaytestArchiveError('corrupt_asset', 'Invalid compressed asset ' + path); }
+    }
+    // Shared bytes can change independently of this database and its revision.
+    if (bytes.length !== size || (!verified || encoding === 'shared') && await playtestDigest(bytes) !== sha256)
+      throw new PlaytestArchiveError('corrupt_asset', 'Invalid playtest asset ' + path);
+    return { path, sha256, bytes };
   }
 
-  async asset(path: string): Promise<PlaytestAsset> {
-    const asset = this.readAsset(path);
-    if (await playtestDigest(asset.bytes) !== asset.sha256)
-      throw new PlaytestArchiveError('corrupt_asset', 'Invalid playtest asset ' + path);
-    return asset;
+  asset(path: string): Promise<PlaytestAsset> {
+    return this.readAsset(path, false);
   }
 
   /** Stable logical digest. Transport and SQL page boundaries never enter the hash. */
