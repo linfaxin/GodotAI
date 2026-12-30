@@ -17,7 +17,7 @@ export function startStudioRuntime({container,versionId,projectId,record}){
     ...(record&&{recordingId:crypto.randomUUID(),captureId:1,archiveId:crypto.randomUUID()})}
   return {
     status:()=>({...state}),mark:()=>({...state,step:12,precision:'near',timeline:'original'}),
-    saveNote(mark,noteId){state.committed=12;return {...mark,frameId:'frame12',noteId}},
+    saveNote(mark,noteId){state.committed=12;return {...mark,frameId:'frame'+mark.step,noteId}},
     snapshot:()=>({through:12,file:new File(['stub'],'test.godotrecord')}),
     readFrame:({step})=>({step,frameId:'frame'+step,store:{x:7},assertions:{won:false}}),
     pause(){state.paused=true},resume(){state.paused=false},end(){state.recording=false},
@@ -26,7 +26,7 @@ export function startStudioRuntime({container,versionId,projectId,record}){
 }
 export function recoverStudioRecording(mark){
   if(mark.recordingId==='missing') throw Object.assign(Error('此浏览器没有原录制'),{code:'missing_archive'})
-  return {status:()=>({...mark,committed:12,recording:false}),close(){}}
+  return {status:()=>({...mark,committed:18,recording:false}),readFrame:window.readOld,close(){}}
 }
 `
 const controller='http://127.0.0.1:9900'
@@ -130,6 +130,8 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.click('#finish')
   await page.click('#candidate')
   const cards=page.locator('#content article')
+  assert.equal(await cards.first().locator('details').getAttribute('open'),null)
+  await cards.first().locator('summary').click()
   assert.match(await cards.nth(0).innerText(),/第 12 步.*player\/x.*70 → 71/)
   assert.match(await cards.nth(0).innerText(),/第 14 步.*won.*false → true/)
   await cards.nth(0).locator('textarea').fill('第二跳延长一点')
@@ -167,6 +169,8 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.click('#feedback')
   const card=page.locator('[data-feedback-id="'+a.feedbackId+'"]')
   await card.getByText('历史').click()
+  await page.getByText('回看此处').waitFor()
+  assert.match(await page.innerText('#content'),/v13 · 已采纳 · 继续改[\s\S]*第二跳延长一点/)
   await page.getByText('回看此处').click()
   await page.waitForSelector('#content p:text("第 12 步")')
   await page.click('#dismiss')
@@ -177,6 +181,139 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   assert.equal(await page.locator('#stage iframe').count(),0)
   await page.click('#record')
   await page.waitForSelector('#mark:visible')
+})
+
+test('a closed recording reads only the latest requested step and never edits the original position',async t=>{
+  const {page,ledger,items,seen}=await fixture(t)
+  const anchor={projectId:'store-jump',versionId:'v12',recordingId:'past',runId:'old',captureId:1,timeline:'original',step:12}
+  const item=ledger.call(creator,{kind:'add',opId:randomUUID(),feedbackId:randomUUID(),revisionId:randomUUID(),
+    sourceVersion:'v12',text:'站定跳',anchor,noteId:randomUUID()}).applied
+  ledger.call(service,{kind:'capture',opId:randomUUID(),...anchor,mode:'live',through:0})
+  ledger.call(service,{kind:'evidence',opId:randomUUID(),feedbackId:item.feedbackId,revisionId:item.revisionId,
+    captureEpoch:1,noteId:item.noteId,anchor:{...anchor,frameId:'frame12'},through:14,digest:'3'.repeat(64)})
+  await page.route('**/call',route=>route.request().postDataJSON().kind==='replay'?
+    route.fulfill({json:{ok:true,through:14}}):route.fallback())
+  await page.evaluate(()=>{
+    window.reads=[]
+    window.readOld=async ({step})=>{
+      reads.push(step)
+      if (step===11)await new Promise((resolve,reject)=>{window.release=()=>reject(Error('stale read'))})
+      return {step,frameId:'frame'+step,store:{step}}
+    }
+  })
+  await page.click('#feedback')
+  await page.getByText(/^回看 /).click()
+  const range=page.getByRole('slider')
+  const use=page.getByText('用所选位置',{exact:true})
+  await page.getByText(/本机保存至第 18 步/).waitFor()
+  assert(await use.isDisabled())
+  await range.press('ArrowLeft')
+  await page.waitForFunction(()=>window.release)
+  for (let i=0;i<5;i++)await range.press('ArrowLeft')
+  assert(await use.isDisabled())
+  await page.evaluate(()=>window.release())
+  await page.getByText(/正在看 第 6 步/).waitFor()
+  assert.deepEqual(await page.evaluate(()=>reads),[12,11,6])
+  assert(await use.isEnabled())
+  await range.evaluate(r=>{r.value=16;r.dispatchEvent(new Event('input'))})
+  assert(await use.isDisabled())
+  assert.equal(await page.locator('#content details').count(),0)
+  await range.dispatchEvent('change')
+  await page.getByText(/正在看 第 16 步/).waitFor()
+  await page.getByText(/超出本条副本/).waitFor()
+  await page.getByText('重演已送达的输入').click()
+  await page.getByText(/已核对原输入至第 14 步/).waitFor()
+  assert.equal(await range.inputValue(),'16')
+  await range.press('Home')
+  await page.getByText(/正在看 第 0 步/).waitFor()
+  assert(await use.isDisabled())
+  await page.getByText('回到标记').click()
+  await page.getByText(/正在看 第 12 步/).waitFor()
+  assert(await use.isDisabled())
+  assert.equal(items()[0].revisionId,item.revisionId)
+  assert(!seen.some(q=>q.kind==='edit'))
+  await range.press('ArrowLeft')
+  await range.press('ArrowLeft')
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>window.release())
+  assert.deepEqual(await page.evaluate(()=>reads.slice(-1)),[11])
+})
+
+test('a deliberate position edit only moves one of two comments on the same frame',async t=>{
+  const {page,items}=await fixture(t)
+  await page.click('#record')
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.getByText('同处再提').click()
+  const drafts=page.locator('.draft textarea')
+  await drafts.first().fill('跳高')
+  await drafts.nth(1).fill('保留目标线')
+  await page.click('#send')
+  await page.waitForFunction(()=>document.querySelector('#queue').innerText.split('现场可读').length===3)
+  const [one,other]=items()
+  const card=page.locator('[data-feedback-id="'+one.feedbackId+'"]')
+  await card.getByText(/^回看 /).click()
+  await page.waitForSelector('#content input[type=range]:enabled')
+  await page.getByRole('slider').press('ArrowLeft')
+  await page.getByText('用所选位置').click()
+  await page.getByText(/原标记第 12 步 → 所选第 11 步/).waitFor()
+  await page.getByText('确认改写').click()
+  await page.locator('#modal').waitFor({state:'hidden'})
+  await page.waitForFunction(()=>document.querySelector('#queue').innerText.includes('选定位置'))
+  const [changed,sibling]=items()
+  assert.equal(changed.anchor.step,11)
+  assert.notEqual(changed.revisionId,one.revisionId)
+  assert.deepEqual(sibling,other)
+})
+
+test('a replaced preview cannot enter a different proposal from the header, card or history',async t=>{
+  const {page,ledger,items,status}=await fixture(t)
+  const write=(who,kind,data)=>ledger.call(who,{kind,opId:randomUUID(),...data}).applied
+  for(const text of ['跳高','保留','眼睛'])write(creator,'add',{
+    sourceVersion:'v12',feedbackId:randomUUID(),revisionId:randomUUID(),text})
+  const claim=members=>write(agent,'claim',{versionId:'v12',generation:1,members})
+  const other=items()[2]
+  const ask=claim([other])
+  write(agent,'clarify',{batchId:ask.batchId,epoch:ask.epoch,feedbackId:other.feedbackId,question:'什么颜色？'})
+  function propose(targetVersion) {
+    const {batchId,epoch}=claim(items().slice(0,1))
+    const verificationId=randomUUID()
+    write(service,'verify',{batchId,epoch,targetActor:agent.actor,verificationId,
+      targetVersion,sourceDigest:'5'.repeat(64),report:{ok:true}})
+    return write(agent,'submit',{batchId,epoch,verificationId})
+  }
+  await page.click('#record')
+  await page.click('#pause')
+  await page.waitForSelector('#pause:text("继续")')
+  const {proposalId,generation,targetVersion,reviewSeq}=propose('v13')
+  await page.click('#candidate')
+  await page.getByRole('button',{name:'试玩',exact:true}).click()
+  await page.waitForSelector('#candidate:text("评价此版")')
+  await page.click('#candidate')
+  await page.getByRole('button',{name:'继续试玩'}).click()
+  write(creator,'reject',{proposalId,generation,targetVersion,reviewSeq})
+  propose('v14')
+  await page.click('#candidate')
+  await page.waitForSelector('#toast:text("请先退出预览")')
+  await page.evaluate(()=>document.querySelector('#toast').hidden=true)
+  await page.click('#feedback')
+  await page.getByText('验收',{exact:true}).click()
+  await page.waitForSelector('#toast:text("请先退出预览")')
+  await page.click('#return')
+  await page.click('#history')
+  await page.getByText('验收 v14',{exact:true}).click()
+  await page.waitForSelector('#actionError:text("请先退出预览")')
+  assert.equal(await page.innerText('#heading'),'版本与交付')
+  await page.click('#dismiss')
+  await page.click('#finish')
+  await page.waitForSelector('#pause:text("继续")')
+  await page.click('#candidate')
+  await page.getByText('采纳整版',{exact:true}).click()
+  assert.match(await page.innerText('#content'),/#2 未入批，仍可领取[\s\S]*#3 未入批，待补充/)
+  await page.getByText('确认采纳整版',{exact:true}).click()
+  await page.waitForSelector('#version:text("v14")')
+  assert.equal(status().versionId,'v14')
+  assert.deepEqual(ledger.call(agent,{kind:'list',open:true}).items.map(i=>i.number),[1,2])
 })
 
 test('a follow-up shows the last review and cannot resolve other feedback against a preview',async t=>{
@@ -202,7 +339,7 @@ test('a follow-up shows the last review and cannot resolve other feedback agains
   await page.click('#candidate')
   const review=page.locator('#content article')
   await review.getByText(note,{exact:true}).waitFor()
-  assert.match(await review.innerText(),/上次评价 · v13 · 继续改/)
+  assert.match(await review.innerText(),/最近一次有记录的评价 · v13 · 继续改/)
   assert.equal(await review.locator('textarea').inputValue(),'')
   await page.getByText('采纳整版',{exact:true}).click()
   await review.getByText(note,{exact:true}).waitFor()
@@ -270,6 +407,8 @@ test('ratings share one sequence and a late response cannot erase newer typing',
   assert.equal(proposal.notes[members[0].feedbackId],'加速')
   assert.equal(proposal.ratings[members[1].feedbackId],'yes')
   assert.equal(await box.inputValue(),'加速，空中不变')
+  assert.match(await cards.first().innerText(),/备注未保存/)
+  assert.match(await cards.last().innerText(),/已保存/)
   await adopt.click()
   await page.waitForSelector('#actionError:text("保存补充内容")')
   await first.click()

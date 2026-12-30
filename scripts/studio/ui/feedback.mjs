@@ -1,6 +1,6 @@
 import {call} from '/api.js'
 import {evidenceTask} from './outbox.mjs'
-import {previousReview} from './reviews.mjs'
+import {previousReview,reviewHistory} from './reviews.mjs'
 import {$,action,bind,el,row,para,note,textArea,details,clock,explain,modal,closeModal,confirm,toast,problem} from './widgets.mjs'
 const labels={open:'等待读取',claimed:'处理中',review:'待验收',parked:'已搁置',withdrawn:'已撤回',resolved:'已解决',clarify:'待补充',recheck:'待复核'}
 const verbs={add:'新意见',edit:'改写',withdraw:'撤回',restore:'恢复',resolve:'确认解决'}
@@ -140,61 +140,98 @@ export function createFeedback(app) {
   })
 
   async function view(entry,onSelect) {
-    const anchor=entry.evidence?.anchor || entry.anchor
-    let selection,draw=0
-    const address=para('读取已保存状态…')
+    const {evidence}=entry
+    const anchor=evidence?.anchor || entry.anchor
+    const source=evidence?entry:anchor.source
+    const label=step=>'第 '+step+' 步（约 '+(step/60).toFixed(1)+' 秒）'
+    const address=para('')
     const state=el('div')
+    const localRange=note('')
+    const shared=note(evidence?'本条副本已送达至第 '+evidence.through+' 步':
+      entry.type==='draft'?'草稿，尚未发送':'文字已收，现场未送达')
     const range=el('input')
     range.type='range'
     range.setAttribute('aria-label','选择已保存的步骤')
     range.min=0
     range.disabled=true
-    const replay=action('重演原输入',async()=>{
+    const result=para('')
+    const replay=action('重演已送达的输入',async()=>{
       replay.disabled=true
       result.textContent='正在核对原输入…'
       try {
         const r=await call({kind:'replay',feedbackId:entry.feedbackId,revisionId:entry.revisionId})
-        result.textContent=r.ok?'已重演至第 '+r.through+' 步。':'重演未通过，不能确认现场一致。'
+        result.textContent=r.ok?'已核对原输入至第 '+r.through+' 步。':'重演未通过，不能确认现场一致。'
       } catch(error) { result.textContent=explain(error) }
       finally { replay.disabled=false }
     })
-    const result=para('')
+    let selection,reading=false,pending,draw=0
     const use=action('用所选位置',()=>onSelect(selection),'primary')
-    use.disabled=true
+    const back=action('回到标记',()=>load(anchor.step),'flat')
+    const outside=para('所选位置超出本条副本。','warn')
+    const visible=()=>$('modal').open && range.isConnected
     modal('回看记录 · '+entry.sourceVersion,[
-      note('只读状态记录，时间按 60 步 / 秒估算。这里不展示原始画面。'),address,range,state,result,
-    ],[action('关闭',closeModal),entry.evidence?replay:null,onSelect?use:null].filter(Boolean))
-    async function load(step) {
-      const ticket=++draw
+      row(para('原标记 '+label(anchor.step)),back),address,range,
+      note('拖动粗选，方向键逐步调整。时间按每秒 60 步估算。'),
+      row(localRange,shared),outside,state,result,
+    ],[action('关闭',closeModal),evidence?replay:null,onSelect?use:null].filter(Boolean))
+
+    function select(step) {
+      ++draw
+      pending=selection=undefined
       use.disabled=true
+      back.disabled=step===anchor.step
+      outside.hidden=!evidence || step<=evidence.through
+      address.textContent='选中 '+label(step)
+      state.replaceChildren()
+    }
+    async function read(step,ticket) {
       const mark={...anchor,step}
       if (step!==anchor.step) {delete mark.frameId;delete mark.source}
       let target,local=true
       try {
         try {target=await player.frame(mark)}
         catch (e) {
-          const source=entry.evidence?entry:anchor.source
+          if (!visible() || ticket!==draw)return
           if (step!==anchor.step || !source)throw e
           target=await call({kind:'inspect',feedbackId:source.feedbackId,revisionId:source.revisionId})
           local=false
         }
-        if (draw!==ticket)return
-        if (target.step!==step || (mark.frameId && mark.frameId!==target.frameId)) throw Error('原帧身份已变化，请重新核对。')
+        if (!visible() || ticket!==draw)return
+        if (target.step!==step || !target.frameId || (mark.frameId && mark.frameId!==target.frameId))
+          throw Error('原帧身份已变化，请重新核对。')
         range.max=target.through
         range.value=step
         range.disabled=!local
         selection={...mark,frameId:target.frameId,precision:'selected'}
-        address.textContent='约 '+clock(step/60)+' · 第 '+step+' 步 / '+target.through
+        address.textContent='正在看 '+label(step)
+        localRange.textContent=local?'本机保存至第 '+target.through+' 步':'本机录制暂不可读，仅显示已核验的原标记。'
         state.replaceChildren(details('玩法状态',target.store),details('操作与检查',{input:target.input,assertions:target.assertions,native:target.native}))
         state.firstChild.open=true
-        use.disabled=!local || step===0
+        if (!local)state.prepend(action('重试本机录制',()=>load(step),'flat'))
+        use.disabled=!local || step===0 || step===anchor.step
       } catch(error) {
-        if (ticket===draw) {
-          address.textContent='现场暂不可读。'+explain(error)
-          state.replaceChildren()
-        }
+        if (!visible() || ticket!==draw)return
+        localRange.textContent=''
+        state.replaceChildren(para('现场暂不可读。'+explain(error),'warn'),action('重试读取',()=>load(step)))
       }
     }
+    // Recovering an old recording owns the archive until readFrame and close finish.
+    async function load(step) {
+      select(step)
+      range.value=step
+      address.textContent+=' · 读取中…'
+      pending=step
+      if (reading)return
+      reading=true
+      try {
+        while (visible() && pending!==undefined) {
+          const next=pending
+          pending=undefined
+          await read(next,draw)
+        }
+      } finally {reading=false}
+    }
+    range.oninput=()=>select(range.valueAsNumber)
     range.onchange=()=>load(range.valueAsNumber)
     await load(anchor.step)
   }
@@ -245,7 +282,7 @@ export function createFeedback(app) {
       ...impactText(item),answering&&para(original),item.question&&para(item.question,'warn'),
       answering&&note('原要求、问题和答复会合并成一条意见。'),isEdit?text:para(original),
       isEdit && attachment.options.length>1 && attachment,
-      replacement&&note('新位置 · '+position(replacement)),
+      replacement&&note('原标记第 '+anchor.step+' 步 → 所选第 '+replacement.step+' 步'),
       kind==='withdraw'&&note('请求送达后，这条意见会从待办中移除。已被读取的内容无法收回。'),
     ],actions)
   }
@@ -311,7 +348,7 @@ export function createFeedback(app) {
       tools.append(action('回看 '+position(anchor),()=>view(item,!finalStates.has(status)?mark=>modify(item,'edit',null,mark):null)))
       tools.append(action('同处再提',()=>newDraft(samePlace(item),sourceVersion,true)))
     }
-    if (status==='review')tools.append(action('验收',app.reviews.review,'highlight'))
+    if (status==='review')tools.append(action('验收',()=>app.reviews.review(item.impact.proposalId),'highlight'))
     if (!finalStates.has(status)) {
       if (item.question)tools.append(action('答复',()=>modify(item,'answer')))
       tools.append(action('修改',()=>modify(item,'edit')),
@@ -330,9 +367,10 @@ export function createFeedback(app) {
       }
     } else tools.append(action('恢复待办',()=>modify(item,'restore')))
     tools.append(action('历史',async()=>{
-      const {revisions}=await call({kind:'history',feedbackId})
+      const {revisions,reviews}=await call({kind:'history',feedbackId})
       modal(itemLabel(item),revisions.map(r=>{
         const node=el('div','card',note('修订 '+r.rev+' · '+position(r.anchor)),para(r.text))
+        for (const review of reviews)if (review.revisionId===r.revisionId)node.append(...reviewHistory(review))
         if (r.anchor)node.append(row(action('回看此处',async()=>{
           const old=await call({kind:'show',feedbackId,revisionId:r.revisionId})
           await view(old)

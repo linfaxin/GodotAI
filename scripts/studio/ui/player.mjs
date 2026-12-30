@@ -6,12 +6,20 @@ const run = (id, visible) => { $(id).hidden=!visible }
 export function createPlayer(app) {
   let main,trial,finished=false,waiting=false,closing=false,uploading,drawerPause,previewPause
   let nearLimit=false,activeRecovery
+  const previewVersion = () => trial?.status().versionId
   const current = () => trial || (finished ? null : main)
   const status = () => current()?.status()
   const version = () => status()?.versionId || app.status.versionId
   const focus = () => current()?.focus()
   function paint() {
+    if (closing)return
     if (waiting) { $('preparing').hidden=false;return }
+    const target=app.status?.proposal?.targetVersion
+    run('candidate',!!target)
+    if (target) {
+      const label=previewVersion()===target?'评价此版':target+' 可试玩'
+      if ($('candidate').textContent!==label)$('candidate').textContent=label
+    }
     const state=status()
     run('stage',!!state && !trial)
     run('trial',!!trial)
@@ -264,6 +272,6 @@ export function createPlayer(app) {
     })
   })
   setInterval(paint,250)
-  return { current,status,version,focus,paint,pauseForDrawer,resumeFromDrawer,frame,recoverLast,pump,
+  return { current,status,version,previewVersion,focus,paint,pauseForDrawer,resumeFromDrawer,frame,recoverLast,pump,
     switchRecording,preview:versionId=>open(versionId,false,true) }
 }

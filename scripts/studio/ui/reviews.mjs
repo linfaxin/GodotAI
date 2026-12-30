@@ -13,10 +13,15 @@ function impact({proposal,batch}) {
 const ratingName=r=>r==='yes'?'满意':r==='more'?'继续改':'暂不评价'
 export function previousReview(review) {
   if (!review?.rating && !review?.note)return []
-  const label=note('上次评价 · '+review.targetVersion+' · '+ratingName(review.rating))
+  const label=note('最近一次有记录的评价 · '+review.targetVersion+' · '+ratingName(review.rating))
   return review.note?[label,para(review.note)]:[label]
 }
 const decisionName=d=>({park:'已暂存',reject:'已退回',adopt:'已采纳',rollback:'已回退',invalidated:'已失效'})[d]||'已结束'
+
+export function reviewHistory(review) {
+  const label=note(review.targetVersion+' · '+decisionName(review.decision)+' · '+ratingName(review.rating))
+  return review.note?[label,para(review.note)]:[label]
+}
 
 function comparisonLine({at,field,before,after},name='') {
   return para(name+(at==='last'?'末步':'第 '+at+' 步')+' · '+field+'　'+JSON.stringify(before)+' → '+JSON.stringify(after))
@@ -31,10 +36,11 @@ function testChanges(report) {
 function checkResults(item) {
   if (!item?.checks?.length)return []
   const {original,candidate}=item.assertionValues
-  return [note('原版 → 候选 · 每项候选实测值均符合预期'),
+  return [el('details',null,
+    el('summary',null,'本轮基线 → 候选 · '+item.checks.length+' 项检查'+(item.baseline==='new-recording'?' · 本轮重录':'')),
     comparisonLine({at:item.targetStep,field:item.assertion,before:original,after:candidate}),
     ...item.checks.map(c=>comparisonLine(c)),
-    item.preserveThrough?note('前 '+item.preserveThrough+' 步保持一致'):null]
+    item.preserveThrough?note('前 '+item.preserveThrough+' 步保持一致'):null)]
 }
 
 export function createReviews(app) {
@@ -130,15 +136,15 @@ export function createReviews(app) {
     const pending=rows.filter(isPending)
     if (!pending.length) app.notice('decision','')
     for(const entry of pending) content.push(action('核对未确认操作 · '+entry.q.kind,()=>checkPending(entry)))
-    if(s.proposal)content.push(action('验收 '+s.proposal.targetVersion,review,'highlight'))
+    if(s.proposal)content.push(action('验收 '+s.proposal.targetVersion,()=>review(s.proposal.proposalId),'highlight'))
     if (s.dirty) {
       const button=action('验证并导入候选',()=>confirm('导入原目录当前内容？',[
         para(s.projectPath),note('这会使用原目录的完整内容生成候选，可能不包含 Studio 内后续采纳的改动。通过验证后仍需你确认采纳。')
       ],'开始验证',async()=>{
         $('actionError').hidden=false
         $('actionError').textContent='正在验证，请稍候…'
-        await write({kind:'import',generation:s.generation,externalDigest:s.externalDigest})
-        await review()
+        const result=await write({kind:'import',generation:s.generation,externalDigest:s.externalDigest})
+        await review(result.applied.proposalId)
       }))
       button.disabled=!!(s.batch||s.proposal||s.importError)
       content.push(el('article','card',para('原目录自上次导入后有变化','warn'),note(s.projectPath),
@@ -159,7 +165,7 @@ export function createReviews(app) {
   async function access() {
     const {agents}=await call({kind:'permissions'})
     const cmd=app.status.cli || 'studio status --json'
-    const guide='请用本机 Studio 读取授权待办，核对当前版本、原现场和保留条件。领取一批后在独立目录修改，验证并提请验收。\n先给当前工具设置独立的 GODOTAI_AGENT 名称，例如 codex 或 claude。\n工程目录 '+app.status.projectPath+'\n'+cmd
+    const guide='请用本机 Studio 读取授权待办，核对当前版本、原现场和保留条件。领取后以返回的 workspace 为准，先读其中的 AGENTS.md 和 tests/jump.json，再修改、验证并提请验收。\n先给当前工具设置独立的 GODOTAI_AGENT 名称，例如 codex 或 claude。\n工程目录 '+app.status.projectPath+'\n'+cmd
     const copy=action('复制工程指引',async()=>{
       await navigator.clipboard.writeText(guide)
       copy.textContent='已复制'
@@ -169,10 +175,10 @@ export function createReviews(app) {
       el('pre',null,guide),row(copy,action('刷新授权请求',access)),
       note('只授权你信任的本机工具。它可能将工程、反馈和操作记录发送给模型服务。撤销后无法收回已读取的内容。'),
     ]
-    if (!agents.length)content.push(note('还没有工具发起连接。'))
+    content.push(note(agents.length?'列表保留曾连接的工具，未授权不代表刚刚申请。':'还没有工具发起连接。'))
     for (const {actor,allowed} of agents) {
       const label=allowed?'撤销授权':'允许访问'
-      content.push(el('article','card',para(actor),row(note(allowed?'已授权':'等待授权'),action(label,()=>{
+      content.push(el('article','card',para(actor),row(note(allowed?'已授权':'未授权'),action(label,()=>{
         confirm(label+'？',[para(actor),note(allowed?'将释放该工具当前领取的批次。':'可读取本项目反馈、取证、领取任务和提交候选。采纳与发布由你决定。')],label,async()=>{
           await write({kind:'authorize',targetActor:actor,allowed:!allowed})
           await access()
@@ -184,34 +190,42 @@ export function createReviews(app) {
   function showDecision(kind,s,p) {
     const title={adopt:'采纳整版',reject:'退回重做',park:'暂存提案'}[kind]
     const consequence=kind==='adopt'?'将采纳 '+p.targetVersion+' 的全部改动。原目录不变，可以回退到 '+s.versionId+'。'
-      :kind==='reject'?'当前基线不变。所有意见回到待办，重新交付时要验证完整版本。'
+      :kind==='reject'?'当前基线不变。本批意见回到待办，重新交付时要验证完整版本。'
       :'释放待决位置，成员转为搁置。你可以先处理其他意见，恢复后需重新验证。'
     const items=p.members.map(({feedbackId:id})=>{
       const item=getMember(id)
-      const result=kind==='park'?'搁置':kind==='adopt'&&p.ratings[id]==='yes'?'解决':'保留'
+      const result=kind==='park'?'搁置':kind==='adopt'&&p.ratings[id]==='yes'?'已解决':'可领取'
       const manual=p.report.items?.find(c=>c.feedbackId===id)?.verification==='manual'
       return el('article','card',para('#'+item?.number+'　'+item?.text),...previousReview(item?.lastReview),
         para('本轮 · '+ratingName(p.ratings[id])+' → '+result+(manual?' · 人工验收':'')),
         p.notes[id] && para(p.notes[id]))
     })
-    const unchanged=app.items.filter(i=>!p.members.some(m=>m.feedbackId===i.feedbackId)&&['open','clarify','recheck'].includes(i.status))
+    const unchanged=[]
+    for (const [status,label] of [['open','仍可领取'],['clarify','待补充'],['recheck','待复核']]) {
+      const numbers=app.items.filter(i=>i.status===status&&!p.members.some(m=>m.feedbackId===i.feedbackId)).map(i=>'#'+i.number)
+      if (numbers.length)unchanged.push(note(numbers.join('、')+' 未入批，'+label))
+    }
     const changed=kind==='adopt' && p.report.testChanges?.length>0
     confirm(title+'？',[
       ...(changed?testChanges(p.report):[]),
-      para(consequence),...items,unchanged.length&&note(unchanged.map(i=>'#'+i.number).join('、')+' 保持开放'),
+      para(consequence),...items,...unchanged,
       details('全部变动路径',s.changedFiles),details('验证和人工检查项',p.report),
     ],changed?'接受新预期并采纳整版':'确认'+title,async()=>{
       await write({kind,...proposalRef(p),...(changed && {acceptTestChanges:true})})
       closeModal()
-      toast({park:'已搁置，可领取其他待办。',adopt:'已采纳 '+p.targetVersion+'，正在玩的版本保持不变。',reject:'已退回，保留了逐条评价。'}[kind])
+      toast({park:'已搁置，可领取其他待办。',adopt:'已采纳 '+p.targetVersion+(app.player.status()?' · 正在试玩 '+app.player.version():''),reject:'已退回，保留了逐条评价。'}[kind])
     },kind==='reject')
   }
-  async function review() {
+  async function review(proposalId) {
     await app.refresh()
     const s=app.status
     let p=s.proposal
-    if (!p)return history()
-    const content=[note('当前采纳 '+s.versionId+' · 逐条评价后决定是否采纳整版。')]
+    if (!p)throw Error('这份提案已结束，请到版本记录查看。')
+    const trial=app.player.previewVersion()
+    if (trial && trial!==p.targetVersion)throw Error('正在预览 '+trial+'，请先退出预览，再验收 '+p.targetVersion+'。')
+    if (proposalId!==p.proposalId)throw Error('提案已变化，请重新选择要验收的版本。')
+    const playing=app.player.status()?.versionId
+    const content=[note('本轮基线 '+s.versionId+(playing?' · 正在试玩 '+playing:'')+' · 逐条评价，整版采纳')]
     const groups=[]
     for (const [mode,label] of [['repair','已验证修复'],['regression','已验证保留'],['manual','需要试玩']]) {
       const selected=p.report.items?.filter(i=>i.mode===mode)||[]
@@ -225,7 +239,13 @@ export function createReviews(app) {
       const verification=p.report.items?.find(v=>v.feedbackId===id)
       const key=p.proposalId+':'+id
       const box=textArea(localNotes.get(key)??p.notes?.[id]??'','补充评价后选择下方结果')
-      box.oninput=()=>localNotes.set(key,box.value)
+      const saved=note('')
+      saved.setAttribute('role','status')
+      const showSaved=()=>{
+        saved.textContent=localNotes.has(key)?'备注未保存，请选择评价':Object.hasOwn(p.ratings,id)?'已保存':''
+      }
+      showSaved()
+      box.oninput=()=>{localNotes.set(key,box.value);showSaved()}
       const tools=row()
       for(const rating of ['yes','more',null]) {
         const button=action(ratingName(rating),async()=>{
@@ -237,6 +257,7 @@ export function createReviews(app) {
             const result=await write({kind:'rate',...proposalRef(p),feedbackId:id,rating,note:submitted})
             p=result.applied
             if (localNotes.get(key)===submitted)localNotes.delete(key)
+            showSaved()
             for (const choice of tools.children)choice.setAttribute('aria-pressed',String(choice===button))
             if (button.isConnected)$('actionError').hidden=true
           } finally {
@@ -249,13 +270,13 @@ export function createReviews(app) {
       const manual=verification?.verification==='manual'
       content.push(el('article','card',para('#'+item?.number+' · '+item?.text),...previousReview(item?.lastReview),
         note(manual?'请试玩确认 · '+verification.reason:
-        verification?.mode==='regression'?'已验证保留条件':verification?.mode==='repair'?'已验证修复':'请查看验收依据'),...checkResults(verification),box,tools))
+        verification?.mode==='regression'?'已验证保留条件':verification?.mode==='repair'?'已验证修复':'请查看验收依据'),...checkResults(verification),box,row(tools,saved)))
     }
     const decide=kind=>{
       if (p.members.some(m=>localNotes.has(p.proposalId+':'+m.feedbackId)))throw Error('请先在编辑过的意见下选择评价，保存补充内容。')
       showDecision(kind,s,p)
     }
-    modal('验收 '+p.targetVersion,content,[action('试玩',()=>app.player.preview(p.targetVersion)),
+    modal('验收 '+p.targetVersion,content,[action(trial?'继续试玩':'试玩',()=>app.player.preview(p.targetVersion)),
       action('录制新版',()=>app.player.switchRecording(p.targetVersion)),
       action('暂存',()=>decide('park')),action('退回',()=>decide('reject')),action('采纳整版',()=>decide('adopt'),'primary')])
   }

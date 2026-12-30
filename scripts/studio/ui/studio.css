@@ -106,6 +106,7 @@ dialog::backdrop{background:#04070bcc}
 #actions{border-top:1px solid var(--line);border-bottom:0;justify-content:flex-end}
 #actions:empty{display:none}
 #actionError{padding:12px 20px;background:#351f24;max-height:115px;overflow:auto}
+.card>details{margin:10px 0;font-size:13px}
 details summary{cursor:pointer;color:var(--muted)}
 pre{padding:12px;font-size:12px;background:#0b1016;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:32vh;overflow:auto}
 @media(max-width:920px){

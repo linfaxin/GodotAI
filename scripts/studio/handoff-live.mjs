@@ -53,23 +53,28 @@ try {
   const state=await call({kind:'status'});
   assert.equal((await post({kind:'adopt'},'wrong')).status,401);
   assert.equal((await post({kind:'status'},credentials.token,'http://127.0.0.1:9999')).status,403);
-  for (const text of ['目标改为 Goal','分数改为 Points']) {
+  for (const text of ['目标改为 Goal','保留跳跃计数','分数改为 Points']) {
     const q={kind:'add',opId:randomUUID(),sourceVersion:state.versionId,feedbackId:randomUUID(),revisionId:randomUUID(),text};
     await call(q);
     assert.equal((await call(q)).replayed,true);
   }
+  let followUp
   for(const [i,name] of ['first','second'].entries()) {
     assert.throws(()=>agent(name,'status'),/unauthorized/);
     await call({kind:'authorize',targetActor:name,allowed:true});
     const {generation,items}=agent(name,'feedback','list','--open');
-    assert.equal(items.length,2-i);
+    assert.deepEqual(items.map(item=>item.number),i===0?[1,2,3]:[3,4]);
+    if (i===0) followUp=items[2];
     if (i===1) {
+      assert.equal(items[0].revisionId,followUp.revisionId);
+      assert.equal(items[1].text,'保留得分规则');
       assert.equal(items[0].text,'分数改为 Points');
       assert.equal(items[0].lastReview.note,'请再往左移一些');
     }
     const claim=['claim',...items.map(m=>String(m.number)),'--op','claim-1'];
     const {workspace}=agent(name,...claim);
     assert.equal(agent(name,...claim).workspace,workspace);
+    if (i===0) await call({kind:'add',sourceVersion:state.versionId,feedbackId:randomUUID(),revisionId:randomUUID(),text:'保留得分规则'});
     const file=path.join(workspace,'game/src/App.tsx');
     const previous=fs.readFileSync(file,'utf8');
     if (i===1) assert(previous.includes('text="Goal"'));
@@ -108,8 +113,9 @@ try {
     const {proposalId,targetVersion}=candidate;
     const decision={proposalId,targetVersion,generation};
     let reviewSeq=candidate.reviewSeq;
-    for(const [idx,m] of items.entries()) {
-      const vote=await call({kind:'rate',...decision,reviewSeq,feedbackId:m.feedbackId,rating:idx===0?'yes':'more',note:idx===0?'':'请再往左移一些'});
+    for(const m of items) {
+      const more=i===0 && m.number===3;
+      const vote=await call({kind:'rate',...decision,reviewSeq,feedbackId:m.feedbackId,rating:more?'more':'yes',note:more?'请再往左移一些':''});
       reviewSeq=vote.applied.reviewSeq;
     }
     assert.equal((await post({kind:'adopt',...decision,reviewSeq:0,opId:randomUUID()})).ok,false);
@@ -124,6 +130,9 @@ try {
     console.log(name,'adopted',targetVersion,'and restarted');
   }
   const {generation,versionId}=await call({kind:'status'});
+  const {revisions,reviews}=await call({kind:'history',feedbackId:followUp.feedbackId});
+  assert.equal(revisions.length,1);
+  assert.deepEqual(reviews.map(r=>[r.revisionId,r.rating,r.decision]),['more','yes'].map(r=>[followUp.revisionId,r,'adopt']));
   const destination=path.join(root,'delivery');
   await call({kind:'export',generation,versionId,destination});
   const game=path.join(destination,'project');

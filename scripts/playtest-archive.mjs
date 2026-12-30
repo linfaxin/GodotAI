@@ -239,7 +239,9 @@ Only inline test steps accept {click: "id"} with project uiTargets/uiHit. Ordina
 Use Store paths (/count) with frame query and until, full frame paths (/store/count) with test checks.
 
 godotai-playtest inspect FILE [--dry-run]
-godotai-playtest frames|observations|materialize FILE [path or destination] [first] [last]
+godotai-playtest frames FILE TIMELINE FIRST [LAST]
+godotai-playtest observations FILE TIMELINE [AFTER_ID]
+godotai-playtest materialize FILE DESTINATION
 godotai-playtest frame list FILE [--timeline ID] [--from N] [--to N] [--from-frame-id ID] [--to-frame-id ID] [--limit N] [--dry-run]
 godotai-playtest frame query FILE (--step N | --frame-id ID) [--timeline ID] [--field JSON_POINTER] [--dry-run]
 godotai-playtest frame hit FILE --point X,Y [--step N | --frame-id ID] [--timeline ID] [--godot EXECUTABLE] [--timeout MS] [--dry-run]

@@ -41,8 +41,6 @@ async function refresh(inspect=false) {
   $('path').textContent=status.projectPath || ''
   $('version').textContent=status.versionId
   $('description').textContent='已采纳 '+status.versionId+'。试玩时标记现场，稍后一起发送多条意见。'
-  $('candidate').hidden=!status.proposal
-  if (status.proposal)$('candidate').textContent=status.proposal.targetVersion+' 可试玩'
   $('changed').hidden=!status.dirty
   if (status.dirty)$('changed').textContent='原目录有变动。直接试玩仍将打开已采纳版，在「版本」里查看差异或导入。'
   app.player.paint()
@@ -108,6 +106,6 @@ async function init() {
   }
 }
 bind($('history'),app.reviews.history)
-bind($('candidate'),app.reviews.review)
+bind($('candidate'),()=>app.reviews.review(app.status.proposal?.proposalId))
 bind($('access'),app.reviews.access)
 void init()

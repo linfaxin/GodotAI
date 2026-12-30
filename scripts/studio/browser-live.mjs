@@ -117,10 +117,23 @@ try {
   await click('return');
   await click('finish');
   await button('结束并保存');
+  await page.waitForSelector('#modal',{state:'hidden'});
   await page.waitForSelector('#record:visible');
   await page.reload();
   await page.waitForSelector('#connection.online');
   assert.equal(agent('feedback','list').items.length,6);
+  // A burst of inputs recovering one closed archive should land on the last step.
+  await click('feedback');
+  const recent=last.items[5];
+  await page.locator('[data-feedback-id="'+recent.feedbackId+'"]').getByText(/^回看/).click();
+  const range=page.locator('#content input[type=range]');
+  await page.waitForSelector('#content input[type=range]:enabled');
+  for(let i=0;i<12;i++)await range.press('ArrowLeft');
+  await page.getByText('正在看 第 '+(recent.anchor.step-12)+' 步').waitFor();
+  await button('回到标记');
+  await page.getByText('正在看 第 '+recent.anchor.step+' 步').waitFor();
+  assert(await page.getByText('用所选位置',{exact:true}).isDisabled());
+  await click('dismiss');
   // A different browser profile has no local archive. Editing text must not
   // require the original writer, and the next Agent must still be able to clip it.
   await page.close();
@@ -130,6 +143,10 @@ try {
   await page.waitForSelector('#connection.online');
   await click('feedback');
   const card=page.locator('[data-feedback-id="'+earliest.feedbackId+'"]');
+  await card.getByText(/^回看/).click();
+  await page.getByText(/仅显示已核验的原标记/).waitFor();
+  assert(await page.locator('#content input[type=range]').isDisabled());
+  await click('dismiss');
   await card.getByText('修改',{exact:true}).click();
   await page.locator('#content textarea').fill('地面向右快一点，空中不变');
   await button('确认改写');

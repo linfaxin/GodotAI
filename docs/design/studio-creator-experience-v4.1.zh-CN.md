@@ -1,5 +1,7 @@
 # GodotAI Studio V4.1　找准现场、验对版本、接着修改
 
+**实施进展　A 至 D 已实现。E 已完成独立原型试验，保留 CLI 取证，未合入截图入口。** 见[实现与验收记录](studio-implementation.zh-CN.md)。
+
 **评审结论　主体四项可以全部开工。单帧画面保留为独立验证项，暂不作为默认功能交付。** 本文是基于 `171f70c4` 的完整修订方案，取代 [V4 初稿](studio-creator-experience-v4.zh-CN.md) 作为下一阶段施工依据。下文的产品行为都是目标，试验原型未写入产品。
 
 [当前实现](studio-implementation.zh-CN.md) · [现行接口](../../scripts/studio/contract.md) · [Studio 指南](../../scripts/studio/README.md) · [既有放行标准](studio-feedback-v3.zh-CN.md)

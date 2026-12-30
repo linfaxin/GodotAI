@@ -408,15 +408,25 @@ function suite() {
     const third = rate(submit(verify(claim(handed), { targetVersion: 'v15' })), item, null, '只调整起步');
     write(user, 'reject', review(third));
     assert.equal(show(item).lastReview.note, '只调整起步');
+    write(user,'edit',{...guard(show(item)),text:'新要求',revisionId:id()});
+    const {revisions,reviews}=call(user,'history',{feedbackId:item.feedbackId});
+    assert.equal(revisions.length,2);
+    assert.deepEqual(reviews.map(row=>({...row})),[
+      {revisionId:item.revisionId,targetVersion:'v13',decision:'adopt',rating:'more',note:'空中速度必须保持不变'},
+      {revisionId:item.revisionId,targetVersion:'v14',decision:'park',rating:null,note:null},
+      {revisionId:item.revisionId,targetVersion:'v15',decision:'reject',rating:null,note:'只调整起步'},
+    ]);
   });
 
-  test('feedback history reads only its revisions, project history retains versions and proposals', t => {
+  test('feedback history is scoped to its own revisions and proposal members', t => {
     const { create, claim, write, call, verify, submit } = fixture(t);
     const first = create(), other = create();
     const edited = write(user, 'edit', { ...guard(first), revisionId: id(), text: '再高一点' });
     write(user, 'adopt', review(submit(verify(claim(other)))));
     const history = call(user, 'history', { feedbackId: first.feedbackId });
-    assert.deepEqual(Object.keys(history), ['revisions']);
+    assert.deepEqual(Object.keys(history), ['revisions','reviews']);
+    assert.deepEqual(history.reviews, []);
+    assert.throws(()=>call(agent,'history',{feedbackId:first.feedbackId}),{code:'forbidden'});
     assert.deepEqual(history.revisions.map(r => r.revisionId), [first.revisionId, edited.revisionId]);
     const project = call(user, 'history');
     assert.equal(project.proposals.length, 1);

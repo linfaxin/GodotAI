@@ -290,7 +290,15 @@ export class Ledger {
       case 'history':
         if (q.feedbackId !== undefined) {
           check(uuid(q.feedbackId), 'invalid_id', 'Expected feedback UUID');
-          return { revisions: this.#all('SELECT data FROM revisions WHERE feedback=? ORDER BY rev', q.feedbackId).map(decode) };
+          const revisions = this.#all('SELECT data FROM revisions WHERE feedback=? ORDER BY rev', q.feedbackId).map(decode);
+          // A revision can be reviewed more than once. lastReview can predate the current text.
+          const reviews = this.#all(`SELECT m.value->>'revisionId' AS revisionId,
+            p.data->>'targetVersion' AS targetVersion, p.data->>'decision' AS decision,
+            json_extract(p.data, '$.ratings."' || (m.value->>'feedbackId') || '"') AS rating,
+            json_extract(p.data, '$.notes."' || (m.value->>'feedbackId') || '"') AS note
+            FROM proposals p, json_each(p.data, '$.members') m
+            WHERE m.value->>'feedbackId'=? ORDER BY p.rowid`, q.feedbackId);
+          return { revisions, reviews };
         }
         return { versions: this.#all('SELECT data FROM accepted ORDER BY generation').map(decode),
           proposals: this.#all('SELECT data FROM proposals ORDER BY rowid').map(decode) };
