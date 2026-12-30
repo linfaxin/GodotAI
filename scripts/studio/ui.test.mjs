@@ -215,6 +215,18 @@ test('a closed recording reads only the latest requested step and never edits th
   await page.getByText(/正在看 第 6 步/).waitFor()
   assert.deepEqual(await page.evaluate(()=>reads),[12,11,6])
   assert(await use.isEnabled())
+  // Chromium omits change when a drag ends on the step it started from.
+  const {x,y,width,height}=await range.boundingBox()
+  await page.mouse.click(x+width/2,y+height/2)
+  await page.getByText(/正在看 第 9 步/).waitFor()
+  await page.mouse.down()
+  await page.mouse.move(x+width/4,y+height/2)
+  assert(await use.isDisabled())
+  await page.mouse.move(x+width/2,y+height/2)
+  await page.mouse.up()
+  await page.getByText(/正在看 第 9 步/).waitFor()
+  assert(await use.isEnabled())
+  assert.deepEqual(await page.evaluate(()=>reads),[12,11,6,9,9])
   await range.evaluate(r=>{r.value=16;r.dispatchEvent(new Event('input'))})
   assert(await use.isDisabled())
   assert.equal(await page.locator('#content details').count(),0)
@@ -242,6 +254,8 @@ test('a closed recording reads only the latest requested step and never edits th
 test('a deliberate position edit only moves one of two comments on the same frame',async t=>{
   const {page,items}=await fixture(t)
   await page.click('#record')
+  await page.click('#pause')
+  await page.waitForSelector('#pause:text("继续")')
   await page.click('#mark')
   await page.click('#feedback')
   await page.getByText('同处再提').click()
@@ -257,6 +271,7 @@ test('a deliberate position edit only moves one of two comments on the same fram
   await page.getByRole('slider').press('ArrowLeft')
   await page.getByText('用所选位置').click()
   await page.getByText(/原标记第 12 步 → 所选第 11 步/).waitFor()
+  assert.equal(await page.getByLabel('反馈现场').count(),0)
   await page.getByText('确认改写').click()
   await page.locator('#modal').waitFor({state:'hidden'})
   await page.waitForFunction(()=>document.querySelector('#queue').innerText.includes('选定位置'))
@@ -264,6 +279,32 @@ test('a deliberate position edit only moves one of two comments on the same fram
   assert.equal(changed.anchor.step,11)
   assert.notEqual(changed.revisionId,one.revisionId)
   assert.deepEqual(sibling,other)
+})
+
+test('a loading history preview blocks candidate review until its version is known',async t=>{
+  const {page,ledger}=await fixture(t)
+  ledger.call(service,{kind:'import',opId:randomUUID(),generation:1,targetVersion:'v13',
+    sourceDigest:'5'.repeat(64),report:{ok:true}})
+  const gate=Promise.withResolvers()
+  await page.route('**/call',async route=>{
+    if (route.request().postDataJSON().kind==='player')await gate.promise
+    await route.fallback()
+  })
+  await page.click('#history')
+  await page.getByRole('button',{name:'试玩',exact:true}).click()
+  await page.waitForSelector('#preparing:visible')
+  try {
+    await page.click('#candidate')
+    await page.waitForSelector('#toast:text("正在准备试玩"), #modal[open]')
+    assert.equal(await page.isVisible('#modal'),false)
+  } finally {gate.resolve()}
+  await page.waitForSelector('#playing:text("v12")')
+  await page.click('#candidate')
+  await page.waitForSelector('#toast:text("请先退出预览")')
+  await page.click('#finish')
+  await page.waitForSelector('#trial',{state:'hidden'})
+  await page.click('#candidate')
+  await page.waitForSelector('#heading:text("验收 v13")')
 })
 
 test('a replaced preview cannot enter a different proposal from the header, card or history',async t=>{

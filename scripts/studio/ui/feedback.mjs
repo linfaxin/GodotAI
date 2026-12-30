@@ -231,8 +231,14 @@ export function createFeedback(app) {
         }
       } finally {reading=false}
     }
-    range.oninput=()=>select(range.valueAsNumber)
-    range.onchange=()=>load(range.valueAsNumber)
+    // Dragging back to the starting step fires input but may omit change.
+    let moved=false
+    range.oninput=()=>{moved=true;select(range.valueAsNumber)}
+    range.onchange=range.onpointerup=()=>{
+      if (!moved)return
+      moved=false
+      return load(range.valueAsNumber)
+    }
     await load(anchor.step)
   }
   function impactText(item) {
@@ -250,14 +256,17 @@ export function createFeedback(app) {
     const answering=kind==='answer'
     const text=answering?textArea('','填写答复'):textArea(original,'修改反馈')
     const isEdit=answering || kind==='edit'
-    const latest=isEdit && player.current()?.mark()
-    const attachment=el('select')
-    attachment.setAttribute('aria-label','反馈现场')
-    const nearby=latest?.step>0 && latest.versionId===item.sourceVersion
-    attachment.add(new Option(replacement?'使用所选位置':anchor?'保留原现场':'保持文字建议','keep'))
-    if (nearby)attachment.add(new Option('附上刚才的录制 · '+position(latest),'current'))
-    if (anchor||replacement)attachment.add(new Option('仅提交文字','remove'))
-    const selected=()=>attachment.value==='current'?latest:attachment.value==='remove'?null:replacement??anchor
+    let attachment,latest
+    if (isEdit && !replacement) {
+      latest=player.current()?.mark()
+      attachment=el('select')
+      attachment.setAttribute('aria-label','反馈现场')
+      attachment.add(new Option(anchor?'保留原现场':'保持文字建议','keep'))
+      if (latest?.step>0 && latest.versionId===item.sourceVersion)
+        attachment.add(new Option('附上刚才的录制 · '+position(latest),'current'))
+      if (anchor)attachment.add(new Option('仅提交文字','remove'))
+    }
+    const selected=()=>replacement ?? (attachment.value==='current'?latest:attachment.value==='remove'?null:anchor)
     const execute=async()=>{
       let body=text.value.trim()
       if (answering) {
@@ -281,7 +290,7 @@ export function createFeedback(app) {
     modal(title+' · '+(item.number?'#'+item.number:'待同步'),[
       ...impactText(item),answering&&para(original),item.question&&para(item.question,'warn'),
       answering&&note('原要求、问题和答复会合并成一条意见。'),isEdit?text:para(original),
-      isEdit && attachment.options.length>1 && attachment,
+      attachment?.options.length>1 && attachment,
       replacement&&note('原标记第 '+anchor.step+' 步 → 所选第 '+replacement.step+' 步'),
       kind==='withdraw'&&note('请求送达后，这条意见会从待办中移除。已被读取的内容无法收回。'),
     ],actions)

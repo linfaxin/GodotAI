@@ -221,6 +221,7 @@ export function createReviews(app) {
     const s=app.status
     let p=s.proposal
     if (!p)throw Error('这份提案已结束，请到版本记录查看。')
+    if (app.player.isLoading())throw Error('正在准备试玩，请等待加载完成后再验收。')
     const trial=app.player.previewVersion()
     if (trial && trial!==p.targetVersion)throw Error('正在预览 '+trial+'，请先退出预览，再验收 '+p.targetVersion+'。')
     if (proposalId!==p.proposalId)throw Error('提案已变化，请重新选择要验收的版本。')

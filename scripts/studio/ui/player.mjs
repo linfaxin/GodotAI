@@ -273,5 +273,5 @@ export function createPlayer(app) {
   })
   setInterval(paint,250)
   return { current,status,version,previewVersion,focus,paint,pauseForDrawer,resumeFromDrawer,frame,recoverLast,pump,
-    switchRecording,preview:versionId=>open(versionId,false,true) }
+    isLoading:()=>waiting,switchRecording,preview:versionId=>open(versionId,false,true) }
 }
