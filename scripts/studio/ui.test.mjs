@@ -251,8 +251,35 @@ test('a closed recording reads only the latest requested step and never edits th
   assert.deepEqual(await page.evaluate(()=>reads.slice(-1)),[11])
 })
 
+test('confirming unchanged feedback preserves the whole proposal and its ratings',async t=>{
+  const {page,ledger,items,status,seen}=await fixture(t)
+  const write=(who,kind,data)=>ledger.call(who,{kind,opId:randomUUID(),...data}).applied
+  const members=['跳高','保留移动'].map(text=>write(creator,'add',{
+    sourceVersion:'v12',feedbackId:randomUUID(),revisionId:randomUUID(),text}))
+  const {batchId,epoch}=write(agent,'claim',{versionId:'v12',generation:1,members})
+  write(service,'verify',{batchId,epoch,targetActor:agent.actor,verificationId:'proof',
+    targetVersion:'v13',sourceDigest:'5'.repeat(64),report:{ok:true}})
+  const {proposalId,targetVersion,generation,reviewSeq}=write(agent,'submit',{batchId,epoch,verificationId:'proof'})
+  write(creator,'rate',{proposalId,targetVersion,generation,reviewSeq,feedbackId:members[1].feedbackId,rating:'yes'})
+  const before=items(),proposal=status().proposal
+  await page.click('#feedback')
+  const card=page.locator('[data-feedback-id="'+members[0].feedbackId+'"]')
+  await card.getByText('修改',{exact:true}).click()
+  await page.locator('#content textarea').fill('  跳高  ')
+  await page.getByText('确认改写').click()
+  await page.waitForSelector('#modal',{state:'hidden'})
+  const pending=await page.evaluate(async state=>{
+    const {openJournal}=await import('./outbox.mjs')
+    return (await openJournal(state)).rows()
+  },status())
+  assert.deepEqual(pending,[])
+  assert(!seen.some(q=>q.kind==='edit'))
+  assert.deepEqual(items(),before)
+  assert.deepEqual(status().proposal,proposal)
+})
+
 test('a deliberate position edit only moves one of two comments on the same frame',async t=>{
-  const {page,items}=await fixture(t)
+  const {page,items,seen}=await fixture(t)
   await page.click('#record')
   await page.click('#pause')
   await page.waitForSelector('#pause:text("继续")')
@@ -266,6 +293,10 @@ test('a deliberate position edit only moves one of two comments on the same fram
   await page.waitForFunction(()=>document.querySelector('#queue').innerText.split('现场可读').length===3)
   const [one,other]=items()
   const card=page.locator('[data-feedback-id="'+one.feedbackId+'"]')
+  await card.getByText('修改',{exact:true}).click()
+  await page.getByLabel('反馈现场').selectOption('current')
+  await page.getByText('确认改写').click()
+  await page.waitForSelector('#modal',{state:'hidden'})
   await card.getByText(/^回看 /).click()
   await page.waitForSelector('#content input[type=range]:enabled')
   await page.getByRole('slider').press('ArrowLeft')
@@ -276,6 +307,7 @@ test('a deliberate position edit only moves one of two comments on the same fram
   await page.locator('#modal').waitFor({state:'hidden'})
   await page.waitForFunction(()=>document.querySelector('#queue').innerText.includes('选定位置'))
   const [changed,sibling]=items()
+  assert.equal(seen.filter(q=>q.kind==='edit').length,1)
   assert.equal(changed.anchor.step,11)
   assert.notEqual(changed.revisionId,one.revisionId)
   assert.deepEqual(sibling,other)

@@ -1,4 +1,5 @@
 import {call} from '/api.js'
+import {sameCapture} from '/capture.mjs'
 import {evidenceTask} from './outbox.mjs'
 import {previousReview,reviewHistory} from './reviews.mjs'
 import {$,action,bind,el,row,para,note,textArea,details,clock,explain,modal,closeModal,confirm,toast,problem} from './widgets.mjs'
@@ -275,6 +276,12 @@ export function createFeedback(app) {
         if (body.length>text.maxLength)throw Error('合并后超过 2048 字，请缩短答复或用「修改」改写完整要求。')
       }
       const draft=isEdit?{text:body,anchor:selected()}:null
+      // Even an empty edit would invalidate the whole batch or proposal.
+      if (kind==='edit' && body===original) {
+        const next=draft.anchor
+        if (next===anchor || (sameCapture(next,anchor) && next.timeline===anchor.timeline && next.step===anchor.step))
+          return closeModal()
+      }
       const outcome=await app.db.enqueue(isEdit?'edit':kind,item,draft,tail?.id)
       closeModal()
       if (outcome==='cancelled')toast('已取消未发出的反馈。')
