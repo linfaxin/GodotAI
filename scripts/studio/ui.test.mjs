@@ -217,7 +217,13 @@ test('a follow-up shows the last review and cannot resolve other feedback agains
   await page.getByText(/试玩版本与已采纳版不同/).waitFor()
   assert.equal(await resolve.isDisabled(),true)
   await page.click('#candidate')
+  const currentNote='起步已经合适，只把落地减速提前两帧'
+  await review.locator('textarea').fill(currentNote)
+  await review.getByText('继续改',{exact:true}).click()
   await page.getByText('退回',{exact:true}).click()
+  const confirmation=await review.innerText()
+  assert.ok(confirmation.includes(note))
+  assert.ok(confirmation.includes(currentNote))
   await page.getByText('确认退回重做').click()
   await page.waitForSelector('#candidate',{state:'hidden'})
   assert.equal(items().find(i=>i.feedbackId===other.feedbackId).status,'open')
@@ -437,6 +443,29 @@ test('IndexedDB queues only one copy, receipt loss is idempotent and a conflicti
   assert.deepEqual(result.items.map(i=>[i.text,i.status]),[['other tab','open'],['separate','open']])
   assert.equal(result.rows.length,2)
   assert.ok(result.rows.some(r=>r.after))
+})
+
+test('saving a conflicting text-only edit as a new draft keeps the recording detached',async t=>{
+  const {page,ledger,items}=await fixture(t)
+  await page.click('#record')
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.locator('.draft textarea').fill('跳台太难')
+  await page.click('#send')
+  await page.getByText(/现场可读/).waitFor()
+  await page.getByText('修改',{exact:true}).click()
+  await page.locator('#content textarea').fill('所有跳台都降低一点')
+  await page.getByLabel('反馈现场').selectOption('remove')
+  const [original]=ledger.call(agent,{kind:'list',open:true}).items
+  ledger.call(agent,{kind:'claim',opId:randomUUID(),numbers:[original.number]})
+  await page.getByText('确认改写',{exact:true}).click()
+  await page.getByText('核对冲突').click()
+  await page.getByText('另存草稿',{exact:true}).click()
+  assert.equal(await page.locator('.draft textarea').inputValue(),'所有跳台都降低一点')
+  await page.click('#send')
+  await page.locator('#delivery').filter({hasText:'已送达 2'}).waitFor()
+  assert.ok(items()[0].anchor)
+  assert.equal(items()[1].anchor,null)
 })
 
 test('a missing local recording stops automatic retries and lets the creator send text only',async t=>{

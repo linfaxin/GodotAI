@@ -256,7 +256,8 @@ export function createFeedback(app) {
     const item=show(last.q.feedbackId) || {feedbackId:last.q.feedbackId,sourceVersion:created?.q.sourceVersion||last.sourceVersion}
     const q=last.q
     const prior=chain.find(r=>r.id===last.after)?.q
-    const text=q.text || prior?.text || item.text
+    // Keep text and location from the same edit. A null anchor means text only.
+    const {text,anchor}=q.text ? q : (prior ?? item)
     const node=el('article','card',note((item.number?'#'+item.number+' · ':'')+item.sourceVersion+' · '+verbs[q.kind]+(failed?'需要确认':q.kind==='withdraw'?'待确认':'待同步')),para(text))
     if (failed) {
       node.append(para(failed.error,'warn'))
@@ -264,7 +265,7 @@ export function createFeedback(app) {
         await app.refresh()
         const latest=show(item.feedbackId)
         const keep=async(asNew)=>{
-          if(asNew)await newDraft(q.anchor??prior?.anchor??item.anchor??null,item.sourceVersion,true,text)
+          if(asNew)await newDraft(anchor??null,item.sourceVersion,true,text)
           await app.db.dropConflict(item.feedbackId,failed.id)
           closeModal()
           await refresh()

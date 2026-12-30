@@ -191,7 +191,8 @@ export function createReviews(app) {
       const result=kind==='park'?'搁置':kind==='adopt'&&p.ratings[id]==='yes'?'解决':'保留'
       const manual=p.report.items?.find(c=>c.feedbackId===id)?.verification==='manual'
       return el('article','card',para('#'+item?.number+'　'+item?.text),...previousReview(item?.lastReview),
-        para('本轮 · '+ratingName(p.ratings[id])+' → '+result+(manual?' · 人工验收':'')))
+        para('本轮 · '+ratingName(p.ratings[id])+' → '+result+(manual?' · 人工验收':'')),
+        p.notes[id] && para(p.notes[id]))
     })
     const unchanged=app.items.filter(i=>!p.members.some(m=>m.feedbackId===i.feedbackId)&&['open','clarify','recheck'].includes(i.status))
     const changed=kind==='adopt' && p.report.testChanges?.length>0
