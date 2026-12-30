@@ -1,6 +1,6 @@
 # GodotAI Studio　边玩边提意见，换一个 Agent 也能接着改
 
-[当前实现和测试结果](studio-implementation.zh-CN.md) · [使用指南](../../scripts/studio/README.md) · [模块接口](../../scripts/studio/contract.md)
+[下一阶段方案 · 回看、验收与交接](studio-creator-experience-v4.zh-CN.md) · [当前实现和测试结果](studio-implementation.zh-CN.md) · [使用指南](../../scripts/studio/README.md) · [模块接口](../../scripts/studio/contract.md)
 
 **当前定位为本机内部试用。** 用户在试玩时并发提意见，外部 Agent 分批修改，创作者决定是否采纳。下文的验收目标用于判断何时扩大试用，已通过的场景见实现记录。
 
