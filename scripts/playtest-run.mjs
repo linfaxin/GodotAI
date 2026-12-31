@@ -43,6 +43,14 @@ function interruptible(task, signal) {
   });
 }
 
+function launchBrowser(signal) {
+  const { chromium } = requirePlaytestDependency('playwright');
+  const { executablePath } = resolveBrowserExecutable(chromium, 'chromium');
+  return chromium.launch({ executablePath, headless: true,
+    ...(signal && { handleSIGINT: false, handleSIGTERM: false }),
+    args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+}
+
 async function withPreview(site, input, execute, browser, signal) {
   const script = await buildPlaytestBrowserEntry('cli');
   const viewer = createServer(async (request, response) => {
@@ -78,13 +86,7 @@ async function withPreview(site, input, execute, browser, signal) {
   try {
     await Promise.all([listen(viewer), listen(preview)]);
     signal?.throwIfAborted();
-    if (!browser) {
-      const { chromium } = requirePlaytestDependency('playwright');
-      const { executablePath } = resolveBrowserExecutable(chromium, 'chromium');
-      ownedBrowser = await chromium.launch({ executablePath, headless: true,
-        ...(signal && { handleSIGINT: false, handleSIGTERM: false }),
-        args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
-    }
+    if (!browser) ownedBrowser = await launchBrowser(signal);
     signal?.throwIfAborted();
     const chromium = browser ?? ownedBrowser;
     context = await chromium.newContext({ viewport: { width: 1000, height: 600 },
@@ -139,7 +141,7 @@ async function withPreview(site, input, execute, browser, signal) {
   }
 }
 
-async function readBuild(project, site, entry, captureSource = false, artifactSet = false) {
+export async function readBuild(project, site, entry, captureSource = false, artifactSet = false) {
   const request = await prepareNodeProject({ project, release: path.join(site, 'engine-release.json'),
     ...(entry ? { launch: { kind: 'script', module: entry, export: 'start' } } : {}) },
   { skipPlaytestOutputs: true });
@@ -343,22 +345,45 @@ export async function createPlaytest(project, { site, entry, storage, out, share
   return report;
 }
 
-export async function recordPlaytest(project, { site, entry, input, script: preparedInput, out, feedback, storage, godot, artifactSet = false, sharedEngine = false }) {
+// One test command, one fixed site. Only the last build is retained. Every
+// recording and archived replay still goes through a fresh withPreview context.
+export function withProjectTest(site, verify, run) {
+  return withPlaytestSignal('test', undefined, async signal => {
+    let browser, last;
+    async function prepare(project, entry) {
+      if (!last || last.project !== project || last.entry !== entry) {
+        last = undefined;
+        const build = await readBuild(project, site, entry, true);
+        last = { project, entry, build };
+      }
+      signal.throwIfAborted();
+      browser ??= await launchBrowser(signal);
+      return { build: last.build, browser };
+    }
+    try {
+      return await run({ signal,
+        record: (project, options) => recordGame(project, options, signal, prepare),
+        execute: (_operation, file) => verify(file, { browser, signal }) });
+    } finally { await browser?.close(); }
+  });
+}
+
+export function recordPlaytest(project, options) {
+  return withPlaytestSignal('recording', undefined, signal => recordGame(project, options, signal));
+}
+
+async function recordGame(project, { site, entry, input, script: preparedInput, out, feedback, storage, godot, artifactSet = false, sharedEngine = false }, signal, prepare) {
   const output = path.resolve(out);
   const feedbackNote = feedback ? { text: feedback } : undefined;
   if (feedbackNote) playtestObservationJSON(feedbackNote);
-  const interruption = new AbortController();
-  const { signal } = interruption;
-  const stop = name => interruption.abort(Object.assign(Error('Playtest recording interrupted by ' + name), { signal: name }));
-  process.once('SIGINT', stop);
-  process.once('SIGTERM', stop);
   let outputSession;
   try {
     const script = preparedInput === undefined ? await readPlaytestActions(input) : validatePreparedInput(preparedInput, { ui: true });
     await requireNewPlaytestOutput(output);
     const initialStorage = await readInitialStorage(storage);
     signal.throwIfAborted();
-    const build = await readBuild(project, site, entry, true, !godot && artifactSet);
+    const { build, browser } = prepare ? await prepare(project, entry)
+      : { build: await readBuild(project, site, entry, true, !godot && artifactSet) };
     signal.throwIfAborted();
     if (godot) return await recordWithGodot(build, site, { godot, script, initialStorage, output, feedbackNote, signal, sharedEngine });
     let capture, diagnostics;
@@ -395,7 +420,7 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
           failure ??= error;
           if (settledRecording(termination)) termination = 'recording-unconfirmed';
         }
-      }, undefined, signal);
+      }, browser, signal);
       if (empty) return { ...empty, ok: false, reason: empty.ok ? 'no-new-frames' : empty.reason };
     } catch (error) {
       if (!outputSession) {
@@ -456,16 +481,14 @@ export async function recordPlaytest(project, { site, entry, input, script: prep
       return { ok: false, reason: 'signal-interrupted', signal: error.signal, error: String(error), committedThrough: 0, firstMissing: 1 };
     throw error;
   } finally {
-    process.removeListener('SIGINT', stop);
-    process.removeListener('SIGTERM', stop);
     outputSession?.close();
   }
 }
 
-async function withContinuationSignal(operation, timeout, execute) {
+async function withPlaytestSignal(operation, timeout, execute) {
   const interruption = new AbortController();
-  const signal = AbortSignal.any([interruption.signal, AbortSignal.timeout(timeout)]);
-  const stop = name => interruption.abort(Error('Playtest ' + operation + ' interrupted by ' + name));
+  const signal = timeout === undefined ? interruption.signal : AbortSignal.any([interruption.signal, AbortSignal.timeout(timeout)]);
+  const stop = name => interruption.abort(Object.assign(Error('Playtest ' + operation + ' interrupted by ' + name), { signal: name }));
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   try { return await execute(signal); }
@@ -641,7 +664,7 @@ export async function branchPlaytest(source, { timeline: requestedTimeline, step
   const script = await readPlaytestActions(input);
   checkInputHandoff(inputHandoff, script, step);
   let skipped;
-  const result = await withContinuationSignal('branch', timeout, signal =>
+  const result = await withPlaytestSignal('branch', timeout, signal =>
     publishPlaytestCopy(source, output, async archive => {
       archive.requireContinuable();
       const window = archive.branchWindow(retentionSeconds === undefined ? undefined : retentionSeconds * archive.header.contract.tickRate);
@@ -713,7 +736,7 @@ export async function stepPlaytest(source, { timeline: requestedTimeline, from, 
   if (renderProps !== undefined && !checkRender) throw Error('--render-props requires --check-render');
   if (checkRender && (script.kind !== 'manual' || godot)) throw Error('--check-render requires manual Web steps');
   const requestedScene = renderProps === undefined ? undefined : stepSceneQuery({}, renderProps);
-  return withContinuationSignal('step', timeout, async signal => {
+  return withPlaytestSignal('step', timeout, async signal => {
     const check = () => signal.throwIfAborted();
     if (!trialRequested) assertNoPlaytestSwap(main);
     const trial = trialRequested && (directSwap || hasPlaytestSwap(main)) ? readPlaytestDryRun(main, { check }) : undefined;

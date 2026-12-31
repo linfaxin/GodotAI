@@ -80,8 +80,15 @@ export function Text({ x, y, text, color, fontSize }: {
 
 const keyNames = {
   ArrowLeft: 'KEY_LEFT', ArrowRight: 'KEY_RIGHT', ArrowUp: 'KEY_UP', ArrowDown: 'KEY_DOWN',
-  KeyA: 'KEY_A', KeyD: 'KEY_D', KeyW: 'KEY_W', KeyS: 'KEY_S',
-  KeyJ: 'KEY_J', KeyR: 'KEY_R', Space: 'KEY_SPACE', Enter: 'KEY_ENTER',
+  KeyA: 'KEY_A', KeyB: 'KEY_B', KeyC: 'KEY_C', KeyD: 'KEY_D', KeyE: 'KEY_E',
+  KeyF: 'KEY_F', KeyG: 'KEY_G', KeyH: 'KEY_H', KeyI: 'KEY_I', KeyJ: 'KEY_J',
+  KeyK: 'KEY_K', KeyL: 'KEY_L', KeyM: 'KEY_M', KeyN: 'KEY_N', KeyO: 'KEY_O',
+  KeyP: 'KEY_P', KeyQ: 'KEY_Q', KeyR: 'KEY_R', KeyS: 'KEY_S', KeyT: 'KEY_T',
+  KeyU: 'KEY_U', KeyV: 'KEY_V', KeyW: 'KEY_W', KeyX: 'KEY_X', KeyY: 'KEY_Y',
+  KeyZ: 'KEY_Z',
+  Space: 'KEY_SPACE', Enter: 'KEY_ENTER',
+  Digit0: 'KEY_0', Digit1: 'KEY_1', Digit2: 'KEY_2', Digit3: 'KEY_3', Digit4: 'KEY_4',
+  Digit5: 'KEY_5', Digit6: 'KEY_6', Digit7: 'KEY_7', Digit8: 'KEY_8', Digit9: 'KEY_9',
   // These bindings are sampled by the capture host rather than Godot Key.
   'Gamepad0.Button0': null, 'Gamepad0.Button13': null, 'Gamepad0.Button14': null, 'Gamepad0.Button15': null,
 } as const;
@@ -131,6 +138,8 @@ function keyboard(actions: Actions, godot: { Key: NativeKeys }) {
       const previous = sources.get(key ?? code);
       if (previous !== undefined)
         throw Error('GAME_KEY ' + path + ' ' + code + ' conflicts with ' + previous + '. Choose another key.');
+      if (sources.size >= 32)
+        throw Error('GAME_COUNT /actions Bind at most 32 keyboard and gamepad controls in total.');
       sources.set(key ?? code, path);
       keys[code] = action;
       if (key !== undefined) native.set(key, action);

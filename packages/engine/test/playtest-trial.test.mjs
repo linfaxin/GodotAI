@@ -210,3 +210,20 @@ test('trial-only forced mouse release preserves DOM focus and waits for a real r
   host.editorFocus(false);
   assert.deepEqual(packets.map(p=>p[1]),['mouseup','pointerup']);
 });
+
+test('returning to an interactive game restores keyboard focus only from the empty document body',async t=>{
+  const win=Object.assign(new EventTarget(),{navigator:{},screen:{width:400,height:200}});
+  const doc=Object.assign(new EventTarget(),{defaultView:win,body:{},visibilityState:'visible',hasFocus:()=>true});
+  const canvas=Object.assign(new EventTarget(),{ownerDocument:doc,style:{},focus(){doc.activeElement=canvas;},
+    getBoundingClientRect:()=>({left:0,top:0,width:400,height:200})});
+  const host=createInputHost({canvas,geometry:{width:400,height:200,dpr:1,epoch:1},
+    sendInput(){},sendState(){}});
+  t.after(()=>host.dispose());
+  const editor={};
+  doc.activeElement=editor;
+  win.dispatchEvent(new Event('focus'));
+  assert.equal(doc.activeElement,editor);
+  doc.activeElement=doc.body;
+  win.dispatchEvent(new Event('focus'));
+  assert.equal(doc.activeElement,canvas);
+});

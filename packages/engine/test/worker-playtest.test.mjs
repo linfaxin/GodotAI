@@ -6,11 +6,11 @@ import {PLAYTEST_CHANNEL} from '../dist/playtest/game.js';
 import {createRuntimeBinding} from '../dist/runtime-host.js';
 
 const packet=fields=>({channel:PLAYTEST_CHANNEL,...fields});
-function playtest(purpose){
+function playtest(purpose,now){
   const outgoing=[];
   let status, startupComplete=false;
   const runtime=createWorkerPlaytest(purpose,{
-    status:()=>status,startupComplete:()=>startupComplete,post:value=>{outgoing.push(value);return true;},
+    now,status:()=>status,startupComplete:()=>startupComplete,post:value=>{outgoing.push(value);return true;},
   });
   return {runtime,outgoing,setStatus:value=>{status=value;},finishStartup:()=>{startupComplete=true;},
     command:(command,request,deliver=()=>true,fields={})=>runtime.command(packet({command,request,...fields}),deliver),
@@ -253,4 +253,53 @@ test('a Native Store shares Worker capture and restore ownership without a rende
   assert.equal(send('record',5),false);
   assert(!channel.emit(packet({kind:'frame'})));
   assert.deepEqual(commands,['restore-checkpoint','takeover']);
+});
+
+test('startup drawing is scoped to a confirmed paused capture, with local expiry and V1/V2 receipts',()=>{
+  let time=0;
+  const h=playtest('capture',()=>time),owner={};
+  h.setStatus({identity:owner,ready:true});
+  const draw=()=>h.runtime.canDraw();
+  const limit=(covered,fields={})=>h.command('capture-presentation',4,()=>assert.fail('forwarded to driver'),{captureId:1,covered,...fields});
+  assert(h.command('record',1));
+  assert(h.event({kind:'ack',command:'record',request:1},owner));
+  assert(!limit(true));
+  assert(draw());
+  assert(h.event({kind:'ack',command:'pause-capture',capturePaused:true},owner));
+  assert(!limit(true,{captureId:2}));
+  assert(limit(true,{contractVersion:2}));
+  assert.deepEqual(h.outgoing.at(-1),packet({kind:'ack',command:'capture-presentation',captureId:1,request:4,contractVersion:2}));
+  assert(!draw());
+  time=200;
+  assert(draw());
+  assert(!draw());
+  time=5000;
+  assert(draw()&&draw());
+  assert(limit(true));
+  assert(!('contractVersion' in h.outgoing.at(-1)));
+  assert(!draw());
+  assert(limit(false)&&draw());
+  assert(limit(true)&&!draw());
+  assert(h.command('resume-capture',5,()=>true,{captureId:1}));
+  assert(draw());
+  assert(h.event({kind:'ack',command:'resume-capture',capturePaused:false},owner));
+  assert(!limit(true));
+  assert(h.event({kind:'ack',command:'capture-state',captureStatus:'paused'},owner));
+  assert(limit(true)&&!draw());
+  h.runtime.withdraw(owner);
+  assert(draw()&&!limit(true));
+});
+
+test('manual and ended recordings do not retain startup limits',()=>{
+  for(const manual of [false,true]){
+    const h=playtest('capture',()=>10),owner={};
+    h.setStatus({identity:owner,ready:true});
+    assert(h.command('record',1));
+    assert(h.event({kind:'ack',command:'record',request:1,manual},owner));
+    if(!manual)assert(h.event({kind:'ack',command:'pause-capture',capturePaused:true},owner));
+    assert.equal(h.command('capture-presentation',2,()=>assert.fail(),{captureId:1,covered:true}),!manual);
+    assert.equal(h.runtime.canDraw(),manual);
+    assert(h.event({kind:'capture-ended',reason:'step-capacity'},owner));
+    assert(h.runtime.canDraw());
+  }
 });

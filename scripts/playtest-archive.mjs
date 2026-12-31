@@ -9,9 +9,10 @@ import { parseArgs } from 'node:util';
 import {
   MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchive, playtestDigest, playtestExcerptJSON,
 } from '../packages/engine/dist/playtest/archive.js';
+export { PlaytestArchive, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { readPlaytestFrameHit, readPlaytestHitPoint } from '../packages/engine/dist/playtest/frame-hit.js';
 import { summarizeStoreResults } from '../packages/engine/dist/playtest/store-plan.js';
-import { playtestJSON } from '../packages/engine/dist/playtest/game.js';
+import { playtestJSON, readPlaytestStoreField } from '../packages/engine/dist/playtest/game.js';
 import {
   materializePlaytest, publishPlaytestArtifact, publishPlaytestClip, publishPlaytestCopy, requireNewPlaytestOutput,
   withPlaytestArchiveCopy, writePlaytestArchive,
@@ -24,6 +25,9 @@ import { parsePlaytestActions, playtestArgumentError, readCandidateChecks, readP
 import { matchesRootPoint, sceneQuery, verifiedScene } from './playtest-render.mjs';
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
+
+export { publishPlaytestClip, readPlaytestStoreField, parsePlaytestActions, readCandidateChecks };
+export { compatiblePlaytestCandidate } from '../packages/engine/dist/playtest/game.js';
 
 const withDryRun = (result, trial) => trial ? { ...result, ...dryRunOutput(trial) } : result;
 
@@ -237,7 +241,9 @@ Only inline test steps accept {click: "id"} with project uiTargets/uiHit. Ordina
 Use Store paths (/count) with frame query and until, full frame paths (/store/count) with test checks.
 
 godotai-playtest inspect FILE [--dry-run]
-godotai-playtest frames|observations|materialize FILE [path or destination] [first] [last]
+godotai-playtest frames FILE TIMELINE FIRST [LAST]
+godotai-playtest observations FILE TIMELINE [AFTER_ID]
+godotai-playtest materialize FILE DESTINATION
 godotai-playtest frame list FILE [--timeline ID] [--from N] [--to N] [--from-frame-id ID] [--to-frame-id ID] [--limit N] [--dry-run]
 godotai-playtest frame query FILE (--step N | --frame-id ID) [--timeline ID] [--field JSON_POINTER] [--dry-run]
 godotai-playtest frame hit FILE --point X,Y [--step N | --frame-id ID] [--timeline ID] [--godot EXECUTABLE] [--timeout MS] [--dry-run]
@@ -298,6 +304,12 @@ function retentionOption(values) {
   const seconds = integerOption(values, 'retain-seconds');
   if (seconds !== undefined && ![0, 10, 30, 60].includes(seconds)) throw playtestArgumentError('Expected 0, 10, 30, or 60 for --retain-seconds');
   return seconds;
+}
+
+// Studio is copied separately into the kit. Keep the compiler in this bundle.
+export async function compileStudioGame(site) {
+  const { readBuild } = await import('./playtest-run.mjs');
+  return readBuild(path.resolve('game'), site, 'src/start.ts', true);
 }
 
 async function executePlaytest(operation, filename, args) {
@@ -753,9 +765,9 @@ async function main([operation, filename, ...args]) {
     const { values } = parseArgs({ args, options: { site: { type: 'string' }, out: { type: 'string' } } });
     if (!filename || !values.site || !values.out) throw playtestArgumentError('test requires TESTS.json --site DIRECTORY --out NEW_DIR');
     const { runProjectPlaytests } = await import('./playtest-project-tests.mjs');
-    const { recordPlaytest } = await import('./playtest-run.mjs');
-    const result = await runProjectPlaytests(filename, { ...values, execute: executePlaytest,
-      record: recordPlaytest, withSnapshot: withPlaytestSnapshot, addFeedback: addFeedbackToFrame });
+    const { withProjectTest } = await import('./playtest-run.mjs');
+    const result = await withProjectTest(values.site, verifyPlaytestArchive, batch =>
+      runProjectPlaytests(filename, { ...values, ...batch, withSnapshot: withPlaytestSnapshot, addFeedback: addFeedbackToFrame }));
     console.log(JSON.stringify(result));
     if (!result.ok) process.exitCode = 1;
     return;

@@ -282,6 +282,25 @@ test('a changed revision between inspection and claim is rejected before allocat
   assert.equal(file.prepare("SELECT 1 FROM sqlite_schema WHERE name='capture_owner'").get(), undefined);
 });
 
+test('browser add-feedback retries a stable note ID without changing another note on that frame', async t => {
+  const { id, connect } = fixture(t);
+  const writer = await connect();
+  const grant = await writer.claimCapture(id, original);
+  await writer.append('original', [frame(1)], id, 0, grant);
+  const first = await writer.addFeedback(id, { timeline: 'original', step: 1 }, 'earlier');
+  const anchor = { timeline: 'original', step: 1, frameId: first.frameId };
+  const noteId = crypto.randomUUID();
+  const write = (text = 'later') => writer.addFeedback(id, anchor, text, undefined, noteId);
+  const receipt = await write();
+  assert.equal(receipt.feedbackId, noteId);
+  assert.notEqual(first.feedbackId, noteId);
+  assert.deepEqual(await write(), receipt);
+  await assert.rejects(write('different'), { code: 'feedback_conflict' });
+  const next = await writer.append('original', [frame(2)], id, 0, grant);
+  assert.equal(next.through, 2);
+  assert.deepEqual(await write(), receipt);
+});
+
 test('live notes preserve ownership but changed content with the same frame ID, step and revision fails', async t => {
   const { id, connect, file, readOwner } = fixture(t);
   const writer = await connect();

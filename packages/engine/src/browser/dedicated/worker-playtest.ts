@@ -10,7 +10,10 @@ type Packet=Record<string,unknown>;
 type CaptureCommand='record'|'takeover';
 type DrawCommand='view-frame'|'restore-checkpoint'|'present-parked'|'rollback-checkpoint';
 type Operation={command:CaptureCommand|DrawCommand;request:number;owner:object|undefined};
-type ActiveCapture={id:number;owner:object;manual:boolean;physical:boolean};
+type ActiveCapture={
+  id:number;owner:object;manual:boolean;physical:boolean;
+  paused?:boolean;drawLimit?:{until:number;next:number};
+};
 type ParkedProbe={
   step:number;owner:object;after?:number;proof?:ParkedDrawProof;
   capture?:ActiveCapture;
@@ -103,6 +106,20 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
     return sent;
   }
   return {
+    // Limit only the old, paused capture during a second instance's startup.
+    // Keep occasional draws so native draw credit settles without a large jump.
+    canDraw() {
+      const limit=activeCapture?.drawLimit;
+      if(!activeCapture||!limit)return true;
+      const time=now();
+      if(time>=limit.until||!isCurrent(activeCapture.owner)){
+        activeCapture.drawLimit=undefined;
+        return true;
+      }
+      if(time<limit.next)return false;
+      limit.next=time+200;
+      return true;
+    },
     // A probe observes the next verified park or manual step and has one draw.
     armParkedProbe(step:number) {
       const status=options.status();
@@ -152,6 +169,23 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         &&(!activeCapture||activeCapture.owner!==owner||activeCapture.manual||value.captureId!==activeCapture.id)){
         reject(command,request,'capture-not-active');return false;
       }
+      if(command==='capture-presentation'){
+        const {captureId,covered,contractVersion}=value;
+        if(purpose!=='capture'||!owner||!activeCapture||activeCapture.owner!==owner||
+           activeCapture.manual||activeCapture.id!==captureId||typeof covered!=='boolean'||(covered&&!activeCapture.paused)){
+          reject(command,request,'capture-presentation-unavailable');return false;
+        }
+        // Do not forward this hint to game code. A failed reply must never leave a limit set.
+        activeCapture.drawLimit=undefined;
+        const sent=options.post({channel:PLAYTEST_CHANNEL,kind:'ack',command,request,captureId,
+          ...(contractVersion===2&&{contractVersion})});
+        if(sent&&covered){
+          const time=now();
+          activeCapture.drawLimit={until:time+5000,next:time+200};
+        }
+        return sent;
+      }
+      if(activeCapture&&(command==='resume-capture'||command==='end-recording'))activeCapture.drawLimit=undefined;
       if(captureCommand(command)){
         if(!status?.ready||(command==='record'&&purpose!=='capture')||purpose==='verify'){
           reject(command,request,'playtest-recording-unavailable');return false;
@@ -264,8 +298,14 @@ export function createWorkerPlaytest(purpose:'capture'|'verify'|undefined,option
         activeCapture=undefined;
         return ended;
       }
-      if(value.kind==='capture-state-changed'||value.kind==='ack'&&captureSessionCommand(value.command))
-        return !!activeCapture&&activeCapture.owner===owner&&options.post({...value,captureId:activeCapture.id});
+      if(value.kind==='capture-state-changed'||value.kind==='ack'&&captureSessionCommand(value.command)){
+        if(!activeCapture||activeCapture.owner!==owner)return false;
+        if(value.kind==='ack'&&(value.command==='pause-capture'||value.command==='resume-capture'||value.command==='capture-state')){
+          activeCapture.paused=value.capturePaused===true||value.captureStatus==='paused';
+          if(!activeCapture.paused)activeCapture.drawLimit=undefined;
+        }
+        return options.post({...value,captureId:activeCapture.id});
+      }
       if(response&&value.command==='end-recording'&&value.kind==='ack'&&activeCapture){
         const captureId=activeCapture.id;
         activeCapture=undefined;

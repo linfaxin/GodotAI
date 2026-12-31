@@ -81,7 +81,7 @@ async function installTools(scratch, tools) {
   await rename(path.join(scratch, 'node_modules'), path.join(tools, 'node_modules'));
   for (const name of ['site.mjs', 'play.mjs'])
     await copyFile(path.join(import.meta.dirname, name), path.join(tools, name));
-  for (const name of ['godotjs', 'godotai-playtest'])
+  for (const name of ['godotjs', 'godotai-playtest', 'godotai-studio'])
     run(tools, path.join(tools, 'node_modules/.bin', name), ['help']);
   run(tools, process.execPath, ['--input-type=module', '-e',
     "import './site.mjs'; import { transformSync } from 'esbuild'; transformSync('let x: number', { loader: 'ts' })"]);
@@ -118,6 +118,7 @@ export async function buildKit(site, out) {
       for (const name of ['AGENTS.md', 'tests/jump.json'])
         await copyFile(path.join(import.meta.dirname, 'starter', name), path.join(starter, name));
       const stagedSite = path.join(out, 'site');
+      await copyFile(path.join(root,'scripts/studio/README.md'),path.join(out,'STUDIO.md'));
       await stageSite(site, stagedSite);
       await prepareStarter(stagedSite, path.join(starter, 'game'));
       await installTools(scratch, path.join(out, 'tools'));

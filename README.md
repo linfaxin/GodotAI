@@ -26,6 +26,7 @@ Build the editor, export templates and resource importer against **Godot 4.8-sta
 
 The [GodotAI product strategy](docs/product-strategy.zh-CN.md) describes the playtest-centered creation workbench, the toolchain for third-party platforms, and how to validate each stage.
 The [Agent Kit guide](scripts/agent-kit/README.md) covers packaging the offline Store Jump starter, testing it in Chromium and handing the project to another session.
+The [GodotAI Studio guide](scripts/studio/README.md) covers recording a playtest, sending several suggestions at once and reviewing a change from an external agent. See the [Studio integration record](docs/design/studio-implementation.zh-CN.md) for supported projects and verification.
 The [reviewed runtime properties and Summer API plan V2](docs/design/runtime-properties-and-summer-api-v2.zh-CN.md) defines typed exported scalar access, the Summer operation subset, implementation contracts, parallel work packages and real Playground validation gates.
 See the Playground guide for current API coverage and instructions for replaying the verified lifecycle demo. The console design records the initial implementation and its browser acceptance. [API coverage](apps/playground/README.md#agent-tools) · [Lifecycle demo](apps/playground/README.md#lifecycle-events) · [Console design](docs/design/playground-api-console.zh-CN.md)
 The [next-stage proposal](docs/engine-next-stage.zh-CN.md) describes how to evaluate a fresh agent taking over a game, alongside the technical criteria for independent platform integration.

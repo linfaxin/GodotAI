@@ -806,6 +806,10 @@ async function runWorker(boot: WorkerBoot, scope: RuntimeScope): Promise<void> {
         if(lease.active&&presentation)playtest.rendered(serial,iteration,presentation.geometry.epoch);
       };
       module = value; installPresentationHooks(value, presentation!, supportsInteraction ? capture.frame : undefined);
+      if (boot.configuration.presentationBackend === 'direct' && boot.configuration.playtestPurpose === 'capture') {
+        const prior = value.godotWorkerDrawAllowed;
+        value.godotWorkerDrawAllowed = () => prior?.() !== false && playtest.canDraw();
+      }
       if (declaresObservation) {
         removeObservationHooks?.();
         removeObservationHooks = installRuntimeObservationHooks(value, () => {

@@ -279,7 +279,12 @@ export function createInputHost(options: InputHostOptions) {
     } else editorFocus(false);
     forward('window',event);
   });
-  on(window,'focus',event => { editorFocus(true); forward('window',event); });
+  on(window,'focus',event => {
+    editorFocus(true);
+    // Refocusing a game iframe can leave keyboard events on body. Preserve focused controls.
+    if (document.activeElement === document.body) canvas.focus({preventScroll:true});
+    forward('window',event);
+  });
   on(document,'visibilitychange',() => {
     if (document.visibilityState==='hidden') { releaseHeld(); clearGamepads(); }
     sendState({visible:document.visibilityState !== 'hidden'});

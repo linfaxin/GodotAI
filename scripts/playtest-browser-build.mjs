@@ -7,6 +7,7 @@ export const requirePlaytestDependency = createRequire(new URL('package.json', p
 const entries = {
   cli: 'src/playtest-cli.ts',
   player: 'src/playtest-bundle-player.ts',
+  studio: 'src/studio-runtime.ts',
   'playtest-archive.worker': 'src/playtest-archive.worker.ts',
 };
 

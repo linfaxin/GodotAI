@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -22,8 +22,8 @@ try {
   const { build } = requirePlaytestDependency('esbuild');
   const bin = path.join(scripts, 'playtest-archive.mjs');
   await build({
-    entryPoints: [fileURLToPath(new URL('playtest-archive.mjs', import.meta.url))],
-    outfile: bin, bundle: true, platform: 'node', target: 'node24', format: 'esm', packages: 'external',
+    entryPoints: ['playtest-archive.mjs', 'agent-kit/site.mjs'].map(name => fileURLToPath(new URL(name, import.meta.url))),
+    outbase: import.meta.dirname, outdir: scripts, outExtension: { '.js': '.mjs' }, bundle: true, platform: 'node', target: 'node24', format: 'esm', packages: 'external',
     external: ['../apps/playground/scripts/serve.mjs'],
     plugins: [{ name: 'bundled-engine-sdk', setup(context) {
       context.onResolve({ filter: /^@godot-js\/engine\// }, ({ path: name }) => {
@@ -34,15 +34,20 @@ try {
     } }],
   });
   await chmod(bin, 0o755);
+  await cp(new URL('studio/', import.meta.url), path.join(scripts, 'studio'), {
+    recursive: true, filter: source => !source.endsWith('.test.mjs') && !source.endsWith('-live.mjs'),
+  });
+  await chmod(path.join(scripts, 'studio/cli.mjs'), 0o755);
+  await copyFile(new URL('playtest-browser-build.mjs', import.meta.url), path.join(scripts, 'playtest-browser-build.mjs'));
   for (const name of ['serve.mjs', 'playtest-player.html', 'playtest-bundle.html'])
     await copyFile(new URL('scripts/' + name, playtestApplication), path.join(app, 'scripts', name));
-  await Promise.all(['cli', 'player', 'playtest-archive.worker'].map(async name =>
+  await Promise.all(['cli', 'player', 'studio', 'playtest-archive.worker'].map(async name =>
     writeFile(path.join(app, 'playtest-bundles', name + '.js'), await buildPlaytestBrowserEntry(name))));
   await writeFile(path.join(app, 'playtest-bundles', 'native.js'), await buildPlaytestNativeDriver());
   const { ['@godot-js/engine']: _engine, ...compilerDependencies } = projectTools.dependencies;
   const manifest = { name: '@godot-js/playtest', version: engine.version, type: 'module', license: 'MIT',
     description: 'Controlled GodotAI playtest archives and deterministic project regression tests',
-    engines: { node: '>=24' }, bin: { 'godotai-playtest': 'scripts/playtest-archive.mjs' },
+    engines: { node: '>=24' }, bin: { 'godotai-playtest': 'scripts/playtest-archive.mjs', 'godotai-studio': 'scripts/studio/cli.mjs' },
     dependencies: { ...compilerDependencies, playwright: playground.devDependencies.playwright,
       '@sqlite.org/sqlite-wasm': playground.dependencies['@sqlite.org/sqlite-wasm'] },
   };

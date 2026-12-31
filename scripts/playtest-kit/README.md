@@ -13,6 +13,12 @@ echo "$OUT"
 godotai-playtest help
 ```
 
+## 批量回归
+
+在游戏工程根目录运行 `godotai-playtest test tests/jump.json --site "$FULL" --out "$OUT/tests"`。命令会新建输出目录，每个用例生成独立归档，汇总结果见 `result.json`。同一次命令中，连续使用相同工程和入口的用例共用编译结果。运行期间保持源码和站点不变，改完后用新目录再次执行。
+
+每次录制与重演都有独立的浏览器上下文和游戏实例。输入和初始存档按用例读取。普通断言失败后继续下一例，中断命令则保留已提交的结果并停止后续用例。
+
 ## 复用同一版本的运行资产
 
 默认创建可独立转交的压缩归档。重复录制可在 `create` 或 `record` 上加 `--shared-engine`。缓存根目录由 `GODOTAI_ENGINE_CACHE` 指定，默认是用户主目录的 `.cache/godotai/engine`。以下例子在同一个终端创建共享归档并导出可移交的完整副本。

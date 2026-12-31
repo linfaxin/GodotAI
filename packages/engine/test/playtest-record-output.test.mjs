@@ -83,12 +83,14 @@ test('project assertions share the verified snapshot and annotate only their ori
   let source, ids, replacement;
   const report = await runProjectPlaytests(manifest, {
     site: directory, out: path.join(directory, 'output'), withSnapshot: withPlaytestSnapshot,
-    async execute(operation, filename, args) {
-      if (operation === 'record') {
-        source = args[args.indexOf('--out') + 1];
-        ids = await writeThreeFrameFixture(source);
-        return { ok: true, committedThrough: 3, frameId: ids[3] };
-      }
+    async record(project, { input, out }) {
+      assert.equal(project, path.join(directory, 'project.json'));
+      assert.equal(input, path.join(directory, 'input.json'));
+      source = out;
+      ids = await writeThreeFrameFixture(source);
+      return { ok: true, committedThrough: 3, frameId: ids[3] };
+    },
+    async execute(operation, filename) {
       assert.equal(operation, 'verify');
       assert.notEqual(filename, source);
       replacement = await replaceFinalFrame(source, 99);
@@ -122,9 +124,11 @@ test('project and suite verification reject a content-identical head replacement
     rounds: [{ id: 'next', candidate: 'candidate.json', assertion: 'counted', checks: countChecks, feedback: 'use original frame' }] }));
   const options = {
     site: directory, withSnapshot: withPlaytestSnapshot,
-    async execute(operation, filename, args) {
+    execute(operation, filename, args) {
       assert.equal(operation, 'record');
-      const source = args[args.indexOf('--out') + 1];
+      return options.record(filename, { out: args[args.indexOf('--out') + 1] });
+    },
+    async record(project, { out: source }) {
       const frameId = (await writeThreeFrameFixture(source))[3];
       assert.notEqual(await replaceFinalFrame(source, 3), frameId);
       return { ok: true, committedThrough: 3, frameId };
@@ -1237,5 +1241,39 @@ test('initial plan resolves step and ID on an existing recording and rejects a p
     assert.equal(plan.results[1].hit.target, null);
     assert.equal(plan.results[2].render.step, 0);
     assert.match(plan.results[3].error.message, /point differs/);
+  }
+});
+
+test('interrupting a project test keeps the capture and skips later cases', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'playtest-interrupt-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'tests.json');
+  await writeFile(file, JSON.stringify({ version: 1, tests: ['first', 'second'].map(name => ({
+    name, project: 'game', input: 'input.json', storage: 'save.json', checks: countChecks,
+  })) }));
+  for (const stage of ['record', 'verify', 'between']) {
+    const stop = new AbortController();
+    const report = await runProjectPlaytests(file, {
+      out: path.join(directory, stage), signal: stop.signal,
+      async record(_, { storage }) {
+        assert.equal(storage, path.join(directory, 'save.json'));
+        if (stage === 'record') return { ok: false, committedThrough: 1, signal: 'SIGTERM' };
+        return { ok: true, committedThrough: 1 };
+      },
+      async execute() {
+        if (stage === 'verify') stop.abort(Error('interrupted'));
+        return { ok: true };
+      },
+      async withSnapshot(name, use) {
+        await use(name, { frameTarget: () => ({ frameId: 'frame', frame: { store: { count: 4 } } }) });
+        if (stage === 'between') stop.abort();
+      },
+    });
+    assert.equal(report.ok, false);
+    assert.equal(report.tests.length, 1);
+    const [first] = report.tests;
+    assert.equal(first.ok, stage === 'between');
+    assert.equal(first.archive, path.join(directory, stage, 'first.godotrecord'));
+    if (stage === 'verify') assert.equal(first.error, 'interrupted');
   }
 });
