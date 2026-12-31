@@ -61,7 +61,7 @@ export class Journal {
     return this.tx(null,(all,s) => {
       const rows = new Map(all.map(v => [v.id,v]))
       const conflicts = []
-      let count = 0
+      const added = []
       for (const draft of drafts) {
         const d = rows.get(draft.id)
         if (!d) continue
@@ -74,9 +74,9 @@ export class Journal {
         s.add(job(q,d))
         s.delete(d.id)
         rows.delete(d.id)
-        count++
+        added.push(q)
       }
-      return {count,conflicts}
+      return {count:added.length,added,conflicts}
     })
   }
   // An edit of a queued operation depends on the precise previous receipt. Never
@@ -132,6 +132,7 @@ export class Journal {
         if (r.type==='evidence' && r.feedbackId===item.feedbackId &&
             (r.noteId!==item.noteId || item.status==='withdrawn')) s.delete(r.id)
       if (task) s.put(task)
+      return item
     })
   }
   // A stale response cannot recreate evidence already removed in another tab.
@@ -149,11 +150,9 @@ export class Journal {
   }
 }
 
-// An edited opinion still needs the original recording note and its exact text.
-export async function evidenceTask(item,call,created=Date.now()) {
-  const {feedbackId,noteId,noteRevisionId:revisionId}=item
-  const source=revisionId===item.revisionId?item:await call({kind:'show',feedbackId,revisionId})
-  return {id:noteId,type:'evidence',created,feedbackId,revisionId,noteId,text:source.text,anchor:source.anchor}
+export function evidenceTask(item,created=Date.now()) {
+  const {feedbackId,noteId,noteRevisionId:revisionId,anchor}=item
+  return {id:noteId,type:'evidence',created,feedbackId,revisionId,noteId,anchor}
 }
 
 function job(q,draft) {
@@ -169,7 +168,7 @@ function job(q,draft) {
   return {...row,type:'job',q,started:false}
 }
 
-export async function flushJobs(db,call) {
+export async function flushJobs(db,call,onReceipt) {
   const rows = await db.rows()
   const ready = rows.filter(r=>r.type==='job' && !r.after && !r.error)
   let sent = 0, conflicts = 0, transient
@@ -178,23 +177,27 @@ export async function flushJobs(db,call) {
     while (ready.length) {
       const job=await db.begin(ready.shift().id)
       if (!job) continue
+      // Bound this local write and receipt lookup. A timeout can follow a commit,
+      // so keep the started job and reconcile the same operation on retry.
+      const signal=AbortSignal.timeout(2000)
       try {
         let result
         if (job.started) {
-          try { result=await call({kind:'operation',opId:job.id}) }
+          try { result=await call({kind:'operation',opId:job.id},signal) }
           catch (e) { if (e.code!=='not_found') throw e }
         }
         // A busy receipt reserves the exact request, but does not apply it.
-        if (!result || result.outcome==='unknown' || result.rejected?.code==='busy') result=await call(job.q)
+        if (!result || result.outcome==='unknown' || result.rejected?.code==='busy') result=await call(job.q,signal)
         if (result.outcome === 'rejected') throw Object.assign(Error(result.rejected.message),result.rejected)
         const {applied,current=applied}=result
         const needsNote=current.noteId && current.noteId===applied.noteId && !current.evidence &&
           current.status!=='withdrawn' && (job.q.kind==='restore' || current.noteRevisionId===applied.revisionId)
-        const task=needsNote?await evidenceTask(applied,call,job.created):null
-        await db.receipt(job.id,result,task)
+        const task=needsNote?evidenceTask(applied,job.created):null
+        const item=await db.receipt(job.id,result,task)
+        if (item)onReceipt?.(item,job.q)
         sent++
       } catch (error) {
-        if (retryable(error)) { transient=error; return }
+        if (signal.aborted || retryable(error)) { transient=error; return }
         await db.patch(job.id,{error:error.message,code:error.code})
         conflicts++
       }

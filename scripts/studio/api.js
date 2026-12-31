@@ -2,13 +2,13 @@ import {grantFor,captureNotes} from './capture.mjs';
 // Only the creator origin can read this session. Never give game frames a URL token or a cookie.
 let pairing;
 const storageKey = 'godotai.studio.session';
-async function session() {
+async function session(signal) {
   const cached = sessionStorage.getItem(storageKey);
   if (cached) {
     const current=JSON.parse(cached);
     let live;
-    try { live=await (await fetch('/instance',{cache:'no-store',redirect:'error'})).json(); }
-    catch { throw Object.assign(Error('本机服务未连接'),{code:'unavailable'}); }
+    try { live=await (await fetch('/instance',{cache:'no-store',redirect:'error',signal})).json(); }
+    catch { signal?.throwIfAborted(); throw Object.assign(Error('本机服务未连接'),{code:'unavailable'}); }
     if (live.instance===current.instance && current.origin===location.origin) return current;
     sessionStorage.removeItem(storageKey);
   }
@@ -38,23 +38,24 @@ async function session() {
   }).finally(()=>{pairing=null;});
   return pairing;
 }
-async function post(endpoint,body) {
-  const current = await session();
+async function post(endpoint,body,signal) {
+  const current = await session(signal);
   let reply;
   try {
     reply = await fetch(endpoint,{method:'POST',headers:{'X-Studio-Session':current.token},
-      body,credentials:'omit',redirect:'error',cache:'no-store'});
-  } catch(e) { throw Object.assign(Error('本机服务未连接'),{code:'unavailable'}); }
+      body,signal,credentials:'omit',redirect:'error',cache:'no-store'});
+  } catch { signal?.throwIfAborted(); throw Object.assign(Error('本机服务未连接'),{code:'unavailable'}); }
   if (reply.status===401) {
     sessionStorage.removeItem(storageKey);
     throw Object.assign(Error('请重新连接本机服务'),{code:'unavailable'});
   }
+  if (reply.ok && endpoint==='/replay') return new File([await reply.blob()],'delivered.godotrecord');
   const data = await reply.json();
   if (!reply.ok) throw Object.assign(Error(data.message),data);
   return data;
 }
-export const call = q => post('/call',JSON.stringify(q));
-export const playerBase = async versionId => (await call({kind:'player',versionId})).base;
+export const call = (q,signal) => post('/call',JSON.stringify(q),signal);
+export const playerBase = async (versionId,signal) => (await call({kind:'player',versionId},signal)).base;
 export const bindCapture=runtime=>grantFor(runtime,call);
 export function upload(file,notes,grant) {
   const header = new TextEncoder().encode(JSON.stringify(captureNotes(notes,grant)));
@@ -62,3 +63,4 @@ export function upload(file,notes,grant) {
   new DataView(len.buffer).setUint32(0,header.length);
   return post('/archive',new Blob([len,header,file]));
 }
+export const fetchReplay=({feedbackId,revisionId},signal)=>post('/replay',JSON.stringify({feedbackId,revisionId}),signal);

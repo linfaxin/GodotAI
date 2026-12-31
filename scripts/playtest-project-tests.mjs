@@ -45,7 +45,7 @@ function checkCase(test, at) {
   return script;
 }
 
-export async function runProjectPlaytests(filename, { site, out, execute, record, withSnapshot, addFeedback }) {
+export async function runProjectPlaytests(filename, { site, out, execute, record, withSnapshot, addFeedback, signal }) {
   const config = path.extname(filename) === '.mjs' ? (await import(pathToFileURL(path.resolve(filename)).href)).default
     : await readPlaytestInputJSON(filename);
   checkManifest(config);
@@ -55,24 +55,24 @@ export async function runProjectPlaytests(filename, { site, out, execute, record
   await mkdir(directory);
   const tests = [];
   for (const [index, test] of config.tests.entries()) {
+    if (signal?.aborted) break;
     const archivePath = path.join(directory, test.name + '.godotrecord');
     const receipt = { name: test.name, ok: false, checks: [] };
     tests.push(receipt);
     try {
       const at = '/tests/' + index;
       const script = checkCase(test, at);
-      const captured = script === undefined
-        ? await execute('record', resolve(test.project), ['--site', site, '--input', resolve(test.input), '--out', archivePath,
-          ...(test.entry ? ['--entry', test.entry] : []), ...(test.storage ? ['--storage', resolve(test.storage)] : [])])
-        : await record(resolve(test.project), { site, entry: test.entry, out: archivePath,
-          storage: test.storage && resolve(test.storage), script });
+      const captured = await record(resolve(test.project), { site, entry: test.entry, out: archivePath,
+        storage: test.storage && resolve(test.storage), input: test.input && resolve(test.input), script });
       receipt.capture = captured;
       if (captured.ok || captured.committedThrough) receipt.archive = archivePath;
       // Keep the interrupted receipt, but skip replay and all remaining cases.
       if (captured.signal || captured.reason === 'signal-interrupted') break;
       if (!captured.ok && (test.steps === undefined || !captured.committedThrough)) continue;
+      signal?.throwIfAborted();
       await withSnapshot(archivePath, async (snapshot, archive) => {
         receipt.replay = await execute('verify', snapshot, []);
+        signal?.throwIfAborted();
         for (const check of test.checks ?? []) {
           const step = check.at === 'last' ? captured.committedThrough : check.at;
           const result = { step, field: check.field, ok: false };
@@ -105,7 +105,7 @@ export async function runProjectPlaytests(filename, { site, out, execute, record
       if (error?.code === 'CLI_BAD_ARGS') receipt.diagnostics = error.diagnostics;
     }
   }
-  const result = { schema: 'godotai.playtest.project-tests/1', ok: tests.every(test => test.ok), tests };
+  const result = { schema: 'godotai.playtest.project-tests/1', ok: !signal?.aborted && tests.every(test => test.ok), tests };
   await writeFile(path.join(directory, 'result.json'), JSON.stringify(result, null, 2) + '\n', { flag: 'wx' });
   return result;
 }

@@ -59,7 +59,9 @@ export function action(label,handler,cls='') {
   return bind(el('button',cls,label),handler)
 }
 export function closeModal() { $('modal').close() }
-export function modal(title,content,actions=[]) {
+export function modal(title,content,actions=[],dismiss=closeModal) {
+  bind($('dismiss'),dismiss)
+  $('modal').oncancel=event=>{event.preventDefault();$('dismiss').click()}
   $('heading').textContent=title
   $('actionError').hidden=true
   $('content').replaceChildren(...content.filter(Boolean))
@@ -91,7 +93,6 @@ export function icon(button,name) {
 }
 export function initWidgets() {
   for (const button of document.querySelectorAll('[data-icon]')) icon(button,button.dataset.icon)
-  $('dismiss').onclick=closeModal
   // Never pass typing shortcuts or IME confirmation into editor-wide handlers.
   document.addEventListener('keydown',e=>{
     if (e.target.matches?.('textarea,input,select')) e.stopPropagation()

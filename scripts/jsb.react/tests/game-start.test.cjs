@@ -128,3 +128,53 @@ test('invalid author options fail before initialization, React registration or D
     assert.equal(f.container.children.length, 0);
   }
 });
+
+test('digit bindings give native and recorded play the same actions', async () => {
+  const f = fixture();
+  const { bindStore } = createGameStore({ selected: 0 });
+  const driver = new f.Node();
+  f.godot.ResourceLoader = { load: () => ({ instantiate: () => driver }) };
+  f.godot.Key = {};
+  const actions = {};
+  for (let n = 0; n < 10; n++) {
+    f.godot.Key['KEY_' + n] = BigInt(48 + n);
+    actions['select' + n] = ['Digit' + n];
+  }
+  const start = renderGame(() => null, {
+    bindStore, stateVersion: 'digits', actions, tick() {},
+    assertions: { won: { kind: 'target', test: () => false } },
+  });
+  const dispose = await start({ godot: f.godot, mount: f.container });
+  for (let n = 0; n < 10; n++) {
+    assert.equal(driver.keys.get(48 + n), 'select' + n);
+    assert.equal(driver.playtest.game.inputMap.keys['Digit' + n], 'select' + n);
+  }
+  await dispose();
+});
+
+test('all letter keys share the 32 binding budget with gamepads', async () => {
+  const f = fixture();
+  const { bindStore } = createGameStore({ selected: 0 });
+  const driver = new f.Node();
+  f.godot.ResourceLoader = { load: () => ({ instantiate: () => driver }) };
+  const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
+  f.godot.Key = Object.fromEntries(letters.map(c => ['KEY_' + c, BigInt(c.charCodeAt(0))]));
+  const keys = letters.map(c => 'Key' + c);
+  const start = renderGame(() => null, {
+    bindStore, stateVersion: 'letters', actions: { select: keys }, tick() {},
+    assertions: { won: { kind: 'target', test: () => false } },
+  });
+  for (let n = 0; n < 6; n++) {
+    f.godot.Key['KEY_' + n] = BigInt(48 + n);
+    keys.push('Digit' + n);
+  }
+  const ctx = { godot: f.godot, mount: f.container };
+  const dispose = await start(ctx);
+  for (const c of letters) {
+    assert.equal(driver.keys.get(c.charCodeAt(0)), 'select');
+    assert.equal(driver.playtest.game.inputMap.keys['Key' + c], 'select');
+  }
+  await dispose();
+  keys.push('Gamepad0.Button0');
+  await assert.rejects(start(ctx), /GAME_COUNT.*32/);
+});

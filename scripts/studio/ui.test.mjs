@@ -3,37 +3,46 @@ import test from 'node:test'
 import { readFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { chromium } from '../../apps/playground/node_modules/playwright/index.mjs'
+import { createViewTimeline } from '../../apps/playground/src/workbench/playtest-view-timeline.ts'
 import { Ledger } from './ledger.mjs'
 
 // Exercise real DOM, keyboard input, IndexedDB, HTTP adapter and project ledger.
 // Stub only the game and transfer at the browser boundary. The Kit's end-to-end
 // run separately checks the engine, archive, filesystem and authentication.
 const runtime = `
+export function startStudioReplay(){
+  if(!window.renderReplay)throw Error('fixture has no renderer')
+  const timeline=(${createViewTimeline})({first:0,last:12,tickRate:60,changed(){},dueStep:()=>12,
+    draw:async ({step})=>({step,frameId:'frame'+step,timeMs:step*1000/60})})
+  return {timeline,last:12,play:timeline.play,close:timeline.dispose,
+    async window(){await window.rangeReady;return {before:1,after:12}}}
+}
 export function startStudioRuntime({container,versionId,projectId,record}){
   const frame=document.createElement('iframe')
   frame.src='http://127.0.0.1:9901/game'
   container.replaceChildren(frame)
-  const state={projectId,versionId,runId:crypto.randomUUID(),received:12,committed:4,recording:record,paused:false,
+  const state=window.fakeRun={projectId,versionId,runId:crypto.randomUUID(),received:12,committed:4,recording:record,paused:false,
     ...(record&&{recordingId:crypto.randomUUID(),captureId:1,archiveId:crypto.randomUUID()})}
   return {
-    status:()=>({...state}),mark:()=>({...state,step:12,precision:'near',timeline:'original'}),
-    saveNote(mark,noteId){state.committed=12;return {...mark,frameId:'frame'+mark.step,noteId}},
+    status:()=>({...state}),mark:()=>({...state,step:state.received,precision:'near',timeline:'original'}),
     snapshot:()=>({through:12,file:new File(['stub'],'test.godotrecord')}),
-    readFrame:({step})=>({step,frameId:'frame'+step,store:{x:7},assertions:{won:false}}),
-    pause(){state.paused=true},resume(){state.paused=false},end(){state.recording=false},
-    close(){frame.remove()},focus(){frame.focus()}
+    readFrame({step}){state.committed=12;return {step,frameId:'frame'+step,store:{x:7},assertions:{won:false}}},
+    async cover(value){(window.covers??=[]).push(value);if(window.failCover)throw Error('no receipt')},
+    pause(){state.paused=true},resume(){state.paused=false},end(){state.recording=false;if(state.error)throw Error(state.error)},
+    close(){frame.remove();if(state.error)throw Error(state.error)},focus(){frame.focus()}
   }
 }
-export function recoverStudioRecording(mark){
-  if(mark.recordingId==='missing') throw Object.assign(Error('此浏览器没有原录制'),{code:'missing_archive'})
-  return {status:()=>({...mark,committed:18,recording:false}),readFrame:window.readOld,close(){}}
+export function recoverStudioRecording(mark,delivered){
+  if(!delivered && mark.recordingId==='missing') throw Object.assign(Error('此浏览器没有原录制'),{code:'missing_archive'})
+  return {status:()=>({...mark,committed:delivered?.through??18,recording:false}),readFrame:window.readOld,
+    snapshot:()=>({through:18,file:new File(['stub'],'test.godotrecord')}),close(){}}
 }
 `
 const controller='http://127.0.0.1:9900'
 const creator={actor:'creator',role:'creator'}
 const service={actor:'service',role:'service'}
 const agent={actor:'test',role:'agent'}
-async function fixture(t) {
+async function fixture(t,{limitStartupDrawing=false}={}) {
   const errors=[]
   const ledger=new Ledger(':memory:',{projectId:'store-jump',versionId:'v12',sourceDigest:'3'.repeat(64)})
   const browser=await chromium.launch({headless:true,executablePath:process.env.BROWSER_EXECUTABLE||'/usr/bin/chromium'})
@@ -54,6 +63,11 @@ async function fixture(t) {
     const file=pathname==='/'?'index.html':pathname.slice(1)
     if(pathname==='/game')return route.fulfill({contentType:'text/html',body:'<canvas tabindex="0"></canvas>'})
     if(pathname==='/runtime.js')return route.fulfill({contentType:'text/javascript',body:runtime})
+    if(limitStartupDrawing && req.url()===controller+'/player.mjs')
+      return route.fulfill({contentType:'text/javascript',body:`
+        import {createPlayer as create} from './player.mjs?original'
+        export const createPlayer=app=>create(app,{limitStartupDrawing:true})
+      `})
     if(pathname==='/instance')return route.fulfill({json:{instance:'i1'}})
     if(pathname==='/call'||pathname==='/archive'){
       const send=json=>route.fulfill({json})
@@ -66,6 +80,7 @@ async function fixture(t) {
         }
         const q=JSON.parse(req.postData())
         seen.push(q)
+        if(q.kind==='reuse')return send({saved:[]})
         if(q.kind==='player')return send({base:'/example/'})
         if(q.kind==='permissions')return send({agents:[{actor:'test',allowed}]})
         if(q.kind==='authorize'){allowed=q.allowed;return send({allowed})}
@@ -75,7 +90,8 @@ async function fixture(t) {
     }
     const contentType=file.endsWith('svg')?'image/svg+xml':file.endsWith('css')?'text/css':file.endsWith('html')?'text/html':'text/javascript'
     const url=new URL(['api.js','capture.mjs'].includes(file)?file:'ui/'+file,import.meta.url)
-    return route.fulfill({contentType,body:await readFile(url)})
+    const body=await readFile(url)
+    return route.fulfill({contentType,body})
   })
   await page.goto(controller)
   await page.locator('#studio-access').setInputFiles({name:'studio-access.json',mimeType:'application/json',
@@ -83,6 +99,47 @@ async function fixture(t) {
   await page.waitForSelector('#record:enabled')
   return {page,ledger,items,status,seen}
 }
+
+test('an interrupted recording retains its committed prefix without displacing the next run on reload',async t=>{
+  const {page,status}=await fixture(t)
+  const rows=()=>page.evaluate(async state=>{
+    const {openJournal}=await import('./outbox.mjs')
+    const journal=await openJournal(state)
+    return (await journal.rows()).map(r=>[r.type,r.mark.recordingId,r.mark.step])
+  },status())
+  await page.click('#record')
+  await page.waitForSelector('#mark:visible')
+  const first=await page.evaluate(()=>{
+    Object.assign(window.fakeRun,{recording:false,error:'录制中断'})
+    return window.fakeRun.recordingId
+  })
+  await page.waitForSelector('#pause',{state:'hidden'})
+  await page.click('#finish')
+  await page.waitForSelector('#recent:visible')
+  assert.deepEqual(await rows(),[['recent',first,4]])
+  assert.match(await page.textContent('#notice'),/录制中断/)
+
+  // An error during end() with no committed frames must not erase that prefix.
+  await page.click('#record')
+  await page.waitForSelector('#mark:visible')
+  await page.click('#finish')
+  await page.evaluate(()=>{Object.assign(window.fakeRun,{committed:0,error:'保存中断'})})
+  await page.getByText('结束并保存',{exact:true}).click()
+  await page.waitForSelector('#record:visible')
+  assert.deepEqual(await rows(),[['recent',first,4]])
+  assert.equal(await page.textContent('#toast'),'保存中断')
+
+  await page.click('#record')
+  await page.waitForSelector('#mark:visible')
+  const second=await page.evaluate(()=>window.fakeRun.recordingId)
+  await page.click('#finish')
+  await page.getByText('结束并保存',{exact:true}).click()
+  await page.waitForSelector('#record:visible')
+  assert.deepEqual(await rows(),[['recent',second,4]])
+  await page.reload()
+  await page.waitForSelector('#recent:visible')
+  assert.deepEqual(await rows(),[['recent',second,4]])
+})
 
 test('play, mark twice while moving, one global suggestion, per-note evidence and independent candidate preview',async t=>{
   const {page,ledger,items,status}=await fixture(t)
@@ -104,7 +161,7 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.keyboard.press('Enter')
   assert.equal(items().length,0)
   await page.locator('#send').evaluate(button=>{button.click();button.click()})
-  await page.waitForFunction(()=>document.querySelectorAll('[data-feedback-id]').length===3&&document.querySelector('#queue').innerText.split('现场可读').length===3)
+  await page.waitForFunction(()=>document.querySelectorAll('[data-feedback-id]').length===3&&document.querySelector('#queue').innerText.split('现场已送达').length===3)
   assert.equal(items().length,3)
   const [a,b]=items().filter(v=>v.anchor)
   assert.notEqual(a.noteId,b.noteId)
@@ -117,17 +174,29 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   const {batchId,epoch}=batch
   ledger.call(service,{kind:'verify',opId:randomUUID(),batchId,epoch,targetActor:agent.actor,
     verificationId:'test1',targetVersion:'v13',sourceDigest:'5'.repeat(64),report:{ok:true,
+      testChangeSummary:'速度提高 <b>60</b>',
       testChanges:[{name:'ground',at:1,field:'/store/player/vx',before:360,after:420}],
       items:[{feedbackId:a.feedbackId,revisionId:a.revisionId,mode:'repair',assertion:'won',targetStep:14,
         assertionValues:{original:false,candidate:true},checks:[{at:12,field:'/store/player/x',before:70,after:71,equals:71}]},
         {feedbackId:b.feedbackId,revisionId:b.revisionId,mode:'manual',verification:'manual',reason:'核对高度'}]}})
   ledger.call(agent,{kind:'submit',opId:randomUUID(),batchId,epoch,verificationId:'test1'})
   await page.click('#candidate')
+  await page.waitForSelector('#heading:text("验收 v13")')
+  assert.match(await page.innerText('#content'),/回归预期已修改 · 1 项 · 1 个用例/)
+  assert.match(await page.innerText('#content'),/Agent 说明 · 速度提高 <b>60<[/]b>/)
+  assert.doesNotMatch(await page.innerText('#content'),/360 → 420/)
+  await page.getByText('搁置提案',{exact:true}).click()
+  await page.getByText('这批意见将转入搁置。恢复后需要重新验证。').waitFor()
+  await page.getByText('取消',{exact:true}).click()
+  assert(status().proposal)
+  await page.click('#candidate')
   await page.getByRole('button',{name:'试玩',exact:true}).click()
   await page.waitForSelector('#trial iframe')
   assert.equal(await page.locator('#stage iframe').count(),1)
+  assert.equal(await page.evaluate(()=>window.covers),undefined)
   assert.equal(await page.locator('#mark').isVisible(),false)
   await page.click('#finish')
+  await page.waitForFunction(()=>document.activeElement===document.querySelector('#stage iframe'))
   await page.click('#candidate')
   const cards=page.locator('#content article')
   assert.equal(await cards.first().locator('details').getAttribute('open'),null)
@@ -142,14 +211,23 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.waitForSelector('#actionError:text("另一页")')
   assert.equal(await cards.nth(0).locator('textarea').inputValue(),'第二跳延长一点')
   assert.equal(status().proposal.reviewSeq,reviewSeq+1)
-  await page.click('#dismiss')
-  await page.click('#candidate')
+  await page.getByRole('button',{name:'试玩',exact:true}).click()
+  assert.equal(await page.locator('#trial iframe').count(),0)
+  await page.click('#dismiss') // Decline discarding the note.
   assert.equal(await cards.nth(0).locator('textarea').inputValue(),'第二跳延长一点')
+  page.once('dialog',d=>d.accept())
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('#modal',{state:'hidden'})
+  await page.click('#candidate')
+  await page.waitForSelector('#modal[open]')
+  assert.equal(await cards.nth(0).locator('textarea').inputValue(),'')
+  await cards.nth(0).locator('textarea').fill('第二跳延长一点')
   await cards.nth(0).getByText('继续改').click()
   await page.waitForSelector('#content article:first-of-type [aria-pressed=true]:text("继续改")')
   await cards.nth(1).getByText('满意').click()
   await page.waitForSelector('#content article:last-of-type [aria-pressed=true]:text("满意")')
   await page.getByText('采纳整版',{exact:true}).click()
+  await page.getByText('展开全部预期变更').click()
   assert.match(await page.locator('#content').innerText(),/ground.*player\/vx.*360 → 420/)
   assert.equal(status().versionId,'v12')
   await page.getByText('接受新预期并采纳整版').click()
@@ -173,6 +251,9 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   assert.match(await page.innerText('#content'),/v13 · 已采纳 · 继续改[\s\S]*第二跳延长一点/)
   await page.getByText('回看此处').click()
   await page.waitForSelector('#content p:text("第 12 步")')
+  assert.equal(await page.getByText('对此版本提建议').count(),0)
+  await page.click('#dismiss')
+  await page.getByText('回看此处').waitFor()
   await page.click('#dismiss')
   await page.click('#return')
   await page.click('#finish')
@@ -205,7 +286,7 @@ test('a closed recording reads only the latest requested step and never edits th
   await page.getByText(/^回看 /).click()
   const range=page.getByRole('slider')
   const use=page.getByText('用所选位置',{exact:true})
-  await page.getByText(/本机保存至第 18 步/).waitFor()
+  await page.getByText(/当前可查看至第 18 步/).waitFor()
   assert(await use.isDisabled())
   await range.press('ArrowLeft')
   await page.waitForFunction(()=>window.release)
@@ -239,7 +320,7 @@ test('a closed recording reads only the latest requested step and never edits th
   await range.press('Home')
   await page.getByText(/正在看 第 0 步/).waitFor()
   assert(await use.isDisabled())
-  await page.getByText('回到标记').click()
+  await page.locator('#content').getByText('回到标记').click()
   await page.getByText(/正在看 第 12 步/).waitFor()
   assert(await use.isDisabled())
   assert.equal(items()[0].revisionId,item.revisionId)
@@ -287,10 +368,11 @@ test('a deliberate position edit only moves one of two comments on the same fram
   await page.click('#feedback')
   await page.getByText('同处再提').click()
   const drafts=page.locator('.draft textarea')
+  await drafts.nth(1).waitFor()
   await drafts.first().fill('跳高')
   await drafts.nth(1).fill('保留目标线')
-  await page.click('#send')
-  await page.waitForFunction(()=>document.querySelector('#queue').innerText.split('现场可读').length===3)
+  await page.getByRole('button',{name:'发送 2 条意见'}).click()
+  await page.waitForFunction(()=>document.querySelector('#queue').innerText.split('现场已送达').length===3)
   const [one,other]=items()
   const card=page.locator('[data-feedback-id="'+one.feedbackId+'"]')
   await card.getByText('修改',{exact:true}).click()
@@ -316,7 +398,7 @@ test('a deliberate position edit only moves one of two comments on the same fram
 test('a loading history preview blocks candidate review until its version is known',async t=>{
   const {page,ledger}=await fixture(t)
   ledger.call(service,{kind:'import',opId:randomUUID(),generation:1,targetVersion:'v13',
-    sourceDigest:'5'.repeat(64),report:{ok:true}})
+    sourceDigest:'5'.repeat(64),report:{ok:true,testChanges:[{name:'jump',at:'last',field:'/store/x',before:7,after:8}]}})
   const gate=Promise.withResolvers()
   await page.route('**/call',async route=>{
     if (route.request().postDataJSON().kind==='player')await gate.promise
@@ -337,6 +419,9 @@ test('a loading history preview blocks candidate review until its version is kno
   await page.waitForSelector('#trial',{state:'hidden'})
   await page.click('#candidate')
   await page.waitForSelector('#heading:text("验收 v13")')
+  assert.match(await page.innerText('#content'),/jump.*末步.*7 → 8/)
+  await page.getByText('搁置提案',{exact:true}).click()
+  await page.getByText('结束本次验收。再次导入时需要重新验证。').waitFor()
 })
 
 test('a replaced preview cannot enter a different proposal from the header, card or history',async t=>{
@@ -384,7 +469,7 @@ test('a replaced preview cannot enter a different proposal from the header, card
   await page.getByText('采纳整版',{exact:true}).click()
   assert.match(await page.innerText('#content'),/#2 未入批，仍可领取[\s\S]*#3 未入批，待补充/)
   await page.getByText('确认采纳整版',{exact:true}).click()
-  await page.waitForSelector('#version:text("v14")')
+  await page.waitForFunction(()=>document.querySelector('#version').textContent==='v14')
   assert.equal(status().versionId,'v14')
   assert.deepEqual(ledger.call(agent,{kind:'list',open:true}).items.map(i=>i.number),[1,2])
 })
@@ -471,12 +556,17 @@ test('ratings share one sequence and a late response cannot erase newer typing',
   try {
     assert.equal(await second.isDisabled(),true)
     assert.equal(await adopt.isDisabled(),true)
+    await box.fill('')
+    assert(await page.isDisabled('#dismiss'))
+    await page.keyboard.press('Escape')
+    assert(await page.isVisible('#modal'))
     await box.fill('加速，空中不变')
   } finally {gate.resolve()}
   await second.click()
   await page.waitForSelector('#content article:last-of-type [aria-pressed=true]:text("满意")')
   const proposal=status().proposal
   assert.equal(proposal.reviewSeq,2)
+  assert(await page.isEnabled('#dismiss'))
   assert.equal(proposal.notes[members[0].feedbackId],'加速')
   assert.equal(proposal.ratings[members[1].feedbackId],'yes')
   assert.equal(await box.inputValue(),'加速，空中不变')
@@ -508,7 +598,7 @@ test('a short answer hands the full request and clarification to a different age
   assert.equal(await content.locator('textarea').inputValue(),'')
   await content.locator('textarea').fill('一成')
   await page.getByText('确认回答开发问题').click()
-  await page.getByText(/等待读取/).waitFor()
+  await page.locator('#queue').getByText(/待处理/).waitFor()
   const [answer]=ledger.call({role:'agent',actor:'next'},{kind:'list',open:true}).items
   assert.equal(answer.text,text+'\n开发问题：'+question+'\n答复：一成')
   assert.equal(answer.feedbackId,feedbackId)
@@ -541,7 +631,7 @@ test('restoring an edited note retries its original recording revision and prese
   await page.getByText('确认撤回').click()
   await card.getByText('恢复待办').click()
   await page.getByText('确认恢复').click()
-  await card.getByText(/现场可读/).waitFor()
+  await card.getByText(/现场已送达/).waitFor()
   assert.equal(attempts.length,2)
   assert.deepEqual(attempts[1],attempts[0])
   const [current]=items()
@@ -557,7 +647,13 @@ test('draft survives refresh, no HTML interpretation, controls work on mobile',a
   await page.click('#global')
   const message='<button id="unsafe">read</button>'
   await page.locator('textarea').fill(message)
-  await page.waitForFunction(()=>document.querySelector('#totals').textContent.includes('待发 1'))
+  await page.getByRole('heading',{name:'待发送 · 1'}).waitFor()
+  assert.equal(await page.evaluate(async()=>{
+    const {openJournal}=await import('./outbox.mjs')
+    const {call}=await import('/api.js')
+    const db=await openJournal(await call({kind:'status'}))
+    return (await db.rows()).find(r=>r.type==='draft').text
+  }),message)
   await page.reload()
   await page.waitForSelector('#record:enabled')
   await page.click('#feedback')
@@ -587,13 +683,13 @@ test('a conflicting draft stays editable without blocking independent feedback o
       await db.changeDraft((await db.rows()).find(r=>r.type==='draft'),{text:'另一页的版本'})
     })
     await drafts.first().fill(text)
-    await page.getByText('另存草稿',{exact:true}).waitFor()
+    await page.getByText('另存为新意见',{exact:true}).waitFor()
   }
   await collide('本页未保存')
   await page.click('#global')
   await drafts.nth(1).fill('独立意见')
   await page.click('#send')
-  await page.locator('#delivery').filter({hasText:'已送达 1'}).waitFor()
+  await page.getByRole('heading',{name:'已发送 · 1'}).waitFor()
   assert.deepEqual(items().map(i=>i.text),['独立意见'])
   assert.equal(await drafts.first().inputValue(),'本页未保存')
   await page.locator('.draft').getByText('放弃',{exact:true}).click()
@@ -601,7 +697,7 @@ test('a conflicting draft stays editable without blocking independent feedback o
   await page.waitForSelector('#modal',{state:'hidden'})
   assert.equal(await drafts.first().inputValue(),'另一页的版本')
   await collide('保留本页新意见')
-  await page.getByText('另存草稿',{exact:true}).click()
+  await page.getByText('另存为新意见',{exact:true}).click()
   await drafts.nth(1).waitFor()
   assert.deepEqual(await drafts.evaluateAll(nodes=>nodes.map(n=>n.value)),['另一页的版本','保留本页新意见'])
 })
@@ -665,7 +761,7 @@ test(`saving a conflicting edit as a new draft respects the recording choice: ${
   await page.click('#feedback')
   await page.locator('.draft textarea').fill('跳台太难')
   await page.click('#send')
-  await page.getByText(/现场可读/).waitFor()
+  await page.getByText(/现场已送达/).waitFor()
   await page.reload()
   await page.waitForSelector('#record:enabled')
   await page.click('#feedback')
@@ -676,10 +772,13 @@ test(`saving a conflicting edit as a new draft respects the recording choice: ${
   ledger.call(agent,{kind:'claim',opId:randomUUID(),numbers:[original.number]})
   await page.getByText('确认改写',{exact:true}).click()
   await page.getByText('核对冲突').click()
-  await page.getByText('另存草稿',{exact:true}).click()
+  await page.waitForSelector('#heading:text("意见已经变化")')
+  if (choice==='remove')assert.match(await page.innerText('#modal'),/本机未同步内容 · 全局/)
+  assert.match(await page.innerText('#modal'),/服务当前内容 · 附近 · 第 12 步/)
+  await page.getByText('另存为新意见',{exact:true}).click()
   assert.equal(await page.locator('.draft textarea').inputValue(),'所有跳台都降低一点')
   await page.click('#send')
-  await page.locator('#delivery').filter({hasText:'已送达 2'}).waitFor()
+  await page.getByRole('heading',{name:'已发送 · 2'}).waitFor()
   const [claimed,saved]=items()
   assert.deepEqual(claimed.evidence,original.evidence)
   if (choice==='keep') {
@@ -707,8 +806,80 @@ test('a missing local recording stops automatic retries and lets the creator sen
   assert.equal(items()[1].anchor,null)
 })
 
+test('return from review to the same candidate recording, running or paused',async t=>{
+  const {page,ledger,seen}=await fixture(t)
+  propose(ledger,[seed(ledger)])
+  await page.click('#candidate')
+  await page.getByText(/要逐步回看/).waitFor()
+  await page.getByRole('button',{name:'录制新版',exact:true}).click()
+  await page.waitForSelector('#candidate:text("评价此版")')
+  const run=await page.evaluate(()=>{
+    Object.assign(window.fakeRun,{received:0,committed:0})
+    return window.fakeRun.runId
+  })
+  await page.waitForSelector('#capture:text("等待首步")')
+  for(const id of ['mark','replayCurrent'])assert(await page.isDisabled('#'+id))
+  await page.click('#pause')
+  await page.waitForSelector('#capture:text("已暂停")')
+  await page.click('#pause')
+  await page.waitForSelector('#capture:text("等待首步")')
+  await page.evaluate(()=>window.fakeRun.received=1)
+  await page.waitForSelector('#capture:text("录制中 00:00")')
+  for(const id of ['mark','replayCurrent'])assert(await page.isEnabled('#'+id))
+  const canvas=page.frameLocator('#stage iframe').locator('canvas')
+  await canvas.focus()
+  await canvas.evaluate(c=>window.addEventListener('keydown',e=>c.dataset.key=e.code))
+  await page.click('#candidate')
+  await page.click('#dismiss')
+  await page.keyboard.press('Space')
+  assert.equal(await canvas.getAttribute('data-key'),'Space')
+  assert(await page.isHidden('#modal'))
+  await page.click('#pause')
+  await page.click('#candidate')
+  await page.getByText(/关闭验收卡即可返回本局/).waitFor()
+  await page.getByRole('button',{name:'从头重录'}).click()
+  await page.getByRole('button',{name:'取消',exact:true}).click()
+  await page.click('#candidate')
+  await page.click('#dismiss')
+  assert.deepEqual(await page.evaluate(()=>[window.fakeRun.runId,window.fakeRun.paused]),[run,true])
+  assert.equal(seen.filter(q=>q.kind==='player').length,1)
+})
+
+test('recording switch dismisses confirmation immediately and preserves the run if the proposal expires',async t=>{
+  const {page,ledger}=await fixture(t)
+  await page.click('#record')
+  await page.waitForSelector('#mark:enabled')
+  const original=await page.evaluate(()=>window.fakeRun.recordingId)
+  const {proposalId,generation,targetVersion,reviewSeq}=propose(ledger,[seed(ledger)])
+  await page.click('#candidate')
+  await page.getByText('录制新版',{exact:true}).click()
+  await page.getByText('取消',{exact:true}).click()
+  assert(await page.isHidden('#modal'))
+  assert.equal(await page.evaluate(()=>window.fakeRun.recordingId),original)
+
+  await page.click('#candidate')
+  await page.getByText('录制新版',{exact:true}).click()
+  const gate=Promise.withResolvers()
+  const player=req=>req.url()===controller+'/call' && req.postDataJSON().kind==='player'
+  await page.route('**/call',async route=>{
+    if (player(route.request()))await gate.promise
+    await route.fallback()
+  })
+  try {
+    await Promise.all([page.waitForRequest(player),page.getByText('确认切换并录制').click()])
+    assert(await page.isHidden('#modal'))
+    assert(await page.isVisible('#preparing'))
+    assert(await page.isDisabled('#finish'))
+    write(ledger,creator,'reject',{proposalId,generation,targetVersion,reviewSeq})
+  } finally {gate.resolve()}
+  await page.waitForSelector('#toast:text("提案或当前试玩已变化")')
+  assert(await page.isHidden('#preparing'))
+  assert(await page.isEnabled('#mark'))
+  assert.equal(await page.evaluate(()=>window.fakeRun.recordingId),original)
+})
+
 test('partial evidence receipts only retry the missing note and recording a proposal requires switching runs',async t=>{
-  const {page,ledger,items,status}=await fixture(t)
+  const {page,ledger,items,status,seen}=await fixture(t)
   const attempts=[]
   await page.route('**/archive',async route=>{
     const bytes=route.request().postDataBuffer()
@@ -727,7 +898,7 @@ test('partial evidence receipts only retry the missing note and recording a prop
   await box.first().fill('加快跑动')
   await box.last().fill('保留高度')
   await page.click('#send')
-  await page.waitForFunction(()=>document.querySelector('#queue').innerText.split('现场可读').length===3)
+  await page.waitForFunction(()=>document.querySelector('#queue').innerText.split('现场已送达').length===3)
   assert.equal(attempts.length,2)
   assert.deepEqual(attempts[1],[attempts[0][1]])
   await page.click('#return')
@@ -737,10 +908,11 @@ test('partial evidence receipts only retry the missing note and recording a prop
     verificationId:'test2',targetVersion:'v14',sourceDigest:'6'.repeat(64),report:{ok:true}})
   ledger.call(agent,{kind:'submit',opId:randomUUID(),batchId,epoch,verificationId:'test2'})
   await page.click('#candidate')
-  await page.getByText('录制新版').click()
+  await page.getByRole('button',{name:'录制新版',exact:true}).click()
   assert.match(await page.locator('#playing').textContent(),/v12/)
   await page.getByText('确认切换并录制').click()
   await page.waitForFunction(()=>document.querySelector('#playing').textContent.includes('v14'))
+  assert.equal(seen.filter(q=>q.kind==='player' && q.versionId==='v14').length,1)
   assert.equal(status().versionId,'v12')
   await page.click('#mark')
   await page.click('#feedback')
@@ -774,4 +946,620 @@ test('unknown export survives refresh without an automatic second write, then re
   await page.click('#dismiss')
   await page.click('#history')
   await page.waitForSelector('#content p:text("本机曾导出至 /game/delivery")')
+})
+const write=(ledger,actor,kind,q)=>ledger.call(actor,{opId:randomUUID(),kind,...q}).applied
+function propose(ledger,members) {
+  const {batchId,epoch}=write(ledger,agent,'claim',{generation:1,versionId:'v12',members})
+  write(ledger,service,'verify',{batchId,epoch,targetActor:agent.actor,verificationId:'vid',targetVersion:'v13',sourceDigest:'5'.repeat(64),report:{ok:true}})
+  return write(ledger,agent,'submit',{batchId,epoch,verificationId:'vid'})
+}
+function seed(ledger,text='跳高',anchor=null){
+ return write(ledger,creator,'add',{text,sourceVersion:'v12',feedbackId:randomUUID(),revisionId:randomUUID(),...(anchor&&{anchor,noteId:randomUUID()})})
+}
+const anchor={projectId:'store-jump',versionId:'v12',recordingId:'past',runId:'old',captureId:1,timeline:'original',step:12}
+
+async function replayFixture(t,options) {
+  const setup=await fixture(t,options)
+  await setup.page.evaluate(()=>{window.renderReplay=true})
+  await setup.page.click('#record')
+  await setup.page.waitForSelector('#replayCurrent:enabled')
+  return setup
+}
+
+for (const path of ['review','filter','reopen','pause'])
+test('the latest edit survives '+path+' and sends with the global suggestion',async t=>{
+  const {page,items}=await replayFixture(t)
+  const boxes=page.locator('.draft textarea')
+  await page.click('#feedback')
+  await page.click('#global')
+  await boxes.fill('整体柔和')
+  await page.click('#mark')
+  await boxes.nth(1).fill('跳高一点')
+  await page.click('#return')
+  if (path!=='pause') {
+    await page.click('#replayCurrent')
+    await page.waitForSelector('#replay')
+  }
+  await page.click('#feedback')
+  await boxes.last().fill('不要跳高，只调整宽度')
+  if (path==='pause')await page.getByText('暂停书写').click()
+  else if (path==='filter') {
+    await page.focus('#filter')
+    await page.selectOption('#filter','all')
+  } else {
+    if (path==='reopen') {
+      await page.click('#return')
+      await page.click('#feedback')
+    }
+    assert.equal(await boxes.inputValue(),'不要跳高，只调整宽度')
+    await page.getByText('查看全部待发的 2 条').click()
+  }
+  await page.getByRole('heading',{name:'待发送 · 2'}).waitFor()
+  await boxes.nth(1).waitFor()
+  assert.deepEqual(await boxes.evaluateAll(nodes=>nodes.map(n=>n.value)),['整体柔和','不要跳高，只调整宽度'])
+  assert.equal(items().length,0)
+  await page.getByText('发送 2 条意见').click()
+  await page.getByRole('heading',{name:'已发送 · 2'}).waitFor()
+  const sent=items()
+  assert.equal(sent.length,2)
+  assert.equal(sent.find(i=>!i.anchor).text,'整体柔和')
+  assert.equal(sent.find(i=>i.anchor?.step===12).text,'不要跳高，只调整宽度')
+})
+
+test('replay keeps same-frame pins while feedback is queued and after delivery',async t=>{
+  const {page}=await replayFixture(t)
+  await page.evaluate(()=>{window.fakeRun.committed=12})
+  await page.click('#replayCurrent')
+  await page.waitForSelector('#toggleReplay:text("从头播放")')
+  assert.equal(await page.evaluate(()=>window.covers),undefined)
+  for (const text of ['颜色再亮些','落地轻一点']) {
+    await page.click('#atFrame')
+    await page.locator('.draft textarea:focus').fill(text)
+  }
+  const pins=()=>page.locator('#pins button').allTextContents()
+  assert.deepEqual(await pins(),['2'])
+  const first=Promise.withResolvers(),gate=Promise.withResolvers()
+  await page.route('**/call',async route=>{
+    const q=route.request().postDataJSON()
+    if (q.kind==='add')await (q.text==='颜色再亮些'?gate:first).promise
+    await route.fallback()
+  })
+  try {
+    await page.click('#send')
+    await page.getByRole('heading',{name:'待同步 · 2'}).waitFor()
+    assert.deepEqual(await pins(),['2'])
+    assert.match(await page.innerText('#scope'),/此处 2 条 · 现场已送达 0 条/)
+    first.resolve()
+    await page.getByRole('heading',{name:'已发送 · 1'}).waitFor()
+    assert.equal(await page.innerText('#count'),'2')
+    assert.deepEqual(await pins(),['2'])
+    await page.click('#atFrame')
+    await page.locator('.draft textarea:focus').waitFor()
+    assert.deepEqual(await pins(),['3'])
+    assert.equal(await page.innerText('#count'),'3')
+  } finally {first.resolve();gate.resolve()}
+  await page.waitForSelector('#scope:text("现场已送达 2 条")')
+  assert.deepEqual(await pins(),['3'])
+})
+
+test('an acknowledged opinion delivers its replay while a sibling is still retrying',async t=>{
+  const {page,items}=await replayFixture(t)
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.locator('.draft textarea').fill('改形状')
+  await page.getByText('查看位置').click()
+  await page.click('#atFrame')
+  await page.locator('.draft textarea:focus').fill('改颜色')
+  let offline=true
+  await page.route('**/call',async route=>{
+    const q=route.request().postDataJSON()
+    if (offline && q.kind==='add' && q.text==='改颜色')
+      return route.fulfill({status:503,json:{code:'unavailable',message:'暂时无法发送'}})
+    await route.fallback()
+  })
+  await page.click('#send')
+  await page.getByRole('heading',{name:'待同步 · 1'}).waitFor()
+  await page.waitForSelector('#scope:text("#1 · 本条副本已送达至第 12 步")')
+  assert.deepEqual(items().map(i=>i.text),['改形状'])
+  assert.equal(items()[0].evidence.through,12)
+  assert.match(await page.innerText('#notice'),/自动重试/)
+  assert.equal(await page.innerText('#connection'),'本机已连接')
+  assert.equal(await page.innerText('#count'),'2')
+  assert.equal(await page.innerText('#pins'),'2')
+  assert.match(await page.innerText('#queue'),/已发送 · 1[\s\S]*改形状/)
+  offline=false
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await page.waitForFunction(()=>document.querySelector('#queue').innerText.split('现场已送达').length===3)
+  assert.deepEqual(items().map(i=>i.text),['改形状','改颜色'])
+  assert.doesNotMatch(await page.innerText('#notice'),/自动重试/)
+  assert.equal(await page.innerText('#pins'),'2')
+})
+
+test('a stalled write response releases other evidence and retries by receipt',async t=>{
+  const {page,ledger,items,seen}=await replayFixture(t)
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.locator('.draft textarea').fill('改形状')
+  await page.click('#global')
+  await page.locator('.draft textarea:focus').fill('改颜色')
+  const gate=Promise.withResolvers()
+  let stalled
+  await page.route('**/call',async route=>{
+    const q=route.request().postDataJSON()
+    if (q.kind!=='add' || q.text!=='改颜色')return route.fallback()
+    stalled=q.opId
+    const json=ledger.call(creator,q)
+    await gate.promise
+    await route.fulfill({json})
+  })
+  try {
+    await page.click('#send')
+    await page.getByText(/现场已送达/).waitFor({timeout:6000})
+    assert.equal(items().find(i=>i.text==='改形状').evidence.through,12)
+    await page.click('#global')
+    await page.locator('.draft textarea:focus').fill('加声音')
+    await page.click('#send')
+    await page.getByRole('heading',{name:'已发送 · 3'}).waitFor()
+    assert(seen.some(q=>q.kind==='operation' && q.opId===stalled))
+    assert.deepEqual(items().map(i=>i.text).sort(),['改形状','改颜色','加声音'].sort())
+  } finally {gate.resolve()}
+})
+
+test('marking a live game keeps the displayed frame in place',async t=>{
+  const {page}=await fixture(t)
+  await page.click('#record')
+  await page.waitForSelector('#mark:enabled')
+  const bounds=()=>page.locator('#stage iframe').evaluate(async frame=>{
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+    return frame.getBoundingClientRect().toJSON()
+  })
+  await page.locator('#toast').waitFor({state:'hidden'})
+  const before=await bounds()
+  await page.click('#mark')
+  await page.waitForSelector('#toast:text("已标记")')
+  assert.deepEqual(await bounds(),before)
+  await page.locator('#toast').waitFor({state:'hidden'})
+  assert.deepEqual(await bounds(),before)
+})
+
+test('sending a replay opinion leaves a blank global note editable in the same panel',async t=>{
+  const {page,items}=await replayFixture(t)
+  await page.click('#feedback')
+  await page.click('#global')
+  await page.click('#return')
+  await page.click('#replayCurrent')
+  await page.click('#atFrame')
+  await page.locator('.draft textarea').fill('起跳提前')
+  await page.getByText('发送 1 条意见').click()
+  await page.getByRole('heading',{name:'已发送 · 1'}).waitFor()
+  await page.selectOption('#filter','all')
+  await page.getByRole('heading',{name:'待发送 · 1'}).waitFor()
+  assert.equal(await page.locator('.draft textarea').inputValue(),'')
+  assert(await page.isDisabled('#send'))
+  assert.deepEqual(items().map(item=>item.text),['起跳提前'])
+})
+
+test('cancelling a pending player request releases the drawing limit and restores the live game',async t=>{
+  const {page}=await replayFixture(t,{limitStartupDrawing:true})
+  const gate=Promise.withResolvers()
+  await page.evaluate(()=>{window.fakeRun.committed=12})
+  const player=req=>req.url()===controller+'/call' && req.postDataJSON().kind==='player'
+  await page.route('**/call',async route=>{
+    if (player(route.request()))await gate.promise
+    await route.fallback()
+  })
+  try {
+    await Promise.all([page.waitForRequest(player),page.click('#replayCurrent')])
+    assert(await page.evaluate(()=>window.fakeRun.paused))
+    await page.click('#cancelReplay')
+    await page.waitForSelector('#pause:enabled',{timeout:3000})
+    assert(!await page.evaluate(()=>window.fakeRun.paused))
+    assert.deepEqual(await page.evaluate(()=>window.covers),[true,false])
+    assert(await page.isHidden('#preparing'))
+  } finally {gate.resolve()}
+})
+
+test('cancelling replay while an archive uploads leaves the upload running',async t=>{
+  const {page,items,seen}=await replayFixture(t)
+  await page.evaluate(()=>{window.readOld=({step})=>({step,frameId:'frame'+step})})
+  await page.click('#mark')
+  await page.click('#finish')
+  await page.getByText('结束并保存').click()
+  await page.waitForSelector('#recent:visible')
+  await page.click('#feedback')
+  await page.locator('.draft textarea').fill('灯光')
+  const gate=Promise.withResolvers()
+  await page.route('**/archive',async route=>{
+    await gate.promise
+    await route.fallback()
+  })
+  try {
+    await Promise.all([page.waitForRequest('**/archive'),page.click('#send')])
+    await page.click('#recent')
+    await page.click('#cancelReplay')
+    await page.waitForSelector('#record:enabled',{timeout:3000})
+    assert(await page.isHidden('#preparing'))
+    assert(!items()[0].evidence)
+  } finally {gate.resolve()}
+  await page.getByText(/现场已送达/).waitFor()
+  assert.equal(items()[0].evidence.anchor.step,12)
+  assert.equal(seen.filter(q=>q.kind==='player').length,1)
+})
+
+test('drafts stay editable but cannot be sent until replay is ready',async t=>{
+  const {page,items}=await replayFixture(t)
+  await page.click('#mark')
+  await page.click('#feedback')
+  const box=page.locator('.draft textarea')
+  await box.fill('灯光')
+  const gate=Promise.withResolvers()
+  await page.route('**/call',async route=>{
+    if (route.request().postDataJSON().kind==='player')await gate.promise
+    await route.fallback()
+  })
+  try {
+    await page.getByText('查看位置').click()
+    await page.waitForSelector('#cancelReplay')
+    assert.equal(await box.inputValue(),'灯光')
+    assert(await page.isDisabled('#send'))
+    await box.fill('灯光再亮一点')
+    assert(await page.isDisabled('#send'))
+  } finally {gate.resolve()}
+  await page.waitForSelector('#replay')
+  await page.click('#send')
+  await page.waitForSelector('#scope:text("已送达")')
+  assert.deepEqual(items().map(i=>i.text),['灯光再亮一点'])
+})
+
+test('starting a draft cancels a delayed play-around request',async t=>{
+  const {page}=await replayFixture(t)
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.getByText('查看位置').click()
+  await page.click('#previousFrame')
+  await page.evaluate(()=>{window.rangeReady=new Promise(resolve=>{window.releaseRange=resolve})})
+  await page.click('#around')
+  await page.click('#atFrame')
+  const box=page.locator('.draft textarea').nth(1)
+  await box.fill('停在这里')
+  await page.evaluate(()=>window.releaseRange())
+  await page.waitForSelector('#around:not([data-busy])')
+  assert.equal(await page.inputValue('#seek'),'11')
+  assert.equal(await page.innerText('#toggleReplay'),'播放')
+  assert(await box.evaluate(node=>node===document.activeElement))
+  await page.click('#around')
+  await page.waitForSelector('#toggleReplay:text("从头播放")')
+})
+
+test('fallback inspection creates global feedback for the inspected version',async t=>{
+  const {page,ledger,items}=await fixture(t)
+  const {proposalId,reviewSeq,generation,targetVersion}=propose(ledger,[seed(ledger,'灯光',anchor)])
+  write(ledger,creator,'adopt',{proposalId,reviewSeq,generation,targetVersion})
+  await page.evaluate(()=>{window.readOld=({step})=>({step,frameId:'frame'+step,store:{step}})})
+  await page.click('#feedback')
+  await page.getByText(/^回看 /).click()
+  await page.getByText('正在看 第 12 步').waitFor()
+  assert.equal(await page.textContent('#version'),'v13')
+  const suggest=page.getByText('对此版本提建议',{exact:true})
+  assert(await suggest.isVisible())
+  await suggest.click()
+  const box=page.locator('.draft textarea')
+  await box.waitFor()
+  assert(await box.evaluate(node=>node===document.activeElement))
+  await box.fill('旧版整体偏暗')
+  await page.click('#send')
+  await page.waitForSelector('#queue [data-feedback-id]:has-text("旧版整体偏暗"):has-text("待处理")')
+  const added=items().find(i=>i.text==='旧版整体偏暗')
+  assert.equal(added.sourceVersion,'v12')
+  assert.equal(added.anchor,null)
+})
+
+test('a replay can switch back to the draft that opened it and move only that draft',async t=>{
+  const {page}=await replayFixture(t)
+  await page.click('#mark')
+  await page.click('#mark')
+  await page.click('#feedback')
+  const view=page.getByText('查看位置')
+  await view.first().click()
+  await page.click('#previousFrame')
+  await view.nth(1).click()
+  await page.click('#previousFrame')
+  await view.first().click()
+  assert.equal(await page.inputValue('#seek'),'12')
+  await page.click('#previousFrame')
+  await page.click('#replaceMark')
+  await page.getByText('确认更换').click()
+  await page.waitForSelector('#modal',{state:'hidden'})
+  assert.deepEqual(await page.locator('.draft .time').allInnerTexts(),['选定位置 · 第 11 步','附近 · 第 12 步'])
+})
+
+test('replay follows a moved draft through submission, but never edits a different revision',async t=>{
+  const {page,ledger,items}=await replayFixture(t)
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.locator('.draft textarea').fill('起跳慢')
+  await page.getByText('查看位置').click()
+  await page.click('#previousFrame')
+  await page.click('#replaceMark')
+  await page.getByText('确认更换').click()
+  await page.click('#previousFrame')
+  await page.click('#toMark')
+  assert.equal(await page.inputValue('#seek'),'11')
+  assert.match(await page.innerText('#scope'),/待发送/)
+  const gate=Promise.withResolvers()
+  await page.route('**/call',async route=>{
+    if (route.request().postDataJSON().kind==='add')await gate.promise
+    await route.fallback()
+  })
+  try {
+    await page.click('#send')
+    await page.waitForSelector('#queue :text("待同步")')
+    assert.match(await page.innerText('#scope'),/待同步/)
+    assert(await page.isHidden('#replaceMark'))
+  } finally {gate.resolve()}
+  await page.waitForSelector('#scope:text("已送达")')
+  const [item]=items()
+  assert.equal(item.anchor.step,11)
+  await page.click('#previousFrame')
+  await page.click('#replaceMark')
+  assert.match(await page.innerText('#heading'),/改写.*#1/)
+  await page.click('#dismiss')
+  write(ledger,creator,'edit',{feedbackId:item.feedbackId,head:item.head,impact:null,text:'新要求',revisionId:randomUUID()})
+  await page.waitForSelector('#scope:text("原修订已变化")')
+  assert(await page.isHidden('#replaceMark'))
+})
+
+test('adding feedback at another recording keeps the new draft visible in replay',async t=>{
+  const {page,ledger}=await replayFixture(t)
+  seed(ledger,'灯光',anchor)
+  await page.click('#replayCurrent')
+  await page.waitForSelector('#replay')
+  await page.click('#feedback')
+  await page.selectOption('#filter','all')
+  await page.getByText('同处再提').click()
+  await page.waitForFunction(()=>document.querySelector('#count').textContent==='2')
+  assert.equal(await page.inputValue('#filter'),'all')
+  assert(await page.locator('.draft textarea').evaluate(box=>document.activeElement===box))
+})
+
+test('clearing a note during save remains unsaved until the empty value is acknowledged',async t=>{
+  const {page,ledger,status}=await fixture(t)
+  const item=seed(ledger)
+  propose(ledger,[item])
+  await page.click('#candidate')
+  const gate=Promise.withResolvers()
+  await page.route('**/call',async route=>{
+    if (route.request().postDataJSON().kind==='rate')await gate.promise
+    await route.fallback()
+  })
+  const box=page.locator('#content textarea')
+  const rate=page.getByText('继续改',{exact:true})
+  await box.fill('加速')
+  await rate.click()
+  try {await box.fill('')} finally {gate.resolve()}
+  await page.waitForSelector('#content [aria-pressed=true]:enabled')
+  assert.equal(status().proposal.notes[item.feedbackId],'加速')
+  assert.match(await page.innerText('#content'),/备注未保存/)
+  await page.getByText('采纳整版',{exact:true}).click()
+  await page.waitForSelector('#actionError:text("保存补充内容")')
+  await rate.click()
+  await page.waitForSelector('#content [role=status]:text("已保存")')
+  assert.equal(status().proposal.notes[item.feedbackId],undefined)
+})
+
+test('an open inspection follows delivery and claim without moving the selected frame',async t=>{
+  const {page,ledger}=await fixture(t)
+  const item=seed(ledger,'灯光',anchor)
+  await page.evaluate(()=>{window.readOld=({step})=>({step,frameId:'frame'+step,store:{step}})})
+  await page.click('#feedback')
+  await page.getByText(/^回看 /).click()
+  await page.getByRole('slider').press('ArrowRight')
+  await page.getByText(/正在看 第 13 步/).waitFor()
+  write(ledger,service,'capture',{...anchor,mode:'live',through:0})
+  write(ledger,service,'evidence',{feedbackId:item.feedbackId,revisionId:item.revisionId,captureEpoch:1,noteId:item.noteId,
+    anchor:{...anchor,frameId:'frame12'},through:12,digest:'3'.repeat(64)})
+  write(ledger,agent,'claim',{versionId:'v12',generation:1,members:[item]})
+  await page.getByText(/这条意见只送达至第 12 步/).waitFor()
+  assert.equal(await page.getByRole('slider').inputValue(),'13')
+  assert.match(await page.innerText('#modal'),/换点将作废整批/)
+  await page.getByText('用所选位置').click()
+  assert.match(await page.innerText('#modal'),/开发批次.*作废/)
+})
+
+for (const change of ['move','withdraw'])
+test('a claim during '+change+' keeps the conflict and its positions visible in this recording',async t=>{
+  const {page,ledger,items,status}=await replayFixture(t)
+  await page.click('#replayCurrent')
+  await page.waitForSelector('#toggleReplay:text("从头播放")')
+  await page.click('#atFrame')
+  await page.locator('.draft textarea:focus').fill('提高跳跃')
+  await page.click('#send')
+  const queue=page.locator('#queue')
+  await queue.getByText(/现场已送达/).waitFor()
+  if (change==='move') {
+    await queue.getByText(/^回看 /).click()
+    await page.click('#previousFrame')
+    await page.click('#replaceMark')
+  } else await queue.getByText('撤回',{exact:true}).click()
+  const batch=write(ledger,agent,'claim',{generation:1,versionId:'v12',members:items()})
+  await page.getByText(change==='move'?'确认改写':'确认撤回').click()
+  await queue.getByText('核对冲突').click()
+  await page.waitForSelector('#heading:text("意见已经变化")')
+  assert.equal(await page.inputValue('#filter'),'session')
+  const modal=await page.innerText('#modal')
+  assert.match(modal,/服务当前内容 · 选定位置 · 第 12 步/)
+  assert(modal.includes('本机未同步内容 · 选定位置 · 第 '+(change==='move'?11:12)+' 步'))
+  assert.match(modal,/开发批次.*作废/)
+  await page.getByText('放弃本机更改').click()
+  await queue.getByText(/现场已送达/).waitFor()
+  assert.equal(status().batch.batchId,batch.batchId)
+  assert.equal(items()[0].anchor.step,12)
+})
+
+test('failed evidence and a successful retry update the card, replay and open details together',async t=>{
+  const {page}=await replayFixture(t)
+  await page.route('**/archive',route=>route.fulfill({status:400,json:{code:'wrong_frame',message:'现场未送达'}}),{times:1})
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.locator('.draft textarea').fill('改形状')
+  await page.getByText('查看位置').click()
+  await page.waitForSelector('#seek:enabled')
+  await page.click('#send')
+  await page.waitForSelector('#queue :text("需补现场")')
+  await page.waitForSelector('#scope:text("需补现场")')
+  await page.click('#frameDetails')
+  await page.waitForSelector('#content :text("需补现场")')
+  await page.click('#dismiss')
+  await page.getByText('重试取证').click()
+  await page.click('#frameDetails')
+  await page.waitForSelector('#content :text("本条副本已送达至第 12 步")')
+  assert.match(await page.innerText('#scope'),/本条副本已送达至第 12 步/)
+  assert.match(await page.innerText('#queue'),/现场已送达/)
+})
+
+test('confirming an identical conflict keeps the submitted candidate and rating',async t=>{
+  const {page,ledger,items,status,seen}=await fixture(t)
+  const original=seed(ledger)
+  await page.click('#feedback')
+  await page.getByText('修改',{exact:true}).click()
+  await page.locator('#content textarea').fill('跳更高')
+  const newer=write(ledger,creator,'edit',{feedbackId:original.feedbackId,head:original.head,impact:null,text:'跳更高',revisionId:randomUUID()})
+  const proposal=propose(ledger,[newer])
+  write(ledger,creator,'rate',{proposalId:proposal.proposalId,targetVersion:'v13',generation:1,
+    reviewSeq:proposal.reviewSeq,feedbackId:original.feedbackId,rating:'yes'})
+  await page.getByText('确认改写').click()
+  await page.getByText('核对冲突').click()
+  await page.getByText('确认内容一致').click()
+  await page.getByText('核对冲突').waitFor({state:'hidden'})
+  assert.equal(status().proposal.ratings[original.feedbackId],'yes')
+  assert.equal(items()[0].revisionId,newer.revisionId)
+  assert.equal(seen.filter(q=>q.kind==='edit').length,1)
+})
+
+test('zero is view-only and the drawer scales the game without resizing its viewport',async t=>{
+  const {page}=await fixture(t)
+  const atZero=runtime.replace('received:12,committed:4','received:0,committed:0').replace('step:12,precision','step:0,precision')
+  await page.route('**/runtime.js',r=>r.fulfill({contentType:'text/javascript',body:atZero}))
+  await page.reload()
+  await page.click('#record')
+  await page.waitForSelector('#mark:disabled')
+  const frame=page.locator('#stage iframe')
+  const width=await frame.evaluate(f=>f.clientWidth)
+  await page.click('#feedback')
+  await page.waitForFunction(()=>document.querySelector('#stage iframe').getBoundingClientRect().width<innerWidth)
+  assert.equal(await frame.evaluate(f=>f.clientWidth),width)
+  await page.setViewportSize({width:390,height:844})
+  const drawer=await page.locator('#drawer').boundingBox()
+  assert(drawer.y>250)
+  assert.equal(await page.locator('.draft').count(),0)
+})
+
+test('loading a preview locks the old controls and respects a closed writing drawer',async t=>{
+  const {page,ledger}=await fixture(t)
+  await page.click('#record')
+  await page.click('#feedback')
+  await page.getByText('暂停书写').click()
+  await page.waitForSelector('#pause:text("继续")')
+  propose(ledger,[seed(ledger)])
+  const gate=Promise.withResolvers()
+  await page.route('**/call',async r=>{
+    if(r.request().postDataJSON().kind==='player')await gate.promise
+    await r.fallback()
+  })
+  await page.click('#candidate')
+  await page.getByRole('button',{name:'试玩',exact:true}).click()
+  try {
+    await page.waitForSelector('#preparing:visible')
+    for(const id of ['pause','mark','finish','replayCurrent','global'])assert(await page.locator('#'+id).isDisabled(),id)
+    await page.click('#return')
+  } finally {gate.resolve()}
+  await page.waitForSelector('#trial iframe')
+  const canvas=page.frameLocator('#trial iframe').locator('canvas')
+  await canvas.focus()
+  await canvas.evaluate(c=>window.addEventListener('keydown',e=>c.dataset.key=e.code))
+  await page.click('#feedback')
+  await page.click('#global')
+  assert.match(await page.innerText('.draft .meta'),/v13/)
+  await page.locator('.draft textarea').fill('调整移动速度')
+  await page.click('#return')
+  await page.keyboard.press('ArrowLeft')
+  assert.equal(await canvas.getAttribute('data-key'),'ArrowLeft')
+  await page.click('#finish')
+  await page.waitForSelector('#capture:text("录制中")')
+})
+
+test('the optional drawing limit ends when the candidate is ready',async t=>{
+  const {page,ledger}=await fixture(t,{limitStartupDrawing:true})
+  await page.click('#record')
+  await page.waitForSelector('#pause:enabled')
+  await page.evaluate(()=>{window.fakeRun.committed=12})
+  propose(ledger,[seed(ledger)])
+  await page.click('#candidate')
+  await page.getByRole('button',{name:'试玩',exact:true}).click()
+  await page.waitForSelector('#finish:enabled:text("退出预览")')
+  assert.deepEqual(await page.evaluate(()=>window.covers),[true,false])
+})
+
+test('replay skips unsaved steps, releases at ready and keeps a manual pause even if the hint fails',async t=>{
+  const {page}=await replayFixture(t,{limitStartupDrawing:true})
+  await page.click('#pause')
+  for(const mode of ['uncommitted','normal','failed']) {
+    await page.evaluate(mode=>{
+      window.covers=[]
+      window.failCover=mode==='failed'
+      if(mode!=='uncommitted')window.fakeRun.committed=12
+    },mode)
+    await page.click('#replayCurrent')
+    await page.waitForSelector('#seek:enabled')
+    assert.deepEqual(await page.evaluate(()=>window.covers),mode==='uncommitted'?[]:[true,false])
+    await page.click('#leaveReplay')
+    await page.waitForSelector('#pause:enabled:text("继续")')
+  }
+})
+
+test('a read-only delivered replay restores the drawer as it was before review',async t=>{
+  const {page,ledger}=await fixture(t)
+  const mark={...anchor,recordingId:'missing'}
+  const item=seed(ledger,'灯光',mark)
+  const {captureEpoch}=write(ledger,service,'capture',{...mark,mode:'live',through:12})
+  write(ledger,service,'evidence',{feedbackId:item.feedbackId,revisionId:item.revisionId,noteId:item.noteId,
+    anchor:{...mark,frameId:'frame12'},captureEpoch,digest:'4'.repeat(64),through:12})
+  propose(ledger,[item])
+  await page.evaluate(()=>{
+    window.renderReplay=true
+    window.readOld=({step})=>({step,frameId:'frame'+step,store:{step}})
+  })
+  await page.route('**/replay',route=>route.fulfill({body:'stub'}))
+  for (const expanded of [false,true]) {
+    if (expanded)await page.click('#feedback')
+    await page.click('#candidate')
+    await page.getByText('回看原问题').click()
+    await page.waitForSelector('#scope:text("只读历史")')
+    assert(await page.isHidden('#drawer'))
+    await page.click('#frameDetails')
+    await page.getByText('当前可查看至第 12 步').waitFor()
+    assert.match(await page.innerText('#content'),/本条副本已送达至第 12 步/)
+    await page.click('#dismiss')
+    await page.click('#leaveReplay')
+    await page.waitForSelector('#heading:text("验收 v13")')
+    await page.click('#dismiss')
+    assert.equal(await page.isVisible('#drawer'),expanded)
+    assert.equal(await page.getAttribute('#feedback','aria-expanded'),String(expanded))
+  }
+})
+
+test('reviewing the original issue never warns about moving a mark in either viewer',async t=>{
+  const {page,ledger}=await fixture(t)
+  propose(ledger,[seed(ledger,'灯光',anchor)])
+  await page.evaluate(()=>{window.readOld=({step})=>({step,frameId:'frame'+step,store:{step}})})
+  await page.click('#candidate')
+  await page.getByText('回看原问题').click()
+  await page.getByText('正在看 第 12 步').waitFor()
+  assert.doesNotMatch(await page.innerText('#modal'),/换点将作废整批|用所选位置/)
+  await page.click('#dismiss')
+  await page.evaluate(()=>{window.renderReplay=true})
+  await page.getByText('回看原问题').click()
+  await page.waitForSelector('#seek:enabled')
+  assert(await page.isHidden('#replaceMark'))
+  assert.doesNotMatch(await page.innerText('#scope'),/换点将作废整批/)
 })

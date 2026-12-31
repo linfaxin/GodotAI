@@ -65,7 +65,7 @@ const schema = `
   CREATE TABLE IF NOT EXISTS revisions (id TEXT PRIMARY KEY, feedback TEXT NOT NULL REFERENCES feedback(id),
     rev INTEGER NOT NULL, note TEXT UNIQUE, data TEXT NOT NULL, UNIQUE(feedback,rev));
   CREATE TABLE IF NOT EXISTS evidence (revision TEXT REFERENCES revisions(id), digest TEXT, through_step INTEGER,
-    data TEXT NOT NULL, PRIMARY KEY(revision,digest));
+    data TEXT NOT NULL, PRIMARY KEY(revision));
   CREATE TABLE IF NOT EXISTS captures (id TEXT PRIMARY KEY, data TEXT NOT NULL, active INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS verifications (id TEXT PRIMARY KEY, data TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS proposals (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -278,7 +278,7 @@ export class Ledger {
         check(role !== 'agent' && uuid(q.revisionId), 'forbidden', 'Historical revision unavailable');
         const old = decode(this.#one('SELECT data FROM revisions WHERE feedback=? AND id=?', q.feedbackId, q.revisionId));
         check(old, 'not_found', 'No such revision');
-        return { ...old, evidence: this.#bestEvidence(old.noteRevisionId ?? null) ?? old.evidence };
+        return this.#withEvidence(old);
       }
       case 'version': return this.#version(q.versionId);
       case 'verification': {
@@ -298,7 +298,7 @@ export class Ledger {
             json_extract(p.data, '$.notes."' || (m.value->>'feedbackId') || '"') AS note
             FROM proposals p, json_each(p.data, '$.members') m
             WHERE m.value->>'feedbackId'=? ORDER BY p.rowid`, q.feedbackId);
-          return { revisions, reviews };
+          return { revisions:revisions.map(r=>this.#withEvidence(r)), reviews };
         }
         return { versions: this.#all('SELECT data FROM accepted ORDER BY generation').map(decode),
           proposals: this.#all('SELECT data FROM proposals ORDER BY rowid').map(decode) };
@@ -413,8 +413,9 @@ export class Ledger {
     if (!keep && anchor?.source) {
       const { revisionId, feedbackId } = anchor.source;
       check(uuid(revisionId) && uuid(feedbackId), 'invalid_anchor');
-      evidence = this.#bestEvidence(revisionId);
-      check(evidence?.feedbackId === feedbackId && sameCapture(anchor, evidence.anchor)
+      const ref = decode(this.#one('SELECT data FROM revisions WHERE id=? AND feedback=?',revisionId,feedbackId));
+      evidence = ref && this.#withEvidence(ref).evidence;
+      check(evidence && sameCapture(anchor, evidence.anchor)
         && anchor.timeline === evidence.anchor.timeline && anchor.step === evidence.anchor.step
         && anchor.frameId === evidence.anchor.frameId, 'invalid_anchor', 'Expected the original verified frame');
     }
@@ -443,8 +444,21 @@ export class Ledger {
     return grant;
   }
 
-  #bestEvidence(revisionId) {
-    return decode(this.#one('SELECT data FROM evidence WHERE revision=? ORDER BY through_step DESC,rowid ASC LIMIT 1', revisionId)) ?? null;
+  #receipt(revisionId) {
+    return decode(this.#one('SELECT data FROM evidence WHERE revision=?',revisionId)) ?? null;
+  }
+  #withEvidence(revision) {
+    return { ...revision, evidence: this.#receipt(revision.noteRevisionId ?? null) ?? revision.evidence };
+  }
+  hasCapture(versionId) {
+    return !!this.#one("SELECT 1 FROM captures WHERE data->>'$.versionId'=? LIMIT 1",versionId);
+  }
+  // Only the service may resolve this reference, then check the frame on disk.
+  covering(anchor) {
+    target(anchor);
+    return decode(this.#one(`SELECT data FROM evidence WHERE through_step>=?
+      AND data->>'$.anchor.recordingId'=? AND data->>'$.anchor.timeline'=?
+      ORDER BY through_step,rowid LIMIT 1`,anchor.step,anchor.recordingId,anchor.timeline));
   }
   #evidence(p, q) {
     const { feedbackId, revisionId, noteId, anchor, digest: file } = q;
@@ -453,29 +467,32 @@ export class Ledger {
     target(anchor, true);
     const source = decode(this.#one('SELECT data FROM revisions WHERE id=? AND feedback=? AND note=?', revisionId, feedbackId, noteId));
     const through = q.through ?? anchor.step;
-    const grant = decode(this.#one('SELECT data FROM captures WHERE id=? AND active=1', anchor.recordingId));
-    check(grant && grant.captureEpoch === q.captureEpoch && sameCapture(grant, anchor)
-      && (grant.mode === 'live' || through <= grant.through), 'stale_capture', 'Reopen this recording on the current page');
+    const reused = q.reuseFrom && this.#receipt(q.reuseFrom);
+    const grant = reused ?? decode(this.#one('SELECT data FROM captures WHERE id=? AND active=1', anchor.recordingId));
+    if (q.reuseFrom) {
+      check(reused && reused.digest===file && reused.through===through && sameCapture(reused.anchor,anchor)
+        && reused.anchor.timeline===anchor.timeline,'evidence_mismatch');
+    } else {
+      check(grant && grant.captureEpoch === q.captureEpoch && sameCapture(grant, anchor)
+        && (grant.mode === 'live' || through <= grant.through), 'stale_capture', 'Reopen this recording on the current page');
+    }
     check(source?.anchor && integer(through) && through >= anchor.step && ['recordingId', 'runId', 'captureId', 'timeline', 'step']
       .every(field => source.anchor[field] === anchor[field])
       && (source.anchor.frameId == null || source.anchor.frameId === anchor.frameId)
       && (anchor.projectId === undefined || anchor.projectId === p.projectId)
       && (anchor.versionId === undefined || anchor.versionId === source.sourceVersion),
     'evidence_mismatch', 'Archive does not match this feedback, note and frame');
-    const existing = this.#bestEvidence(revisionId);
-    check(!existing || existing.anchor.frameId === anchor.frameId, 'evidence_mismatch', 'Earlier snapshot refers to another frame');
+    const existing = this.#receipt(revisionId) ?? source.evidence;
+    if (existing) {
+      check(existing.anchor.frameId===anchor.frameId && (file!==existing.digest || existing.through===through),
+        'evidence_mismatch','Conflicting evidence for the original position');
+      return existing;
+    }
     const receipt = { feedbackId, revisionId, noteId, digest: file, through, anchor, captureEpoch: grant.captureEpoch, mode: grant.mode };
-    if (this.#run('INSERT INTO evidence VALUES (?,?,?,?) ON CONFLICT(revision,digest) DO NOTHING',
-      revisionId, file, through, json(receipt)).changes) {
-      if (item.noteId === noteId) {
-        item.evidence = this.#bestEvidence(revisionId);
-        // Adding evidence does not change the disposition or invalidate the batch.
-        this.#run("UPDATE feedback SET data=json_set(data,'$.evidence',json(?)) WHERE id=?", json(item.evidence), feedbackId);
-      }
-    } else {
-      const saved = decode(this.#one('SELECT data FROM evidence WHERE revision=? AND digest=?', revisionId, file));
-      check(through === saved.through, 'evidence_mismatch', 'Conflicting coverage for an immutable archive');
-      return saved;
+    this.#run('INSERT INTO evidence VALUES (?,?,?,?)',revisionId,file,through,json(receipt));
+    if (item.noteId===noteId) {
+      // Delivery changes neither the revision nor the active batch.
+      this.#run("UPDATE feedback SET data=json_set(data,'$.evidence',json(?)) WHERE id=?",json(receipt),feedbackId);
     }
     return receipt;
   }
@@ -633,7 +650,7 @@ export class Ledger {
       const rating = slot.ratings[item.feedbackId] ?? null;
       const note = slot.notes[item.feedbackId] ?? null;
       if (rating || note) {
-        item.lastReview = { proposalId: slot.proposalId, targetVersion: slot.targetVersion, rating, note, decision };
+        item.lastReview = { revisionId: item.revisionId, proposalId: slot.proposalId, targetVersion: slot.targetVersion, rating, note, decision };
       }
       if (decision === 'park') this.#store(p, item, 'parked');
       else if (decision === 'adopt' && rating === 'yes') this.#store(p, item, 'resolved');

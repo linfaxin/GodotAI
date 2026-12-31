@@ -1,16 +1,36 @@
-# Store Jump 开发与交接
+# 游戏工程开发与交接
 
-这是可直接修改的游戏工程，使用 TypeScript、GodotJS 和 Godot 4.8 Full/debug。只需要配套的 Linux x86_64 Agent Kit、Node 24 和 Chromium。不要在游戏目录安装依赖。保留一份修改前的工程副本。
+在 Linux x86_64 上使用 Node 24。将 `KIT` 设为解压后的 Agent Kit 绝对路径，`BROWSER_EXECUTABLE` 指向 Chromium 可执行文件。工程内无需安装依赖。以工作副本的玩法说明、`game/src/App.tsx` 和 `tests/jump.json` 为准。文末的 Store Jump 示例只适用于起始模板。
 
-## Studio 连续反馈
+## Studio 提案
 
-在工程根目录运行 `"$KIT/tools/node_modules/.bin/godotai-studio" start --project .`。按终端说明连接创作者页，可在录制中连续打点、补字、批量发送和逐项验收。每个外部客户端设置独立名称，例如 `export GODOTAI_AGENT=codex`。用 `"$KIT/tools/node_modules/.bin/godotai-studio" status` 发起授权，再用 `feedback list --open` 查阅、按实际短号领取（如 `claim 1 2`）。只修改返回的工作目录，验证通过后提交。查看 Kit 根目录的 `STUDIO.md` 了解授权、回放、验证计划和交接。不要把授权文件放进工程。
+已领取任务时，从返回的 `workspace` 继续，直接看第 4 步。首次接手按 `$KIT/STUDIO.md` 的「外部 Agent 接手工程」设置 `studio` 命令。
 
-## 先验证原版
+1. 在原工程目录给每个工具设置独立的 `GODOTAI_AGENT`。运行 `studio status` 申请授权，获准后用 `studio feedback list --open` 查看待办。不要读取或分享创作者的授权文件。
+2. 核对采纳版、意见来源和被评版。比较当前 `revisionId` 与 `lastReview.revisionId`。相同要读备注，追改可能只写在备注里。不同以新正文为准。按需用 `studio feedback show N --evidence` 查现场，用 `studio feedback list` 查已解决的保持项。
+3. 按实际短号领取（如 `studio claim 3 4`），只修改返回的 `workspace`。
+4. Studio 命令仍指向原工程，计划与临时文件放在工作副本外。按改动选择下方自测，再用 `studio verify --plan /绝对路径/plan.json` 覆盖全部成员。即使全是 `manual`，Studio 也会跑完整候选回归。核对报告后 `studio submit`，由创作者试玩和采纳。无需为提案另跑独立交付脚本。
 
-从含有本文件的工程根目录运行。将环境变量 `KIT` 指向已解压的 Kit 绝对路径，`BROWSER_EXECUTABLE` 指向浏览器可执行文件。推荐使用 Kit 配套的 Playwright Chromium Headless Shell，单独安装时请显式指定 `chrome-headless-shell` 的绝对路径。
+提交时说明验证结果、预期变化和待试玩项。人工验收写清入口、首次操作、可见效果和保持项。逐步检查从「录制新版」开始，注明回放位置。构建信息见验证报告。修改已验证的副本后要重新验证再提交。
 
-Agent 只跑自动回归时，在可信的工程副本中使用下面的命令。它会用浏览器录制、重演和检查，完成后退出。每次使用工程以外的新目录，保留原版结果供对照。
+## 按改动选择自测
+
+- 文字、配色和布局先对照现场与代码。需要看实际渲染时，在工作副本运行 `node "$KIT/tools/play.mjs" --quick`。它用内置 jump 输入录制 5 步，跳过重演与断言。状态检查无法证明画面正确。
+- 输入、数值或规则改动先复现相关行为，再补有针对性的用例。新增按键保留原操作检查，覆盖按下、保持和松开。物理键支持 KeyA 至 KeyZ 和 Digit0 至 Digit9，键盘和手柄合计最多 32 个绑定。
+- 大范围改动、基线不明或排查回归时，可先跑原版完整回归留作对照。小改无需固定在修改前后各跑一遍全套。
+
+在工作副本根目录定位类型错误。Godot 绑定采用 snake_case，可查 `$KIT/site/api/declarations/godot/index.d.ts`。
+
+```bash
+"$KIT/tools/node_modules/.bin/godotjs" check --project game \
+  --release "$KIT/site/engine-release.json" --entry src/start.ts
+```
+
+### 按需运行自动回归
+
+保留 `tests/jump.json` 中的 jump 用例。新用例名称唯一，沿用 `../game` 与 `src/start.ts`。第 0 步是初始状态。清单的 checks 从完整帧读取，如 `/store/player/grounded`，`frame query --field` 从 Store 读取时用 `/player/grounded`。
+
+以下命令用浏览器录制、重演和检查，完成后退出。每次使用工程外的新目录。
 
 ```bash
 PLAYTEST="$KIT/tools/node_modules/.bin/godotai-playtest"
@@ -26,41 +46,25 @@ echo "$RUN"
 "$PLAYTEST" frame evidence "$RUN/test/jump.godotrecord" --step 1
 ```
 
-可用 `--frame-id` 加实际帧 ID 替换 `--step 1`。原版 jump 只检查次数和按键状态。核对起跳还要看 `frame.store.player.grounded` 和 `frame.native.player.y`，离地时纵坐标应小于起点。落地、水平移动和延迟奖励需另加足够长的用例。把已验证和未覆盖的行为分开报告。
+可用 `--frame-id` 加实际帧 ID 替换 `--step 1`。
 
-## 打开玩家页试玩
+## 独立交付与接手
 
-交接前用完整脚本检查工程目录、站点和各用例的构建一致性，生成玩家页并验证实际操作。单独运行上面的测试命令不会执行这些交付检查。
+交付独立可试玩工程时，在工程根目录运行完整脚本。它会跑全部用例，检查站点和构建一致性，生成玩家包并启动本机玩家页。单独的自动回归和 `--quick` 都不包含这些完整检查。
 
 ```bash
 node "$KIT/tools/play.mjs"
 ```
 
-脚本会保持服务运行。在新的浏览器上下文打开打印的玩家页，选择「关闭录制」并开始。点击游戏区域获取焦点，左右键移动，空格跳跃。观察人物实际移动、起跳和落地，核对左上角的 Jumps 和 Score。业务断言失败时也可能打开玩家页，核对本轮报告。Ctrl+C 停止服务。
+用新隐身窗口打开打印的玩家页，选「关闭录制」并点击「开始试玩」。点击画面后按当前游戏说明验证关键操作。业务断言失败时页面仍可能打开，核对本轮 `test/result.json`，用 Ctrl+C 停止服务。若提示用例来自不同构建，等代码保存完再重跑。
 
-调画面或手感时可运行 `node "$KIT/tools/play.mjs" --quick`。只录制内置的 5 步跳跃，无需 `tests/`，跳过重演与断言。交接前去掉 `--quick` 跑完整测试。若提示用例来自不同构建，等代码保存完再重跑。
+交付 `game/`、`tests/` 和本文件，另配匹配的 Kit。记录 Kit 压缩包 SHA-256、`capture.artifactId`、当前玩法与操作、保持项、用例变动、复现步骤、验证结果和未测项。接手者保留收到的工程，在新副本复跑并核对记录。录制可能含源码和初始存档，勿随工程交付录制、存档、密钥或临时文件。
 
-## 从哪里改
+## Store Jump 模板示例
+
+改成其他游戏后，用实际玩法与验证方法替换本节。起始模板用左右键移动、空格跳跃，核对起跳、落地和左上角的 Jumps 与 Score。原版 jump 只检查次数和按键状态。核对起跳还要看 `frame.store.player.grounded` 和 `frame.native.player.y`，离地时纵坐标应小于起点。落地、水平移动和延迟奖励需另加足够长的用例。把已验证和未覆盖的行为分开报告。
 
 - 打开 `game/src/App.tsx`，通过 `@godot-js/react/game` 的 `renderGame` 修改动作、tick、断言和 HUD。按住右键走 4 步应从 x = 64 到 84。把 `direction * 300` 改为 `direction * 360` 后应到 88。分别验证左右、同时按下、松开和短按。
 - 修改目标线高度只需改 `game/main.tscn` 里 Goal 的 `position.y`，保持与 Player 同父且静止、两端局部 y 为 0。重新启动后核对提示和越线判定。
 - `game/src/Player.ts` 保存初态和校验，提供运动、区域查询、原生观测与接触恢复。碰撞体在 `game/main.tscn`。保留 `game/src/start.ts` 的场景装配和唯一的 Driver，勿添加第二个物理循环。
 - 在 `tick` 里用 `read()` 取快照。落体激活后每步调用一次 `drop(previous.body, delta)`，引擎自动暂存实测姿态。用返回值判断是否入区，在 `commitChange` 中更新 `zoneInside`。下一物理步从 `checkpointEntries()` 读取入区次数，停留不重复计数。不要把这些操作带出回调。只在 `tick` 里用 `schedule` 和 `timerDue` 按物理步计时，随机数来自本局种子。第 1 步起跳，第 13 步应得 6 分。
-- Godot 绑定采用 snake_case。查看 `$KIT/site/api/declarations/godot/index.d.ts` 核对方法。用下面的命令定位类型错误。类型通过后仍要试玩。
-
-```bash
-"$KIT/tools/node_modules/.bin/godotjs" check --project game \
-  --release "$KIT/site/engine-release.json" --entry src/start.ts
-```
-
-## 验证和交接
-
-保留 `tests/jump.json` 中的 jump 用例。把新规则作为同一清单中另一个有唯一名称的用例，沿用 `../game` 与 `src/start.ts`。第 0 步是初始状态。按下、保持和松开要分开验证。清单的 `checks` 从完整帧读取，如 `/store/player/grounded`。命令 `frame query --field` 从 Store 读取同一值时用 `/player/grounded`。验证成功路径和一条应被拒绝的路径。
-
-若浏览器未找到，先检查 `BROWSER_EXECUTABLE`。若整包或引擎不匹配，重新核对压缩包的 SHA-256 并使用配套站点。录制或重演失败时保留本轮错误，修复后重新运行。避免在 `game/` 中写入录制、构建产物、符号链接或本机配置。
-
-只交付 `game/`、`tests/` 和本文件。排除密钥、存档和临时文件。录制可能含完整源码和初始存档，反馈默认只写操作、预期及实际结果。
-
-## 交接记录
-
-交付时在此补充所用 Kit 压缩包的 SHA-256、所交版本的 `capture.artifactId`、新增玩法和操作、需保留的行为、增删或调整的用例及理由、最近一次测试与试玩结果、复现方法和未验证项。接手时在新目录先复跑，对照交接记录核对构建与用例是否一致。遇到差异先查明原因，再修改工程。

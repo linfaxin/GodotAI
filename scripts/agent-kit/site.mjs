@@ -20,7 +20,7 @@ export async function validateSite(site) {
     throw Error('Expected Full/debug Worker Direct with GameProbe 1, Input Script 1 and artifact receipts v2');
 
   const origin = 'http://127.0.0.1';
-  await prepareWorkerRelease({
+  const { facts } = await prepareWorkerRelease({
     descriptorBytes, siteManifestBytes, presentationBackend: 'direct',
     previewBaseUrl: origin, allowedOrigins: [origin], cachePolicy: 'revalidate',
   });
@@ -31,5 +31,5 @@ export async function validateSite(site) {
     if (entry?.sha256 !== asset.sha256 || entry.bytes !== asset.bytes)
       throw Error('Site does not match engine-release.json for ' + name);
   }
-  return { manifest, release };
+  return { manifest, release, facts };
 }

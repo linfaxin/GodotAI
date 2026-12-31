@@ -686,6 +686,20 @@ test('checkpoint restore keeps timers, pending events, RNG and held order across
   assert.deepEqual(soughtBranch.effects, branch.effects);
   assert.deepEqual(soughtBranch.store, branch.store);
 
+  // Looking at a previous frame must leave the paused capture and pending
+  // native callbacks intact. Only the separate viewer below may project it.
+  const pending = original.store.bindEffect('native');
+  original.send('pause-capture');
+  original.send('view-frame', { step: first.step, store: first.store, native: first.native });
+  assert.equal(original.events.at(-1).reason, 'view-unavailable');
+  assert.equal(original.shown(), second.step);
+  assert.equal(pending('host', 123), true);
+  original.send('resume-capture');
+  original.tick();
+  const resumed = original.events.at(-1).frame;
+  assert.equal(resumed.step, second.step + 1);
+  assert.equal(resumed.store.reward, 123);
+
   const viewer = game();
   viewer.send('view-frame', { step: 1, store: first.store });
   viewer.controller.input('right', true);

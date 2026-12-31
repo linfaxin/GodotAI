@@ -157,17 +157,18 @@ export async function startServer({home,project,site,cli,port=0}) {
     async function prepare(versionId) {
       if (players.has(versionId)) return players.get(versionId);
       const pending=(async()=>{
+        const player=await studio.player(versionId);
         const origins=new Set([control.origin]);
         const proxy=http.createServer();
         await listen(proxy,0,'127.0.0.1');
         const preview=url(proxy);
         origins.add(preview);
-        const {dir}=await studio.player(versionId,preview+'/');
-        const handler=createStaticServer(path.join(dir,'preview'),{allowedOrigins:origins,isolation:true}).listeners('request')[0];
+        player.launch.previewBase=preview+'/';
+        const handler=createStaticServer(site,{allowedOrigins:origins,isolation:true}).listeners('request')[0];
         proxy.on('request',(req,res)=>req.headers.host===proxy.address().address+':'+proxy.address().port
-          ? handler(req,res) : res.writeHead(403).end());
+          && player.runtime.includes(req.url.split('?')[0]) ? handler(req,res) : res.writeHead(403).end());
         const base='/player/'+randomUUID()+'/';
-        previews.push({base,dir:path.join(dir,'player')});
+        previews.push({base,...player});
         return {base:control.origin+base};
       })().catch(error=>{players.delete(versionId);throw error;});
       players.set(versionId,pending);
@@ -192,8 +193,9 @@ export async function startServer({home,project,site,cli,port=0}) {
           const view=previews.find(p=>name.startsWith(p.base));
           if (view) {
             const local=name.slice(view.base.length);
-            check(/^(?:launch\.json|project\.json|packs\/[a-f0-9]{64}\.pck)$/.test(local),'forbidden');
-            bytes=await fs.promises.readFile(path.join(view.dir,local));
+            check(['launch.json','project.json',view.pack.path].includes(local),'forbidden');
+            bytes=local==='launch.json'?Buffer.from(JSON.stringify(view.launch)):
+              await fs.promises.readFile(local==='project.json'?view.project:view.pack.file);
           }
           check(bytes,'not_found');
           res.writeHead(200,{'Content-Type':mime[path.extname(file)]??'application/octet-stream','Content-Length':bytes.length});
@@ -202,6 +204,10 @@ export async function startServer({home,project,site,cli,port=0}) {
         check(req.method==='POST' && headers.origin===control.origin && headers['sec-fetch-site']==='same-origin','forbidden');
         if (headers['x-studio-session']!==control.token) return send(res,401,{code:'unauthorized'});
         if (name==='/archive') return send(res,200,await receiveArchive(studio,req));
+        if (name==='/replay') {
+          const bytes=await studio.replayFile(await receive(req));
+          return res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':bytes.length}).end(bytes);
+        }
         check(name==='/call','not_found');
         const q=await receive(req);
         switch (q.kind) {

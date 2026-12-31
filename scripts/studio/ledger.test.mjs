@@ -108,7 +108,7 @@ function suite() {
     assert.equal(call(user, 'show', { feedbackId: first.feedbackId, revisionId: first.revisionId }).rev, 1);
   });
 
-  test('immutable evidence only updates the matching revision and retains the longest verified prefix', t => {
+  test('immutable evidence only updates the matching revision and pins the first verified prefix', t => {
     const { call, write, create, show, claim } = fixture(t);
     const item = create({ anchor, noteId: id() });
     const e = evidence(item);
@@ -127,10 +127,33 @@ function suite() {
     const late = call(service, 'evidence', { ...e, digest: 'f'.repeat(64), through: 10 });
     assert.equal(late.stillCurrent, false);
     assert.equal(show(item).evidence, null);
-    assert.equal(call(service, 'show', e).evidence.through, 10);
+    assert.equal(call(service, 'show', e).evidence.through, 9);
     write(user, 'withdraw', guard(updated));
     assert.throws(() => call(agent, 'show', { feedbackId: item.feedbackId }), { code: 'not_found' });
     assert.equal(call(agent, 'list').items.length, 0);
+  });
+
+  test('covered frames use the shortest matching receipt and never extend prior feedback', t=>{
+    const {db,write,create,show,call}=fixture(t);
+    write(service,'capture',{...anchor,mode:'live',through:0});
+    const at=step=>create({anchor:{...anchor,step},noteId:id()});
+    const first=at(53), later=at(180), covered=at(90);
+    const receipt=(item,through,c,extra={})=>write(service,'evidence',{...evidence(item),
+      anchor:{...item.anchor,frameId:'F'+item.anchor.step},digest:c.repeat(64),through,...extra});
+    receipt(first,120,'a');
+    receipt(later,271,'b');
+    assert.equal(db.covering(covered.anchor).revisionId,first.revisionId);
+    assert.equal(db.covering({...anchor,step:121}).revisionId,later.revisionId);
+    for (const other of [{recordingId:'another'},{timeline:'another'},{step:272}])
+      assert.equal(db.covering({...anchor,...other}),undefined);
+    assert.throws(()=>receipt(covered,271,'b',{reuseFrom:first.revisionId}),{code:'evidence_mismatch'});
+    receipt(covered,120,'a',{reuseFrom:first.revisionId});
+    receipt(first,271,'b');
+    assert.equal(show(covered).evidence.anchor.frameId,'F90');
+    assert.equal(show(covered).evidence.noteId,covered.noteId);
+    assert.equal(show(first).evidence.through,120);
+    assert.equal(call(user,'history',{feedbackId:first.feedbackId}).revisions[0].evidence.through,120);
+    assert.equal(show(later).evidence.through,271);
   });
 
   test('text changes retain the same immutable note before and after upload, moving the mark detaches it',t=>{
@@ -205,7 +228,7 @@ function suite() {
     db.close();
     db = new Ledger(file, config);
     assert.throws(() => write(fb, second), { code: 'stale_capture' });
-    assert.equal(call({ kind: 'show', feedbackId: fa.feedbackId }).evidence.through, 11);
+    assert.equal(call({ kind: 'show', feedbackId: fa.feedbackId }).evidence.through, 9);
     const afterRestart = await grantFor(readOnly, call);
     assert.equal(afterRestart.captureEpoch, 3);
     assert.equal(afterRestart.mode, 'recovery');
@@ -409,6 +432,8 @@ function suite() {
     write(user, 'reject', review(third));
     assert.equal(show(item).lastReview.note, '只调整起步');
     write(user,'edit',{...guard(show(item)),text:'新要求',revisionId:id()});
+    assert.equal(show(item).lastReview.revisionId,item.revisionId);
+    assert.notEqual(show(item).lastReview.revisionId,show(item).revisionId);
     const {revisions,reviews}=call(user,'history',{feedbackId:item.feedbackId});
     assert.equal(revisions.length,2);
     assert.deepEqual(reviews.map(row=>({...row})),[

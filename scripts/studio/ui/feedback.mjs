@@ -1,16 +1,25 @@
+import {createReplay,delivery,deliveryAt} from './replay.mjs'
 import {call} from '/api.js'
 import {sameCapture} from '/capture.mjs'
 import {evidenceTask} from './outbox.mjs'
 import {previousReview,reviewHistory} from './reviews.mjs'
-import {$,action,bind,el,row,para,note,textArea,details,clock,explain,modal,closeModal,confirm,toast,problem} from './widgets.mjs'
-const labels={open:'等待读取',claimed:'处理中',review:'待验收',parked:'已搁置',withdrawn:'已撤回',resolved:'已解决',clarify:'待补充',recheck:'待复核'}
+import {$,action,bind,el,row,para,note,textArea,details,explain,modal,closeModal,confirm,toast,problem} from './widgets.mjs'
+const labels={open:'待处理',claimed:'修改中',review:'待验收',parked:'已搁置',withdrawn:'已撤回',resolved:'已解决',clarify:'待补充',recheck:'待复核'}
 const verbs={add:'新意见',edit:'改写',withdraw:'撤回',restore:'恢复',resolve:'确认解决'}
 const itemLabel=item=>'#'+item.number+' · '+item.sourceVersion
-const position=anchor=>anchor ? (anchor.precision==='selected'?'选定位置 ':'附近 ')+clock(anchor.step/60) : '全局'
+const position=anchor=>anchor ? (anchor.precision==='selected'?'选定位置 · ':'附近 · ')+'第 '+anchor.step+' 步' : '全局'
 function samePlace({anchor,evidence}) {
   if (!evidence) return anchor
   const {feedbackId,revisionId}=evidence
   return {...anchor,frameId:evidence.anchor.frameId,source:{feedbackId,revisionId}}
+}
+function samePoint(anchor,target) {
+  return (!anchor && !target) ||
+    (sameCapture(anchor,target) && anchor.timeline===target.timeline && anchor.step===target.step &&
+      (!anchor.frameId || !target.frameId || anchor.frameId===target.frameId))
+}
+function equivalent(text,anchor,other) {
+  return text.trim()===other.text.trim() && samePoint(anchor,other.evidence?.anchor || other.anchor)
 }
 const finalStates=new Set(['withdrawn','resolved','parked','recheck'])
 
@@ -18,15 +27,32 @@ export function createFeedback(app) {
   const {player}=app
   const drafts=new Map()
   const list=$('queue')
+  const pendingTitle=el('h3','success')
   let previous='',sending=false
   const show=(feedbackId)=>app.items.find(i=>i.feedbackId===feedbackId)
+  const lookup=entry=>{
+    if (entry.type==='draft')return app.rows.find(r=>r.id===entry.id && r.type==='draft' && samePoint(entry.anchor,r.anchor))
+    const latest=show(entry.feedbackId)
+    if (!latest && entry.kind==='add' && app.rows.some(r=>r.id===entry.opId))return entry
+    return latest?.revisionId===entry.revisionId?latest:null
+  }
+  const editable=entry=>entry && entry.kind!=='add' && !finalStates.has(entry.status)
+  const moveFeedback=(mark,latest)=>modify(latest,'edit',null,mark)
+  const replay=createReplay(app,{newDraft,inspect,lookup,editable})
+  const view=replay.open
+  let updateInspector
+  const session=()=>player.watching() || player.status()
   const refresh=async()=>{ await app.refreshUI(); app.wake() }
   const filled=()=>[...drafts.values()].filter(d=>!d.failure && d.box.value.trim())
+  const outsideSession=selected=>$('filter').value==='session' && selected.some(d=>!sameCapture(d.data.anchor,session()))
   function updateSend() {
-    const count=filled().length
-    $('send').disabled=sending||!count
-    $('send').hidden=!['all','local'].includes($('filter').value)
-    $('send').lastChild.textContent=count?'发送已填写的 '+count+' 条':'填写后可批量发送'
+    const selected=filled()
+    const count=selected.length
+    const send=$('send')
+    send.parentElement.hidden=!drafts.size || !['all','session'].includes($('filter').value)
+    send.disabled=sending || !count || (player.isLoading() && !!player.watching())
+    send.lastChild.textContent=outsideSession(selected)?'查看全部待发的 '+count+' 条':
+      count?'发送 '+count+' 条意见':'填写后发送'
   }
   function prepareDraft(data) {
     const box=textArea(data.text,'写下希望改变或保留的体验')
@@ -36,7 +62,7 @@ export function createFeedback(app) {
     cell.fail=error=>{
       cell.failure=error
       updateSend()
-      errorLabel.replaceChildren('尚未保存。'+explain(error),action('另存草稿',async()=>{
+      errorLabel.replaceChildren('尚未保存。'+explain(error),action('另存为新意见',async()=>{
         await cell.serial
         if (!cell.failure)return
         await app.db.draft(cell.data.sourceVersion,cell.data.anchor,box.value)
@@ -66,14 +92,21 @@ export function createFeedback(app) {
     const tools=row()
     const update=()=>{
       const {anchor,sourceVersion}=cell.data
-      meta.replaceChildren(el('span','success','草稿'),sourceVersion,el('span','time',position(anchor)))
+      meta.replaceChildren(sourceVersion,el('span','time',position(anchor)))
       tools.replaceChildren()
-      if (anchor) tools.append(action('查看位置',()=>view(cell.data,async mark=>{
-        await save({anchor:mark})
-        closeModal()
-        update()
-        await refresh()
-      })),action('同处再提',()=>newDraft(anchor,sourceVersion,true)))
+      if (anchor) tools.append(action('查看位置',async()=>{
+        await cell.serial
+        // The first view stays open until replay exits. Keep this button reusable.
+        void view(cell.data,mark=>confirm('更换标记位置？',[
+          para(box.value),note('第 '+cell.data.anchor.step+' 步 → 第 '+mark.step+' 步')
+        ],'确认更换',async()=>{
+          await save({anchor:mark})
+          replay.followDraft(cell.data)
+          closeModal()
+          update()
+          await refresh()
+        })).catch(problem)
+      }),action('同处再提',()=>newDraft(anchor,sourceVersion,true)))
       tools.append(action('放弃',()=>{
         const discard=async()=>{
           await cell.serial
@@ -82,7 +115,7 @@ export function createFeedback(app) {
           closeModal()
           await refresh()
         }
-        return box.value.trim()?confirm('放弃草稿？',[para(box.value)],'放弃',discard,true):discard()
+        return box.value.trim()?confirm('放弃这条意见？',[para(box.value)],'放弃',discard,true):discard()
       },'flat'))
     }
     update()
@@ -93,14 +126,14 @@ export function createFeedback(app) {
   async function newDraft(anchor,sourceVersion,focus=false,text='') {
     if (!app.db)throw Error('本机队列未就绪，请稍后再试。')
     const created=await app.db.draft(sourceVersion,anchor,text)
-    $('filter').value='all'
+    $('filter').value=sameCapture(anchor,player.watching())?'session':'all'
     await app.refreshUI()
     if (focus) {
       $('drawer').hidden=false
       $('feedback').setAttribute('aria-expanded','true')
       render()
       drafts.get(created.id)?.box.focus()
-    } else toast('已标记 '+clock(anchor.step/60)+' 附近，稍后在反馈中补充。')
+    } else toast('已标记第 '+anchor.step+' 步附近，稍后在反馈中补充。')
   }
   // Do not serialize or debounce marks. Two clicks can refer to the same frame.
   $('mark').addEventListener('mousedown',event=>{
@@ -108,30 +141,39 @@ export function createFeedback(app) {
   })
   $('mark').onclick=()=>{
     const anchor=player.current()?.mark()
-    if (anchor)void newDraft(anchor,anchor.versionId).catch(e=>app.notice('draft','标记尚未保存。'+explain(e)))
+    if (anchor?.step>0 && !player.isLoading())void newDraft(anchor,anchor.versionId).catch(e=>app.notice('draft','标记尚未保存。'+explain(e)))
   }
-  function drawer(visible) {
+  function drawer(visible,filter=player.watching()?'session':'all') {
     $('drawer').hidden=!visible
+    if (visible)$('filter').value=filter
     $('feedback').setAttribute('aria-expanded',String(visible))
-    if (visible) render()
-    else return player.resumeFromDrawer()
+    render()
+    if (!visible)return player.resumeFromDrawer()
   }
   bind($('feedback'),()=>drawer($('drawer').hidden))
   bind($('return'),()=>drawer(false))
+  bind($('todo'),()=>drawer(true,'review'))
   bind($('global'),()=>newDraft(null,player.version(),true))
-  $('filter').onchange=()=>{ previous='';render() }
+  $('filter').onchange=render
   bind($('send'),async()=>{
     const selected=filled()
+    if (outsideSession(selected)) {
+      $('filter').value='all'
+      render()
+      list.scrollTop=0
+      return
+    }
     sending=true
     for(const d of selected)d.box.readOnly=true
     updateSend()
     try {
       await Promise.all(selected.map(d=>d.serial))
       const ready=selected.filter(d=>!d.failure)
-      const {count,conflicts}=await app.db.submit(ready.map(d=>d.data))
-      for (const id of conflicts) drafts.get(id)?.fail(Error('另一页已修改这条草稿。'))
+      const {count,added,conflicts}=await app.db.submit(ready.map(d=>d.data))
+      for (const request of added)replay.followDraft(request,moveFeedback)
+      for (const id of conflicts) drafts.get(id)?.fail(Error('这条意见已在其他页面修改。'))
       const skipped=selected.length-ready.length+conflicts.length
-      if (count || skipped)toast((count?'已在本机保存 '+count+' 条，正在同步。':'')+(skipped?skipped+' 条未发送，请核对草稿。':''))
+      if (count || skipped)toast((count?'已在本机保存 '+count+' 条，正在同步。':'')+(skipped?skipped+' 条未发送，请核对内容。':''))
       await refresh()
     } finally {
       for(const d of selected)d.box.readOnly=false
@@ -140,16 +182,16 @@ export function createFeedback(app) {
     }
   })
 
-  async function view(entry,onSelect) {
-    const {evidence}=entry
+  async function inspect(entry,onSelect,backTo,history,position) {
+    let {evidence}=entry
+    let current=entry,stale=false
     const anchor=evidence?.anchor || entry.anchor
-    const source=evidence?entry:anchor.source
-    const label=step=>'第 '+step+' 步（约 '+(step/60).toFixed(1)+' 秒）'
+    const source=entry.feedbackId?entry:anchor.source
+    const label=step=>'第 '+step+' 步'
     const address=para('')
     const state=el('div')
     const localRange=note('')
-    const shared=note(evidence?'本条副本已送达至第 '+evidence.through+' 步':
-      entry.type==='draft'?'草稿，尚未发送':'文字已收，现场未送达')
+    const shared=note('')
     const range=el('input')
     range.type='range'
     range.setAttribute('aria-label','选择已保存的步骤')
@@ -166,15 +208,38 @@ export function createFeedback(app) {
       finally { replay.disabled=false }
     })
     let selection,reading=false,pending,draw=0
-    const use=action('用所选位置',()=>onSelect(selection),'primary')
+    const use=action('用所选位置',()=>onSelect(selection,current),'primary')
     const back=action('回到标记',()=>load(anchor.step),'flat')
     const outside=para('所选位置超出本条副本。','warn')
     const visible=()=>$('modal').open && range.isConnected
-    modal('回看记录 · '+entry.sourceVersion,[
+    const info=para('')
+    const close=()=>{closeModal();return backTo?.()}
+    const suggest=!history && !position && action('对此版本提建议',()=>{
+      closeModal()
+      return newDraft(null,anchor.versionId,true)
+    })
+    modal('回看记录 · '+anchor.versionId,[
+      info,
       row(para('原标记 '+label(anchor.step)),back),address,range,
-      note('拖动粗选，方向键逐步调整。时间按每秒 60 步估算。'),
+      note('拖动粗选，方向键逐步调整。'),
       row(localRange,shared),outside,state,result,
-    ],[action('关闭',closeModal),evidence?replay:null,onSelect?use:null].filter(Boolean))
+    ],[action('关闭',close),replay,suggest,onSelect?use:null].filter(Boolean),close)
+    updateInspector=()=>{
+      if (!visible()) {updateInspector=null;return}
+      const latest=lookup(entry)
+      stale=!history && !entry.tail && !latest
+      current=latest || entry
+      evidence=current.evidence
+      use.hidden=range.disabled || history || !onSelect || stale || !editable(current)
+      info.textContent=(stale?'原修订已变化，请关闭后重新核对。':labels[current.status]||'')+
+        (!use.hidden && current.impact?' · 换点将作废整批':'')+(current.text?' · '+current.text:'')
+      replay.hidden=!evidence
+      const step=selection?.step ?? range.valueAsNumber
+      shared.textContent=deliveryAt(delivery(current,app.rows),step)
+      outside.hidden=!evidence || step<=evidence.through
+      use.disabled=use.hidden || !selection || step===0 || step===anchor.step
+    }
+    updateInspector()
 
     function select(step) {
       ++draw
@@ -200,16 +265,16 @@ export function createFeedback(app) {
         if (!visible() || ticket!==draw)return
         if (target.step!==step || !target.frameId || (mark.frameId && mark.frameId!==target.frameId))
           throw Error('原帧身份已变化，请重新核对。')
-        range.max=target.through
+        range.max=history && evidence?Math.min(evidence.through,target.through):target.through
         range.value=step
         range.disabled=!local
         selection={...mark,frameId:target.frameId,precision:'selected'}
         address.textContent='正在看 '+label(step)
-        localRange.textContent=local?'本机保存至第 '+target.through+' 步':'本机录制暂不可读，仅显示已核验的原标记。'
+        localRange.textContent=local?'当前可查看至第 '+range.max+' 步':'本机录制暂不可读，仅显示已核验的原标记。'
         state.replaceChildren(details('玩法状态',target.store),details('操作与检查',{input:target.input,assertions:target.assertions,native:target.native}))
         state.firstChild.open=true
         if (!local)state.prepend(action('重试本机录制',()=>load(step),'flat'))
-        use.disabled=!local || step===0 || step===anchor.step
+        updateInspector?.()
       } catch(error) {
         if (!visible() || ticket!==draw)return
         localRange.textContent=''
@@ -240,7 +305,7 @@ export function createFeedback(app) {
       moved=false
       return load(range.valueAsNumber)
     }
-    await load(anchor.step)
+    await load(position?.step ?? anchor.step)
   }
   function impactText(item) {
     if (!item.impact)return []
@@ -259,7 +324,7 @@ export function createFeedback(app) {
     const isEdit=answering || kind==='edit'
     let attachment,latest
     if (isEdit && !replacement) {
-      latest=player.current()?.mark()
+      latest=player.watching()?replay.selection():player.current()?.mark()
       attachment=el('select')
       attachment.setAttribute('aria-label','反馈现场')
       attachment.add(new Option(anchor?'保留原现场':'保持文字建议','keep'))
@@ -277,11 +342,7 @@ export function createFeedback(app) {
       }
       const draft=isEdit?{text:body,anchor:selected()}:null
       // Even an empty edit would invalidate the whole batch or proposal.
-      if (kind==='edit' && body===original) {
-        const next=draft.anchor
-        if (next===anchor || (sameCapture(next,anchor) && next.timeline===anchor.timeline && next.step===anchor.step))
-          return closeModal()
-      }
+      if (kind==='edit' && equivalent(body,draft.anchor,tail?{text:original,anchor}:item))return closeModal()
       const outcome=await app.db.enqueue(isEdit?'edit':kind,item,draft,tail?.id)
       closeModal()
       if (outcome==='cancelled')toast('已取消未发出的反馈。')
@@ -302,7 +363,7 @@ export function createFeedback(app) {
       kind==='withdraw'&&note('请求送达后，这条意见会从待办中移除。已被读取的内容无法收回。'),
     ],actions)
   }
-  function queuedCard(chain) {
+  function queuedCard(chain,visible) {
     const failed=chain.find(r=>r.error)
     const last=chain.find(r=>!chain.some(next=>next.after===r.id))
     const created=chain.find(r=>r.q.kind==='add')
@@ -311,6 +372,7 @@ export function createFeedback(app) {
     const prior=chain.find(r=>r.id===last.after)?.q
     // Keep text and location from the same edit. A null anchor means text only.
     const {text,anchor}=q.text ? q : (prior ?? item)
+    if (!visible(anchor))return
     const node=el('article','card',note((item.number?'#'+item.number+' · ':'')+item.sourceVersion+' · '+verbs[q.kind]+(failed?'需要确认':q.kind==='withdraw'?'待确认':'待同步')),para(text))
     if (failed) {
       node.append(para(failed.error,'warn'))
@@ -323,20 +385,23 @@ export function createFeedback(app) {
           closeModal()
           await refresh()
         }
-        const actions=[action('返回',closeModal),action('放弃本机更改',()=>keep(false),'danger'),action('另存草稿',()=>keep(true))]
+        const actions=[action('返回',closeModal),action('放弃本机更改',()=>keep(false),'danger'),action('另存为新意见',()=>keep(true))]
         const canRetry=['edit','withdraw'].includes(q.kind) && ['stale_feedback','impact_changed'].includes(failed.code)
           && latest && !finalStates.has(latest.status)
-        if (canRetry)actions.push(action('确认'+verbs[q.kind]+'当前意见',async()=>{
+        const unchanged=canRetry && q.kind==='edit' && equivalent(text,q.anchor,latest)
+        if (canRetry)actions.push(action(unchanged?'确认内容一致':'确认'+verbs[q.kind]+'当前意见',async()=>{
           const draft=q.kind==='edit'?{text,anchor:q.anchor}:null
+          if (unchanged)return keep(false)
           await app.db.enqueue(q.kind,latest,draft,null,failed.id)
           closeModal()
           await refresh()
         },'primary'))
         modal('意见已经变化',[
-          note('本机未同步内容'),para(text),
-          note('服务当前内容'),para(latest?.text||'未找到这条意见。'),
-          note('原操作不会自动套用到新修订。可以保留成新草稿，或放弃本机排队的这组更改。'),
-          ...(canRetry?impactText(latest):[]),
+          note('本机未同步内容 · '+position(anchor)),para(text),
+          note('服务当前内容'+(latest?' · '+position(latest.anchor):'')),para(latest?.text||'未找到这条意见。'),
+          anchor && latest?.anchor && !sameCapture(anchor,latest.anchor) && note('两个位置来自不同录制。'),
+          note('原操作不会自动套用到新修订。可以另存为新意见，或放弃本机排队的这组更改。'),
+          ...(unchanged?[note('文字与位置已一致。仅清理本机冲突，保留当前批次和评价。')]:canRetry?impactText(latest):[]),
         ],actions)
       }))
     } else if (q.kind==='add'||q.kind==='edit') {
@@ -345,31 +410,30 @@ export function createFeedback(app) {
     node.dataset.feedbackId=q.feedbackId
     return node
   }
-  function card(item,job,canResolve) {
+  function card(item,canResolve) {
     const {status,sourceVersion,anchor,feedbackId}=item
-    const missing=anchor && !item.evidence && status!=='withdrawn' && (!job || job.error)
-    const state=item.evidence?'现场可读':!anchor?'全局':status==='withdrawn'?'已停止补交':missing?'需补现场':'现场准备中'
-    const node=el('article','card',el('div','meta',itemLabel(item),el('span',item.evidence?'success':'',labels[status]+' · '+state)),para(item.text))
+    const {job,missing,label}=delivery(item,app.rows)
+    const badge=el('span',item.evidence?'success':'',labels[status]+' · '+label)
+    const node=el('article','card',el('div','meta',itemLabel(item),badge),para(item.text))
     node.dataset.feedbackId=feedbackId
     if (item.question) node.append(para(item.question,'warn'))
-    if (item.evidence?.anchor?.derived)node.append(note('来自中断录制的已保存副本。'))
-    node.append(...previousReview(item.lastReview))
+    node.append(...previousReview(item.lastReview,item.revisionId))
     if (missing) node.append(para(job?.error || '本页没有补交任务，可在原录制浏览器重试。','warn'),action('重试取证',async()=>{
       if (job)await app.db.patch(job.id,{error:null,nextAttempt:0,failures:0})
-      else await app.db.put(await evidenceTask(item,call))
+      else await app.db.put(evidenceTask(item))
       await refresh()
     }))
     const tools=row()
     if (anchor) {
-      tools.append(action('回看 '+position(anchor),()=>view(item,!finalStates.has(status)?mark=>modify(item,'edit',null,mark):null)))
+      tools.append(action('回看 '+position(anchor),()=>view(item,!finalStates.has(status)?moveFeedback:null)))
       tools.append(action('同处再提',()=>newDraft(samePlace(item),sourceVersion,true)))
     }
-    if (status==='review')tools.append(action('验收',()=>app.reviews.review(item.impact.proposalId),'highlight'))
+    if (status==='review' && !player.watching())tools.append(action('验收',()=>app.reviews.review(item.impact.proposalId),'highlight'))
     if (!finalStates.has(status)) {
       if (item.question)tools.append(action('答复',()=>modify(item,'answer')))
       tools.append(action('修改',()=>modify(item,'edit')),
         action('撤回',()=>modify(item,'withdraw'),'flat'))
-      if (status==='open') {
+      if (status==='open' && !player.watching()) {
         const resolve=action('已满足',()=>{
           const {generation,versionId}=app.status
           confirm('确认已采纳版 '+versionId+' 已满足要求？',[para(item.text),note('确认后将从待办中移除，仍可从历史恢复。')],'确认解决',async()=>{
@@ -382,24 +446,30 @@ export function createFeedback(app) {
         tools.append(resolve)
       }
     } else tools.append(action('恢复待办',()=>modify(item,'restore')))
-    tools.append(action('历史',async()=>{
+    async function history(){
       const {revisions,reviews}=await call({kind:'history',feedbackId})
       modal(itemLabel(item),revisions.map(r=>{
         const node=el('div','card',note('修订 '+r.rev+' · '+position(r.anchor)),para(r.text))
         for (const review of reviews)if (review.revisionId===r.revisionId)node.append(...reviewHistory(review))
         if (r.anchor)node.append(row(action('回看此处',async()=>{
           const old=await call({kind:'show',feedbackId,revisionId:r.revisionId})
-          await view(old)
+          await view(old,null,history,true)
         })))
         return node
       }))
-    },'flat'))
+    }
+    tools.append(action('历史',history,'flat'))
     node.append(tools)
     return node
   }
 
   function render() {
     const {items,rows}=app
+    replay.update()
+    updateInspector?.()
+    const current=session()
+    $('filter').querySelector('[value=session]').hidden=!current?.recordingId
+    if (!current?.recordingId && $('filter').value==='session')$('filter').value='all'
     const filter=$('filter').value
     const local=rows.filter(r=>r.type==='draft')
     const queued=new Map()
@@ -408,14 +478,13 @@ export function createFeedback(app) {
       queued.get(r.q.feedbackId).push(r)
     }
     const received=items.filter(i=>!queued.has(i.feedbackId))
-    const written=local.filter(d=>d.text.trim()).length
-    const todo=local.length-written
     const count=received.length + queued.size + local.length
-    const counts=[[todo,'待补字'],[written,'待发'],[received.length,'已送达'],[queued.size,'待同步']]
-      .filter(([n])=>n).map(([n,label])=>label+' '+n).join(' · ')
+    const questions=received.filter(i=>i.status==='clarify').length
+    $('todo').hidden=!!player.watching() || !$('drawer').hidden || !questions
+    $('todo').textContent='待答复 '+questions
     $('count').textContent=count
-    $('totals').textContent=counts
-    $('delivery').textContent=counts
+    $('totals').textContent=[[local.length,'待发送'],[queued.size,'待同步']]
+      .filter(([n])=>n).map(([n,label])=>label+' '+n).join(' · ')
     if ($('drawer').hidden)return
     const editing=player.status()
     const hint=$('editHint')
@@ -428,17 +497,10 @@ export function createFeedback(app) {
         render()
       },'small'))
     }
-    // Reload idle drafts edited in a second tab. Preserve an active input until
-    // its write has been acknowledged, even if another tab has just submitted it.
-    for(const d of local) {
-      const existing=drafts.get(d.id)
-      if (!existing || existing.data.token===d.token || existing.failure ||
-          existing.box===document.activeElement || existing.box.value!==existing.data.text) continue
-      drafts.delete(d.id)
-      previous=''
-    }
+    // Rows restore missing editors. An existing editor owns its text until
+    // sent or discarded. The journal checks its token on write and submit.
     const canResolve=player.version()===app.status.versionId
-    const key=JSON.stringify([filter,canResolve,items,rows.map(r=>r.type==='draft'?[r.id]:r)])
+    const key=JSON.stringify([filter,current?.recordingId,!!player.watching(),canResolve,items,rows.map(r=>r.type==='draft'?[r.id]:r)])
     if (key===previous) {updateSend();return}
     previous=key
     for(const [id,cell] of drafts) if(!local.some(d=>d.id===id)) {
@@ -447,16 +509,24 @@ export function createFeedback(app) {
     }
     for(const d of local) if(!drafts.has(d.id))drafts.set(d.id,prepareDraft(d))
     const nodes=[]
-    if (['all','local'].includes(filter)) {
-      for(const d of local)nodes.push(drafts.get(d.id).node)
-      for(const chain of queued.values())nodes.push(queuedCard(chain))
+    if (filter==='all'||filter==='session') {
+      const visible=anchor=>filter==='all'||sameCapture(anchor,current)
+      for(const d of local)if (visible(d.anchor))nodes.push(drafts.get(d.id).node)
+      if (nodes.length) {
+        pendingTitle.textContent='待发送 · '+nodes.length
+        nodes.unshift(pendingTitle)
+      }
+      const syncing=[...queued.values()].map(chain=>queuedCard(chain,visible)).filter(Boolean)
+      if (syncing.length)nodes.push(el('h3','quiet','待同步 · '+syncing.length),...syncing)
     }
-    if (!canResolve && ['all','open'].includes(filter) && received.some(i=>i.status==='open'))
+    const sent=[]
+    if (!player.watching() && !canResolve && ['all','open'].includes(filter) && received.some(i=>i.status==='open'))
       nodes.push(para('试玩版本与已采纳版不同。请切回已采纳版后再确认「已满足」。','warn'))
     for(const item of received) {
       const status=finalStates.has(item.status)?'archive':['clarify','review'].includes(item.status)?'review':'open'
-      if (filter==='all'||status===filter)nodes.push(card(item,rows.find(r=>r.type==='evidence'&&r.feedbackId===item.feedbackId),canResolve))
+      if (filter==='all'||status===filter||(filter==='session'&&sameCapture(item.anchor,current)))sent.push(card(item,canResolve))
     }
+    if (sent.length)nodes.push(el('h3',null,'已发送 · '+sent.length),...sent)
     if (!nodes.length)nodes.push(para(count?'这里暂时没有反馈。':'游戏中点击「标记此刻」，稍后回来填写。\n也可以直接提出全局建议。','empty'))
     // Keep the live textarea node and selection intact when a server poll updates the list.
     for (let i=0;i<nodes.length;i++) {
@@ -465,5 +535,5 @@ export function createFeedback(app) {
     while(list.children.length>nodes.length)list.lastChild.remove()
     updateSend()
   }
-  return {render}
+  return {render,view,updateSend}
 }

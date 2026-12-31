@@ -19,7 +19,7 @@ function sync(file) {
 }
 export function atomic(file, data) {
   const tmp = path.join(directory(path.dirname(file)), '.' + randomUUID());
-  fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: 'wx', flush: true });
+  fs.writeFileSync(tmp, Buffer.isBuffer(data) ? data : JSON.stringify(data), { mode: 0o600, flag: 'wx', flush: true });
   fs.renameSync(tmp, file);
   sync(path.dirname(file));
 }
@@ -74,10 +74,15 @@ export function copyProject(source, to, expected) {
   const before = manifest(source).digest;
   check(!expected || before === expected, 'changed_source');
   fs.mkdirSync(to, { mode: 0o700 });
-  const copied = walk(source, to);
-  check([copied.digest, manifest(source).digest, manifest(to).digest].every(d => d === before), 'changed_source');
-  sync(path.dirname(to));
-  return copied;
+  try {
+    const copied = walk(source, to);
+    check([copied.digest, manifest(source).digest, manifest(to).digest].every(d => d === before), 'changed_source');
+    sync(path.dirname(to));
+    return copied;
+  } catch (error) {
+    fs.rmSync(to, { recursive:true, force:true });
+    throw error;
+  }
 }
 export const difference = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(k => a[k] !== b[k]);
 

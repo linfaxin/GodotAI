@@ -700,10 +700,14 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           return { schemaVersion: copy.schemaVersion, recordingRunId: copy.header.recordingRun.runId,
             paths: visiblePaths(copy), ...(updatedAt !== undefined && { updatedAt }), playhead };
         };
+        const recordingOnly = request.recordingOnly === true && (op === 'export-snapshot' || op === 'export-live-snapshot');
+        if (recordingOnly && archive.assetEntries().length)
+          throw new PlaytestArchiveError('invalid_archive', 'Expected a recording without execution assets');
         const direct = op === 'export' || op === 'export-snapshot' && !selection
           && !db.selectValue("SELECT 1 FROM sqlite_schema WHERE name='export_playhead'");
         if (direct && !archive.sharedEngine) {
-          await archive.validatePortable(options);
+          if (recordingOnly) await archive.validateRecording(options);
+          else await archive.validatePortable(options);
           const file = await materializeSnapshot(sqlite, db, id);
           return op === 'export' ? file : { ...details(archive, null), file };
         }
@@ -721,7 +725,8 @@ export function servePlaytestArchive(scope: Scope, wasmURL: string,
           // Validate the exact committed prefix being delivered, including any writes during backup.
           if (live && copy.paths().find(path => path.id === live.timeline)?.state === 'recording')
             copy.finish(live.timeline, 'complete');
-          if (copy.sharedEngine) await copy.repackEngine('portable', options);
+          if (recordingOnly) await copy.validateRecording(options);
+          else if (copy.sharedEngine) await copy.repackEngine('portable', options);
           else await copy.validatePortable({ ...options, assetsAlreadyVerified: !!live && executionVerified });
           if (op === 'export') return await materializeSnapshot(sqlite, snapshot, id);
           if (op === 'migrate-snapshot') {

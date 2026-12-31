@@ -3,6 +3,7 @@ import { PlaytestRecording } from '@godot-js/engine/playtest/recording';
 import { acquireArchive, recordingEvidence, type StudioStatus, type StudioMark } from './studio-archive';
 import { startPreview } from './studio-preview';
 
+export { startStudioReplay } from './studio-replay';
 export { recoverStudioRecording } from './studio-archive';
 
 export interface StudioOptions {
@@ -36,7 +37,7 @@ export async function startStudioRuntime({ container, playerBase, projectId, ver
       });
       onStatus?.(status());
       return { status, focus, mark: () => null, close: running.close, end: async () => {},
-        pause: unavailable, resume: unavailable, saveNote: unavailable, readFrame: unavailable, snapshot: unavailable };
+        pause: unavailable, resume: unavailable, readFrame: unavailable, snapshot: unavailable };
     }
 
     const timeline = 'original';
@@ -147,6 +148,12 @@ export async function startStudioRuntime({ container, playerBase, projectId, ver
       mark(): StudioMark | null {
         const state = evidence.status();
         return state.recording && !stopping ? { ...state, step: state.received, timeline, precision: 'near' } : null;
+      },
+      async cover(covered: boolean) {
+        if (stopping || active.stopping || !captureId) return;
+        if (covered && (!current.paused || active.receivedThrough !== active.writtenThrough)) return;
+        const reply = await session.send('capture-presentation', { captureId, covered }, 500);
+        if (reply.captureId !== captureId) throw Error('录制已变化');
       },
       pause: () => setPaused(true),
       resume: () => setPaused(false),

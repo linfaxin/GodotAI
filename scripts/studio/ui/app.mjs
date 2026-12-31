@@ -10,7 +10,7 @@ const notices=new Map()
 const app={items:[],rows:[],refresh,refreshUI,notice,wake}
 app.player=createPlayer(app)
 app.reviews=createReviews(app)
-const feedback=createFeedback(app)
+app.feedback=createFeedback(app)
 function notice(source,text) {
   if (text) notices.set(source,text)
   else notices.delete(source)
@@ -40,10 +40,9 @@ async function refresh(inspect=false) {
   document.title=$('title').textContent+' · GodotAI Studio'
   $('path').textContent=status.projectPath || ''
   $('version').textContent=status.versionId
-  $('description').textContent='已采纳 '+status.versionId+'。试玩时标记现场，稍后一起发送多条意见。'
+  $('description').textContent='本机录制，可稍后回放。试玩时随手标记，或在回放中一起提出多条意见。'
   $('changed').hidden=!status.dirty
   if (status.dirty)$('changed').textContent='原目录有变动。直接试玩仍将打开已采纳版，在「版本」里查看差异或导入。'
-  app.player.paint()
   await refreshUI()
 }
 async function refreshUI() {
@@ -53,7 +52,15 @@ async function refreshUI() {
   if (seq!==uiSequence) return
   app.rows=rows
   notice('decision',rows.some(app.reviews.isPending)?'有操作未确认，请到版本记录核对。':'')
-  feedback.render()
+  app.player.paint()
+  app.feedback.render()
+}
+// A sibling may still be pending or fail before the next list refresh.
+function received(item,request) {
+  const index=app.items.findIndex(i=>i.feedbackId===item.feedbackId)
+  if (index<0)app.items.push(item)
+  else if (app.items[index].head===request.head)app.items[index]=item
+  void refreshUI().catch(problem)
 }
 function offline(error) {
   $('connection').textContent='连接中断'
@@ -74,17 +81,17 @@ async function tick() {
     if (!app.db) return
     const state=await call({kind:'status'})
     if (state.historyId!==app.status.historyId || state.projectId!==app.status.projectId) throw Error('服务已切换项目，停止同步。请重新打开原工程。')
-    const res=await flushJobs(app.db,call)
-    if (res.transient)throw res.transient
-    notice('service','')
+    const res=await flushJobs(app.db,call,received)
+    // Retry failed writes without blocking evidence for acknowledged opinions.
+    notice('service',res.transient?'有意见暂未同步，将自动重试。':'')
     if (res.conflicts)toast('有意见需要重新确认，其他意见已继续发送。')
     if (res.sent || res.conflicts || state.cursor!==app.cursor || $('connection').className!=='online' ||
         state.dirty!==app.status.dirty) await refresh()
     else await refreshUI()
     const evidence=app.rows.filter(r=>r.type==='evidence' && !r.error)
     app.player.pump(app.db,evidence)
-    if (res.sent && app.rows.some(r=>r.type==='job'&&!r.after&&!r.error))requested=true
-    retry=0
+    if (!res.transient && res.sent && app.rows.some(r=>r.type==='job'&&!r.after&&!r.error))requested=true
+    retry=res.transient?Math.min(retry+1,4):0
   } catch(error) {
     offline(error)
     retry=Math.min(retry+1,4)

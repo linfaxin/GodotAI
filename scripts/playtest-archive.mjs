@@ -9,6 +9,7 @@ import { parseArgs } from 'node:util';
 import {
   MAX_PLAYTEST_FILE_BYTES, MAX_PLAYTEST_STORE_TASKS, PlaytestArchive, playtestDigest, playtestExcerptJSON,
 } from '../packages/engine/dist/playtest/archive.js';
+export { PlaytestArchive, playtestRuntimeAssets } from '../packages/engine/dist/playtest/archive.js';
 import { readPlaytestFrameHit, readPlaytestHitPoint } from '../packages/engine/dist/playtest/frame-hit.js';
 import { summarizeStoreResults } from '../packages/engine/dist/playtest/store-plan.js';
 import { playtestJSON, readPlaytestStoreField } from '../packages/engine/dist/playtest/game.js';
@@ -25,7 +26,8 @@ import { matchesRootPoint, sceneQuery, verifiedScene } from './playtest-render.m
 import { adaptPlaytestDatabase } from './playtest-sqlite.mjs';
 import { buildPlaytestBrowserEntry, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
 
-export { publishPlaytestClip, readPlaytestStoreField };
+export { publishPlaytestClip, readPlaytestStoreField, parsePlaytestActions, readCandidateChecks };
+export { compatiblePlaytestCandidate } from '../packages/engine/dist/playtest/game.js';
 
 const withDryRun = (result, trial) => trial ? { ...result, ...dryRunOutput(trial) } : result;
 
@@ -302,6 +304,12 @@ function retentionOption(values) {
   const seconds = integerOption(values, 'retain-seconds');
   if (seconds !== undefined && ![0, 10, 30, 60].includes(seconds)) throw playtestArgumentError('Expected 0, 10, 30, or 60 for --retain-seconds');
   return seconds;
+}
+
+// Studio is copied separately into the kit. Keep the compiler in this bundle.
+export async function compileStudioGame(site) {
+  const { readBuild } = await import('./playtest-run.mjs');
+  return readBuild(path.resolve('game'), site, 'src/start.ts', true);
 }
 
 async function executePlaytest(operation, filename, args) {
@@ -757,9 +765,9 @@ async function main([operation, filename, ...args]) {
     const { values } = parseArgs({ args, options: { site: { type: 'string' }, out: { type: 'string' } } });
     if (!filename || !values.site || !values.out) throw playtestArgumentError('test requires TESTS.json --site DIRECTORY --out NEW_DIR');
     const { runProjectPlaytests } = await import('./playtest-project-tests.mjs');
-    const { recordPlaytest } = await import('./playtest-run.mjs');
-    const result = await runProjectPlaytests(filename, { ...values, execute: executePlaytest,
-      record: recordPlaytest, withSnapshot: withPlaytestSnapshot, addFeedback: addFeedbackToFrame });
+    const { withProjectTest } = await import('./playtest-run.mjs');
+    const result = await withProjectTest(values.site, verifyPlaytestArchive, batch =>
+      runProjectPlaytests(filename, { ...values, ...batch, withSnapshot: withPlaytestSnapshot, addFeedback: addFeedbackToFrame }));
     console.log(JSON.stringify(result));
     if (!result.ok) process.exitCode = 1;
     return;

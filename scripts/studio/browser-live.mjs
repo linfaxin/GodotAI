@@ -38,6 +38,8 @@ try {
   page.on('response',async r=>{if(r.status()>=400)console.error(r.url(),r.status(),(await r.text().catch(()=>'')).slice(-350));});
   await page.goto(origin);
   await page.locator('#studio-access').setInputFiles(accessFile);
+  let uploads=0;
+  page.on('request',r=>{ if(r.url()===origin+'/archive')uploads++; });
   const click=id=>page.locator('#'+id).click();
   const button=t=>page.getByRole('button',{name:t,exact:true}).last().click();
   await page.waitForSelector('#connection.online');
@@ -54,6 +56,8 @@ try {
   const t=Date.now();
   const canvas=page.locator('#stage iframe').contentFrame().locator('canvas');
   await canvas.focus();
+  await page.waitForSelector('#capture:text("等待首步")');
+  assert(await page.isDisabled('#mark'));
   await page.keyboard.down('ArrowRight');
   const waitStep=async n=>{
     await page.waitForFunction(n=>Number(document.querySelector('#capture').title.match(/已接收 (\d+)/)?.[1])>=n,n);
@@ -63,9 +67,10 @@ try {
   await click('mark');
   assert(await page.evaluate(()=>document.activeElement.tagName==='IFRAME'),'focus changed');
   await page.keyboard.press('Space',{delay:60});
-  await waitStep(firstStep+45);
+  await waitStep(firstStep+55);
   await click('mark');
   await page.keyboard.up('ArrowRight');
+  await waitStep(firstStep+90);
   await click('feedback');
   const drafts=page.locator('.draft textarea');
   await drafts.nth(1).waitFor();
@@ -115,58 +120,146 @@ try {
   assert(last.items[5].anchor.step>firstFrame.through);
   console.log('all six',last.items.map(i=>i.anchor?.step),Date.now()-t);
   await click('return');
+  const range=page.locator('#seek');
+  const at=step=>page.waitForFunction(step=>document.querySelector('#position').textContent.startsWith('第 '+step+' 步'),step);
+  const leave=async()=>{
+    await click('leaveReplay');
+    await page.waitForSelector('#replay',{state:'hidden'});
+    await page.waitForSelector('#preparing',{state:'hidden'});
+  };
+  // Neither an outstanding pack request nor a loading iframe should hold the game paused.
+  for (const asset of ['**/packs/*.pck','**/preview.html?*']) {
+    const gate=Promise.withResolvers();
+    await page.route(asset,async route=>{await gate.promise;await route.continue();},{times:1});
+    try {
+      await Promise.all([page.waitForRequest(asset),click('replayCurrent')]);
+      await click('cancelReplay');
+      await page.waitForSelector('#pause:enabled',{timeout:5000});
+      await page.waitForSelector('#capture:text("录制中")');
+      assert.equal(await page.locator('iframe').count(),1);
+    } finally {gate.resolve();}
+  }
+  await click('pause');
+  await page.waitForSelector('#pause:text("继续")');
+  const paused=await waitStep(1);
+  await click('replayCurrent');
+  await range.waitFor();
+  const beforeReuse=uploads;
+  if (await page.locator('#toggleReplay').innerText()==='暂停') await click('toggleReplay');
+  await range.press('Home');
+  await at(0);
+  assert(await page.locator('#atFrame').isDisabled());
+  await click('nextFrame');
+  await at(1);
+  for (const [index,text] of ['保留初始朝向','开局增加提示'].entries()) {
+    await click('atFrame');
+    await drafts.nth(index).fill(text);
+  }
+  await click('send');
+  const pair=(await waitNotes(7)).items.filter(i=>i.anchor?.step===1 && i.anchor.precision==='selected');
+  assert.equal(pair.length,2);
+  assert.equal(uploads,beforeReuse);
+  assert.equal(pair[0].evidence.digest,earliest.evidence.digest);
+  assert.equal(pair[0].anchor.frameId,pair[1].evidence.anchor.frameId);
+  assert.equal(pair[0].anchor.runId,earliest.anchor.runId);
+  await leave();
+  await page.waitForSelector('#pause:text("继续")');
+  assert.equal(await waitStep(1),paused);
+  assert.equal(await page.locator('iframe').count(),1);
+  await click('return');
+  await click('pause');
+  await page.waitForSelector('#capture:text("录制中")');
+  // An active iframe alone can still deliver the first key to its body.
+  assert(await canvas.evaluate(el=>el.ownerDocument.activeElement===el));
+  await page.keyboard.press('ArrowRight',{delay:180});
+  await waitStep(paused+4);
   await click('finish');
   await button('结束并保存');
   await page.waitForSelector('#modal',{state:'hidden'});
   await page.waitForSelector('#record:visible');
   await page.reload();
   await page.waitForSelector('#connection.online');
-  assert.equal(agent('feedback','list').items.length,6);
+  assert.equal(agent('feedback','list').items.length,8);
   // A burst of inputs recovering one closed archive should land on the last step.
   await click('feedback');
   const recent=last.items[5];
   await page.locator('[data-feedback-id="'+recent.feedbackId+'"]').getByText(/^回看/).click();
-  const range=page.locator('#content input[type=range]');
-  await page.waitForSelector('#content input[type=range]:enabled');
+  await range.waitFor();
+  await at(recent.anchor.step);
   for(let i=0;i<12;i++)await range.press('ArrowLeft');
-  await page.getByText('正在看 第 '+(recent.anchor.step-12)+' 步').waitFor();
-  await button('回到标记');
-  await page.getByText('正在看 第 '+recent.anchor.step+' 步').waitFor();
-  assert(await page.getByText('用所选位置',{exact:true}).isDisabled());
-  await click('dismiss');
+  await at(recent.anchor.step-12);
+  await click('toMark');
+  await at(recent.anchor.step);
+  assert(await page.locator('#replaceMark').isDisabled());
+  await leave();
+  await page.waitForSelector('#record:visible');
+  await click('return');
+  await click('recent');
+  await range.waitFor();
+  await range.press('End');
+  const end=Number(await range.getAttribute('max'));
+  await at(end);
+  await click('atFrame');
+  await drafts.first().fill('尾声保持停顿');
+  await click('send');
+  await page.locator('#queue [data-feedback-id]').filter({hasText:'尾声保持停顿'}).waitFor();
+  assert(!agent('feedback','list').items.find(i=>i.text==='尾声保持停顿').evidence);
+  await leave();
+  const tail=(await waitNotes(8)).items.find(i=>i.text==='尾声保持停顿');
+  assert.equal(tail.evidence.anchor.step,end);
+  assert.equal(tail.anchor.frameId,tail.evidence.anchor.frameId);
+  console.log('Live and recovered playback matched the original recording');
   // A different browser profile has no local archive. Editing text must not
   // require the original writer, and the next Agent must still be able to clip it.
   await page.close();
   page=await browser.newPage();
+  page.on('response',async r=>{if(r.status()>=400)console.error(r.url(),r.status(),(await r.text().catch(()=>'')).slice(-350));});
   await page.goto(origin);
   await page.locator('#studio-access').setInputFiles(accessFile);
   await page.waitForSelector('#connection.online');
   await click('feedback');
   const card=page.locator('[data-feedback-id="'+earliest.feedbackId+'"]');
   await card.getByText(/^回看/).click();
-  await page.getByText(/仅显示已核验的原标记/).waitFor();
-  assert(await page.locator('#content input[type=range]').isDisabled());
-  await click('dismiss');
+  await page.locator('#replay').waitFor();
+  assert.match(await page.locator('#scope').innerText(),/已送达至第 .*只读历史/);
+  assert(await page.locator('#atFrame').isHidden());
+  assert(await page.locator("#replaceMark").isHidden());
+  assert.doesNotMatch(await page.locator("#scope").innerText(),/换点将作废整批/);
+  assert.equal(Number(await page.locator('#seek').getAttribute('max')),earliest.evidence.through);
+  await at(earliest.anchor.step);
+  await page.locator('#seek').press('End');
+  await at(earliest.evidence.through);
+  await click('toMark');
+  await at(earliest.anchor.step);
+  await leave();
+  assert(await page.locator('#recent').isHidden());
   await card.getByText('修改',{exact:true}).click();
   await page.locator('#content textarea').fill('地面向右快一点，空中不变');
   await button('确认改写');
   await card.getByText('地面向右快一点，空中不变',{exact:true}).waitFor();
-  await card.getByText(/现场可读/).waitFor();
+  await card.getByText(/现场已送达/).waitFor();
   const edited=agent('feedback','show',String(earliest.number),'--evidence');
   assert.notEqual(edited.revisionId,earliest.revisionId);
   assert.equal(edited.evidence.digest,earliest.evidence.digest);
   assert.equal(edited.frame.frameId,firstFrame.frameId);
+  const editedClip=agent('feedback','show',String(earliest.number),'--clip').clip;
+  await opened(editedClip.file,archive=>{
+    assert.equal(archive.feedbackById('original',edited.noteId).text,edited.text);
+    assert(!archive.sharedEngine);
+  });
   await card.getByText('同处再提',{exact:true}).click();
   const text='保留起步时的方向';
   await page.locator('.draft textarea').fill(text);
   await click('send');
   const extra=page.locator('[data-feedback-id]').filter({hasText:text});
-  await extra.getByText(/现场可读/).waitFor();
+  await extra.getByText(/现场已送达/).waitFor();
   const added=agent('feedback','list').items.find(i=>i.text===text);
   assert.notEqual(added.noteId,earliest.noteId);
   assert.equal(added.evidence.digest,earliest.evidence.digest);
   const {frame,clip}=agent('feedback','show',String(added.number),'--evidence','--clip');
   assert.equal(frame.frameId,firstFrame.frameId);
+  assert.equal(clip.first,Math.max(1,frame.step-180));
+  assert(clip.through>=frame.step);
   await opened(clip.file,archive=>{
     assert.equal(archive.feedbackById('original',added.noteId).text,text);
     assert.throws(()=>archive.feedbackById('original',earliest.noteId),{code:'feedback_unavailable'});
@@ -174,7 +267,7 @@ try {
   await extra.getByText('撤回',{exact:true}).click();
   await button('确认撤回');
   await extra.getByText(/已撤回/).waitFor();
-  assert.equal(agent('feedback','list').items.length,6);
+  assert.equal(agent('feedback','list').items.length,9);
   console.log('Fresh browser retained the frame and exported an independent single-note clip');
 } catch(error) {
   if (page) {

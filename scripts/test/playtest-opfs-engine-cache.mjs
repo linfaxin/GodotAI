@@ -19,6 +19,22 @@ await withOpfsStore(async ({ directory, launch, version, files }) => {
   }
   db.close();
   const page = await launch();
+  const recording=await page.evaluate(async ({header,frames})=>{
+    await store.create(header,'{}');
+    const {id}=await store.completeRecording();
+    const lease=await store.claimCapture(id,{generation:1,runId:header.recordingRun.runId,captureId:1,
+      cut:0,requestedPath:'original',destination:'original'});
+    await store.append('original',[frames[0]],id,0,lease);
+    const live=await store.exportRecordingSnapshot(id,{timeline:'original',firstCaptureStep:1});
+    await store.append('original',[frames[1]],id,0,lease);
+    await store.finish('original','complete',id,0,lease,2);
+    const closed=await store.exportRecordingSnapshot(id);
+    const denied=await store.exportSnapshot(id,null).then(()=>false,()=>true);
+    const opened=await store.open(closed.file);
+    await store.remove(opened.id);
+    return {live:live.paths[0].through,closed:opened.paths[0].through,denied,temporary:opened.id!==id};
+  },{header:archive.header,frames:[frame(1),frame(2)]});
+  assert.deepEqual(recording,{live:1,closed:2,denied:true,temporary:true});
   const { id, live } = await page.evaluate(async ({ header, assets, frames }) => {
     await store.create(header, '{}');
     for (const asset of assets)
@@ -37,6 +53,8 @@ await withOpfsStore(async ({ directory, launch, version, files }) => {
   const result = await cold.evaluate(async id => {
     await store.reopen(id);
     await store.requireExecution(id);
+    const invalid=await store.exportRecordingSnapshot(id).then(()=>false,e=>e.code);
+    if (invalid!=='invalid_archive')throw Error('Mixed snapshot was accepted');
     const raw = await store.export();
     const snapshot = await store.exportSnapshot(id, null);
     const root = await navigator.storage.getDirectory();

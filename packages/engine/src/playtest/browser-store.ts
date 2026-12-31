@@ -482,6 +482,12 @@ export class BrowserPlaytestStore {
     return this.request<PlaytestArchiveSnapshot>('export-snapshot', { expectedArchiveId, playhead }, signal);
   }
 
+  /** For a host that owns the matching build. Never a standalone download. */
+  exportRecordingSnapshot(expectedArchiveId: string, live?: { timeline: string; firstCaptureStep: number }) {
+    return this.request<PlaytestArchiveSnapshot>(live ? 'export-live-snapshot' : 'export-snapshot',
+      { expectedArchiveId, selection: live, recordingOnly: true });
+  }
+
   exportLiveSnapshot(expectedArchiveId: string, selection: { timeline: string; firstCaptureStep: number }, signal?: AbortSignal) {
     return this.request<PlaytestArchiveSnapshot>('export-live-snapshot', { expectedArchiveId, selection }, signal);
   }

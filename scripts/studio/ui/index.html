@@ -12,7 +12,7 @@
 <body>
   <header class="top">
     <div class="brand"><img src="./symbol.svg" alt="" width="30" height="30">GodotAI <span>Studio</span></div>
-    <div class="project"><strong id="title">本机工程</strong> <span id="version"></span></div>
+    <div class="project"><strong id="title">本机工程</strong> <span id="context"></span></div>
     <nav>
       <button id="candidate" class="highlight" hidden>新版可试玩</button>
       <span id="connection" role="status">正在连接</span>
@@ -26,43 +26,70 @@
       <div id="viewport">
         <div id="stage" hidden></div>
         <div id="trial" hidden></div>
+        <div id="viewer" inert hidden></div>
         <div id="intro">
           <div class="launch">
             <img class="art" src="./jump.svg" alt="">
             <div class="launch-copy">
               <div class="overline"><i></i> 本机试玩</div>
               <h1 id="name">打开工程</h1>
-              <p id="path" class="source"></p>
+              <details><summary>工程详情</summary><p>已采纳 <span id="version"></span></p><p id="path" class="source"></p></details>
               <p id="description">正在核对本机项目与运行环境…</p>
               <div id="changed" hidden></div>
               <div class="launch-controls">
-                <button id="record" data-icon="record" class="primary" disabled>录制试玩</button>
-                <button id="play" data-icon="play" disabled>仅试玩</button>
+                <button id="record" data-icon="record" class="primary" disabled>开始试玩</button>
+                <button id="recent" hidden>回放上局</button>
+                <button class="flat" id="play" data-icon="play" disabled>仅试玩</button>
               </div>
               <p id="startError" role="alert"></p>
             </div>
           </div>
           <div class="footnote" id="privacy">录制在本机保存操作、游戏状态、工程和存档。仅试玩时可以提交文字建议。<br>请使用常用浏览器。隐身窗口关闭、清理站点数据或更换浏览器可能导致未送达内容丢失。</div>
         </div>
-        <div id="preparing" hidden role="status"><div class="spinner"></div><span>正在启动游戏…</span></div>
-        <div id="toast" role="status" hidden></div>
       </div>
+      <div class="player-status">
+        <div id="preparing" hidden role="status"><div class="spinner"></div><span id="loadingText">正在启动游戏…</span><button id="cancelReplay" hidden>取消回放</button></div>
+        <div id="toast" role="status" hidden></div>
+        <span id="totals"></span>
+      </div>
+      <section id="replay" aria-label="回放控制" hidden>
+        <div class="row">
+          <button id="toggleReplay">播放</button>
+          <button id="previousFrame">前一步</button>
+          <button id="nextFrame">后一步</button>
+          <button id="toMark">回到标记</button>
+          <button id="around">看前后</button>
+          <span id="position" class="time"></span>
+          <button id="leaveReplay">退出回放</button>
+        </div>
+        <div class="track">
+          <input id="seek" type="range" min="0" aria-label="回放步骤">
+          <div id="pins"></div>
+        </div>
+        <div class="row">
+          <span id="scope" class="quiet"></span>
+          <button id="frameDetails" class="flat">详情</button>
+          <button id="replaceMark" hidden>更换位置</button>
+          <button id="atFrame" class="primary" data-icon="pin">在此提意见</button>
+        </div>
+      </section>
       <footer class="controls">
         <div id="run" hidden><span id="playing"></span><span id="capture"></span></div>
         <button id="pause" class="flat" data-icon="pause" hidden>暂停</button>
+        <button id="replayCurrent" hidden>回放本局</button>
         <button id="finish" class="flat" data-icon="stop" hidden>结束本局</button>
-        <span id="totals" class="totals"></span>
+        <button id="todo" hidden></button>
         <button id="mark" data-icon="pin" class="primary" hidden>标记此刻</button>
         <button id="feedback" data-icon="bubble" aria-expanded="false" aria-controls="drawer">反馈 <span id="count">0</span></button>
       </footer>
     </section>
     <aside id="drawer" aria-label="反馈" hidden>
-      <div class="panel-head"><h2>试玩反馈</h2><button id="return" class="flat" data-icon="close">返回游戏</button></div>
+      <div class="panel-head"><h2>试玩反馈</h2><button id="return" class="flat" data-icon="close">收起意见</button></div>
       <div class="tools">
         <button id="global" data-icon="plus">全局建议</button>
         <select id="filter" aria-label="筛选反馈">
+          <option value="session" hidden>本局意见</option>
           <option value="all">全部反馈</option>
-          <option value="local">草稿与待同步</option>
           <option value="open">待处理</option>
           <option value="review">待我确认</option>
           <option value="archive">已完成与搁置</option>
@@ -70,9 +97,9 @@
       </div>
       <div id="editHint" hidden></div>
       <div id="queue" aria-label="反馈列表"></div>
-      <div class="send-bar">
-        <p id="delivery" role="status"></p>
-        <button id="send" class="primary" data-icon="send" disabled>发送已填写的反馈</button>
+      <div class="send-bar" hidden>
+        <p class="quiet">自动保存到本机，空白标记不会发送。</p>
+        <button id="send" class="primary" data-icon="send" disabled>填写后发送</button>
       </div>
     </aside>
   </main>
