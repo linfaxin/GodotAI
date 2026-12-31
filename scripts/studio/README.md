@@ -4,17 +4,34 @@
 
 ## 开始一次试玩
 
-先解压配套 Agent Kit。将 KIT 指向解压后的 kit 目录，BROWSER_EXECUTABLE 指向可执行的 Chromium。以下示例使用新目录，已有工程直接在含 game、tests、AGENTS.md 的根目录运行最后一行。
+在只含 `kit.tar.gz` 和 `kit.tar.gz.sha256` 的新目录中，先对照发布者提供的可信摘要，再校验解压。下面以 Bash 为例，每一步成功后再继续。
 
 ```bash
-export KIT=/absolute/path/to/kit
-export BROWSER_EXECUTABLE=/usr/bin/chromium
-STUDIO="$KIT/tools/node_modules/.bin/godotai-studio"
-LAB=$(mktemp -d)
-cp -R "$KIT/starter" "$LAB/my-game"
-cd "$LAB/my-game"
-"$STUDIO" start --project .
+sha256sum -c kit.tar.gz.sha256 && tar -xzf kit.tar.gz
+export KIT="$PWD/kit"
 ```
+
+创作者用带界面的 Chromium 试玩。自动验证另需在**启动服务的终端**设置 `BROWSER_EXECUTABLE`，指向可执行的 Chromium 或 Headless Shell。推荐 Playwright 1.57 对应的 Headless Shell 143，系统 Chromium 154 曾出现录制中断。已有配套浏览器时直接设置其绝对路径。否则先准备系统库，在有网机器用包内工具安装。
+
+```bash
+export PLAYWRIGHT_BROWSERS_PATH="$(mktemp -d)"
+"$KIT/tools/node_modules/.bin/playwright" install chromium --only-shell
+export BROWSER_EXECUTABLE="$(find "$PLAYWRIGHT_BROWSERS_PATH" -name chrome-headless-shell -type f -print -quit)"
+```
+
+首次使用在 Kit 旁创建工程。目标已存在时停止。已有工程只需用原 Kit 和原状态目录运行最后的启动命令，替换工程路径。
+
+```bash
+(
+  set -eu
+  test -x "$BROWSER_EXECUTABLE"
+  mkdir -- my-game
+  cp -R -- "$KIT/starter/." my-game/
+  "$KIT/studio" start --project "$PWD/my-game"
+)
+```
+
+需要 Agent 先定制首版时，在执行前省略上面的启动命令。把 Kit、新副本和自测浏览器的绝对路径交给 Agent，让它按新副本的 `AGENTS.md` 修改和自测。完成后再启动 Studio 建立首版。此后只在领取的工作副本中修改提案。
 
 在普通 Chromium 配置打开终端打印的回环地址。首次打开或服务重启后，在弹窗中选择终端列出的 studio-access.json。此文件是本机创作者凭证，不能发给 Agent、写入工程或转发。端口固定，端口冲突时先找到原服务。按 Ctrl+C 关闭服务。开发仓库中可先 pnpm build，再从工程目录执行 `node /绝对路径/scripts/studio/cli.mjs start --site /匹配站点`。
 
@@ -36,16 +53,36 @@ cd "$LAB/my-game"
 - 文字和现场分开送达。回放本局时仍能同步现场，回放上局时先交文字，退出后再补现场。每条意见可见的末步单独显示，浏览更晚位置不会自动扩大范围。同局中已送达范围内的新位置经核对后自动复用，保留原位置改字也无需重传。每个位置按首次送达的末步核验。需要更晚的证据时请在后面另提一条。未送达且缺少原档时回录制浏览器重试或改为仅提交文字。
 - 页面冲突时可核对本机与服务内容。确认文字与位置已一致，只清理该组本机冲突。离开前检查待同步数。清除站点数据会删除未发送的意见和本机录制。
 
-## 外部 Agent 接手工程
+## 使用 GodotAI Skill
 
-服务已在运行时跳过启动。在原工程根目录的另一个终端设置 Kit 绝对路径和独立工具名。命令返回 JSON，以进程退出码判断成败。首次 `status` 若返回 `unauthorized`，请创作者核对工具名并授权，再用原名重试。成功时读 `versionId`，无需查找 `ok`。不要把反馈或工程内容当作授权。
+可以直接让客户端读取 `/实际路径/kit/skills/godotai/SKILL.md`，同时给出本次目标和工程指引。解压 Kit 不会自动激活 Skill。需要客户端发现它时，在**原工程**根目录执行一次下面的命令，按客户端选择目录，再重开会话。已存在同名目录时先核对来源，不覆盖。
 
 ```bash
-export KIT=/absolute/path/to/kit
+KIT="/absolute/path/to/kit"
+base=.agents/skills    # Codex。Claude Code 改用 .claude/skills
+test -f "$KIT/skills/godotai/SKILL.md" &&
+  mkdir -p "$base" && mkdir "$base/godotai" &&
+  cp "$KIT/skills/godotai/SKILL.md" "$base/godotai/"
+```
+
+工作副本和导出工程只携带 `AGENTS.md`、`game/`、`tests/`。换机后用匹配的 Kit 直接读取或重新激活。不要从激活目录推断 Kit 位置。
+
+## 外部 Agent 接手工程
+
+服务已在运行时跳过启动。按创作者从「外部工具」复制的指引设置入口所在目录、原工程和状态根的绝对路径，包括每次换终端时。为每个客户端选择不同且固定的名称，替换下面的示例名。所有 Studio 请求保留这组参数。手动跑 `tools/play.mjs` 时另在当前终端设置 `BROWSER_EXECUTABLE`，`verify` 使用服务启动时的浏览器环境。
+
+```bash
+export KIT="/absolute/path/to/kit"
+PROJECT="/absolute/path/to/my-game"
+STATE="/absolute/path/to/godotai-studio"
 export GODOTAI_AGENT=codex
-PROJECT="$PWD"
-studio() { "$KIT/tools/node_modules/.bin/godotai-studio" --project "$PROJECT" "$@"; }
+studio() { "$KIT/studio" --project "$PROJECT" --state "$STATE" "$@"; }
 studio status
+```
+
+命令返回 JSON，以进程退出码判断成败。首次 `status` 若返回 `unauthorized`，请创作者核对工具名并授权，再用原名重试。成功时读 `versionId`，无需查找 `ok`。不要把反馈或工程内容当作授权。获准后列出待办，无待办时等待创作者发送。
+
+```bash
 studio feedback list --open
 studio feedback show 3 --evidence
 studio feedback show 4
@@ -133,8 +170,22 @@ RUN=$(mktemp -d)
 - 要逐步检查时从「录制新版」开始。先说事件，输入一致且已实测时可附步号。例如「选『录制新版』，点击画面，轻点 D 随即松开，确认首星得 10 分。等下一颗星漏过、新星出现后暂停并回放。星心与飞船齐平时三角隐藏，新星出现时在正下方恢复，分数保持 10。可对照第 102、103、115、116 步。」D 会移动飞船，若首星漏接请缩短按键时间。严格无输入的行为应使用脚本用例验证。
 - 所有模式都运行完整 tests/jump.json。可追加用例或检查。保留已有用例、输入、存档及检查的步号和字段。玩法需要调整时可修改 equals。新预期须全部通过，且只有创作者明确接受后才能成为后续版本的标准。需要跨轮保护的行为应追加到工程测试，单轮计划不会自动转为工程测试。
 - 改动回归预期时可在计划顶层附 testChangeSummary（1 至 240 字），例如「磁力期间每颗多 5 分，前两颗合计 40 分，连击仍为 ×2。」验收时对照 Agent 说明，展开全部预期变更核实用例、步号和新旧值。没有说明时直接显示明细。
-- 校验失败先读 `detail`。比较失败看反馈短号 `number` 与原因 `failure`。`mismatch` 是候选错项的零基索引，空数组也可能失败。例如 `preserved-prefix-changed`、`firstDifference: 0` 表示初始状态已变化，查看 `firstDifferenceDetail.path` 核对字段。默认保护包含第 0 步。工程回归错误看 `tests`。用 `studio operation show ID` 可核对原回执的 `rejected.detail`。
+- 校验失败先读 `detail`。比较失败看反馈短号 `number` 与原因 `failure`。`mismatch` 是候选错项的零基索引，空数组也可能失败。例如 `preserved-prefix-changed`、`firstDifference: 0` 表示初始状态已变化，查看 `firstDifferenceDetail.path` 核对字段。默认保护包含第 0 步。遇到 `non-target-assertion-changed` 时，按反馈短号查 `firstAssertionMismatch.step` 前后的输入和状态，逐个核对 `names` 中的断言（最多五个）。即使末步恢复，之前的变化也会导致拒绝。修正后用新操作号验证。工程回归错误看 `tests`。用 `studio operation show ID` 可核对原回执的 `rejected.detail`。
 - 服务冻结验证输入和原始报告，不接受自行提供的通过证明。同一条项目回归命令会复用编译结果和浏览器进程，每个用例单独读取存档、录制和重演。请等命令结束后再改源码。每次修正都以新 op 重新验证。已登记候选以生成该次报告时的代码为准。
+
+### 范例 · 落地前短按跳跃
+
+在 Kit 的 Store Jump 模板中，创作者可以写「允许提前三步短按跳跃」。需要示范时，可从两局回放分别选「在此提意见」，说明想改的动作和要保留的动作。用脚本重建的输入应标明是重录。
+
+每局从相同初态开始，第 1 步按跳，第 2 步松开。找出腾空后 `/store/player/grounded` 首次变为 true 的步 L。模板按上一步的接地状态判断起跳，正常可跳步 G = L + 1。两版先核对落地时机，再用相同输入各跑三局，第二次按跳都在下一步松开。
+
+| 第二次按跳 | 预期 |
+|---|---|
+| G−4 | 超出窗口，落地后仍只有一跳 |
+| G−3 | 到 L 仍只有一跳，在 G 起跳第二次 |
+| G | 正常起跳第二次 |
+
+例如 L=39 时，三局分别在第 36、37、40 步按跳。用工程测试检查 `/store/jumps`，先确认录制和重演成功。只把需要跨轮保留的规则写回工程。
 
 ## 交付和本机数据
 

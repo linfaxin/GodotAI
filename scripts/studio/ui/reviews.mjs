@@ -168,7 +168,10 @@ export function createReviews(app) {
   async function access() {
     const {agents}=await call({kind:'permissions'})
     const cmd=app.status.cli || 'studio status --json'
-    const guide='请用本机 Studio 读取授权待办，核对当前版本、原现场和保留条件。执行 status 后用 feedback list --open 查看待办，核对 lastReview 与正文的 revisionId。同修订要读备注，继续改的要求可能只在备注里。修订不同以新正文为准。按实际短号 claim。领取后以返回的 workspace 为准，先读其中的 AGENTS.md 和 tests/jump.json，再修改后用 verify --plan 和 submit 提请验收。人工验收在 manual 的 reason 中写清入口、首个有效操作、可见结果和保持项。需逐步检查时写明直接选「录制新版」及回放位置。详见 Kit 的 STUDIO.md。更改回归预期时可在计划顶层用 testChangeSummary 解释原因。不要读取或分享授权文件。\n先给当前工具设置独立的 GODOTAI_AGENT 名称，例如 codex 或 claude。\n工程目录 '+app.status.projectPath+'\n'+cmd
+    const guide=`请用本机 GodotAI Studio 接手反馈。Kit 用户先读 studio 入口同目录的 STUDIO.md。
+每条命令都追加 --agent 和当前工具的独立名称。首次未授权时等我批准，再用原名重试。不要读取或分享授权文件。
+获准后用 feedback list --open 核对待办和评价备注。只修改 claim 返回的工作副本，验证后提交给我试玩。
+${cmd}`
     const copy=action('复制工程指引',async()=>{
       await navigator.clipboard.writeText(guide)
       copy.textContent='已复制'

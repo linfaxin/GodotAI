@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { copyFile, link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { playtestRuntimeAssets } from '@godot-js/engine/playtest/archive';
@@ -122,6 +122,10 @@ export async function buildKit(site, out) {
       await stageSite(site, stagedSite);
       await prepareStarter(stagedSite, path.join(starter, 'game'));
       await installTools(scratch, path.join(out, 'tools'));
+      await symlink('tools/node_modules/.bin/godotai-studio', path.join(out, 'studio'));
+      const skill = 'skills/godotai/SKILL.md';
+      await mkdir(path.join(out, path.dirname(skill)), { recursive: true });
+      await copyFile(path.join(import.meta.dirname, skill), path.join(out, skill));
       return await publishArchive(out, scratch);
     } catch (error) { await rm(out, { recursive: true, force: true }); throw error; }
   } finally { await rm(scratch, { recursive: true, force: true }); }

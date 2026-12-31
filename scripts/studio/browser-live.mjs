@@ -12,26 +12,27 @@ import { createInterface } from 'node:readline';
 const { chromium } = requirePlaytestDependency('playwright');
 const kit = path.resolve(process.argv[2]);
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'studio-live-'));
-const cli = path.join(kit,'tools/node_modules/.bin/godotai-studio');
+const cli = path.join(kit,'studio');
 const project = path.join(root,'Store Jump');
 fs.cpSync(path.join(kit,'starter'),project,{recursive:true});
-const opts = ['--project',project,'--state',path.join(root,'state'),'--agent','demo','--json'];
+const state = path.join(root,'godotai-studio');
+const opts = ['--project',project,'--state',state,'--agent','demo','--json'];
 const agent=(...args)=>{
   const result=spawnSync(cli,[...opts,...args],{encoding:'utf8',timeout:180000});
   if(result.status) throw Error(result.stderr);
   return JSON.parse(result.stdout);
 };
-const server=spawn(cli,['start',...opts],{stdio:['ignore','pipe','inherit']});
+const server=spawn(cli,['start','--project',project,'--json'],{
+  env:{...process.env,XDG_STATE_HOME:root},stdio:['ignore','pipe','inherit']});
 const lines=createInterface({input:server.stdout});
 let browser, page;
 try {
   const line=await Promise.race([once(lines,'line'),once(server,'exit').then(()=>{throw Error('server stopped');})]);
   const {origin,accessFile}=JSON.parse(line[0]);
   console.log(root,origin);
-  assert.throws(()=>agent('status'),/unauthorized/);
   browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE||'/usr/bin/chromium',headless:true,
     args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-dev-shm-usage']});
-  page=await browser.newPage({viewport:{width:1440,height:920}});
+  page=await browser.newPage({viewport:{width:1440,height:920},permissions:['clipboard-read','clipboard-write']});
   page.setDefaultTimeout(30000);
   page.on('pageerror',e=>console.error('pageerror',e.message.slice(-420)));
   page.on('console',m=>{ if(m.type()==='error') console.error(m.text().slice(-300)); });
@@ -45,11 +46,25 @@ try {
   await page.waitForSelector('#connection.online');
   await page.screenshot({path:path.join(root,'start.png')});
   await click('access');
+  await button('复制工程指引');
+  await page.getByRole('button',{name:'已复制',exact:true}).waitFor();
+  const cmd=(await page.evaluate(()=>navigator.clipboard.readText())).trim().split('\n').at(-1);
+  // Only run the expected fixture command, from a separate terminal without the server's environment.
+  const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
+  assert.equal(cmd,quote(cli)+' --project '+quote(project)+' --state '+quote(state)+' status');
+  const status=name=>spawnSync('bash',['-c',cmd+' --agent "$1"','studio',name],{
+    cwd:root,env:{HOME:root,PATH:process.env.PATH},encoding:'utf8',timeout:30000});
+  assert.equal(JSON.parse(status('demo').stderr).code,'unauthorized');
+  await button('刷新授权请求');
   await button('允许访问');
   await button('允许访问');
-  await page.waitForTimeout(400);
+  await page.getByRole('button',{name:'撤销授权',exact:true}).waitFor();
+  const connected=JSON.parse(status('demo').stdout);
+  assert.equal(connected.projectPath,await page.locator('#path').textContent());
+  assert.equal(connected.versionId,await page.locator('#version').textContent());
+  assert.equal(JSON.parse(status('second').stderr).code,'unauthorized');
   if (await page.locator('#modal').isVisible()) await click('dismiss');
-  console.log('authorized',agent('status').versionId);
+  console.log('authorized from copied command',connected.versionId);
   await click('record');
   await page.waitForFunction(()=>!document.querySelector('#mark').hidden||document.querySelector('#startError').textContent,null,{timeout:120000});
   assert.equal(await page.locator('#startError').textContent(),'');

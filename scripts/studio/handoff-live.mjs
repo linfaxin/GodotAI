@@ -7,15 +7,17 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import { manifest } from './files.mjs';
 
 const kit=path.resolve(process.argv[2]);
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'handoff-'));
-const cli=path.join(kit,'tools/node_modules/.bin/godotai-studio');
+const cli=path.join(kit,'studio');
 const original=path.join(root,'Test Project');
 fs.cpSync(path.join(kit,'starter'),original,{recursive:true});
 const opts=['--project',original,'--state',path.join(root,'state'),'--json'];
 const agent=(actor,...args)=>{
   const child=spawnSync(cli,[...opts,'--agent',actor,...args],{encoding:'utf8',timeout:300000});
+  if (child.error) throw child.error;
   if (child.status!==0) throw Error(child.stderr||'CLI failed');
   return JSON.parse(child.stdout);
 };
@@ -47,18 +49,43 @@ async function call(q) {
   assert(response.ok,JSON.stringify(result));
   return result;
 }
+// A change of direction before payout distinguishes takeoff from settlement.
+function turn(from,to,score) {
+  return {name:from+'-to-'+to,project:'../game',entry:'src/start.ts',
+    steps:[
+      {steps:1,input:[{action:'jump',pressed:true},{action:from,pressed:true}]},
+      {steps:4,input:[{action:'jump',pressed:false}]},
+      {steps:17,input:[{action:from,pressed:false},{action:to,pressed:true}]},
+    ],
+    checks:[{at:13,field:'/store/score',equals:score},{at:'last',field:'/store/score',equals:score}]};
+}
+
+function rejectedVerification(name,plan) {
+  const op=randomUUID();
+  let failure;
+  assert.throws(()=>agent(name,'verify','--plan',plan,'--op',op),error=>{
+    try { failure=JSON.parse(error.message.trim().split('\n').at(-1)); }
+    catch { throw error; }
+    return failure?.code==='verification_failed';
+  });
+  assert.deepEqual(failure.detail,agent(name,'operation','show',op).rejected.detail);
+  return failure.detail;
+}
+
 console.log(root);
 try {
   await start();
   const state=await call({kind:'status'});
+  const originalDigest=manifest(original).digest;
   assert.equal((await post({kind:'adopt'},'wrong')).status,401);
   assert.equal((await post({kind:'status'},credentials.token,'http://127.0.0.1:9999')).status,403);
-  for (const text of ['目标改为 Goal','保留跳跃计数','分数改为 Points']) {
+  for (const text of ['目标改为 Goal','左跳首奖翻倍，起跳后转向不改变奖励','分数改为 Points']) {
     const q={kind:'add',opId:randomUUID(),sourceVersion:state.versionId,feedbackId:randomUUID(),revisionId:randomUUID(),text};
     await call(q);
     assert.equal((await call(q)).replayed,true);
   }
-  let followUp
+  const reviewNote='请将 Score 改为 Points';
+  let followUp;
   for(const [i,name] of ['first','second'].entries()) {
     assert.throws(()=>agent(name,'status'),/unauthorized/);
     await call({kind:'authorize',targetActor:name,allowed:true});
@@ -67,27 +94,32 @@ try {
     if (i===0) followUp=items[2];
     if (i===1) {
       assert.equal(items[0].revisionId,followUp.revisionId);
-      assert.equal(items[1].text,'保留得分规则');
+      assert.equal(items[1].text,'保持文字大小');
       assert.equal(items[0].text,'分数改为 Points');
-      assert.equal(items[0].lastReview.note,'请再往左移一些');
+      assert.equal(items[0].lastReview.note,reviewNote);
     }
     const claim=['claim',...items.map(m=>String(m.number)),'--op','claim-1'];
     const {workspace}=agent(name,...claim);
     assert.equal(agent(name,...claim).workspace,workspace);
-    if (i===0) await call({kind:'add',sourceVersion:state.versionId,feedbackId:randomUUID(),revisionId:randomUUID(),text:'保留得分规则'});
+    if (i===0) await call({kind:'add',sourceVersion:state.versionId,feedbackId:randomUUID(),revisionId:randomUUID(),text:'保持文字大小'});
     const file=path.join(workspace,'game/src/App.tsx');
     const previous=fs.readFileSync(file,'utf8');
     if (i===1) assert(previous.includes('text="Goal"'));
-    fs.writeFileSync(file,i===0?previous.replace('Jump target','Goal'):previous.replace('Score ','Points '));
     const plan=path.join(root,'plan.json');
-    fs.writeFileSync(plan,JSON.stringify({items:items.map(({number})=>({
-      number,mode:'manual',reason:'请核对文字和位置'}))}));
+    const tasks=items.map(({number})=>({number,mode:'manual',reason:'请核对文字和位置'}));
+    const left=turn('left','right',12);
+    if (i===0) tasks[1]={number:items[1].number,mode:'repair',assertion:'reachedTarget',targetStep:22,
+      steps:left.steps,checks:left.checks};
+    fs.writeFileSync(plan,JSON.stringify({items:tasks}));
     agent(name,'renew');
     const tests=path.join(workspace,'tests/jump.json');
     const suite=JSON.parse(fs.readFileSync(tests));
     const jump=suite.tests.find(t=>t.name==='jump');
     const extra={at:1,field:'/store/jumpHeld',equals:true};
     if (i===0) {
+      const correct=previous.replace('Jump target','Goal')
+        .replace('const vx =', "if (firstJump && direction < 0) schedule('bonus', step + 12);\n      const vx =")
+        .replace('draft.score += reward;', "draft.score += reward * (timerDue('bonus') ? 2 : 1);");
       const checks=jump.checks;
       jump.checks=checks.filter(c=>c.field!=='/store/jumps');
       fs.writeFileSync(tests,JSON.stringify(suite));
@@ -96,18 +128,35 @@ try {
       // An until step is itself an assertion. Such cases need no separate checks array.
       suite.tests.push({name:'wait-for-jump',project:jump.project,entry:jump.entry,
         steps:[{steps:1,input:[{action:'jump',pressed:true}]},{steps:2,until:{path:'/jumps',equals:1}}]});
+      suite.tests.push(left,turn('right','left',6));
       fs.writeFileSync(tests,JSON.stringify(suite));
+
+      // Only step 1 differs. The target frame alone would miss this regression.
+      fs.writeFileSync(file,correct.replace('test: s => s.entered > 0',
+        'test: s => s.jumps === 1 && s.jumpHeld ? s.entered === 0 : s.entered > 0'));
+      const detail=rejectedVerification(name,plan);
+      assert.equal(detail.number,items[1].number);
+      assert.equal(detail.failure,'non-target-assertion-changed');
+      assert.deepEqual(detail.firstAssertionMismatch,{step:1,names:['checkpoint']});
+      fs.writeFileSync(file,correct);
     } else {
       assert(jump.checks.some(c=>c.field===extra.field && c.at===extra.at && c.equals===true));
-      const correct=fs.readFileSync(file,'utf8');
-      fs.writeFileSync(file,correct.replace('draft.jumps++','draft.jumps+=99'));
-      assert.throws(()=>agent(name,'verify','--plan',plan),/verification_failed/);
+      // The new actor only gets copy edits. The adopted tests must still protect scoring.
+      const correct=previous.replace('Score ','Points ');
+      fs.writeFileSync(file,correct.replace("timerDue('bonus')",'direction < 0'));
+      const failures=rejectedVerification(name,plan).tests;
+      assert.deepEqual(failures.map(t=>t.name),['left-to-right','right-to-left']);
+      for (const t of failures) {
+        const score=t.name==='left-to-right'?6:12;
+        assert.deepEqual(t.checks.map(c=>[c.step,c.actual]),[[13,score],[22,score]]);
+      }
       fs.writeFileSync(file,correct);
     }
     assert.throws(()=>agent(name,'submit'),/verification_required/);
     const job=agent(name,'verify','--op','verify-1','--plan',plan);
     const {verificationId,report}=job.applied;
     assert.equal(report.ok,true);
+    if (i===0) assert.equal(report.items[1].checks[0].after,12);
     assert.equal(agent(name,'operation','show','verify-1').applied.verificationId,verificationId);
     const candidate=agent(name,'submit').applied;
     const {proposalId,targetVersion}=candidate;
@@ -115,7 +164,7 @@ try {
     let reviewSeq=candidate.reviewSeq;
     for(const m of items) {
       const more=i===0 && m.number===3;
-      const vote=await call({kind:'rate',...decision,reviewSeq,feedbackId:m.feedbackId,rating:more?'more':'yes',note:more?'请再往左移一些':''});
+      const vote=await call({kind:'rate',...decision,reviewSeq,feedbackId:m.feedbackId,rating:more?'more':'yes',note:more?reviewNote:''});
       reviewSeq=vote.applied.reviewSeq;
     }
     assert.equal((await post({kind:'adopt',...decision,reviewSeq:0,opId:randomUUID()})).ok,false);
@@ -144,6 +193,11 @@ try {
   assert.equal(run.status,0,run.stderr);
   assert.equal(JSON.parse(run.stdout).ok,true);
   await call({kind:'rollback',generation,targetVersion:state.versionId,targetGeneration:state.generation,impact:null});
-  assert.equal((await call({kind:'status'})).generation,generation+1);
+  const restored=await call({kind:'status'});
+  assert.equal(restored.generation,generation+1);
+  assert.equal(restored.versionId,state.versionId);
+  const rollback=path.join(root,'rollback');
+  await call({kind:'export',generation:restored.generation,versionId:restored.versionId,destination:rollback});
+  assert.equal(manifest(path.join(rollback,'project')).digest,originalDigest);
   console.log('Two CLI identities, three service boots, new directory rebuild and rollback passed');
 } finally { await stop(); }
