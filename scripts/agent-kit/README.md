@@ -4,7 +4,7 @@
 
 ## Studio 连续反馈
 
-在工程根目录运行 `"$KIT/tools/node_modules/.bin/godotai-studio" start --project .`。按终端说明连接创作者页，可在录制中连续打点、补字、批量发送和逐项验收。每个外部客户端设置独立名称，例如 `export GODOTAI_AGENT=codex`。用 `"$KIT/tools/node_modules/.bin/godotai-studio" status` 发起授权，再用 `feedback list --open` 查阅、按实际短号领取（如 `claim 1 2`）。只修改返回的工作目录，验证通过后提交。查看 Kit 根目录的 `STUDIO.md` 了解授权、回放、验证计划和交接。不要把授权文件放进工程。
+在工程根目录运行 `"$KIT/studio" start --project .`，按终端说明打开创作者页。向自己的客户端提供「外部工具」中的工程指引，核对名称后再授权。客户端可直接读取 `$KIT/skills/godotai/SKILL.md`。首次使用、按工程激活 Skill、验证和交接见随包 [STUDIO.md](../studio/README.md)。不要将授权文件放进工程。
 
 ## 生成开发包
 
@@ -91,7 +91,23 @@ node "$KIT/tools/play.mjs"
 
 ## 交付验收
 
-范围与验收条件见 [R5 方案](../../docs/design/agent-kit-v1-r5.zh-CN.md)。
+保留构建时的 `OUT`，按[浏览器准备步骤](#解压试玩和继续开发)设置并导出 `BROWSER_EXECUTABLE`，再回到仓库根目录运行 Studio 测试和解压包联测。两个联测脚本不随包分发。
+
+```bash
+set -eu
+test -x "$BROWSER_EXECUTABLE"
+pnpm test:studio
+mkdir "$OUT/check"
+(cd "$OUT" && sha256sum -c kit.tar.gz.sha256 && tar -xzf kit.tar.gz -C check)
+KIT="$OUT/check/kit"
+test "$(readlink "$KIT/studio")" = tools/node_modules/.bin/godotai-studio
+cmp scripts/agent-kit/skills/godotai/SKILL.md "$KIT/skills/godotai/SKILL.md"
+"$KIT/studio" help
+node scripts/studio/browser-live.mjs "$KIT"
+node scripts/studio/handoff-live.mjs "$KIT"
+```
+
+保留来源提交、环境和整包摘要，交付通过验收的原压缩包。`kitId` 只标识站点清单。真实客户端换手和发布条件见[分发方案](../../docs/design/agent-kit-skill-p0-v3.zh-CN.md)，下列独立交付场景见 [R5 方案](../../docs/design/agent-kit-v1-r5.zh-CN.md)。
 
 1. 在没有仓库和外网的环境中，从只读 Kit 复制模板，完成上述试玩。检查测试报告中录制、重演和跳跃的五项断言。
 2. 首个会话做一关持币到终点才通关的游戏，扩充回归用例。独立试玩者验证空手到达、原地起跳、重复拾取和持币到达。提供一条可复现的反馈，修复后重试原路径和另一条路径。如需使用故障副本，明确记录。

@@ -53,11 +53,14 @@ async function main(args) {
   const root=path.resolve(v.state??path.join(process.env.XDG_STATE_HOME||path.join(os.homedir(),'.local/state'),'godotai-studio'));
   const home=v['new-project']?path.join(root,'projects',hash(project)):locationFor(root,project);
   if (cmd==='start') {
-    const site=fs.realpathSync(v.site??path.resolve(import.meta.dirname,'../../../../../../site'));
+    const kit=path.resolve(import.meta.dirname,'../../../../../..');
+    const site=fs.realpathSync(v.site??path.join(kit,'site'));
     const port=Number(v.port??0);
     check(Number.isInteger(port) && port>=0 && port<65536,'invalid_port');
     const original=fs.existsSync(path.join(home,'endpoint.json')) ? json(path.join(home,'endpoint.json')).project : project;
-    const cli='node '+quote(import.meta.filename)+' --project '+quote(original)+(v.state?' --state '+quote(root):'')+' status';
+    const launcher=path.join(kit,'studio');
+    const entry=fs.existsSync(launcher)?quote(launcher):'node '+quote(import.meta.filename);
+    const cli=entry+' --project '+quote(original)+' --state '+quote(root)+' status';
     const server=await startServer({home,project:original,site,port,cli});
     const {origin,projectId,historyId}=server.info;
     const start={origin,projectId,historyId,project:original,accessFile:server.accessFile};

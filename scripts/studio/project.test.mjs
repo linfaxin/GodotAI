@@ -93,6 +93,17 @@ test('comparison failures identify the member and only disclose protected differ
   assert.deepEqual(comparisonFailure(1,comparison),{number:1,failure:comparison.failure});
 });
 
+test('non-target failures disclose only the first step and up to five assertion names',async()=>{
+  const {comparisonFailure}=await import('./engine.mjs');
+  const failure='non-target-assertion-changed';
+  const firstAssertionMismatch={step:0,names:['a','b','c','d','e','f'],values:{a:{expected:true,actual:false}}};
+  assert.deepEqual(comparisonFailure(3,{failure,firstAssertionMismatch}),{number:3,failure,
+    firstAssertionMismatch:{step:0,names:['a','b','c','d','e']}});
+  assert.deepEqual(comparisonFailure(3,{failure}),{number:3,failure});
+  const prefix={failure:'preserved-prefix-changed',preserveThrough:1,firstDifference:1};
+  assert.deepEqual(comparisonFailure(3,{...prefix,firstAssertionMismatch}),{number:3,...prefix});
+});
+
 test('invalid plans are rejected before any game starts, including later members',async t=>{
   const {verifyProject}=await import('./engine.mjs');
   const {project,home}=fixture(t);

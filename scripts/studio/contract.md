@@ -12,7 +12,7 @@
 - 写入使用调用者独立的 opId。相同编号只能重投相同请求。`operation` 查询原结果，outcome 为 unknown、pending、busy、applied 或 rejected。busy 可原样重试，pending 等待确认。applied 记录当时结果，stillCurrent 和 current 帮助判断是否过期。冲突后重读再作决定。
 - `Ledger.call(principal,q,completion)` 的可选第三参只由服务提供。验证和导入先登记 pending，完成时用原请求和服务生成的 action 或 error 一起提交。重启把未完成的验证标为 interrupted 并释放写权。导出和授权使用同一张回执表。
 
-比较失败时，CLI 错误的 `detail` 与同一操作的 `rejected.detail` 一致。有比较器原因时附当前反馈短号 `number` 和 `failure`。`verification` 为工具结论，`mismatch` 仅列候选检查不符的零基索引。仅 `preserved-prefix-changed` 附 `preserveThrough`、`firstDifference`（均可为 0）及可用的 `firstDifferenceDetail`（path、beforeFound、afterFound，不含值）。工程级回归失败保留 `tests` 明细。
+比较失败时，CLI 错误的 `detail` 与同一操作的 `rejected.detail` 一致。有比较器原因时附当前反馈短号 `number` 和 `failure`。`verification` 为工具结论，`mismatch` 仅列候选检查不符的零基索引。仅 `preserved-prefix-changed` 附 `preserveThrough`、`firstDifference`（均可为 0）及可用的 `firstDifferenceDetail`（path、beforeFound、afterFound，不含值）。若 `failure` 为 `non-target-assertion-changed` 且比较器提供了位置，`firstAssertionMismatch` 仅含首个变化步 `step` 及该步按原顺序排列的前五个断言名 `names`，不含值。保护范围内的差异仍优先报告 `preserved-prefix-changed`。工程级回归失败保留 `tests` 明细。
 
 ## 反馈和采纳
 

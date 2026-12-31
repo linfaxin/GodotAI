@@ -251,8 +251,12 @@ function requireTarget(contract,task) {
   check(contract.assertions[task.assertion]==='target','invalid_assertion',task.assertion+' 必须是原版声明的 target 断言');
 }
 
-export function comparisonFailure(number,{failure,preserveThrough,firstDifference,firstDifferenceDetail}) {
+export function comparisonFailure(number,{failure,preserveThrough,firstDifference,firstDifferenceDetail,firstAssertionMismatch}) {
   const detail={number,failure};
+  if (failure==='non-target-assertion-changed' && firstAssertionMismatch) {
+    const {step,names}=firstAssertionMismatch;
+    detail.firstAssertionMismatch={step,names:names.slice(0,5)};
+  }
   if (failure!=='preserved-prefix-changed') return detail;
   if (firstDifferenceDetail) {
     const {path,beforeFound,afterFound}=firstDifferenceDetail;
