@@ -277,7 +277,7 @@ node scripts/studio/handoff-live.mjs "$KIT"
 node apps/playground/scripts/browser-studio-runtime-test.mjs --archive "$RUN/case/jump.godotrecord"
 ```
 
-要把浏览器实游和自动比较接起来，在 `browser-live.mjs` 结束后运行 `node scripts/studio/evidence-live.mjs "$KIT" "$BROWSER_RUN"`。将 `BROWSER_RUN` 指向该脚本首行输出的 `studio-live-*` 临时目录。它只适用于刚完成演练且还没领取的样例。脚本复用已授权的本机客户端，修改独立副本，验证两条意见并提请验收，保留其余四条待办。每次重跑请从新的浏览器演练开始。
+要把浏览器实游和自动比较接起来，在 `browser-live.mjs` 结束后运行 `node scripts/studio/evidence-live.mjs "$KIT" "$BROWSER_RUN"`。将 `BROWSER_RUN` 指向该脚本首行输出的 `studio-live-*` 临时目录。它只适用于刚完成演练且还没领取的样例。脚本复用该目录下的 `godotai-studio/` 和已授权的本机客户端，修改独立副本，验证两条意见并提请验收。核对其余待办仍开放，包括回看时新增的意见。每次重跑请从新的浏览器演练开始。
 
 实机脚本会生成临时工程、私有归档和测试报告。使用 `TMPDIR` 可指定空间充足的目录。Kit 自带的 starter 和把仓库 [Store Jump](../../examples/store-jump/AGENTS.md) 叠加到 starter 生成的工程有不同的代码、用例和构建身份。前者默认 1 个用例、5 项检查，后者为 5 个用例、104 项检查。不能混用证据。
 
