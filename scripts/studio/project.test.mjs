@@ -126,7 +126,7 @@ test('invalid plans are rejected before any game starts, including later members
   await check({...compare,checks:[{at:1,field:'/store/x',equals:1}]},'invalid_regression_check');
 });
 
-test('assetless evidence survives a lost reply, a second opinion and a missing build',async t=>{
+test('assetless evidence survives a lost reply, same-frame batch retries and a missing build',async t=>{
   const {studio,home,request}=fixture(t);
   const {versionId,projectId}=studio.status();
   const {sourceDigest}=studio.version(versionId);
@@ -148,7 +148,7 @@ test('assetless evidence survives a lost reply, a second opinion and a missing b
   const anchor={...origin,buildKey:header.buildKey,artifactId:header.artifactId,releaseId:header.releaseId,timeline:'original'};
   const at=step=>({...anchor,step,frameId:archive.frameTarget('original',step).frameId});
   const add=anchor=>request('add',{feedbackId:id(),revisionId:id(),sourceVersion:versionId,noteId:id(),text:'保持手感',anchor}).then(r=>r.applied);
-  const one=await add(at(1)),two=await add(at(2));
+  const one=await add(at(1)),secondFrame=at(2);
   db.close();
   const digest=hash(fs.readFileSync(file));
   const upload=(change={})=>studio.upload(file,[{...one,captureEpoch,...change}],digest);
@@ -161,8 +161,17 @@ test('assetless evidence survives a lost reply, a second opinion and a missing b
   assert.deepEqual(await upload(),{saved:[one.noteId]});
   assert.deepEqual(await upload(),{saved:[one.noteId]});
   assert.equal(audit.mock.callCount(),2);
-  assert.deepEqual(await request('reuse',{notes:[two]}),{saved:[two.noteId]});
+  const notes=[];
+  for(let i=0;i<72;i++) notes.push(await add(secondFrame));
+  const saved=notes.map(note=>note.noteId);
+  assert.deepEqual(await request('reuse',{notes}),{saved});
+  const beforeRetry=await request('list');
+  assert.deepEqual(beforeRetry.items.map(({evidence})=>[evidence.noteId,evidence.anchor.frameId,evidence.digest]),
+    [one,...notes].map(note=>[note.noteId,note.anchor.frameId,digest]));
+  assert.deepEqual(await request('reuse',{notes}),{saved});
+  assert.deepEqual(await request('list'),beforeRetry);
   assert.deepEqual(fs.readdirSync(path.join(home,'archives')),[digest+'.godotrecord']);
+  const [two]=notes;
   const target={feedbackId:two.feedbackId,revisionId:two.revisionId};
   const read=t.mock.method(fs,'readFileSync');
   assert.equal(hash(await studio.replayFile(target)),digest);

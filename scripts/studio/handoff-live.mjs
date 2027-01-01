@@ -103,6 +103,7 @@ try {
     assert.equal(agent(name,...claim).workspace,workspace);
     if (i===0) await call({kind:'add',sourceVersion:state.versionId,feedbackId:randomUUID(),revisionId:randomUUID(),text:'保持文字大小'});
     const file=path.join(workspace,'game/src/App.tsx');
+    const guide=path.join(workspace,'AGENTS.md');
     const previous=fs.readFileSync(file,'utf8');
     if (i===1) assert(previous.includes('text="Goal"'));
     const plan=path.join(root,'plan.json');
@@ -130,6 +131,8 @@ try {
         steps:[{steps:1,input:[{action:'jump',pressed:true}]},{steps:2,until:{path:'/jumps',equals:1}}]});
       suite.tests.push(left,turn('right','left',6));
       fs.writeFileSync(tests,JSON.stringify(suite));
+      fs.writeFileSync(guide,fs.readFileSync(guide,'utf8')
+        .replace('第 1 步起跳，第 13 步应得 6 分。','第 1 步首跳向左得 12 分，向右或原地得 6 分。奖分在第 13 步到账，空中转向不影响得分。'));
 
       // Only step 1 differs. The target frame alone would miss this regression.
       fs.writeFileSync(file,correct.replace('test: s => s.entered > 0',
@@ -143,6 +146,7 @@ try {
       assert(jump.checks.some(c=>c.field===extra.field && c.at===extra.at && c.equals===true));
       // The new actor only gets copy edits. The adopted tests must still protect scoring.
       const correct=previous.replace('Score ','Points ');
+      fs.writeFileSync(guide,fs.readFileSync(guide,'utf8').replace('Jumps 与 Score','Jumps 与 Points'));
       fs.writeFileSync(file,correct.replace("timerDue('bonus')",'direction < 0'));
       const failures=rejectedVerification(name,plan).tests;
       assert.deepEqual(failures.map(t=>t.name),['left-to-right','right-to-left']);
@@ -187,6 +191,8 @@ try {
   const game=path.join(destination,'project');
   const app=fs.readFileSync(path.join(game,'game/src/App.tsx'),'utf8');
   assert(app.includes('text="Goal"') && app.includes('Points '));
+  const guide=fs.readFileSync(path.join(game,'AGENTS.md'),'utf8');
+  assert(guide.includes('Jumps 与 Points') && guide.includes('向左得 12 分'), '导出的 AGENTS.md 未同步计分文案或首跳奖励');
   const run=spawnSync(path.join(kit,'tools/node_modules/.bin/godotai-playtest'),
     ['test','tests/jump.json','--site',path.join(kit,'site'),'--out',path.join(root,'result')],
     {cwd:game,encoding:'utf8',timeout:300000});

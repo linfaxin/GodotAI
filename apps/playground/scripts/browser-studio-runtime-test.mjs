@@ -8,7 +8,8 @@ import { parseArgs } from 'node:util';
 import { chromium } from 'playwright';
 import { createStaticServer } from './serve.mjs';
 import { buildPlaytestBrowserEntry, requirePlaytestDependency } from '../../../scripts/playtest-browser-build.mjs';
-import { preparePlayer, opened } from '../../../scripts/studio/engine.mjs';
+import { bundlePlaytestReplay } from '../../../scripts/playtest-archive.mjs';
+import { opened, recording } from '../../../scripts/studio/engine.mjs';
 
 const { values: { archive } } = parseArgs({ options: { archive: { type: 'string' } } });
 if (!archive) throw Error('Usage: node apps/playground/scripts/browser-studio-runtime-test.mjs --archive FILE.godotrecord');
@@ -26,7 +27,13 @@ try {
     await once(server, 'listening');
     origins.add(origin(server));
   }
-  const build = await preparePlayer({ dir, sample: path.resolve(archive), previewBase: origin(preview) + '/' });
+  const build = await opened(path.resolve(archive), async sample => {
+    const player = await bundlePlaytestReplay(sample, {
+      out: path.join(dir, 'web'), previewBase: origin(preview) + '/', playerCapture: true, includeRuntime: true,
+    });
+    await writeFile(path.join(root, 'project.json'), sample.project());
+    return player;
+  });
   const sqlite = path.dirname(requirePlaytestDependency.resolve('@sqlite.org/sqlite-wasm'));
   const proxy = 'sqlite3-opfs-async-proxy.js';
   await copyFile(path.join(sqlite, proxy), path.join(root, proxy));
@@ -86,15 +93,14 @@ try {
     assert.ok(mark?.step >= 8, 'expected the original game to record actual input');
     return mark;
   }
-  const save = (mark, text, id = crypto.randomUUID()) => page.evaluate(
-    ({ mark, text, id }) => studio.saveNote(mark, id, text), { mark, text, id });
+  const read = mark => page.evaluate(mark => studio.readFrame(mark), mark);
   const recover = mark => page.evaluate(async mark => {
     const { recoverStudioRecording } = await import('/runtime.js');
     globalThis.studio = await recoverStudioRecording(mark);
     return studio.status();
   }, mark);
 
-  async function inspect(notes, stop = false) {
+  async function inspect(frame, stop = false) {
     const [download, { through, lastFrameId, status }] = await Promise.all([
       page.waitForEvent('download'),
       page.evaluate(async stop => {
@@ -110,23 +116,23 @@ try {
     ]);
     const file = path.join(dir, 'snapshot.godotrecord');
     await download.saveAs(file);
-    await opened(file, async record => {
+    await recording(file, async record => {
+      await record.validateRecording();
       const [track] = record.paths();
       assert.equal(track.state, 'complete');
       assert.equal(track.through, through);
       assert.equal(record.frameTarget('original', through).frameId, lastFrameId);
       assert.equal(record.header.recordingRun.runId, status.runId);
       assert.equal(record.header.buildKey, build.buildKey);
+      assert.equal(record.header.artifactId, build.artifactId);
       assert.ok(JSON.parse(record.project()).files['res://src/start.ts']);
       const [event] = record.observations('original', 0, 0);
       assert.equal(event.kind, 'studio-recording');
       for (const k of ['runId', 'versionId', 'recordingId', 'projectId', 'captureId'])
         assert.equal(event.data[k], status[k]);
-      for (const [{ noteId, step, frameId }, text] of notes) {
-        assert.equal(record.feedbackById('original', noteId, { step, frameId }).text, text);
-      }
+      assert.equal(record.frameTarget('original', frame.step).frameId, frame.frameId);
     });
-    console.log('Validated snapshot', { through, notes: notes.length, recording: status.recording });
+    console.log('Validated snapshot', { through, recording: status.recording });
     return { through, status };
   }
 
@@ -135,8 +141,8 @@ try {
   assert.equal(status.committed, 0);
   const zero = await page.evaluate(() => studio.mark());
   assert.equal(zero.step, 0);
-  assert.equal((await page.evaluate(m => studio.readFrame(m), zero)).step, 0);
-  await assert.rejects(save(zero, 'no future substitution'), /第一步|初始/);
+  assert.equal((await read(zero)).step, 0);
+  await assert.rejects(page.evaluate(() => studio.snapshot()), /第一次操作/);
   const mark = await play();
   assert.ok(await page.evaluate(() => globalThis.dropped > 0));
   const second = await context.newPage();
@@ -145,19 +151,17 @@ try {
     /另一个页面/);
   await second.close();
 
-  // Cross the 64-item feedback page boundary while original frames keep arriving.
-  const notes = await Promise.all(Array.from({ length: 72 }, async (_, i) => {
-    const text = '同一帧，第 ' + i + ' 条';
-    return [await save(mark, text), text];
-  }));
-  const [[first, text]] = notes;
-  assert.equal(new Set(notes.map(([item]) => item.frameId)).size, 1);
-  assert.equal(new Set(notes.map(([item]) => item.noteId)).size, notes.length);
-  assert.equal((await save(mark, text, first.noteId)).frameId, first.frameId);
-  await assert.rejects(save(mark, 'incorrect retry', first.noteId), /differs/);
-  await assert.rejects(save({ ...first, step: first.step - 1 }, 'wrong step'));
-  console.log('72 notes confirmed, checking live export', await page.evaluate(() => studio.status()));
-  await inspect(notes);
+  // Feedback is stored by Studio's ledger. The runtime resolves the original
+  // frame for each request, including concurrent reads during a live backup.
+  const frame = await read(mark);
+  const first = { ...mark, frameId: frame.frameId };
+  await assert.rejects(read({ ...first, step: first.step - 1 }));
+  const [ids] = await Promise.all([
+    page.evaluate(mark => Promise.all(Array.from({ length: 72 },
+      async () => (await studio.readFrame(mark)).frameId)), mark),
+    inspect(frame),
+  ]);
+  assert.deepEqual(ids, Array(72).fill(frame.frameId));
   await page.evaluate(() => studio.pause());
   const paused = await page.evaluate(() => studio.status());
   assert.equal(paused.paused, true);
@@ -170,38 +174,35 @@ try {
   assert.notEqual(trial.runId, status.runId);
   assert.deepEqual(await page.evaluate(() => studio.status()), paused);
   await page.evaluate(() => studio.resume());
-  const stopped = await inspect(notes, true);
+  const stopped = await inspect(frame, true);
   assert.equal(stopped.status.recording, false);
   assert.ok(stopped.status.committed >= stopped.through);
-  notes.push([await save(mark, '停录后补写'), '停录后补写']);
-  assert.equal((await inspect(notes)).through, stopped.status.committed);
+  assert.deepEqual(await read(first), frame);
+  assert.equal((await inspect(frame)).through, stopped.status.committed);
   await page.evaluate(() => studio.close());
 
-  // Reload during capture. The source remains untouched, even when a derived copy gets more notes.
+  // Closed and interrupted recordings must both preserve the original frame.
   await assert.rejects(recover({ ...first, archiveId: 'missing' }), /此浏览器没有原录制/);
   const old = await recover(first);
   assert.equal(old.committed, stopped.status.committed);
-  // Looking up a note on the second page must not create a new derived archive.
-  assert.equal((await save(first, text, first.noteId)).derived, false);
+  assert.deepEqual(await read(first), frame);
   await page.evaluate(() => studio.close());
   const next = await start();
   assert.notEqual(next.runId, status.runId);
   const anchor = await play();
-  const before = await save(anchor, '刷新前');
+  const before = await read(anchor);
   await page.reload();
-  await assert.rejects(recover({ ...before, runId: status.runId }), /不符/);
-  const restored = await recover(before);
+  await assert.rejects(recover({ ...anchor, runId: status.runId }), /不符/);
+  const restored = await recover(anchor);
   assert.equal(restored.recording, false);
   assert.match(restored.error, /中断/);
   assert.ok(restored.committed >= anchor.step);
-  assert.equal((await save(before, '刷新前', before.noteId)).derived, false);
-  const after = await save(before, '刷新后');
-  assert.equal(after.derived, true);
-  const copy = await inspect([[before, '刷新前'], [after, '刷新后']]);
+  assert.deepEqual(await read(anchor), before);
+  const copy = await inspect(before);
   assert.equal(copy.through, restored.committed);
   await page.evaluate(() => studio.close());
   assert.deepEqual(errors, []);
-  console.log('Studio runtime passed', { notes: notes.length, finalStep: stopped.status.committed, recovered: copy.through });
+  console.log('Studio runtime passed', { finalStep: stopped.status.committed, recovered: copy.through });
 } finally {
   await browser?.close();
   for (const server of [preview, creator]) server.close();

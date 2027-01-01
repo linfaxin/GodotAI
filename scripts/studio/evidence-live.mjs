@@ -12,7 +12,7 @@ const kit = path.resolve(process.argv[2]);
 const root = path.resolve(process.argv[3]);
 assert(path.basename(root).startsWith('studio-live-'));
 const cli = path.join(kit, 'tools/node_modules/.bin/godotai-studio');
-const opts = ['--project', path.join(root, 'Store Jump'), '--state', path.join(root, 'state'), '--agent','demo','--json'];
+const opts = ['--project', path.join(root, 'Store Jump'), '--state', path.join(root, 'godotai-studio'), '--agent','demo','--json'];
 const agent = (...args) => {
   const child = spawnSync(cli, [...opts, ...args], { encoding: 'utf8', timeout: 300000 });
   assert.equal(child.status, 0, child.stderr);
