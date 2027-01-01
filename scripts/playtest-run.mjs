@@ -13,6 +13,7 @@ import { checkPlaytestAdvances, playtestMissingField, precheckPlaytestSteps, req
 import { snapshotFiles } from '../packages/project-tools/dist/build-plan.js';
 import { compileProject, compileResultMetadata } from '../packages/project-tools/dist/compiler.js';
 import { prepareNodeProject } from '../packages/project-tools/dist/node/compiler.js';
+import { verificationBrowser } from './studio/browser.mjs';
 import { resolveBrowserExecutable } from './test/browser-launch.mjs';
 import { candidateArgumentError, playtestArgumentError, playtestClickTarget, readCandidateChecks, readPlaytestActions, readPlaytestInputJSON, validatePreparedInput,
   validPlaytestLocator } from './playtest-action-script.mjs';
@@ -43,12 +44,14 @@ function interruptible(task, signal) {
   });
 }
 
-function launchBrowser(signal) {
+async function launchBrowser(signal) {
+  // Agent Kit must set its persistent cache before Playwright loads its registry.
+  const managed = import.meta.agentKit && await verificationBrowser(signal);
   const { chromium } = requirePlaytestDependency('playwright');
-  const { executablePath } = resolveBrowserExecutable(chromium, 'chromium');
-  return chromium.launch({ executablePath, headless: true,
+  const executablePath = managed || resolveBrowserExecutable(chromium, 'chromium').executablePath;
+  return chromium.launch({ executablePath, headless: true, chromiumSandbox: true,
     ...(signal && { handleSIGINT: false, handleSIGTERM: false }),
-    args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
 }
 
 async function withPreview(site, input, execute, browser, signal) {

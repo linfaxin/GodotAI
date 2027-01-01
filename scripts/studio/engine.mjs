@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { verificationBrowser } from './browser.mjs';
 import { sameCapture } from './capture.mjs';
 import { PlaytestArchive, playtestRuntimeAssets, readPlaytestArchive, withPlaytestSnapshot, publishPlaytestClip, readPlaytestStoreField,
   parsePlaytestActions, readCandidateChecks, compatiblePlaytestCandidate } from '../playtest-archive.mjs';
@@ -15,6 +16,10 @@ const controls = ['PATH', 'HOME', 'LANG', 'TMPDIR', 'DISPLAY', 'BROWSER_EXECUTAB
 export async function runTool(cwd, args, signal, entry = tool) {
   signal?.throwIfAborted();
   const env = Object.fromEntries(controls.filter(k => process.env[k]).map(k => [k,process.env[k]]));
+  if (entry === tool) {
+    env.BROWSER_EXECUTABLE = await verificationBrowser(signal);
+    signal?.throwIfAborted();
+  }
   const child = spawn(process.execPath, [entry, ...args], { cwd, env, detached: true, stdio: ['ignore','pipe','pipe'] });
   const stop = () => { try { process.kill(-child.pid, 'SIGTERM'); } catch {} };
   signal?.addEventListener('abort', stop, { once: true });

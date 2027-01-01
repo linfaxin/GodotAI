@@ -87,7 +87,7 @@ export function requestAccess(home,actor) {
   return json(file);
 }
 
-export async function startServer({home,project,site,cli,port=0}) {
+export async function startServer({home,project,site,cli,port=0,demo}) {
   const {StudioProject, creator}=await import('./project.mjs');
   const {manifest}=await validateSite(site);
   const kitId=hash(fs.readFileSync(path.join(site,'manifest.json')));
@@ -100,6 +100,7 @@ export async function startServer({home,project,site,cli,port=0}) {
       hash(fs.readFileSync(file))===asset.sha256,'invalid_asset','Kit 资源缺失或已变更 '+name);
   }
   check(!inside(project,home) && !inside(home,project),'invalid_state_directory');
+  demo?.prepare(kitId);
   directory(home);
   check((fs.statSync(home).mode&0o077)===0 && fs.statSync(home).uid===process.getuid(),'insecure_state');
   const lock=new DatabaseSync(path.join(home,'lock.sqlite'));
@@ -244,6 +245,7 @@ export async function startServer({home,project,site,cli,port=0}) {
       historyId:studio.status().historyId,project,socket};
     atomic(accessFile,control);
     atomic(endpoint,info);
+    demo?.bind(info,kitId);
     return {info,accessFile,close,studio};
   } catch(error) { close(); throw error; }
 }

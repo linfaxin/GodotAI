@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { buildPlaytestBrowserEntry, buildPlaytestNativeDriver, playtestApplication, requirePlaytestDependency } from './playtest-browser-build.mjs';
 
-const { values } = parseArgs({ options: { out: { type: 'string' } } });
+const { values } = parseArgs({ options: { out: { type: 'string' }, 'agent-kit': { type: 'boolean' } } });
 if (!values.out) throw Error('Expected --out NEW_DIRECTORY');
 const directory = path.resolve(values.out);
 const read = async url => JSON.parse(await readFile(url, 'utf8'));
@@ -24,6 +24,7 @@ try {
   await build({
     entryPoints: ['playtest-archive.mjs', 'agent-kit/site.mjs'].map(name => fileURLToPath(new URL(name, import.meta.url))),
     outbase: import.meta.dirname, outdir: scripts, outExtension: { '.js': '.mjs' }, bundle: true, platform: 'node', target: 'node24', format: 'esm', packages: 'external',
+    define: { 'import.meta.agentKit': String(!!values['agent-kit']) },
     external: ['../apps/playground/scripts/serve.mjs'],
     plugins: [{ name: 'bundled-engine-sdk', setup(context) {
       context.onResolve({ filter: /^@godot-js\/engine\// }, ({ path: name }) => {
@@ -35,8 +36,13 @@ try {
   });
   await chmod(bin, 0o755);
   await cp(new URL('studio/', import.meta.url), path.join(scripts, 'studio'), {
-    recursive: true, filter: source => !source.endsWith('.test.mjs') && !source.endsWith('-live.mjs'),
+    recursive: true, filter: source => (!values['agent-kit'] || !source.endsWith('.c')) && !source.endsWith('.test.mjs') && !source.endsWith('-live.mjs'),
   });
+  await mkdir(path.join(scripts, 'studio-launcher'));
+  await copyFile(new URL('studio-launcher/paths.mjs', import.meta.url), path.join(scripts,'studio-launcher/paths.mjs'));
+  // Standalone Studio can build the export helper on first export, as in a checkout.
+  if (!values['agent-kit'])
+    await copyFile(new URL('build-studio-publisher.cjs', import.meta.url), path.join(scripts, 'build-studio-publisher.cjs'));
   await chmod(path.join(scripts, 'studio/cli.mjs'), 0o755);
   await copyFile(new URL('playtest-browser-build.mjs', import.meta.url), path.join(scripts, 'playtest-browser-build.mjs'));
   for (const name of ['serve.mjs', 'playtest-player.html', 'playtest-bundle.html'])

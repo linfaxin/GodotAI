@@ -1,6 +1,19 @@
 # GodotAI Agent Kit
 
-面向 Linux x86_64 和 Node 24。把 Godot 4.8 Full/debug 站点、编译器、试玩工具和一个可编辑的 Store Jump 工程装在同一个压缩包里。使用者需准备 Chromium 及其系统库。
+面向 Linux x86_64 和 Node 24。把 Godot 4.8 Full/debug 站点、编译器、试玩工具和一个可编辑的 Store Jump 工程装在同一个压缩包里。首次使用自动准备 Chromium。用户的图形桌面需有浏览器所需的系统库。构建机另需提供 cc 来编译随包导出工具。
+
+## 快速启动与分发
+
+解压后运行 `./kit/studio start --demo`。初次运行创建独立的 Store Jump，准备浏览器并打开页面。以后用同一命令重开。详见 [Studio 指南](../studio/README.md)。
+
+在生成同批 Kit 后运行以下命令，可得到可离线传递的本地 npm 启动包。仅覆盖 Linux x86_64。构建过程不会发布包。
+
+```sh
+pnpm build:studio-launcher --kit "$OUT/kit" --out "$OUT/local" --embed
+npx --package="$OUT/local/godotai-studio-0.1.0-alpha.3.tgz" godotai-studio
+```
+
+对外分发时改用 `--url` 加该次 kit.tar.gz 的固定 HTTPS 地址替代 `--embed`，指向无需登录即可获取的同一份归档。先验证下载、SHA-256、Kit 链接、版本锁定、离线重开与许可材料，再由维护者决定是否发布。没有正式发布前不要从注册表执行同名包。详见[启动包说明](../studio-launcher/README.md)。
 
 ## Studio 连续反馈
 
@@ -8,7 +21,7 @@
 
 ## 生成开发包
 
-在仓库根目录运行。使用项目指定的 pnpm 10.11 和 npm。首次安装与打包需要依赖源或已填充的本地缓存。
+在仓库根目录运行。使用项目指定的 pnpm 10.11 和 npm。构建发行包时将 GODOT_SOURCE 指向与站点构建报告一致的 Godot 源码，随包核对并附上引擎许可。首次安装与打包需要依赖源或已填充的本地缓存。
 
 ```bash
 set -euo pipefail
@@ -52,20 +65,9 @@ tar -xzf kit.tar.gz
 export KIT="$PWD/kit"
 ```
 
-首次运行前准备自动测试用的浏览器。推荐使用验收时的 Playwright 1.57 配套 Chromium Headless Shell 143.0.7499.4。仅安装 Headless Shell 时需要显式指定路径，否则工具可能选用系统浏览器。系统 Chromium 154 上曾出现录制或重演中断。
-
-已有浏览器时，直接将 `BROWSER_EXECUTABLE` 设为可执行文件的绝对路径，例如 `export BROWSER_EXECUTABLE="$(command -v chromium)"`。需要安装配套版本时，在有网的机器上运行以下命令。
+默认由配套 Playwright 自动准备完整浏览器，预热后可离线使用。需要手动设置时可将 `BROWSER_EXECUTABLE` 指向匹配的浏览器绝对路径。首次使用在解压目录中复制模板。
 
 ```bash
-export PLAYWRIGHT_BROWSERS_PATH="$(mktemp -d)"
-"$KIT/tools/node_modules/.bin/playwright" install chromium --only-shell
-export BROWSER_EXECUTABLE="$(find "$PLAYWRIGHT_BROWSERS_PATH" -name chrome-headless-shell -type f -print -quit)"
-```
-
-离线使用时，将整个浏览器目录复制到目标机，并将 `BROWSER_EXECUTABLE` 指向复制后的 `chrome-headless-shell`。首次使用在解压目录中复制模板。
-
-```bash
-test -x "$BROWSER_EXECUTABLE"
 test ! -e my-game
 cp -R "$KIT/starter" my-game
 cd my-game
@@ -91,7 +93,7 @@ node "$KIT/tools/play.mjs"
 
 ## 交付验收
 
-保留构建时的 `OUT`，按[浏览器准备步骤](#解压试玩和继续开发)设置并导出 `BROWSER_EXECUTABLE`，再回到仓库根目录运行 Studio 测试和解压包联测。两个联测脚本不随包分发。
+保留构建时的 `OUT`，为仓库联测指定配套 Chromium 的绝对路径并导出 `BROWSER_EXECUTABLE`，再回到仓库根目录运行 Studio 测试和解压包联测。两个联测脚本不随包分发。
 
 ```bash
 set -eu
