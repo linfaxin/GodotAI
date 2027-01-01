@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -87,13 +89,24 @@ export function copyProject(source, to, expected) {
 export const difference = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(k => a[k] !== b[k]);
 
 // POSIX rename may replace an empty directory. Require Linux RENAME_NOREPLACE even after a preflight.
-const publish = `
-import ctypes, os, sys
-lib=ctypes.CDLL(None,use_errno=True)
-if lib.renameat2(-100,os.fsencode(sys.argv[1]),-100,os.fsencode(sys.argv[2]),1):
-    e=ctypes.get_errno()
-    raise OSError(e,os.strerror(e))
-`;
+let publisher = path.join(import.meta.dirname, 'publish');
+function publish(stage, dest) {
+  // The Agent Kit ships the executable. Source and standalone Playtest build it only on export.
+  if (!fs.existsSync(publisher) && fs.existsSync(new URL('./publish.c', import.meta.url))) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-publisher-'));
+    process.once('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
+    const { buildPublisher } = createRequire(import.meta.url)('../build-studio-publisher.cjs');
+    buildPublisher(path.join(tmp, 'publish'));
+    publisher = path.join(tmp, 'publish');
+  }
+  try {
+    execFileSync(publisher, [stage, dest], { env: {}, stdio: 'pipe' });
+  } catch (error) {
+    check(error.status !== 17, 'exists', '目标目录已存在，未覆盖');
+    check(false, 'publish_failed', '无法安全发布到目标目录，请检查配套 Kit、权限和文件系统。' +
+      (error.stderr?.toString().trim() || error.code || ''));
+  }
+}
 const exists = name => !!fs.lstatSync(name, { throwIfNoEntry: false });
 export function deliver({ home, project, source, identity, request, onPhase = () => {} }) {
   const { opId, destination, versionId, generation } = request;
@@ -134,7 +147,7 @@ export function deliver({ home, project, source, identity, request, onPhase = ()
   if (!replayed) {
     check(!exists(dest), 'exists');
     match(stage);
-    execFileSync('python3', ['-I', '-c', publish, stage, dest], { stdio: 'pipe', env: { PATH: '/usr/bin:/bin' } });
+    publish(stage, dest);
     onPhase('published');
   }
   check(exists(dest), 'export_missing');

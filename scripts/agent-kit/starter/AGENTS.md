@@ -1,6 +1,6 @@
 # 游戏工程开发与交接
 
-在 Linux x86_64 上使用 Node 24。将 `KIT` 设为解压后的 Agent Kit 绝对路径，`BROWSER_EXECUTABLE` 指向 Chromium 可执行文件。工程内无需安装依赖。以工作副本的玩法说明、`game/src/App.tsx` 和 `tests/jump.json` 为准。文末的 Store Jump 示例只适用于起始模板。
+在 Linux x86_64 上使用 Node 24。将 `KIT` 设为解压后的 Agent Kit 绝对路径，默认自动准备 Chromium。工程内无需安装依赖。以工作副本的玩法说明、`game/src/App.tsx` 和 `tests/jump.json` 为准。文末的 Store Jump 示例只适用于起始模板。
 
 ## Studio 提案
 
@@ -30,7 +30,7 @@
 
 保留 `tests/jump.json` 中的 jump 用例。新用例名称唯一，沿用 `../game` 与 `src/start.ts`。第 0 步是初始状态。清单的 checks 从完整帧读取，如 `/store/player/grounded`，`frame query --field` 从 Store 读取时用 `/player/grounded`。
 
-以下命令用浏览器录制、重演和检查，完成后退出。每次使用工程外的新目录。
+以下命令自动复用 Studio 配套的 Chromium，录制、重演和检查完成后退出。每次使用工程外的新目录。
 
 ```bash
 PLAYTEST="$KIT/tools/node_modules/.bin/godotai-playtest"

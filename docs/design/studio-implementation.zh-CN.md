@@ -4,6 +4,38 @@
 
 **当前可在本机用样例工程跑通试玩、并发反馈、外部修改、验证、采纳和交接。暂不开放外部试点。** 创作者可以在 Agent 工作期间继续玩、继续提意见。每个项目同时只允许一个开发批次或一个待裁决提案。模型账户、对话和工作方式由用户选择的外部客户端管理。
 
+## Studio 安装 V3 · Node 24 本机候选
+
+[安装方案](studio-install-first-run-v3.zh-CN.md)的启动器、示例入口、自动准备浏览器与免 Python 导出已实现。验证基于 `20da7d11` 上的工作区改动，Linux x86_64、Debian 13、Node 24.15、npm 11.12.1、Godot 4.8 Full/debug Worker Direct 和 Playwright 1.57 配套 Chromium 143。候选仅作内部验证，未发布到 npm。普通用户从[本地启动包](../../scripts/studio-launcher/README.md)开始。首次联网，保留原发行包、账号、状态及浏览器配置。
+
+| 本轮内部产物 | SHA-256 |
+|---|---|
+| godotai-studio-0.1.0-alpha.3.tgz（内含 Kit） | `9b8b2652cb74b21d6a60c5c6ba854e4a5527f4ae9ac3746135823f421ed8b7ce` |
+| kit.tar.gz | `9d5af2b43add950f58b10766b0e160865346c660bedc35f095adcf423559118b` |
+
+### 验证范围
+
+- 使用同一 Godot 4.8 站点重建 Kit。移走已安装的 Kit 后，先用内嵌包安装的工程可以通过本机 HTTPS 测试服务器恢复。反向测试先关闭服务器，再用同摘要的内嵌包离线恢复。两次均保留原历史与端口。用新启动包打开已绑定 alpha.2 的工程，仍沿用原 Kit。
+- 在隔离的用户目录移走 `project.sqlite` 后，npx、`start --demo` 和 `start --project` 均提示恢复原文件，没有创建空库或改写工程元数据。放回数据库后历史 ID 和端口保持一致。单独移走发行记录后，用原 Kit 明确打开工程仍能补齐记录。
+- [示例联测](../../scripts/studio-launcher/demo-live.mjs)运行内嵌包，显式选择授权文件，按空格，确认标记处跳跃计数为 1 且已经落地，送达带现场的反馈并留下第二条草稿。删除测试账号的 npm 缓存后，用已安装的 Kit 重开同一工程和历史，找到草稿并回看原标记。
+- 前一版 alpha.2 另验证了浏览器和工具链。已缓存 Chromium 时，在虚拟图形桌面上自动打开工作台，错误的自动化浏览器路径不会阻塞创作者页面。独立终端的 PATH 仅含 Node，未设置浏览器变量。完整自测可输出玩家页并正常退出。直接运行 godotai-playtest test 也使用 Studio 缓存的 Chromium 143。通用 Playtest 构建在没有 cc 的 PATH 下通过。
+- Studio、Agent Kit、启动器和浏览器查找测试合计 135 项通过，零跳过。此前在 alpha.2 的隔离 PATH 中仅放 Node，两个独立 CLI 身份经三次服务启动完成两轮采纳。导出到新目录后复跑四个用例，再回退并导出，工程摘要与初始值相同。以上是脚本测试，未连接外部模型。
+
+### 复跑
+
+按 [Kit 构建指南](../../scripts/agent-kit/README.md) 生成内嵌包，在仓库根目录使用 Node 24。第二个参数为已由同版 Playwright 准备的完整浏览器缓存目录，需包含完整 Chromium，非单独的可执行文件。图形测试需要可用的 DISPLAY。
+
+```sh
+pnpm test:studio
+pnpm test:agent-kit
+pnpm test:studio-launcher
+node --test scripts/test/browser-launch.test.mjs
+node scripts/studio-launcher/demo-live.mjs "$OUT/local/godotai-studio-0.1.0-alpha.3.tgz" "$PLAYWRIGHT_BROWSERS_PATH"
+node scripts/studio/handoff-live.mjs "$OUT/kit"
+```
+
+上述测试覆盖本机受控模板和脚本身份。公开分发地址、外部客户端真实登录与双向交接、低磁盘和断电实测、许可复核及五位新用户体验继续按原放行条件单独跟踪。
+
 ## V9　录制、候选验收与失败诊断
 
 [实施方案](studio-review-v9.zh-CN.md)的三项交付已完成。后续修复了关闭验收卡和收起反馈后的键盘焦点。普通试玩与录制共用 Worker 的画布聚焦逻辑，仅在焦点落到页面空白处时接管按键。无新增权限、存储、命令或依赖。V8 启动限频仍默认关闭。

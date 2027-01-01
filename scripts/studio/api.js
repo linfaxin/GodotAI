@@ -16,7 +16,7 @@ async function session(signal) {
   pairing = new Promise(resolve => {
     const dialog = document.createElement('dialog');
     dialog.style.padding='28px';
-    dialog.innerHTML = '<h2>连接本机工程</h2><p>请选取启动终端中列出的 studio-access.json 文件。它只用于授权此标签页，切勿分享。</p><input id="studio-access" aria-label="选择授权文件" type="file" accept=".json"><p role="alert"></p>';
+    dialog.innerHTML = '<h2>连接本机工程</h2><p>请选取启动终端中列出的 studio-access.json 文件。在文件选择器按 Ctrl+L 可粘贴完整路径。它只用于授权此标签页，切勿分享。</p><input id="studio-access" aria-label="选择授权文件" type="file" accept=".json"><p role="alert"></p>';
     document.body.append(dialog);
     dialog.addEventListener('cancel', e=>e.preventDefault());
     dialog.querySelector('input').onchange = async event => {

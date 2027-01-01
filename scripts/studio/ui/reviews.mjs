@@ -168,7 +168,8 @@ export function createReviews(app) {
   async function access() {
     const {agents}=await call({kind:'permissions'})
     const cmd=app.status.cli || 'studio status --json'
-    const guide=`请用本机 GodotAI Studio 接手反馈。Kit 用户先读 studio 入口同目录的 STUDIO.md。
+    const guide=`请用本机 GodotAI Studio 接手反馈。新终端使用 Node 24。
+使用 Kit 时，先读 Kit 根目录下的 STUDIO.md 和 skills/godotai/SKILL.md。从源码启动时，先读 cli.mjs 同目录的 README.md。
 每条命令都追加 --agent 和当前工具的独立名称。首次未授权时等我批准，再用原名重试。不要读取或分享授权文件。
 获准后用 feedback list --open 核对待办和评价备注。只修改 claim 返回的工作副本，验证后提交给我试玩。
 ${cmd}`

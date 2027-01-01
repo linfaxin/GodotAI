@@ -1,8 +1,14 @@
 # GodotAI Studio 本机工作台
 
-创作者从固定版本试玩、连续标记和写反馈。使用者自行启动 Codex、Claude Code 或其他命令行客户端。Studio 不运行模型，也不收取模型密钥。当前用于本机可信工程，支持 Linux x86_64、Node 24、Chromium、Godot 4.8 Full/debug Worker Direct 和单 PCK 受控 Store 工程。导出新目录还需要系统 Python 3 与 Linux renameat2。
+创作者从固定版本试玩、连续标记和写反馈。使用者自行启动 Codex、Claude Code 或其他命令行客户端。Studio 不运行模型，也不收取模型密钥。当前用于本机可信工程，支持 Linux x86_64、Node 24、Chromium、Godot 4.8 Full/debug Worker Direct 和单 PCK 受控 Store 工程。导出由 Kit 内置的 Linux 程序执行，目标文件系统需支持不覆盖发布。
 
-## 开始一次试玩
+## 快速启动示例
+
+用可信来源的启动包运行，或在已解压 Kit 根目录输入 `./studio start --demo`。该命令创建或重开 `~/GodotAI/Store Jump`，不覆盖已有目录。第一次需要联网取得配套 Chromium，使用包含浏览器所需系统库的 Linux 图形桌面。无需手填环境变量。打开失败时可手动打开终端中的回环地址。选择本次授权文件，点「试玩并录制」，点击游戏画面、按空格，落地后点「标记此刻」，写下意见并发送，核对文字和现场分别送达。
+
+请保留原 Kit、状态目录和浏览器配置。下次可使用终端打印的本机重开命令。仅有历史时恢复原工程目录。历史不完整时先恢复提示中的原文件，不要删除状态重试。若仅缺发行记录，或首次启动在复制示例后中断，请核对工程内容，用原 Kit 的 `studio start --project` 明确打开默认工程。成功后会补齐关联记录，停止服务后可再次使用启动包。
+
+## 手动创建其他工程
 
 在只含 `kit.tar.gz` 和 `kit.tar.gz.sha256` 的新目录中，先对照发布者提供的可信摘要，再校验解压。下面以 Bash 为例，每一步成功后再继续。
 
@@ -11,33 +17,26 @@ sha256sum -c kit.tar.gz.sha256 && tar -xzf kit.tar.gz
 export KIT="$PWD/kit"
 ```
 
-创作者用带界面的 Chromium 试玩。自动验证另需在**启动服务的终端**设置 `BROWSER_EXECUTABLE`，指向可执行的 Chromium 或 Headless Shell。推荐 Playwright 1.57 对应的 Headless Shell 143，系统 Chromium 154 曾出现录制中断。已有配套浏览器时直接设置其绝对路径。否则先准备系统库，在有网机器用包内工具安装。
-
-```bash
-export PLAYWRIGHT_BROWSERS_PATH="$(mktemp -d)"
-"$KIT/tools/node_modules/.bin/playwright" install chromium --only-shell
-export BROWSER_EXECUTABLE="$(find "$PLAYWRIGHT_BROWSERS_PATH" -name chrome-headless-shell -type f -print -quit)"
-```
+手动启动后在有界面的 Chromium 打开地址。验证和独立自测首次需要浏览器时自动准备。离线机器可以提前准备缓存，或手动指定 `BROWSER_EXECUTABLE` 为匹配浏览器的绝对路径。仅无头的程序不能用作创作者页面。自定义配置无效时请取消该变量后再试。
 
 首次使用在 Kit 旁创建工程。目标已存在时停止。已有工程只需用原 Kit 和原状态目录运行最后的启动命令，替换工程路径。
 
 ```bash
 (
   set -eu
-  test -x "$BROWSER_EXECUTABLE"
   mkdir -- my-game
   cp -R -- "$KIT/starter/." my-game/
   "$KIT/studio" start --project "$PWD/my-game"
 )
 ```
 
-需要 Agent 先定制首版时，在执行前省略上面的启动命令。把 Kit、新副本和自测浏览器的绝对路径交给 Agent，让它按新副本的 `AGENTS.md` 修改和自测。完成后再启动 Studio 建立首版。此后只在领取的工作副本中修改提案。
+需要 Agent 先定制首版时，在执行前省略上面的启动命令。把 Kit 和新副本的绝对路径交给 Agent，让它按新副本的 `AGENTS.md` 修改和自测。完成后再启动 Studio 建立首版。此后只在领取的工作副本中修改提案。
 
 在普通 Chromium 配置打开终端打印的回环地址。首次打开或服务重启后，在弹窗中选择终端列出的 studio-access.json。此文件是本机创作者凭证，不能发给 Agent、写入工程或转发。端口固定，端口冲突时先找到原服务。按 Ctrl+C 关闭服务。开发仓库中可先 pnpm build，再从工程目录执行 `node /绝对路径/scripts/studio/cli.mjs start --site /匹配站点`。
 
 首次试玩时，Studio 直接编译并保存游戏包。再次试玩同一版本会复用它。游戏脚本在页面中启动，启动报错时可重新尝试。已验证的候选直接使用验证时的游戏包，服务重启后仍可预览。
 
-1. 选「开始试玩」。看到「等待首步」时，点击画面并按游戏说明操作。收到首步后即可标记或回放，此时计时可能仍是 00:00。录制在当前浏览器保存操作、游戏状态、源码和初始存档。选「仅试玩」也能提交全局建议。
+1. 选「试玩并录制」。看到「等待首步」时，点击画面并按游戏说明操作。收到首步后即可标记或回放，此时计时可能仍是 00:00。录制在当前浏览器保存操作、游戏状态、源码和初始存档。选「仅试玩」也能提交全局建议。
 2. **没打点也能提意见。** 选「回放本局」看末尾约 3 秒。结束或刷新后可从「回放上局」打开最近一次有效录制。想随手记下位置，试玩时可连续点「标记此刻」，稍后到反馈里补字。
 3. 拖动回放条、逐步调整或点标记。点「在此提意见」会暂停并等画面确认，每次新增一条意见。可以在同一帧同时要求「跳台降低」和「起跳高度别变」。第 0 步只能查看。准备回放时可继续写意见，加载完成后一起发送。
 4. 从「外部工具」复制工程指引给自己的客户端。在命令行发起访问后刷新授权请求，核对工具名称再允许。未授权列表保留曾连接的工具，撤权会释放该工具领取的批次，无法收回已读信息。第一次 status 会返回 unauthorized，授权后用原工具名重试。每个客户端应指定独立的 `--agent` 名称。
@@ -69,7 +68,7 @@ test -f "$KIT/skills/godotai/SKILL.md" &&
 
 ## 外部 Agent 接手工程
 
-服务已在运行时跳过启动。按创作者从「外部工具」复制的指引设置入口所在目录、原工程和状态根的绝对路径，包括每次换终端时。为每个客户端选择不同且固定的名称，替换下面的示例名。所有 Studio 请求保留这组参数。手动跑 `tools/play.mjs` 时另在当前终端设置 `BROWSER_EXECUTABLE`，`verify` 使用服务启动时的浏览器环境。
+服务已在运行时跳过启动。按创作者从「外部工具」复制的指引设置入口所在目录、原工程和状态根的绝对路径，包括每次换终端时。为每个客户端选择不同且固定的名称，替换下面的示例名。所有 Studio 请求保留这组参数。独立自测和服务验证默认共用自动准备的浏览器。手动指定路径时分别在启动服务与独立自测的终端设置。
 
 ```bash
 export KIT="/absolute/path/to/kit"

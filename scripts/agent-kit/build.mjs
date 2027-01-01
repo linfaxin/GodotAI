@@ -11,6 +11,8 @@ import { collectManifestPayloads } from '../../apps/playground/scripts/profile-r
 import { invalidateSiteDelivery } from '../../apps/playground/scripts/site-delivery-state.mjs';
 import { requirePlaytestDependency } from '../playtest-browser-build.mjs';
 import { validateStoreTarget } from '../test/store-parity-plan.mjs';
+import { buildPublisher } from '../build-studio-publisher.cjs';
+import { writeNotices } from './notices.mjs';
 import { validateSite } from './site.mjs';
 
 const root = path.resolve(import.meta.dirname, '../..');
@@ -70,7 +72,8 @@ async function installTools(scratch, tools) {
   for (const name of ['engine', 'project-tools'])
     run(path.join(root, 'packages', name), 'pnpm', ['pack', '--pack-destination', scratch]);
   const playtest = path.join(scratch, 'playtest');
-  run(root, process.execPath, ['scripts/build-playtest-kit.mjs', '--out', playtest]);
+  run(root, process.execPath, ['scripts/build-playtest-kit.mjs', '--agent-kit', '--out', playtest]);
+  buildPublisher(path.join(playtest, 'scripts/studio/publish'));
   run(playtest, 'npm', ['pack', '--ignore-scripts', '--loglevel=error', '--pack-destination', scratch]);
   const packages = (await readdir(scratch)).filter(name => name.endsWith('.tgz'));
   const overrides = { esbuild: requirePlaytestDependency('esbuild/package.json').version };
@@ -121,6 +124,7 @@ export async function buildKit(site, out) {
       await copyFile(path.join(root,'scripts/studio/README.md'),path.join(out,'STUDIO.md'));
       await stageSite(site, stagedSite);
       await prepareStarter(stagedSite, path.join(starter, 'game'));
+      await writeNotices(out);
       await installTools(scratch, path.join(out, 'tools'));
       await symlink('tools/node_modules/.bin/godotai-studio', path.join(out, 'studio'));
       const skill = 'skills/godotai/SKILL.md';

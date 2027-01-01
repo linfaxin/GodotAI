@@ -108,7 +108,7 @@ async function init() {
     addEventListener('online',wake)
     wake()
   } catch(error) {
-    $('startError').textContent=explain(error)+'　请检查本机服务和浏览器存储后刷新。'
+    $('startError').textContent=explain(error)+'　请检查本机服务，并允许此站点使用会话存储和 IndexedDB 后刷新。换浏览器无法带走未发送的录制。'
     offline(error)
   }
 }

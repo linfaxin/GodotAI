@@ -68,3 +68,11 @@ for (const mutation of ['changed','added','moved','empty','symlink']) {
     if (mutation==='symlink') assert(fs.lstatSync(dest).isSymbolicLink());
   });
 }
+
+test('atomic publish refuses a directory created after staging', t => {
+  const args=fixture(t);
+  assert.throws(()=>deliver({...args,onPhase(phase) {
+    if(phase==='ready') fs.mkdirSync(args.request.destination);
+  }}), {code:'exists'});
+  assert.deepEqual(fs.readdirSync(args.request.destination), []);
+});
