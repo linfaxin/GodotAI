@@ -5,6 +5,13 @@ const changed = () => { throw Error('另一页已修改这条记录，请刷新�
 export const retryable = error => !error.code || ['busy', 'unavailable', 'timeout', 'offline', 'unauthorized'].includes(error.code)
 const stamp = () => ({id: uuid(), created: Date.now()})
 
+// Match the ledger's UTF-16 limit. Validate the final wire value, never trim
+// or truncate a draft while the creator is still editing it.
+export function lengthError(text) {
+  const extra=text.length-2048
+  return extra>0?'超出 '+extra+' 个字符单位（上限 2048，部分表情占多个单位）。':''
+}
+
 export function openJournal({projectId, historyId}) {
   const name = 'godotai.studio.' + JSON.stringify([projectId, historyId])
   return new Promise((resolve, reject) => {
@@ -69,7 +76,7 @@ export class Journal {
           conflicts.push(d.id)
           continue
         }
-        if (!d.text.trim()) continue
+        if (!d.text.trim() || lengthError(d.text.trim())) continue
         const q = {feedbackId:d.id, sourceVersion:d.sourceVersion, kind:'add'}
         s.add(job(q,d))
         s.delete(d.id)
@@ -162,6 +169,7 @@ function job(q,draft) {
     q.revisionId=uuid()
     q.text=draft.text.trim()
     if (!q.text) throw Error('请填写反馈内容')
+    if (lengthError(q.text)) throw Error(lengthError(q.text))
     if (draft.anchor) Object.assign(q,{anchor:draft.anchor, noteId:uuid()})
     else if (q.kind === 'edit') Object.assign(q,{anchor:null,noteId:null})
   }

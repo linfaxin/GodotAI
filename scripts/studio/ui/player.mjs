@@ -69,14 +69,16 @@ export function createPlayer(app,{limitStartupDrawing=false}={}) {
     run('replayCurrent',!!state?.recording)
     $('mark').disabled=$('replayCurrent').disabled=!state?.received
     $('mark').title=state?.received?'':'请先操作游戏，初始画面不能作为现场。'
-    const context=watching?'回放原版':trial?'预览版本':!state?'':state.versionId===app.status.versionId?'试玩已采纳版':
-      state.versionId===target?'试玩新版':'仍在试玩旧版'
-    $('context').textContent=watching?'回放 · '+version():context
-    $('context').title=context?version():''
+    const mode=watching?'回放':trial?'预览':'试玩'
+    const accepted=app.status?.versionId
+    const viewing=watching || state
+    $('context').textContent=!viewing?'':(watching?'回放 '+version()+' · ':'')+
+      (version()===accepted?'已采纳版':'当前采纳 '+accepted)
+    $('context').title=viewing?mode+' '+version()+' · 当前采纳 '+accepted:''
     if (!state) return
     const {recording,paused,committed,received}=state
-    $('finish').lastChild.textContent=trial?'退出预览':'结束本局'
-    $('playing').textContent=(trial?'预览 ':state.versionId===app.status.versionId?'试玩 ':context+' ')+state.versionId
+    $('finish').lastChild.textContent=!trial?'结束本局':main?'返回原局 '+main.status().versionId:'结束预览'
+    $('playing').textContent=mode+' '+state.versionId
     $('capture').classList.toggle('live',recording&&!paused)
     if (!recording) $('capture').textContent=state.recordingId?'录制已停止 · 已存至第 '+committed+' 步':'本次未录制'
     else if (!paused && received===0) $('capture').textContent='等待首步 · 请在游戏内操作'
@@ -138,6 +140,13 @@ export function createPlayer(app,{limitStartupDrawing=false}={}) {
     $('loadingText').textContent='准备试玩 '+versionId+'…'
     paint()
     const target=$(preview?'trial':'stage')
+    // A dialog may restore focus to the button that launched the preview.
+    // Respect navigation and typing while the game is loading.
+    const owner=document.activeElement
+    let moved=false
+    const leave=()=>{moved=true}
+    window.addEventListener('blur',leave)
+    document.addEventListener('focusin',leave)
     let release
     try {
       if (!preview) await Promise.allSettled([uploading,activeRecovery])
@@ -168,7 +177,10 @@ export function createPlayer(app,{limitStartupDrawing=false}={}) {
           } catch (error) {app.notice('game','无法保存本局恢复记录，刷新前请发送所有意见。'+error.message)}
         }
       }
-      toast('若按键无响应，点击游戏画面')
+      if (!moved && current()===runtime && !runtime.status().paused && document.hasFocus() &&
+          !document.querySelector('dialog[open]') && target.offsetWidth &&
+          (document.activeElement===owner || document.activeElement===document.body)) runtime.focus()
+      if (!target.contains(document.activeElement)) toast('点击游戏画面开始操作')
     } catch(error) {
       if (preview) {
         app.notice('game','预览未启动。'+error.message)
@@ -177,7 +189,14 @@ export function createPlayer(app,{limitStartupDrawing=false}={}) {
         if ($('drawer').hidden && !main?.status().paused)focus()
       } else if (current()) throw error
       else $('startError').textContent=(record?'录制未启动。可选择仅试玩。':'启动失败。')+error.message
-    } finally { await release?.();waiting=false;paint();app.refreshUI() }
+    } finally {
+      window.removeEventListener('blur',leave)
+      document.removeEventListener('focusin',leave)
+      await release?.()
+      waiting=false
+      paint()
+      app.refreshUI()
+    }
   }
   async function remember(info) {
     await app.db.tx('recent',(_,store)=>{
@@ -213,6 +232,7 @@ export function createPlayer(app,{limitStartupDrawing=false}={}) {
         const info=owner.status()
         if (info.recordingId) {
           await remember(info)
+          if (info.committed>0) app.notice('recovery','')
           app.wake()
         }
         await app.refreshUI()

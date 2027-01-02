@@ -42,7 +42,7 @@ const controller='http://127.0.0.1:9900'
 const creator={actor:'creator',role:'creator'}
 const service={actor:'service',role:'service'}
 const agent={actor:'test',role:'agent'}
-async function fixture(t,{limitStartupDrawing=false}={}) {
+async function fixture(t,{limitStartupDrawing=false,overlapRefresh=false}={}) {
   const errors=[]
   const ledger=new Ledger(':memory:',{projectId:'store-jump',versionId:'v12',sourceDigest:'3'.repeat(64)})
   const browser=await chromium.launch({headless:true,executablePath:process.env.BROWSER_EXECUTABLE||'/usr/bin/chromium'})
@@ -67,6 +67,16 @@ async function fixture(t,{limitStartupDrawing=false}={}) {
       return route.fulfill({contentType:'text/javascript',body:`
         import {createPlayer as create} from './player.mjs?original'
         export const createPlayer=app=>create(app,{limitStartupDrawing:true})
+      `})
+    // Start a second journal read just as a new draft is about to render.
+    if(overlapRefresh && req.url()===controller+'/feedback.mjs')
+      return route.fulfill({contentType:'text/javascript',body:`
+        import {createFeedback as create} from './feedback.mjs?original'
+        export function createFeedback(app){
+          const refresh=app.refreshUI
+          app.refreshUI=()=>{const first=refresh(); void refresh(); return first}
+          return create(app)
+        }
       `})
     if(pathname==='/instance')return route.fulfill({json:{instance:'i1'}})
     if(pathname==='/call'||pathname==='/archive'){
@@ -151,7 +161,7 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.click('#mark')
   await page.keyboard.up('ArrowRight')
   assert.equal(await page.evaluate(()=>document.activeElement.tagName),'IFRAME')
-  await page.waitForFunction(()=>document.querySelector('#count').textContent==='2')
+  await page.waitForFunction(()=>document.querySelector('#totals').textContent.includes('待补写 2'))
   await page.click('#feedback')
   await page.getByText('暂停游戏再写').click()
   await page.locator('.draft textarea').nth(0).fill('跳台太难')
@@ -163,7 +173,7 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.locator('#send').evaluate(button=>{button.click();button.click()})
   await page.waitForFunction(()=>document.querySelectorAll('[data-feedback-id]').length===3&&document.querySelector('#queue').innerText.split('现场已送达').length===3)
   assert.equal(items().length,3)
-  assert.equal(await page.locator('#queue').getByText(/请回到 Agent 会话/).count(),1)
+  assert.match(await page.textContent('#totals'),/请通知 Agent/)
   assert.doesNotMatch(await page.textContent('#toast'),/正在同步/)
   const [a,b]=items().filter(v=>v.anchor)
   assert.notEqual(a.noteId,b.noteId)
@@ -238,7 +248,7 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   assert.equal(status().versionId,'v12')
   await page.getByText('接受新预期并采纳整版').click()
   await page.waitForFunction(()=>document.querySelector('#version').textContent==='v13')
-  await page.waitForSelector('#toast:text("请通知 Agent")')
+  await page.waitForFunction(()=>document.querySelector('#totals').textContent.includes('请通知 Agent'))
   assert.equal(status().versionId,'v13')
   assert.match(await page.locator('#playing').textContent(),/v12/)
   assert.equal(items().find(v=>v.feedbackId===b.feedbackId).status,'resolved')
@@ -512,19 +522,22 @@ test('notify the agent about an extra item only after the current batch and revi
   await page.click('#feedback')
   const queue=page.locator('#queue')
   await queue.getByText('补充一条').waitFor()
-  assert.doesNotMatch(await queue.innerText(),/请回到 Agent/)
+  assert.doesNotMatch(await page.textContent('#totals'),/请通知 Agent/)
   write(ledger,service,'verify',{batchId,epoch,targetActor:agent.actor,verificationId:'vid',
     targetVersion:'v13',sourceDigest:'5'.repeat(64),report:{ok:true}})
   write(ledger,agent,'submit',{batchId,epoch,verificationId:'vid'})
   await queue.getByText('验收',{exact:true}).waitFor()
-  assert.doesNotMatch(await queue.innerText(),/请回到 Agent/)
+  assert.doesNotMatch(await page.textContent('#totals'),/请通知 Agent/)
   await page.click('#candidate')
   await page.getByText('满意',{exact:true}).click()
   await page.waitForSelector('#content [aria-pressed=true]:text("满意")')
   await page.getByText('采纳整版',{exact:true}).click()
   await page.getByText('确认采纳整版',{exact:true}).click()
-  await page.waitForSelector('#toast:text("请通知 Agent")')
-  assert.match(await queue.innerText(),/请回到 Agent/)
+  await page.waitForFunction(()=>document.querySelector('#totals').textContent.includes('请通知 Agent'))
+  await page.selectOption('#filter','archive')
+  assert.match(await queue.innerText(),/已解决/)
+  assert.doesNotMatch(await queue.innerText(),/Agent/)
+  assert.match(await page.textContent('#totals'),/请通知 Agent/)
 })
 
 test('a follow-up shows the last review and cannot resolve other feedback against a preview',async t=>{
@@ -649,6 +662,10 @@ test('a short answer hands the full request and clarification to a different age
   assert.ok((await content.innerText()).includes(text))
   assert.ok((await content.innerText()).includes(question))
   assert.equal(await content.locator('textarea').inputValue(),'')
+  await content.locator('textarea').fill('高'.repeat(2048))
+  await page.getByText('确认回答开发问题').click()
+  await page.waitForSelector('#actionError:text("合并后超出")')
+  assert.equal(await content.locator('textarea').inputValue(),'高'.repeat(2048))
   await content.locator('textarea').fill('一成')
   await page.getByText('确认回答开发问题').click()
   await page.locator('#queue').getByText(/待处理/).waitFor()
@@ -700,7 +717,7 @@ test('draft survives refresh, no HTML interpretation, controls work on mobile',a
   await page.click('#global')
   const message='<button id="unsafe">read</button>'
   await page.locator('textarea').fill(message)
-  await page.getByRole('heading',{name:'待发送 · 1'}).waitFor()
+  await page.getByRole('heading',{name:'草稿 · 1'}).waitFor()
   assert.equal(await page.evaluate(async()=>{
     const {openJournal}=await import('./outbox.mjs')
     const {call}=await import('/api.js')
@@ -1049,7 +1066,7 @@ test('the latest edit survives '+path+' and sends with the global suggestion',as
     assert.equal(await boxes.inputValue(),'不要跳高，只调整宽度')
     await page.getByText('查看全部待发的 2 条').click()
   }
-  await page.getByRole('heading',{name:'待发送 · 2'}).waitFor()
+  await page.getByRole('heading',{name:'草稿 · 2'}).waitFor()
   await boxes.nth(1).waitFor()
   assert.deepEqual(await boxes.evaluateAll(nodes=>nodes.map(n=>n.value)),['整体柔和','不要跳高，只调整宽度'])
   assert.equal(items().length,0)
@@ -1086,19 +1103,19 @@ test('replay keeps same-frame pins while feedback is queued and after delivery',
     assert.match(await page.innerText('#scope'),/此处 2 条 · 现场已送达 0 条/)
     first.resolve()
     await page.getByRole('heading',{name:'已发送 · 1'}).waitFor()
-    assert.equal(await page.innerText('#count'),'2')
+    assert.equal(await page.locator('#queue article').count(),2)
     assert.deepEqual(await pins(),['2'])
     await page.click('#atFrame')
     await page.locator('.draft textarea:focus').waitFor()
     assert.deepEqual(await pins(),['3'])
-    assert.equal(await page.innerText('#count'),'3')
+    assert.equal(await page.locator('#queue article').count(),3)
   } finally {first.resolve();gate.resolve()}
   await page.waitForSelector('#scope:text("现场已送达 2 条")')
   assert.deepEqual(await pins(),['3'])
 })
 
 test('an acknowledged opinion delivers its replay while a sibling is still retrying',async t=>{
-  const {page,items}=await replayFixture(t)
+  const {page,items}=await replayFixture(t,{overlapRefresh:true})
   await page.click('#mark')
   await page.click('#feedback')
   await page.locator('.draft textarea').fill('改形状')
@@ -1119,7 +1136,7 @@ test('an acknowledged opinion delivers its replay while a sibling is still retry
   assert.equal(items()[0].evidence.through,12)
   assert.match(await page.innerText('#notice'),/自动重试/)
   assert.equal(await page.innerText('#connection'),'本机已连接')
-  assert.equal(await page.innerText('#count'),'2')
+  assert.equal(await page.locator('#queue article').count(),2)
   assert.equal(await page.innerText('#pins'),'2')
   assert.match(await page.innerText('#queue'),/已发送 · 1[\s\S]*改形状/)
   offline=false
@@ -1188,7 +1205,7 @@ test('sending a replay opinion leaves a blank global note editable in the same p
   await page.getByText('发送 1 条意见').click()
   await page.getByRole('heading',{name:'已发送 · 1'}).waitFor()
   await page.selectOption('#filter','all')
-  await page.getByRole('heading',{name:'待发送 · 1'}).waitFor()
+  await page.getByRole('heading',{name:'草稿 · 1'}).waitFor()
   assert.equal(await page.locator('.draft textarea').inputValue(),'')
   assert(await page.isDisabled('#send'))
   assert.deepEqual(items().map(item=>item.text),['起跳提前'])
@@ -1372,7 +1389,8 @@ test('adding feedback at another recording keeps the new draft visible in replay
   await page.click('#feedback')
   await page.selectOption('#filter','all')
   await page.getByText('同处再提').click()
-  await page.waitForFunction(()=>document.querySelector('#count').textContent==='2')
+  await page.locator('.draft textarea:focus').waitFor()
+  assert.equal(await page.locator('.draft, [data-feedback-id]').count(),2)
   assert.equal(await page.inputValue('#filter'),'all')
   assert(await page.locator('.draft textarea').evaluate(box=>document.activeElement===box))
 })
@@ -1462,7 +1480,7 @@ test('failed evidence and a successful retry update the card, replay and open de
   await page.click('#send')
   await page.waitForSelector('#queue :text("需补现场")')
   await page.waitForSelector('#scope:text("需补现场")')
-  assert.doesNotMatch(await page.innerText('#queue'),/请回到 Agent 会话/)
+  assert.doesNotMatch(await page.textContent('#totals'),/请通知 Agent/)
   await page.click('#frameDetails')
   await page.waitForSelector('#content :text("需补现场")')
   await page.click('#dismiss')
@@ -1470,7 +1488,7 @@ test('failed evidence and a successful retry update the card, replay and open de
   await page.click('#frameDetails')
   await page.waitForSelector('#content :text("本条副本已送达至第 12 步")')
   assert.equal(await page.innerText('#scope'),'意见 #1 · 现场已送达')
-  assert.match(await page.innerText('#queue'),/请回到 Agent 会话/)
+  assert.match(await page.textContent('#totals'),/请通知 Agent/)
   assert.match(await page.innerText('#queue'),/现场已送达/)
 })
 
@@ -1553,7 +1571,7 @@ test('the optional drawing limit ends when the candidate is ready',async t=>{
   propose(ledger,[seed(ledger)])
   await page.click('#candidate')
   await page.getByRole('button',{name:'试玩',exact:true}).click()
-  await page.waitForSelector('#finish:enabled:text("退出预览")')
+  await page.waitForSelector('#finish:enabled:text("返回原局 v12")')
   assert.deepEqual(await page.evaluate(()=>window.covers),[true,false])
 })
 
@@ -1619,4 +1637,177 @@ test('reviewing the original issue never warns about moving a mark in either vie
   await page.waitForSelector('#seek:enabled')
   assert(await page.isHidden('#replaceMark'))
   assert.doesNotMatch(await page.innerText('#scope'),/换点将作废整批/)
+})
+
+test('only a saved, non-empty run clears the interruption notice',async t=>{
+  const {page}=await fixture(t)
+  await page.click('#record')
+  await page.waitForSelector('#mark:visible')
+  await page.reload()
+  await page.waitForSelector('#notice:text("上次试玩已中断")')
+  for (const committed of [0,4]) {
+    await page.click('#record')
+    await page.waitForSelector('#mark:visible')
+    await page.evaluate(n=>{window.fakeRun.committed=n},committed)
+    await page.click('#finish')
+    await page.getByText('结束并保存',{exact:true}).click()
+    await page.waitForSelector('#recent:visible')
+    assert.equal((await page.textContent('#notice')).includes('上次试玩已中断'),committed===0)
+  }
+})
+
+test('first key goes to the game, but a delayed launch leaves the editor alone',async t=>{
+  const {page}=await fixture(t)
+  await page.click('#play')
+  await page.waitForSelector('#stage iframe')
+  await page.waitForFunction(()=>document.activeElement===document.querySelector('#stage iframe'))
+  const canvas=page.frameLocator('#stage iframe').locator('canvas')
+  await canvas.evaluate(c=>window.addEventListener('keydown',e=>c.dataset.key=e.code))
+  await page.keyboard.press('Space')
+  assert.equal(await canvas.getAttribute('data-key'),'Space')
+  assert.equal(await page.innerText('#capture'),'本次未录制')
+  await page.click('#finish')
+  await page.click('#feedback')
+  await page.click('#global')
+  const gate=Promise.withResolvers()
+  await page.route('**/call',async route=>{
+    if (route.request().postDataJSON().kind==='player')await gate.promise
+    await route.fallback()
+  })
+  try {
+    await page.click('#record')
+    await page.locator('.draft textarea').fill('正在写')
+  } finally { gate.resolve() }
+  await page.waitForSelector('#mark:visible')
+  await page.keyboard.type('123')
+  assert.equal(await page.inputValue('.draft textarea'),'正在写123')
+})
+
+test('a rejected candidate remains playable without being called an older release',async t=>{
+  const {page,ledger,seen}=await fixture(t)
+  propose(ledger,[seed(ledger)])
+  await page.click('#candidate')
+  await page.getByText('录制新版',{exact:true}).click()
+  await page.waitForSelector('#stage iframe')
+  await page.waitForFunction(()=>document.activeElement===document.querySelector('#stage iframe'))
+  await page.click('#candidate')
+  const box=page.locator('#content textarea')
+  await box.fill('😀'.repeat(1025))
+  await page.getByText('满意',{exact:true}).click()
+  assert.equal(await page.getByText(/超出 2 个字符单位/).count(),1)
+  assert(await page.isHidden('#actionError'))
+  assert.equal((await box.inputValue()).length,2050)
+  assert(!seen.some(q=>q.kind==='rate'))
+  await box.fill('')
+  assert.doesNotMatch(await page.innerText('#modal'),/超出/)
+  await page.getByText('退回',{exact:true}).click()
+  await page.getByText('确认退回重做',{exact:true}).click()
+  await page.waitForSelector('#candidate',{state:'hidden'})
+  assert.equal(await page.innerText('#playing'),'试玩 v13')
+  assert.equal(await page.innerText('#context'),'当前采纳 v12')
+  for (const width of [820,390]) {
+    await page.setViewportSize({width,height:800})
+    assert(await page.isVisible('#context'))
+  }
+})
+
+test('a hidden overlong global draft does not ask for corrections in the current game',async t=>{
+  const {page}=await fixture(t)
+  await page.click('#record')
+  await page.waitForSelector('#mark:enabled')
+  await page.click('#feedback')
+  await page.click('#global')
+  await page.locator('.draft textarea').fill('字'.repeat(2049))
+  await page.selectOption('#filter','session')
+  assert(await page.isHidden('#send'))
+  assert.match(await page.textContent('#totals'),/超长 1/)
+  await page.click('#mark')
+  await page.getByRole('heading',{name:'草稿 · 2'}).waitFor()
+  await page.selectOption('#filter','session')
+  await page.locator('.draft textarea').fill('把跳台调低')
+  assert.equal(await page.innerText('#send'),'发送 1 条意见')
+  await page.selectOption('#filter','all')
+  assert.equal(await page.innerText('#send'),'发送其余 1 条意见')
+})
+
+test('mixed drafts send only valid text and keep the full UTF-16 overflow after reload',async t=>{
+  const {page,items,seen}=await fixture(t)
+  const long='😀'.repeat(1024)+'保留原速'
+  await page.click('#record')
+  await page.click('#mark')
+  await page.click('#feedback')
+  await page.click('#global')
+  await page.locator('.draft textarea:focus').fill(long)
+  await page.getByText(/超出 4 个字符单位/).waitFor()
+  await page.click('#global')
+  await page.locator('.draft textarea:focus').fill('有效意见')
+  await page.click('#global')
+  assert.match(await page.innerText('#send'),/发送其余 1/)
+  await page.click('#send')
+  await page.getByRole('heading',{name:'已发送 · 1'}).waitFor()
+  assert.deepEqual(items().map(i=>i.text),['有效意见'])
+  assert.equal(seen.filter(q=>q.kind==='add').length,1)
+  await page.reload()
+  await page.waitForSelector('#record:enabled')
+  assert.match(await page.textContent('#totals'),/超长 1 · 待补写 1/)
+  await page.click('#feedback')
+  const box=page.locator('.draft textarea').nth(1)
+  assert.equal(await box.inputValue(),long)
+  await box.fill('字'.repeat(2049))
+  assert(await page.isDisabled('#send'))
+  await box.fill('字'.repeat(2047))
+  assert(await page.isEnabled('#send'))
+  await box.fill(' '+long.slice(0,2048)+' ')
+  await page.click('#send')
+  await page.getByRole('heading',{name:'已发送 · 2'}).waitFor()
+  assert.equal(items()[1].text,long.slice(0,2048))
+  await page.getByText('修改',{exact:true}).first().click()
+  await page.fill('#content textarea',long)
+  await page.getByText('确认改写').click()
+  await page.waitForSelector('#actionError:text("超出 4")')
+  assert.equal(await page.inputValue('#content textarea'),long)
+  assert(!seen.some(q=>q.kind==='edit'))
+})
+
+test('the journal checks saved text before moving a draft into the queue',async t=>{
+  const {page,status}=await fixture(t)
+  const rows=await page.evaluate(async state=>{
+    const {openJournal}=await import('./outbox.mjs')
+    const db=await openJournal(state)
+    const drafts=await Promise.all([2049,2048].map(n=>db.draft('v12',null,'文'.repeat(n))))
+    await db.submit(drafts)
+    return (await db.rows()).map(r=>[r.type,(r.text??r.q.text).length]).sort()
+  },status())
+  assert.deepEqual(rows,[['draft',2049],['job',2048]])
+})
+
+test('project notification survives filters but not a queued withdrawal or disconnect',async t=>{
+  const {page,ledger}=await fixture(t)
+  seed(ledger)
+  const notify=()=>page.waitForFunction(()=>document.querySelector('#totals').textContent.includes('请通知 Agent'))
+  await notify()
+  await page.click('#feedback')
+  await page.selectOption('#filter','archive')
+  await page.click('#return')
+  assert.match(await page.textContent('#totals'),/请通知 Agent/)
+  await page.route('**/instance',route=>route.abort())
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await page.waitForSelector('#connection.offline')
+  assert.doesNotMatch(await page.textContent('#totals'),/请通知 Agent/)
+  await page.unroute('**/instance')
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await notify()
+  const gate=Promise.withResolvers()
+  await page.route('**/call',async route=>{
+    if (route.request().postDataJSON().kind==='withdraw')await gate.promise
+    await route.fallback()
+  })
+  try {
+    await page.click('#feedback')
+    await page.getByText('撤回',{exact:true}).click()
+    await page.getByText('确认撤回',{exact:true}).click()
+    await page.getByRole('heading',{name:'待同步 · 1'}).waitFor()
+    assert.doesNotMatch(await page.textContent('#totals'),/请通知 Agent/)
+  } finally {gate.resolve()}
+  await page.waitForSelector('#queue :text("已撤回")')
 })

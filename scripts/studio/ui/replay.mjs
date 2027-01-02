@@ -11,7 +11,7 @@ export function delivery(entry,rows) {
   if (entry.status==='withdrawn')return {label:'已停止补交'}
   const job=rows.find(r=>r.type==='evidence' && r.noteId===entry.noteId)
   const missing=!job || !!job.error
-  return {job,missing,label:missing?'需补现场':'文字已收，现场准备中'}
+  return {job,missing,label:missing?'文字已送达，需补现场':'文字已送达，现场准备中'}
 }
 
 export function deliveryAt({through,label},step) {

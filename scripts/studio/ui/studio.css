@@ -37,7 +37,7 @@ p,.copy{overflow-wrap:anywhere;white-space:pre-wrap}
 .brand span{color:#aeb9c7;font-weight:420}
 .project{border-left:1px solid #383e48;padding:0 0 0 21px;margin-left:14px;min-width:0}
 .project strong{font-weight:560;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.project span,.mono,.time,#run,#count{font-variant-numeric:tabular-nums}
+.project span,.mono,.time,#run{font-variant-numeric:tabular-nums}
 .project span{font:12px ui-monospace,monospace;background:var(--raised);color:#cbd4df;border:1px solid var(--line);padding:3px 6px;border-radius:5px}
 .project span:empty{display:none}
 nav{margin-left:auto;gap:3px}
@@ -68,7 +68,7 @@ main{display:flex;min-height:0;flex:1;position:relative}
 /* Marking a running game must not move or rescale its viewport. */
 .player-status{flex:none;text-align:center;background:var(--panel);font-size:13px;line-height:22px}
 #player:has(#run:not([hidden])) .player-status{min-height:34px}
-#totals:not(:empty){display:block;padding:6px;color:var(--muted)}
+#totals:not(:empty){display:block;padding:6px;color:var(--muted);white-space:nowrap;overflow-x:auto}
 #toast:not([hidden])~#totals,#preparing:not([hidden])~#totals{display:none}
 #preparing{display:flex;align-items:center;justify-content:center;gap:12px;padding:6px;text-align:center}
 .spinner{width:22px;height:22px;border:3px solid var(--line);border-top-color:var(--accent);animation:spin .9s linear infinite;border-radius:50%;margin:auto}
@@ -79,7 +79,6 @@ main{display:flex;min-height:0;flex:1;position:relative}
 #capture{color:var(--muted)}
 #capture.live:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#ff756f;margin-right:6px}
 #mark,#mark[hidden]+#feedback{margin-left:auto}
-#count{border-radius:5px;font-size:12px;color:#dce8f7;background:#334052;min-width:19px;padding:2px 4px}
 #drawer{display:flex;flex-direction:column;flex:none;width:clamp(338px,30vw,436px);background:var(--panel);border-left:1px solid var(--line);min-height:0}
 .panel-head,.tools,#actions{justify-content:space-between;padding:15px 19px;border-bottom:1px solid var(--line)}
 .tools{padding:12px 19px;border-bottom:0}
@@ -118,7 +117,7 @@ dialog::backdrop{background:#04070bcc}
 details summary{cursor:pointer;color:var(--muted)}
 pre{padding:12px;font-size:12px;background:#0b1016;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:32vh;overflow:auto}
 @media(max-width:920px){
-  .brand span,.project span,#connection:not(.offline){display:none}
+  .brand span,#connection:not(.offline){display:none}
   #run{margin-right:auto}
   .controls{justify-content:flex-end;padding:10px;gap:7px}
   .top{padding:0 14px}
@@ -152,7 +151,7 @@ pre{padding:12px;font-size:12px;background:#0b1016;border-radius:8px;white-space
   .controls{min-height:46px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
-#context{white-space:nowrap;color:var(--accent);font-family:inherit}
+#context{color:var(--accent);font-family:inherit}
 #replay{padding:10px 18px;background:var(--panel);border-top:1px solid var(--line)}
 #replay .row{flex-wrap:wrap;gap:6px}
 #replay button{min-height:32px;padding:6px 10px;font-size:13px}
@@ -168,7 +167,6 @@ pre{padding:12px;font-size:12px;background:#0b1016;border-radius:8px;white-space
   #scope,#position{font-size:11px}
   .top:has(#context:not(:empty)) .project{display:flex;border:0;padding:0;margin:0}
   .project strong{display:none}
-  #context:not(:empty){display:block;overflow:hidden;text-overflow:ellipsis;max-width:38vw}
   #replay .row{gap:3px}
   #run{white-space:normal;font-size:12px}
   .brand span,#connection.online{display:none}

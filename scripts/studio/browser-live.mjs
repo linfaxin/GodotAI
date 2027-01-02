@@ -70,8 +70,8 @@ try {
   assert.equal(await page.locator('#startError').textContent(),'');
   const t=Date.now();
   const canvas=page.locator('#stage iframe').contentFrame().locator('canvas');
-  await canvas.focus();
   await page.waitForSelector('#capture:text("等待首步")');
+  assert(await page.evaluate(()=>document.activeElement===document.querySelector('#stage iframe')),'game should receive the first key');
   assert(await page.isDisabled('#mark'));
   await page.keyboard.down('ArrowRight');
   const waitStep=async n=>{
