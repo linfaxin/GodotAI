@@ -17,7 +17,6 @@ export function textArea(content='',placeholder='补充意见') {
   box.placeholder=placeholder
   box.setAttribute('aria-label',placeholder)
   box.value=content
-  box.maxLength=2048
   return box
 }
 const messages={

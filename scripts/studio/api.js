@@ -21,9 +21,14 @@ async function session(signal) {
     dialog.addEventListener('cancel', e=>e.preventDefault());
     dialog.querySelector('input').onchange = async event => {
       try {
-        const info = JSON.parse(await event.target.files[0].text());
+        const file = event.target.files[0];
+        if (!file) return;
+        let info;
+        try { info = JSON.parse(await file.text()); } catch {}
+        if (!info?.token || !info.origin || !info.instance)
+          throw Error('文件为空或格式不对，请重新选择本次启动的 studio-access.json。');
         const probe = await (await fetch('/instance',{cache:'no-store'})).json();
-        if (!info.token || info.origin !== location.origin || info.instance !== probe.instance)
+        if (info.origin !== location.origin || info.instance !== probe.instance)
           throw Error('授权文件不匹配。请核对本次启动的工程和地址。');
         sessionStorage.setItem(storageKey,JSON.stringify(info));
         dialog.close();

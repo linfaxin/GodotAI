@@ -18,7 +18,7 @@ function notice(source,text) {
   if ($('notice').textContent!==next) $('notice').textContent=next
   $('notice').hidden=!next
 }
-let readSequence=0, uiSequence=0
+let readSequence=0, pendingUI
 async function refresh(inspect=false) {
   const seq=++readSequence
   const status=await call({kind:'status',inspect})
@@ -30,7 +30,7 @@ async function refresh(inspect=false) {
     if (result.historyId!==status.historyId) throw Error('服务已切换工程，请重新打开。')
     if (seq!==readSequence) return
     app.items=result.items
-    app.cursor=Math.min(status.cursor,result.cursor)
+    app.cursor=status.cursor===result.cursor?status.cursor:null
   }
   if (seq!==readSequence) return
   app.status=status
@@ -48,13 +48,17 @@ async function refresh(inspect=false) {
 }
 async function refreshUI() {
   if (!app.db) return
-  const seq=++uiSequence
-  const rows=await app.db.rows()
-  if (seq!==uiSequence) return
-  app.rows=rows
-  notice('decision',rows.some(app.reviews.isPending)?'有操作未确认，请到版本记录核对。':'')
-  app.player.paint()
-  app.feedback.render()
+  // A poll can supersede this read. Callers that focus a new draft must
+  // still wait for that newer render before looking up its textarea.
+  const update=app.db.rows().then(rows=>{
+    if (update!==pendingUI) return pendingUI
+    app.rows=rows
+    notice('decision',rows.some(app.reviews.isPending)?'有操作未确认，请到版本记录核对。':'')
+    app.player.paint()
+    app.feedback.render()
+  })
+  pendingUI=update
+  return update
 }
 // A sibling may still be pending or fail before the next list refresh.
 function received(item,request) {

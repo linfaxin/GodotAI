@@ -1,5 +1,5 @@
 import {call} from '/api.js'
-import {uuid,retryable} from './outbox.mjs'
+import {uuid,retryable,lengthError} from './outbox.mjs'
 import {$,el,row,para,note,textArea,details,modal,closeModal,action,confirm,explain,toast} from './widgets.mjs'
 
 function proposalRef({proposalId,targetVersion,generation,reviewSeq}) {
@@ -112,10 +112,14 @@ export function createReviews(app) {
     input.autocomplete='off'
     input.placeholder='本机绝对路径，如 /home/me/exports/game-v2'
     input.setAttribute('aria-label','导出到新目录')
-    confirm('导出 '+versionId,[note('指定新目录。导出包含源码、资源、测试、指南及工具版本，不包含私人录制。不会覆盖已有目录。'),input],'导出工程',async()=>{
+    confirm('导出 '+versionId,[note('请在已有的父目录下填写新目录名。导出包含源码、资源、测试、指南及工具版本，不包含私人录制。不会覆盖已有目录。'),input],'导出工程',async()=>{
       const destination=input.value.trim()
       if (!destination.startsWith('/'))throw Error('请填写绝对路径。')
-      const result=await write({kind:'export',versionId,generation,destination})
+      const result=await write({kind:'export',versionId,generation,destination}).catch(error=>{
+        if (error.code==='ENOENT' && /lstat|realpath/.test(error.message))
+          throw Error('找不到父目录，请在已有目录下填写新的导出路径。')
+        throw error
+      })
       modal('工程已导出',[para(result.path||destination),note('在干净目录中使用匹配的 Kit 重建并核对玩法。导出不会发布游戏。')])
     })
   }
@@ -225,9 +229,7 @@ ${cmd}`
     ],changed?'接受新预期并采纳整版':'确认'+title,async()=>{
       await write({kind,...proposalRef(p),...(changed && {acceptTestChanges:true})})
       closeModal()
-      const followup=app.feedback.canNotifyAgent()
-      const adopted='已采纳 '+p.targetVersion+(app.player.status()?' · 正在试玩 '+app.player.version():'')
-      toast({park:'已搁置，可领取其他待办。',adopt:adopted+(followup?'。仍有待办，请通知 Agent 继续修改。':''),reject:'已退回，保留了逐条评价。'}[kind])
+      toast({park:'已搁置。',adopt:'已采纳 '+p.targetVersion,reject:'已退回，保留了逐条评价。'}[kind])
     },kind==='reject')
   }
   async function review(proposalId,focusId) {
@@ -268,7 +270,7 @@ ${cmd}`
       saved.setAttribute('role','status')
       const showSaved=()=>{
         guidance.hidden=p.ratings[id]!=='more'
-        saved.textContent=localNotes.has(key)?'备注未保存，请选择评价':Object.hasOwn(p.ratings,id)?'已保存':''
+        saved.textContent=lengthError(box.value) || (localNotes.has(key)?'备注未保存，请选择评价':Object.hasOwn(p.ratings,id)?'已保存':'')
       }
       showSaved()
       const syncNote=()=>{
@@ -280,6 +282,7 @@ ${cmd}`
       const tools=row()
       for(const rating of ['yes','more',null]) {
         const button=action(ratingName(rating),async()=>{
+          if (lengthError(box.value))return box.focus()
           // Every rating advances the same proposal sequence. Keep text inputs live.
           const controls=$('modal').querySelectorAll('button')
           for (const control of controls)control.disabled=true

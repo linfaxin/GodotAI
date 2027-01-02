@@ -1,10 +1,10 @@
 import {createReplay,delivery,deliveryAt} from './replay.mjs'
 import {call} from '/api.js'
 import {sameCapture} from '/capture.mjs'
-import {evidenceTask} from './outbox.mjs'
+import {evidenceTask,lengthError} from './outbox.mjs'
 import {previousReview,reviewHistory} from './reviews.mjs'
 import {$,action,bind,el,row,para,note,textArea,details,explain,modal,closeModal,confirm,toast,problem} from './widgets.mjs'
-const labels={open:'待处理',claimed:'修改中',review:'待验收',parked:'已搁置',withdrawn:'已撤回',resolved:'已解决',clarify:'待补充',recheck:'待复核'}
+const labels={open:'待处理',claimed:'已领取',review:'待验收',parked:'已搁置',withdrawn:'已撤回',resolved:'已解决',clarify:'待补充',recheck:'待复核'}
 const verbs={add:'新意见',edit:'改写',withdraw:'撤回',restore:'恢复',resolve:'确认解决'}
 const itemLabel=item=>'#'+item.number+' · '+item.sourceVersion
 const position=anchor=>anchor ? (anchor.precision==='selected'?'选定位置 · ':'附近 · ')+'第 '+anchor.step+' 步' : '全局'
@@ -43,20 +43,34 @@ export function createFeedback(app) {
   let updateInspector
   const session=()=>player.watching() || player.status()
   const refresh=async()=>{ await app.refreshUI(); app.wake() }
-  const filled=()=>[...drafts.values()].filter(d=>!d.failure && d.box.value.trim())
+  const sendable=d=>{
+    const text=d.box.value.trim()
+    return !d.failure && text && !lengthError(text)
+  }
+  const filled=()=>[...drafts.values()].filter(sendable)
   const outsideSession=selected=>$('filter').value==='session' && selected.some(d=>!sameCapture(d.data.anchor,session()))
   function updateSend() {
+    updateTotals()
     const selected=filled()
     const count=selected.length
+    const outside=outsideSession(selected)
     const send=$('send')
-    send.parentElement.hidden=!drafts.size || !['all','session'].includes($('filter').value)
+    send.parentElement.hidden=!outside && !list.querySelector('.draft')
     send.disabled=sending || !count || (player.isLoading() && !!player.watching())
-    send.lastChild.textContent=outsideSession(selected)?'查看全部待发的 '+count+' 条':
-      count?'发送 '+count+' 条意见':'填写后发送'
+    const partial=[...drafts.values()].some(d=>d.node.isConnected && (d.failure || !d.limit.hidden))
+    send.lastChild.textContent=outside?'查看全部待发的 '+count+' 条':
+      count?(partial?'发送其余 ':'发送 ')+count+' 条意见':partial?'请先修正草稿':'填写后发送'
   }
   function prepareDraft(data) {
     const box=textArea(data.text,'写下希望改变或保留的体验')
     const cell={data,box,serial:Promise.resolve()}
+    const limit=para('')
+    limit.setAttribute('role','alert')
+    const checkLength=()=>{
+      limit.textContent=lengthError(box.value.trim())
+      limit.hidden=!limit.textContent
+    }
+    checkLength()
     const errorLabel=para('','danger')
     errorLabel.setAttribute('role','alert')
     cell.fail=error=>{
@@ -85,6 +99,7 @@ export function createFeedback(app) {
       return next
     }
     box.oninput=()=>{
+      checkLength()
       updateSend()
       void save({text:box.value})
     }
@@ -119,9 +134,9 @@ export function createFeedback(app) {
       },'flat'))
     }
     update()
-    const node=el('article','card draft',meta,box,errorLabel,tools)
+    const node=el('article','card draft',meta,box,limit,errorLabel,tools)
     node.dataset.draftId=data.id
-    return Object.assign(cell,{node})
+    return Object.assign(cell,{node,limit})
   }
   async function newDraft(anchor,sourceVersion,focus=false,text='') {
     if (!app.db)throw Error('本机队列未就绪，请稍后再试。')
@@ -168,7 +183,7 @@ export function createFeedback(app) {
     updateSend()
     try {
       await Promise.all(selected.map(d=>d.serial))
-      const ready=selected.filter(d=>!d.failure)
+      const ready=selected.filter(sendable)
       const {count,added,conflicts}=await app.db.submit(ready.map(d=>d.data))
       for (const request of added)replay.followDraft(request,moveFeedback)
       for (const id of conflicts) drafts.get(id)?.fail(Error('这条意见已在其他页面修改。'))
@@ -338,8 +353,9 @@ export function createFeedback(app) {
       if (answering) {
         if (!body)throw Error('请填写答复。')
         body=original+'\n开发问题：'+item.question+'\n答复：'+body
-        if (body.length>text.maxLength)throw Error('合并后超过 2048 字，请缩短答复或用「修改」改写完整要求。')
       }
+      if (isEdit && lengthError(body))throw Error(answering?
+        '合并后'+lengthError(body)+'请缩短答复或用「修改」改写完整要求。':lengthError(body))
       const draft=isEdit?{text:body,anchor:selected()}:null
       // Even an empty edit would invalidate the whole batch or proposal.
       if (kind==='edit' && equivalent(body,draft.anchor,tail?{text:original,anchor}:item))return closeModal()
@@ -463,9 +479,36 @@ export function createFeedback(app) {
     return node
   }
 
-  function canNotifyAgent(items=app.items) {
-    return !app.status.batch && !app.status.proposal && items.some(i=>i.status==='open' && (!i.anchor || i.evidence))
+  // Use the entire project, excluding items whose local edits have no receipt.
+  function nextStep(received) {
+    const {batch,proposal,cursor}=app.status
+    if (!$('connection').classList.contains('online') || app.cursor!==cursor || app.rows.some(app.reviews.isPending)) return ''
+    const open=received.filter(i=>i.status==='open')
+    if (batch || proposal) {
+      const phase=batch?'已领取 '+batch.members.length+' 条':'新版待验收'
+      return phase+(open.length?' · 另有 '+open.length+' 条未入本轮':'')
+    }
+    if (open.some(i=>!i.anchor || i.evidence)) return '有反馈待领取，请通知 Agent'
+    return open.length?'文字已送达 · 请在反馈中查看现场进度':''
   }
+  function updateTotals() {
+    let blank=0, long=0, ready=0
+    for (const row of app.rows) {
+      if (row.type!=='draft')continue
+      const editor=drafts.get(row.id)
+      const text=(editor?.box.value??row.text).trim()
+      if (!text) { if (row.anchor)blank++ }
+      else if (lengthError(text))long++
+      else if (!editor?.failure)ready++
+    }
+    const labels=[]
+    if ([...drafts.values()].some(d=>d.failure))labels.push('草稿未保存')
+    if (long)labels.push('超长 '+long)
+    if (blank)labels.push('待补写 '+blank)
+    if (ready)labels.push('可发送 '+ready)
+    $('totals').textContent=[...labels,deliverySummary].filter(Boolean).join(' · ')
+  }
+  let deliverySummary=''
 
   function render() {
     const {items,rows}=app
@@ -486,10 +529,10 @@ export function createFeedback(app) {
     const questions=received.filter(i=>i.status==='clarify').length
     $('todo').hidden=!!player.watching() || !$('drawer').hidden || !questions
     $('todo').textContent='待答复 '+questions
-    $('count').textContent=count
-    $('totals').textContent=[[local.length,'待发送'],[queued.size,'待同步']]
-      .filter(([n])=>n).map(([n,label])=>label+' '+n).join(' · ')
-    if ($('drawer').hidden)return
+    const step=nextStep(received)
+    const failed=[...queued.values()].filter(chain=>chain.some(r=>r.error)).length
+    deliverySummary=[failed && '待核对 '+failed,queued.size>failed && '待同步 '+(queued.size-failed),step].filter(Boolean).join(' · ')
+    if ($('drawer').hidden)return updateTotals()
     const editing=player.status()
     const hint=$('editHint')
     hint.hidden=!editing || !!editing.paused
@@ -508,8 +551,7 @@ export function createFeedback(app) {
       const status=finalStates.has(item.status)?'archive':['clarify','review'].includes(item.status)?'review':'open'
       return filter==='all'||status===filter||(filter==='session'&&sameCapture(item.anchor,current))
     })
-    const notify=canNotifyAgent(sent)
-    const key=JSON.stringify([filter,current?.recordingId,!!player.watching(),canResolve,notify,items,rows.map(r=>r.type==='draft'?[r.id]:r)])
+    const key=JSON.stringify([filter,current?.recordingId,!!player.watching(),canResolve,items,rows.map(r=>r.type==='draft'?[r.id]:r)])
     if (key===previous) {updateSend();return}
     previous=key
     for(const [id,cell] of drafts) if(!local.some(d=>d.id===id)) {
@@ -522,7 +564,7 @@ export function createFeedback(app) {
       const visible=anchor=>filter==='all'||sameCapture(anchor,current)
       for(const d of local)if (visible(d.anchor))nodes.push(drafts.get(d.id).node)
       if (nodes.length) {
-        pendingTitle.textContent='待发送 · '+nodes.length
+        pendingTitle.textContent='草稿 · '+nodes.length
         nodes.unshift(pendingTitle)
       }
       const syncing=[...queued.values()].map(chain=>queuedCard(chain,visible)).filter(Boolean)
@@ -532,7 +574,6 @@ export function createFeedback(app) {
       nodes.push(para('试玩版本与已采纳版不同。请切回已采纳版后再确认「已满足」。','warn'))
     if (sent.length) {
       nodes.push(el('h3',null,'已发送 · '+sent.length))
-      if (notify)nodes.push(note('请回到 Agent 会话，通知它处理已送达的反馈。'))
       for(const item of sent)nodes.push(card(item,canResolve))
     }
     if (!nodes.length)nodes.push(para(count?'这里暂时没有反馈。':'游戏中点击「标记此刻」，稍后回来填写。\n也可以直接提出全局建议。','empty'))
@@ -543,5 +584,5 @@ export function createFeedback(app) {
     while(list.children.length>nodes.length)list.lastChild.remove()
     updateSend()
   }
-  return {render,view,updateSend,canNotifyAgent}
+  return {render,view,updateSend}
 }
