@@ -46,7 +46,7 @@ export function createReplay(app,{newDraft,inspect,lookup,editable}) {
         const {signal}=abort
         const {timeline,last}=viewer
         const closed=Promise.withResolvers()
-        let state,dragging=false,pins='',current,receipt,stale,mark=anchor,groups
+        let state,dragging=false,pins='',current,receipt,stale,mark=anchor,groups,pending
         const valid=()=>!signal.aborted && active?.update===update
         function paint() {
           if (!state || !valid())return
@@ -69,15 +69,17 @@ export function createReplay(app,{newDraft,inspect,lookup,editable}) {
           let info
           if (entry.tail)info=here.length?'此处 '+here.length+' 条 · 现场已送达 '+delivered+' 条':''
           else if (stale)info='原修订已变化，保留原文供核对 · '+entry.text
-          else info=[current.number && '#'+current.number,history && '只读历史',
-            !$('replaceMark').hidden && current.impact && '换点将作废整批',deliveryAt(receipt,step)].filter(Boolean).join(' · ')
-          $('scope').textContent=['按原记录重现',(remote?'已送达至第 ':'本机至第 ')+last+' 步',info,!live && !history && !receipt.missing && '退出回放后补交本局现场'].filter(Boolean).join(' · ')
+          else info=[current.number && '意见 #'+current.number,history && '只读历史',
+            !remote && (step<=receipt.through?'现场已送达':deliveryAt(receipt,step)),
+            !$('replaceMark').hidden && !$('replaceMark').disabled && current.impact && '换点将作废整批'].filter(Boolean).join(' · ')
+          $('scope').textContent=[remote && '已送达至第 '+last+' 步',info,pending && '退出回放后补交本局现场'].filter(Boolean).join(' · ')
         }
         function update() {
           const latest=lookup(entry)
           stale=!history && !entry.tail && !latest
           current=latest || entry
           receipt=delivery(current,app.rows)
+          pending=!live && !history && app.rows.some(r=>r.type==='evidence' && !r.error && sameCapture(r.anchor,anchor))
           mark=current.evidence?.anchor || current.anchor
           groups=new Map()
           for (const item of history?[entry]:markers()) {

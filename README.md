@@ -26,7 +26,9 @@ Build the editor, export templates and resource importer against **Godot 4.8-sta
 
 The [GodotAI product strategy](docs/product-strategy.zh-CN.md) describes the playtest-centered creation workbench, the toolchain for third-party platforms, and how to validate each stage.
 The [Agent Kit guide](scripts/agent-kit/README.md) covers packaging the offline Store Jump starter, testing it in Chromium and handing the project to another session.
-On a Linux x86_64 desktop with Node 24, run `./kit/studio start --demo` from an extracted Kit to create or reopen Store Jump. See the [npm launcher instructions](scripts/studio-launcher/README.md) for the local installer.
+**GodotAI Studio developer preview.** On a trusted Linux x86_64 desktop with Node 24 and a local coding agent, use a [versioned GodotAI Skill](scripts/agent-kit/README.md#生成可独立安装的-godotai-skill) from the matching build. Ask it to create a Store Jump game and open Studio. First use needs network access. Recordings include source, inputs and game state. Clearing site data can delete unsent feedback. External clients may send project data to their model provider.
+
+For a local demo, run `./kit/studio start --demo` from an extracted Kit to create or reopen Store Jump. See the [npm launcher instructions](scripts/studio-launcher/README.md) for the local installer.
 
 The [GodotAI Studio guide](scripts/studio/README.md) covers recording a playtest, sending several suggestions at once and reviewing a change from an external agent. See the [Studio integration record](docs/design/studio-implementation.zh-CN.md) for supported projects and verification.
 The [reviewed runtime properties and Summer API plan V2](docs/design/runtime-properties-and-summer-api-v2.zh-CN.md) defines typed exported scalar access, the Summer operation subset, implementation contracts, parallel work packages and real Playground validation gates.

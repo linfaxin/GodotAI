@@ -44,6 +44,7 @@ async function refresh(inspect=false) {
   $('changed').hidden=!status.dirty
   if (status.dirty)$('changed').textContent='原目录有变动。直接试玩仍将打开已采纳版，在「版本」里查看差异或导入。'
   await refreshUI()
+  if (seq===readSequence) return status
 }
 async function refreshUI() {
   if (!app.db) return

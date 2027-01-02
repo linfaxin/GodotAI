@@ -173,7 +173,7 @@ export function createFeedback(app) {
       for (const request of added)replay.followDraft(request,moveFeedback)
       for (const id of conflicts) drafts.get(id)?.fail(Error('这条意见已在其他页面修改。'))
       const skipped=selected.length-ready.length+conflicts.length
-      if (count || skipped)toast((count?'已在本机保存 '+count+' 条，正在同步。':'')+(skipped?skipped+' 条未发送，请核对内容。':''))
+      if (count || skipped)toast((count?'已在本机保存 '+count+' 条。':'')+(skipped?skipped+' 条未发送，请核对内容。':''))
       await refresh()
     } finally {
       for(const d of selected)d.box.readOnly=false
@@ -463,6 +463,10 @@ export function createFeedback(app) {
     return node
   }
 
+  function canNotifyAgent(items=app.items) {
+    return !app.status.batch && !app.status.proposal && items.some(i=>i.status==='open' && (!i.anchor || i.evidence))
+  }
+
   function render() {
     const {items,rows}=app
     replay.update()
@@ -492,7 +496,7 @@ export function createFeedback(app) {
     if (!hint.hidden && hint.dataset.owner!==editing.runId) {
       hint.dataset.owner=editing.runId
       hint.replaceChildren('游戏仍在运行。')
-      if (editing.recording)hint.append(action('暂停书写',async()=>{
+      if (editing.recording)hint.append(action('暂停游戏再写',async()=>{
         await player.pauseForDrawer()
         render()
       },'small'))
@@ -500,7 +504,12 @@ export function createFeedback(app) {
     // Rows restore missing editors. An existing editor owns its text until
     // sent or discarded. The journal checks its token on write and submit.
     const canResolve=player.version()===app.status.versionId
-    const key=JSON.stringify([filter,current?.recordingId,!!player.watching(),canResolve,items,rows.map(r=>r.type==='draft'?[r.id]:r)])
+    const sent=received.filter(item=>{
+      const status=finalStates.has(item.status)?'archive':['clarify','review'].includes(item.status)?'review':'open'
+      return filter==='all'||status===filter||(filter==='session'&&sameCapture(item.anchor,current))
+    })
+    const notify=canNotifyAgent(sent)
+    const key=JSON.stringify([filter,current?.recordingId,!!player.watching(),canResolve,notify,items,rows.map(r=>r.type==='draft'?[r.id]:r)])
     if (key===previous) {updateSend();return}
     previous=key
     for(const [id,cell] of drafts) if(!local.some(d=>d.id===id)) {
@@ -519,14 +528,13 @@ export function createFeedback(app) {
       const syncing=[...queued.values()].map(chain=>queuedCard(chain,visible)).filter(Boolean)
       if (syncing.length)nodes.push(el('h3','quiet','待同步 · '+syncing.length),...syncing)
     }
-    const sent=[]
     if (!player.watching() && !canResolve && ['all','open'].includes(filter) && received.some(i=>i.status==='open'))
       nodes.push(para('试玩版本与已采纳版不同。请切回已采纳版后再确认「已满足」。','warn'))
-    for(const item of received) {
-      const status=finalStates.has(item.status)?'archive':['clarify','review'].includes(item.status)?'review':'open'
-      if (filter==='all'||status===filter||(filter==='session'&&sameCapture(item.anchor,current)))sent.push(card(item,canResolve))
+    if (sent.length) {
+      nodes.push(el('h3',null,'已发送 · '+sent.length))
+      if (notify)nodes.push(note('请回到 Agent 会话，通知它处理已送达的反馈。'))
+      for(const item of sent)nodes.push(card(item,canResolve))
     }
-    if (sent.length)nodes.push(el('h3',null,'已发送 · '+sent.length),...sent)
     if (!nodes.length)nodes.push(para(count?'这里暂时没有反馈。':'游戏中点击「标记此刻」，稍后回来填写。\n也可以直接提出全局建议。','empty'))
     // Keep the live textarea node and selection intact when a server poll updates the list.
     for (let i=0;i<nodes.length;i++) {
@@ -535,5 +543,5 @@ export function createFeedback(app) {
     while(list.children.length>nodes.length)list.lastChild.remove()
     updateSend()
   }
-  return {render,view,updateSend}
+  return {render,view,updateSend,canNotifyAgent}
 }

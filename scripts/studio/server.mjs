@@ -87,7 +87,7 @@ export function requestAccess(home,actor) {
   return json(file);
 }
 
-export async function startServer({home,project,site,cli,port=0,demo}) {
+export async function startServer({home,project,site,cli,port=0,demo,newProject,resume}) {
   const {StudioProject, creator}=await import('./project.mjs');
   const {manifest}=await validateSite(site);
   const kitId=hash(fs.readFileSync(path.join(site,'manifest.json')));
@@ -107,7 +107,6 @@ export async function startServer({home,project,site,cli,port=0,demo}) {
   try { lock.exec('BEGIN EXCLUSIVE'); } catch { lock.close(); throw Object.assign(Error('工程已由其他进程打开'),{code:'busy'}); }
   const resources=[], connections=new Set(),players=new Map(),previews=[];
   const endpoint=path.join(home,'endpoint.json');
-  const prior=fs.existsSync(endpoint)?json(endpoint):null;
   const socketPath=path.join(home,'studio.sock');
   // Abstract namespace avoids truncation of long XDG paths on Linux. Authorization is always explicit.
   const socket=Buffer.byteLength(socketPath)>100?'\0godotai-'+hash(home):socketPath;
@@ -130,6 +129,16 @@ export async function startServer({home,project,site,cli,port=0,demo}) {
   try {
     const control={token:token(),instance:randomUUID()};
     const projectId=path.basename(home);
+    // Check under the lock, before selecting a previous port or opening the ledger.
+    if (newProject) check(!['endpoint.json','initial.json','project.sqlite','demo-release.json'].some(name=>fs.existsSync(path.join(home,name))),
+      'history_exists','此路径已有本机历史，请换一个新目录创建工程。');
+    const prior=fs.existsSync(endpoint)?json(endpoint):null;
+    if (resume) {
+      check(prior?.project===project && projectId===hash(project) && prior.projectId===projectId
+        && Number.isInteger(prior.port) && prior.port>0 && prior.port<=65535
+        && prior.origin==='http://127.0.0.1:'+prior.port, 'wrong_project','请使用原工程与原状态目录。');
+      check(prior.historyId,'unknown_history','原工程缺少历史标识。');
+    }
     const agentDir=directory(path.join(home,'agents'));
     const permissions=()=>fs.readdirSync(agentDir).filter(f=>f.endsWith('.json')).map(f=>{
       const {actor,allowed}=json(path.join(agentDir,f));
@@ -222,7 +231,7 @@ export async function startServer({home,project,site,cli,port=0,demo}) {
     });
     await listen(web,prior?.port??port,'127.0.0.1');
     control.origin=url(web);
-    studio=new StudioProject({home,site,project,projectId,cli,kitId});
+    studio=new StudioProject({home,site,project,projectId,cli,kitId,resumeId:resume ? prior.historyId : undefined});
     const ipc=net.createServer({allowHalfOpen:true},async connection=>{
       connection.on('error',()=>{});
       try {

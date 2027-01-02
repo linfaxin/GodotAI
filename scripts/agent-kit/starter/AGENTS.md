@@ -4,12 +4,15 @@
 
 ## Studio 提案
 
-已领取任务时，从返回的 `workspace` 继续，直接看第 4 步。首次接手按 `$KIT/STUDIO.md` 的「外部 Agent 接手工程」设置 `studio` 命令。
+按 `$KIT/STUDIO.md` 的「外部 Agent 接手工程」设置 `studio` 命令。
 
-1. 在原工程目录给每个工具设置独立的 `GODOTAI_AGENT`。运行 `studio status` 申请授权，获准后用 `studio feedback list --open` 查看待办。不要读取或分享创作者的授权文件。
+1. 在原工程目录给每个工具设置独立的 `GODOTAI_AGENT`。用 `studio status` 申请授权，获准后重试。不要读取或分享创作者的授权文件。
+   - 返回 `workspace` 时，按 `batch.members` 核对原任务，跳过第 3 步。
+   - 其他工具已领取或有待验收提案时，告知用户并停止。
+   - 无批次和提案时，用 `studio feedback list --open` 查看待办。
 2. 核对采纳版、意见来源和被评版。比较当前 `revisionId` 与 `lastReview.revisionId`。相同要读备注，追改可能只写在备注里。不同以新正文为准。按需用 `studio feedback show N --evidence` 查现场，用 `studio feedback list` 查已解决的保持项。
-3. 按实际短号领取（如 `studio claim 3 4`），只修改返回的 `workspace`。
-4. Studio 命令仍指向原工程，计划与临时文件放在工作副本外。按改动选择下方自测，再用 `studio verify --plan /绝对路径/plan.json` 覆盖全部成员。即使全是 `manual`，Studio 也会跑完整候选回归。核对报告后 `studio submit`，由创作者试玩和采纳。无需为提案另跑独立交付脚本。
+3. 按实际短号领取（如 `studio claim 3 4`）。
+4. 只修改 `status` 或 `claim` 返回的 `workspace`。Studio 命令仍指向原工程，计划与临时文件放在工作副本外。按改动选择下方自测，再用 `studio verify --plan /绝对路径/plan.json` 覆盖全部成员。即使全是 `manual`，Studio 也会跑完整候选回归。核对报告后 `studio submit`，由创作者试玩和采纳。无需为提案另跑独立交付脚本。
 
 提交时说明验证结果、预期变化和待试玩项。人工验收写清入口、首次操作、可见效果和保持项。逐步检查从「录制新版」开始，注明回放位置。构建信息见验证报告。修改已验证的副本后要重新验证再提交。
 

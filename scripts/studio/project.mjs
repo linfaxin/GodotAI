@@ -13,27 +13,30 @@ export class StudioProject {
   #external = {};
   #scratch;
   #abort = new AbortController();
-  constructor({ home, site, project, projectId, cli, kitId }) {
+  constructor({ home, site, project, projectId, cli, kitId, resumeId }) {
     Object.assign(this,{ home, site, project, projectId, cli, kitId });
-    // The service holds the project lock. This directory contains only reproducible
-    // runs and clip exports, including those left by an interrupted service.
-    this.#scratch=path.join(home,'scratch');
-    fs.rmSync(this.#scratch,{recursive:true,force:true});
-    directory(this.#scratch);
-    directory(path.join(home,'versions'));
-    directory(path.join(home,'archives'));
-    this.builds=directory(path.join(home,'builds'));
-    directory(path.join(home,'jobs'));
-    directory(path.join(home,'work'));
     const info = path.join(home,'initial.json');
-    if (!fs.existsSync(info)) {
+    const database = path.join(home,'project.sqlite');
+    if (!resumeId && !fs.existsSync(info)) {
+      directory(path.join(home,'versions'));
       const versionId = 'v-' + randomUUID().slice(0,12);
       const {digest} = copyProject(project,this.source(versionId));
       atomic(info,{versionId,sourceDigest:digest,projectId,kitId});
     }
     const initial = json(info);
-    check(initial.kitId===kitId && initial.projectId===projectId, 'kit_mismatch','请使用最初的 Kit 或另建工程');
-    this.ledger = new Ledger(path.join(home,'project.sqlite'),initial);
+    check(initial.projectId===projectId,'wrong_project','请使用原工程与原状态目录。');
+    check(initial.kitId===kitId,'kit_mismatch','请使用原 Kit。');
+    if (resumeId) Ledger.checkResume(database,initial,resumeId);
+    // The service holds the project lock. This directory contains only reproducible
+    // runs and clip exports, including those left by an interrupted service.
+    this.#scratch=path.join(home,'scratch');
+    fs.rmSync(this.#scratch,{recursive:true,force:true});
+    directory(this.#scratch);
+    directory(path.join(home,'archives'));
+    this.builds=directory(path.join(home,'builds'));
+    directory(path.join(home,'jobs'));
+    directory(path.join(home,'work'));
+    this.ledger = new Ledger(database,initial);
     const state=this.status();
     this.version(state.versionId);
     this.#inspect(state);

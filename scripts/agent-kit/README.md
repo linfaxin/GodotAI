@@ -10,14 +10,25 @@
 
 ```sh
 pnpm build:studio-launcher --kit "$OUT/kit" --out "$OUT/local" --embed
-npx --package="$OUT/local/godotai-studio-0.1.0-alpha.3.tgz" godotai-studio
+npx --package="$OUT/local/godotai-studio-0.1.0-alpha.10.tgz" godotai-studio
 ```
 
-对外分发时改用 `--url` 加该次 kit.tar.gz 的固定 HTTPS 地址替代 `--embed`，指向无需登录即可获取的同一份归档。先验证下载、SHA-256、Kit 链接、版本锁定、离线重开与许可材料，再由维护者决定是否发布。没有正式发布前不要从注册表执行同名包。详见[启动包说明](../studio-launcher/README.md)。
+### 生成可独立安装的 GodotAI Skill
+
+预览版交付一个内嵌 Kit 的 tgz 和 `godotai/SKILL.md`。构建 Kit 时设置 `GODOT_SOURCE`。准备一个固定、带版本文件名的 HTTPS 地址，先用受控地址演练。以下命令只生成本地文件。
+
+```sh
+: "${TGZ_URL:?指定以 /godotai-studio-0.1.0-alpha.10.tgz 结尾的 HTTPS 地址}"
+GODOTAI_STUDIO_TGZ_URL="$TGZ_URL" pnpm build:studio-launcher --kit "$OUT/kit" --out "$OUT/preview" --embed
+```
+
+生成器从归档读取 Skill 原稿与许可声明，在封包后将地址、外层 SHA-256、版本和内层 SHA-256 写入 `$OUT/preview/godotai/SKILL.md`。分发前人工核对同版第三方许可、下载地址和两个摘要。换渠道时保持已验收的 tgz 字节不变，只替换公开 Skill 中的下载地址，再复验下载与首次安装。不要将外部摘要写回 Kit。已有的 `--url` 仍指向外置 kit.tar.gz，仅用于分离式启动包。
+
+使用者从可信渠道取得生成的单文件 Skill，放在 `~/.agents/skills/godotai/SKILL.md` 或直接让客户端读取。不要覆盖已有版本。新会话明确请求使用 GodotAI，例如「做一个连续跳三次才通关的游戏，启动 Studio 给我试玩」。Agent 应先完成首版定制和自测。详见[启动包说明](../studio-launcher/README.md)。
 
 ## Studio 连续反馈
 
-在工程根目录运行 `"$KIT/studio" start --project .`，按终端说明打开创作者页。向自己的客户端提供「外部工具」中的工程指引，核对名称后再授权。客户端可直接读取 `$KIT/skills/godotai/SKILL.md`。首次使用、按工程激活 Skill、验证和交接见随包 [STUDIO.md](../studio/README.md)。不要将授权文件放进工程。
+首次在新工程根目录运行 `"$KIT/studio" start --project . --new-project`。服务已运行时直接申请授权，停服后用同一 Kit 执行 `"$KIT/studio" start --project . --resume`。如指定过 `--state`，所有命令都沿用原值。向自己的客户端提供「外部工具」中的工程指引，核对名称后再授权。客户端可直接读取 `$KIT/skills/godotai/SKILL.md`。首次使用、按工程激活 Skill、验证和交接见随包 [STUDIO.md](../studio/README.md)。不要将授权文件放进工程。
 
 ## 生成开发包
 
@@ -34,7 +45,7 @@ pnpm build:agent-kit --site "$FULL" --out "$OUT/kit"
 echo "$OUT"
 ```
 
-使用同一版本的站点和工具。传入包含 `manifest.json`、`engine-release.json`、`.playground/` 和 `playtest/store-template.json` 的站点根目录。输出必须是站点外的新目录。发布者交付 `kit.tar.gz` 和外部校验文件 `kit.tar.gz.sha256`，把可信摘要单独告知接手人。
+使用同一版本的站点和工具。传入包含 `manifest.json`、`engine-release.json`、`.playground/` 和 `playtest/store-template.json` 的站点根目录。输出必须是站点外的新目录。直接分发解压版时，交付 `kit.tar.gz` 和外部校验文件 `kit.tar.gz.sha256`，把可信摘要单独告知接手人。
 
 若没有站点，先按 [Godot 4.8 构建说明](../../docs/godot-4.8.zh-CN.md) 准备干净的上游 Git 检出、Emscripten 6.0.12、SCons 4.10、Python zstandard 和带 glTF 的官方 4.8 编辑器。在有 Git 提交记录的仓库根目录、完成 `pnpm build` 后运行以下命令。构建目录须位于两份源码树之外。
 
@@ -93,7 +104,7 @@ node "$KIT/tools/play.mjs"
 
 ## 交付验收
 
-保留构建时的 `OUT`，为仓库联测指定配套 Chromium 的绝对路径并导出 `BROWSER_EXECUTABLE`，再回到仓库根目录运行 Studio 测试和解压包联测。两个联测脚本不随包分发。
+保留构建时的 `OUT`，为仓库联测指定配套 Chromium 的绝对路径并导出 `BROWSER_EXECUTABLE`，再回到仓库根目录运行 Studio 测试和解压包联测。联测脚本不随包分发。
 
 ```bash
 set -eu
@@ -102,9 +113,10 @@ pnpm test:studio
 mkdir "$OUT/check"
 (cd "$OUT" && sha256sum -c kit.tar.gz.sha256 && tar -xzf kit.tar.gz -C check)
 KIT="$OUT/check/kit"
-test "$(readlink "$KIT/studio")" = tools/node_modules/.bin/godotai-studio
+test "$(readlink "$KIT/studio")" = tools/node_modules/@godot-js/playtest/scripts/studio/cli.mjs
 cmp scripts/agent-kit/skills/godotai/SKILL.md "$KIT/skills/godotai/SKILL.md"
 "$KIT/studio" help
+node scripts/studio/startup-live.mjs "$KIT"
 node scripts/studio/browser-live.mjs "$KIT"
 node scripts/studio/handoff-live.mjs "$KIT"
 ```

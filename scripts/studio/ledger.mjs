@@ -73,6 +73,18 @@ const schema = `
 `;
 
 export class Ledger {
+  // Run under the existing service lock, before the normal writable open or recovery.
+  static checkResume(file, initial, historyId) {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const p = decode(db.prepare('SELECT data FROM project WHERE singleton=1').get());
+      const base = decode(db.prepare('SELECT data FROM versions WHERE id=?').get(initial.versionId));
+      check(p && p.projectId === initial.projectId && uuid(historyId) && p.historyId === historyId
+        && base && base.sourceDigest === initial.sourceDigest && base.parent === null,
+        'unknown_history', '工程历史与原始记录不匹配，请恢复原文件。');
+    } finally { db.close(); }
+  }
+
   #db;
   #views = new Map();
   #clock;

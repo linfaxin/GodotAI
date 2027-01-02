@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID as id } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -541,5 +541,24 @@ function suite() {
       }
     }
     db.close();
+  });
+
+  test('resume checks the stored history and first snapshot without creating or recovering a ledger', t => {
+    const file=temp(t);
+    assert.throws(()=>Ledger.checkResume(file,config,id()));
+    assert(!existsSync(file));
+    const ledger=new Ledger(file,config);
+    const status=()=>ledger.call(service,{kind:'status'});
+    const before=status();
+    ledger.call(user,add());
+    ledger.call(agent,{kind:'list',open:true});
+    ledger.call(agent,{kind:'claim',numbers:[1],opId:id()});
+    Ledger.checkResume(file,config,before.historyId);
+    assert.throws(()=>Ledger.checkResume(file,config,id()),{code:'unknown_history'});
+    assert.throws(()=>Ledger.checkResume(file,{...config,sourceDigest:'b'.repeat(64)},before.historyId),
+      {code:'unknown_history'});
+    assert(status().batch);
+    ledger.close();
+    Ledger.checkResume(file,config,before.historyId);
   });
 }
