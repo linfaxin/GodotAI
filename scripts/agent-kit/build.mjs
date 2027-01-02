@@ -126,7 +126,9 @@ export async function buildKit(site, out) {
       await prepareStarter(stagedSite, path.join(starter, 'game'));
       await writeNotices(out);
       await installTools(scratch, path.join(out, 'tools'));
-      await symlink('tools/node_modules/.bin/godotai-studio', path.join(out, 'studio'));
+      // A link to npm's .bin symlink is rejected by strict tar extraction.
+      const cli = await realpath(path.join(out, 'tools/node_modules/.bin/godotai-studio'));
+      await symlink(path.relative(out, cli), path.join(out, 'studio'));
       const skill = 'skills/godotai/SKILL.md';
       await mkdir(path.join(out, path.dirname(skill)), { recursive: true });
       await copyFile(path.join(import.meta.dirname, skill), path.join(out, skill));

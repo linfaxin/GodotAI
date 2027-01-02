@@ -153,7 +153,7 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   assert.equal(await page.evaluate(()=>document.activeElement.tagName),'IFRAME')
   await page.waitForFunction(()=>document.querySelector('#count').textContent==='2')
   await page.click('#feedback')
-  await page.getByText('暂停书写').click()
+  await page.getByText('暂停游戏再写').click()
   await page.locator('.draft textarea').nth(0).fill('跳台太难')
   await page.locator('.draft textarea').nth(1).fill('第一跳高度别变')
   await page.click('#global')
@@ -163,6 +163,8 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.locator('#send').evaluate(button=>{button.click();button.click()})
   await page.waitForFunction(()=>document.querySelectorAll('[data-feedback-id]').length===3&&document.querySelector('#queue').innerText.split('现场已送达').length===3)
   assert.equal(items().length,3)
+  assert.equal(await page.locator('#queue').getByText(/请回到 Agent 会话/).count(),1)
+  assert.doesNotMatch(await page.textContent('#toast'),/正在同步/)
   const [a,b]=items().filter(v=>v.anchor)
   assert.notEqual(a.noteId,b.noteId)
   assert.equal(a.evidence.anchor.frameId,b.evidence.anchor.frameId)
@@ -174,7 +176,7 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   const {batchId,epoch}=batch
   ledger.call(service,{kind:'verify',opId:randomUUID(),batchId,epoch,targetActor:agent.actor,
     verificationId:'test1',targetVersion:'v13',sourceDigest:'5'.repeat(64),report:{ok:true,
-      testChangeSummary:'速度提高 <b>60</b>',
+      regression:{cases:1,checks:2},testChangeSummary:'速度提高 <b>60</b>',
       testChanges:[{name:'ground',at:1,field:'/store/player/vx',before:360,after:420}],
       items:[{feedbackId:a.feedbackId,revisionId:a.revisionId,mode:'repair',assertion:'won',targetStep:14,
         assertionValues:{original:false,candidate:true},checks:[{at:12,field:'/store/player/x',before:70,after:71,equals:71}]},
@@ -183,8 +185,11 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await page.click('#candidate')
   await page.waitForSelector('#heading:text("验收 v13")')
   assert.match(await page.innerText('#content'),/回归预期已修改 · 1 项 · 1 个用例/)
+  const color=selector=>page.locator('#content>'+selector).first().evaluate(el=>getComputedStyle(el).color)
+  assert.equal(new Set(await Promise.all(['.success','.warn','.quiet'].map(color))).size,3)
   assert.match(await page.innerText('#content'),/Agent 说明 · 速度提高 <b>60<[/]b>/)
   assert.doesNotMatch(await page.innerText('#content'),/360 → 420/)
+  assert.match(await page.innerText('#content'),/回归预期已修改[\s\S]*核对高度[\s\S]*Agent 说明[\s\S]*完整验证依据/)
   await page.getByText('搁置提案',{exact:true}).click()
   await page.getByText('这批意见将转入搁置。恢复后需要重新验证。').waitFor()
   await page.getByText('取消',{exact:true}).click()
@@ -224,6 +229,7 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   await cards.nth(0).locator('textarea').fill('第二跳延长一点')
   await cards.nth(0).getByText('继续改').click()
   await page.waitForSelector('#content article:first-of-type [aria-pressed=true]:text("继续改")')
+  assert.match(await cards.first().innerText(),/采纳整版.*下一轮.*退回/)
   await cards.nth(1).getByText('满意').click()
   await page.waitForSelector('#content article:last-of-type [aria-pressed=true]:text("满意")')
   await page.getByText('采纳整版',{exact:true}).click()
@@ -232,6 +238,7 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   assert.equal(status().versionId,'v12')
   await page.getByText('接受新预期并采纳整版').click()
   await page.waitForFunction(()=>document.querySelector('#version').textContent==='v13')
+  await page.waitForSelector('#toast:text("请通知 Agent")')
   assert.equal(status().versionId,'v13')
   assert.match(await page.locator('#playing').textContent(),/v12/)
   assert.equal(items().find(v=>v.feedbackId===b.feedbackId).status,'resolved')
@@ -240,10 +247,16 @@ test('play, mark twice while moving, one global suggestion, per-note evidence an
   assert.equal(followup.lastReview.note,'第二跳延长一点')
   assert.equal(followup.evidence.anchor.frameId,a.evidence.anchor.frameId)
   await page.click('#history')
+  await page.getByText('当前版 · 第 2 次采纳').waitFor()
+  assert.match(await page.innerText('#content'),/测试变更 · 速度提高 <b>60<[/]b>[\s\S]*初始版/)
   await page.getByText('回退到此版').click()
   await page.getByText('确认回退').click()
   await page.waitForFunction(()=>document.querySelector('#version').textContent==='v12')
   assert.equal(status().generation,3)
+  await page.click('#history')
+  await page.getByText('当前版 · 第 3 次采纳').waitFor()
+  assert.match(await page.locator('#content article').first().innerText(),/回退至第 1 次采纳/)
+  await page.click('#dismiss')
   await page.click('#feedback')
   const card=page.locator('[data-feedback-id="'+a.feedbackId+'"]')
   await card.getByText('历史').click()
@@ -449,8 +462,25 @@ test('a replaced preview cannot enter a different proposal from the header, card
   await page.waitForSelector('#candidate:text("评价此版")')
   await page.click('#candidate')
   await page.getByRole('button',{name:'继续试玩'}).click()
+  // The poll supersedes the review request but has not applied v14 yet.
+  const review=Promise.withResolvers(),poll=Promise.withResolvers()
+  const gates=[review,poll]
+  const refresh=req=>req.url().endsWith('/call') && req.postDataJSON().inspect===false
+  await page.route('**/call',async route=>{
+    if (refresh(route.request()))await gates.shift()?.promise
+    await route.fallback()
+  })
+  await Promise.all([page.waitForRequest(refresh),page.click('#candidate')])
+  const updating=page.waitForRequest(refresh)
   write(creator,'reject',{proposalId,generation,targetVersion,reviewSeq})
   propose('v14')
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await updating
+  review.resolve()
+  await page.waitForSelector('#toast:text("提案正在更新"), #modal[open]')
+  assert.equal(await page.isVisible('#modal'),false)
+  poll.resolve()
+  await page.waitForSelector('#candidate:text("试玩新版")')
   await page.click('#candidate')
   await page.waitForSelector('#toast:text("请先退出预览")')
   await page.evaluate(()=>document.querySelector('#toast').hidden=true)
@@ -472,6 +502,29 @@ test('a replaced preview cannot enter a different proposal from the header, card
   await page.waitForFunction(()=>document.querySelector('#version').textContent==='v14')
   assert.equal(status().versionId,'v14')
   assert.deepEqual(ledger.call(agent,{kind:'list',open:true}).items.map(i=>i.number),[1,2])
+})
+
+test('notify the agent about an extra item only after the current batch and review finish',async t=>{
+  const {page,ledger}=await fixture(t)
+  const first=seed(ledger,'调整跳跃')
+  const {batchId,epoch}=write(ledger,agent,'claim',{generation:1,versionId:'v12',members:[first]})
+  seed(ledger,'补充一条')
+  await page.click('#feedback')
+  const queue=page.locator('#queue')
+  await queue.getByText('补充一条').waitFor()
+  assert.doesNotMatch(await queue.innerText(),/请回到 Agent/)
+  write(ledger,service,'verify',{batchId,epoch,targetActor:agent.actor,verificationId:'vid',
+    targetVersion:'v13',sourceDigest:'5'.repeat(64),report:{ok:true}})
+  write(ledger,agent,'submit',{batchId,epoch,verificationId:'vid'})
+  await queue.getByText('验收',{exact:true}).waitFor()
+  assert.doesNotMatch(await queue.innerText(),/请回到 Agent/)
+  await page.click('#candidate')
+  await page.getByText('满意',{exact:true}).click()
+  await page.waitForSelector('#content [aria-pressed=true]:text("满意")')
+  await page.getByText('采纳整版',{exact:true}).click()
+  await page.getByText('确认采纳整版',{exact:true}).click()
+  await page.waitForSelector('#toast:text("请通知 Agent")')
+  assert.match(await queue.innerText(),/请回到 Agent/)
 })
 
 test('a follow-up shows the last review and cannot resolve other feedback against a preview',async t=>{
@@ -695,6 +748,8 @@ test('a conflicting draft stays editable without blocking independent feedback o
   await page.locator('.draft').getByText('放弃',{exact:true}).click()
   await page.locator('#actions').getByText('放弃',{exact:true}).click()
   await page.waitForSelector('#modal',{state:'hidden'})
+  // The discard dialog closes before the journal refresh replaces the stale editor.
+  await page.getByText('另存为新意见',{exact:true}).waitFor({state:'hidden'})
   assert.equal(await drafts.first().inputValue(),'另一页的版本')
   await collide('保留本页新意见')
   await page.getByText('另存为新意见',{exact:true}).click()
@@ -982,7 +1037,7 @@ test('the latest edit survives '+path+' and sends with the global suggestion',as
   }
   await page.click('#feedback')
   await boxes.last().fill('不要跳高，只调整宽度')
-  if (path==='pause')await page.getByText('暂停书写').click()
+  if (path==='pause')await page.getByText('暂停游戏再写').click()
   else if (path==='filter') {
     await page.focus('#filter')
     await page.selectOption('#filter','all')
@@ -1059,7 +1114,7 @@ test('an acknowledged opinion delivers its replay while a sibling is still retry
   })
   await page.click('#send')
   await page.getByRole('heading',{name:'待同步 · 1'}).waitFor()
-  await page.waitForSelector('#scope:text("#1 · 本条副本已送达至第 12 步")')
+  await page.waitForSelector('#scope:text("意见 #1 · 现场已送达")')
   assert.deepEqual(items().map(i=>i.text),['改形状'])
   assert.equal(items()[0].evidence.through,12)
   assert.match(await page.innerText('#notice'),/自动重试/)
@@ -1407,13 +1462,15 @@ test('failed evidence and a successful retry update the card, replay and open de
   await page.click('#send')
   await page.waitForSelector('#queue :text("需补现场")')
   await page.waitForSelector('#scope:text("需补现场")')
+  assert.doesNotMatch(await page.innerText('#queue'),/请回到 Agent 会话/)
   await page.click('#frameDetails')
   await page.waitForSelector('#content :text("需补现场")')
   await page.click('#dismiss')
   await page.getByText('重试取证').click()
   await page.click('#frameDetails')
   await page.waitForSelector('#content :text("本条副本已送达至第 12 步")')
-  assert.match(await page.innerText('#scope'),/本条副本已送达至第 12 步/)
+  assert.equal(await page.innerText('#scope'),'意见 #1 · 现场已送达')
+  assert.match(await page.innerText('#queue'),/请回到 Agent 会话/)
   assert.match(await page.innerText('#queue'),/现场已送达/)
 })
 
@@ -1458,7 +1515,7 @@ test('loading a preview locks the old controls and respects a closed writing dra
   const {page,ledger}=await fixture(t)
   await page.click('#record')
   await page.click('#feedback')
-  await page.getByText('暂停书写').click()
+  await page.getByText('暂停游戏再写').click()
   await page.waitForSelector('#pause:text("继续")')
   propose(ledger,[seed(ledger)])
   const gate=Promise.withResolvers()

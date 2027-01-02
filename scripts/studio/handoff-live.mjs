@@ -21,7 +21,7 @@ const agent=(actor,...args)=>{
   if (child.status!==0) throw Error(child.stderr||'CLI failed');
   return JSON.parse(child.stdout);
 };
-let server, credentials, origin;
+let server, credentials, origin, historyId;
 async function stop() {
   if(server?.exitCode===null && !server.signalCode){
     const done=once(server,'exit');
@@ -30,11 +30,15 @@ async function stop() {
   }
 }
 async function start() {
-  server=spawn(cli,['start',...opts],{stdio:['ignore','pipe','inherit']});
+  server=spawn(cli,['start',...(origin?['--resume']:[]),...opts],{stdio:['ignore','pipe','inherit']});
   const lines=createInterface({input:server.stdout});
   const [line]=await Promise.race([once(lines,'line'),once(server,'exit').then(()=>{throw Error('startup failed');})]);
   const info=JSON.parse(line);
-  if (origin) assert.equal(info.origin,origin);
+  if (origin) {
+    assert.equal(info.origin,origin);
+    assert.equal(info.historyId,historyId);
+  }
+  historyId=info.historyId;
   origin=info.origin;
   credentials=JSON.parse(fs.readFileSync(info.accessFile));
   lines.close();
@@ -79,7 +83,7 @@ try {
   const originalDigest=manifest(original).digest;
   assert.equal((await post({kind:'adopt'},'wrong')).status,401);
   assert.equal((await post({kind:'status'},credentials.token,'http://127.0.0.1:9999')).status,403);
-  for (const text of ['目标改为 Goal','左跳首奖翻倍，起跳后转向不改变奖励','分数改为 Points']) {
+  for (const text of ['目标改为 Goal','左跳首奖翻倍，起跳后转向不改变奖励','核对计分文案']) {
     const q={kind:'add',opId:randomUUID(),sourceVersion:state.versionId,feedbackId:randomUUID(),revisionId:randomUUID(),text};
     await call(q);
     assert.equal((await call(q)).replayed,true);
@@ -89,13 +93,14 @@ try {
   for(const [i,name] of ['first','second'].entries()) {
     assert.throws(()=>agent(name,'status'),/unauthorized/);
     await call({kind:'authorize',targetActor:name,allowed:true});
+    assert.equal(agent(name,'status').historyId,historyId);
     const {generation,items}=agent(name,'feedback','list','--open');
     assert.deepEqual(items.map(item=>item.number),i===0?[1,2,3]:[3,4]);
     if (i===0) followUp=items[2];
     if (i===1) {
       assert.equal(items[0].revisionId,followUp.revisionId);
       assert.equal(items[1].text,'保持文字大小');
-      assert.equal(items[0].text,'分数改为 Points');
+      assert.equal(items[0].text,'核对计分文案');
       assert.equal(items[0].lastReview.note,reviewNote);
     }
     const claim=['claim',...items.map(m=>String(m.number)),'--op','claim-1'];

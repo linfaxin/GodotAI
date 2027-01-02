@@ -24,12 +24,13 @@ export function demoPaths(root = stateRoot()) {
 
 // SQLite creates a new database by default. Never open a registered project
 // with missing state, even when the user supplies the project path directly.
-export function checkHistory(home) {
-    if (!fs.existsSync(path.join(home, 'endpoint.json')) && !fs.existsSync(path.join(home, 'demo-release.json')))
+export function checkHistory(home, required = false) {
+    if (!required && !fs.existsSync(path.join(home, 'endpoint.json')) && !fs.existsSync(path.join(home, 'demo-release.json')))
         return;
     for (const name of ['endpoint.json', 'initial.json', 'project.sqlite']) {
         const file = path.join(home, name);
-        if (!fs.statSync(file, { throwIfNoEntry: false })?.size)
+        const stat = fs.statSync(file, { throwIfNoEntry: false });
+        if (!stat?.isFile() || !stat.size)
             throw Object.assign(Error('本机历史不完整，请先恢复原文件 ' + file), { code: 'incomplete' });
     }
 }
